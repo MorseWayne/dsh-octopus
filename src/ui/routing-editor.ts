@@ -5,7 +5,7 @@ import {
 import type { BuiltinId } from '../core/categories.ts';
 import {
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, MIN_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS,
-  WORKTREE_CHECK_DEFAULTS, LOCAL_AGENT_IDS, automaticParticipation, createDefaultLocalAgentsConfig, effectiveLocalAgentsConfig, isValidAgentId, parseLocalAgentsConfig,
+  RETIRED_MERGE_KEYS, LOCAL_AGENT_IDS, automaticParticipation, createDefaultLocalAgentsConfig, effectiveLocalAgentsConfig, isValidAgentId, parseLocalAgentsConfig,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import { compareCategoryIds, fingerprintNormalized } from '../core/routing-fingerprint.ts';
@@ -137,9 +137,7 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
     if (baseline?.hostCapabilities) local.hostCapabilities = structuredClone(baseline.hostCapabilities);
     else delete local.hostCapabilities;
   }
-  for (const key of ['worktreeCheckTimeoutSeconds', 'worktreeCheckBudgetSeconds'] as const) {
-    if (baseline?.[key] === undefined && local[key] === WORKTREE_CHECK_DEFAULTS[key]) delete local[key];
-  }
+  for (const key of RETIRED_MERGE_KEYS) delete local[key];
   if (baseline?.agyPermissionReview === undefined && local.agyPermissionReview === false) delete local.agyPermissionReview;
   for (const id of LOCAL_AGENT_IDS) {
     const entry = local.agents[id];
@@ -158,10 +156,7 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
 function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes }: RoutingConfig | RoutingDraft) {
   const { delegationMode, ...routingBehavior } = behavior;
   const config = effectiveLocalAgentsConfig(localAgents);
-  const {
-    writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge, worktreeSyncUncommitted,
-    worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds, ...agents
-  } = config;
+  const { writePolicy, worktreeSyncUncommitted, ...agents } = config;
   agents.agents = { ...config.agents };
   for (const id of LOCAL_AGENT_IDS) {
     const entry = config.agents[id];
@@ -170,9 +165,7 @@ function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes
     agents.agents[id] = executor;
   }
   return {
-    basics: [delegationMode, effortProfile, writePolicy,
-      worktreeAutoAgentMerge, worktreeCleanupAfterMerge,
-      worktreeSyncUncommitted, worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds],
+    basics: [delegationMode, effortProfile, writePolicy, worktreeSyncUncommitted],
     agents,
     routing: [LOCAL_AGENT_IDS.map(id => automaticParticipation(id, config)),
       routingBehavior, routes, [...custom].sort(compareCategoryIds)],
@@ -276,7 +269,8 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
 }
 
 export function routingConfigMutations(input: unknown): RoutingMutation[] {
-  return [{ op: 'set', path: ['routing'], value: routingConfigForSave(input) }];
+  const value = routingConfigForSave(input);
+  return [{ op: 'set', path: ['routing'], value }];
 }
 
 export function routingDraftIssue(draft: RoutingDraft): RoutingValidationIssue | undefined {
@@ -310,11 +304,9 @@ export function routingDraftIssue(draft: RoutingDraft): RoutingValidationIssue |
     if (days !== undefined && (!Number.isSafeInteger(days) || days < MIN_WORKTREE_AUTO_CLEAN_DAYS || days > MAX_WORKTREE_AUTO_CLEAN_DAYS)) {
       return { section: 'default', field: 'localAgents', reason: 'worktreeDays' };
     }
-    for (const key of ['worktreeAutoAgentMerge', 'worktreeCleanupAfterMerge', 'worktreeSyncUncommitted'] as const) {
-      const value = draft.localAgents[key];
-      if (value !== undefined && typeof value !== 'boolean') {
-        return { section: 'default', field: 'localAgents', reason: 'structure', detail: key + ' must be a boolean' };
-      }
+    const sync = draft.localAgents.worktreeSyncUncommitted;
+    if (sync !== undefined && typeof sync !== 'boolean') {
+      return { section: 'default', field: 'localAgents', reason: 'structure', detail: 'worktreeSyncUncommitted must be a boolean' };
     }
     const t = draft.localAgents.timeoutSeconds;
     if (!Number.isSafeInteger(t) || t < LOCAL_AGENT_MIN_TIMEOUT_SECONDS || t > LOCAL_AGENT_MAX_TIMEOUT_SECONDS) {

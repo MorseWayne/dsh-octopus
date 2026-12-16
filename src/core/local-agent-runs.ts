@@ -13,10 +13,6 @@ export const LOCAL_AGENT_CANCEL_PATH = 'api/octopus/runs/cancel';
 export const LOCAL_AGENT_DELETE_PATH = 'api/octopus/runs/delete';
 export const LOCAL_AGENT_RESUME_PATH = 'api/octopus/runs/resume';
 export const LOCAL_AGENT_DIFF_PATH = 'api/octopus/runs/diff';
-export const LOCAL_AGENT_SMART_MERGE_PATH = 'api/octopus/runs/smart-merge';
-export const LOCAL_AGENT_MERGE_PATH = 'api/octopus/runs/merge';
-export const LOCAL_AGENT_PREFLIGHT_PATH = LOCAL_AGENT_RUNS_PATH + '/worktree/preflight';
-export const LOCAL_AGENT_PREPARE_CONFLICT_PATH = LOCAL_AGENT_RUNS_PATH + '/worktree/prepare-conflict';
 export const LOCAL_AGENT_DISCARD_PATH = 'api/octopus/runs/discard';
 export const LOCAL_AGENT_QUEUE_PATH = 'api/octopus/runs/queue';
 export const LOCAL_AGENT_HANDOFF_PATH = 'api/octopus/runs/handoff';
@@ -27,30 +23,6 @@ export const LOCAL_AGENT_WORKTREES_PATH = 'api/octopus/worktrees';
 export const LOCAL_AGENT_WORKTREES_SMART_CLEANUP_PATH = 'api/octopus/worktrees/smart-cleanup';
 export const LOCAL_AGENT_WORKTREES_CLEANUP_PATH = 'api/octopus/worktrees/cleanup';
 export const LOCAL_AGENT_WORKTREES_RECONCILE_PATH = 'api/octopus/worktrees/reconcile';
-export interface WorktreeConflictSummary {
-  source: string[];
-  generated: string[];
-  onlyGenerated: boolean;
-}
-
-export interface WorktreeMergePreflight {
-  status: 'clean' | 'conflict' | 'no_changes' | 'already_merged' | 'error';
-  filesChanged: number;
-  mode?: 'direct' | 'three-way' | 'working-tree-apply';
-  mainDirty: boolean;
-  targetBranch?: string;
-  conflicts?: WorktreeConflictSummary;
-  message: string;
-}
-
-export interface WorktreeConflictPreparation {
-  ok: true;
-  alreadyClean: boolean;
-  conflicts: WorktreeConflictSummary;
-  conflictMessages: string[];
-  message: string;
-}
-
 export interface LocalAgentPreviewRequest extends WorkspaceRequirements, TurnInputRequirements {
   requireFreeOpenCode?: boolean;
   sessionId?: string;
@@ -185,7 +157,11 @@ export type WorktreeStorageClassification =
   | 'orphan_dirty'
   | 'missing';
 
+export type CleanupSelection = { id: string; token: string };
+export type WorktreeCleanupRequest = { mode: 'safe' } | { mode: 'selected'; selections: CleanupSelection[] };
+
 export interface WorktreeStorageItem {
+  cleanupToken?: string;
   directoryIdentity?: string;
   id: string;
   dirName: string;
@@ -197,6 +173,7 @@ export interface WorktreeStorageItem {
   runId?: string;
   runDescription?: string;
   runPhase?: LocalAgentRunPhase;
+  runTurn?: number;
   sessionId?: string;
   worktreeStatus?: LocalAgentWorktreeInfo['status'];
   classification: WorktreeStorageClassification;
@@ -208,6 +185,22 @@ export interface WorktreeStorageItem {
   sizeBytes: number;
   updatedAt: number;
   detail?: string;
+}
+
+// Recheck the scan's ownership against the current tracker, including a
+// replacement at the same path after handoff or a previously orphaned checkout.
+export function currentStorageOwner(item: WorktreeStorageItem, runs: readonly LocalAgentRunSnapshot[]) {
+  if (!item.directoryIdentity || item.classification === 'live' || item.classification === 'missing') return false;
+  const owners = runs.filter(r => r.worktree?.path === item.path && r.worktree.status !== 'handed_off');
+  if (!item.runId) return !owners.length && !runs.some(r => r.worktree?.path === item.path);
+  const run = owners[0], tree = run?.worktree;
+  if (owners.length !== 1 || !run || !tree || run.sessionArchived || isLocalAgentRunLive(run.phase) ||
+      run.queuedPrompts?.length || tree.handedOffToRunId || tree.openCodeEdit || tree.directoryRemovedAt ||
+      tree.acknowledgedWithoutProof || tree.agentMerge?.outcome === 'ai_covered' || tree.agentMerge?.revertedBy ||
+      tree.agentMerge?.cleanup === 'partial' || pendingPublication(tree) || hasCheckoutBackups(tree)) return false;
+  return run.runId === item.runId && run.sessionId === item.sessionId && !!run.turns && run.turns === item.runTurn &&
+    run.phase === item.runPhase && tree.status === item.worktreeStatus && tree.directoryIdentity === item.directoryIdentity &&
+    tree.repoRoot === item.repoRoot && tree.branch === item.branch;
 }
 
 export interface WorktreeStorageSnapshot {
@@ -306,6 +299,8 @@ export type MergeProgress = {
 };
 
 export type WorktreeAgentMerge = {
+  manual?: import('./manual-merge.ts').ManualProof;
+  previousReview?: WorktreeAgentMerge;
   rootReview?: true;
   attempt?: MergeAttempt;
   stageAt?: number;
@@ -345,8 +340,9 @@ export type WorktreeAgentMerge = {
   snapshot?: string;
   evidence?: string;
   reviewer?: string;
-  cleanup?: 'removed' | 'retained';
+  cleanup?: 'removed' | 'retained' | 'partial';
   cleanupReason?: string;
+  recoveryError?: string;
 };
 
 /** Admission batches can be regrouped. Only a single attempt owns a check result. */
@@ -377,7 +373,7 @@ export function safeMergeReason(reason?: string) {
   if (typeof reason !== 'string' || !reason) return;
   if (reason.startsWith('checkout_conflict:')) return 'checkout_conflict';
   if (/^(Source conflicts:|Only generated outputs conflict)/.test(reason)) return 'conflict';
-  return ['waiting_for_root', 'waiting_for_authorization', 'root_reviewing', 'integration_queued', 'checking_candidate',
+  return ['review_interrupted', 'publication_unconfirmed', 'waiting_for_root', 'waiting_for_authorization', 'root_reviewing', 'integration_queued', 'checking_candidate',
     'syncing_checkout', 'checkout_sync_pending', 'integration_interrupted', 'target_changed', 'checkout_changed',
     'snapshot_changed', 'checkout_conflict', 'conflict', 'diverged', 'auto_merge_disabled', 'target_write_denied',
     'git_operation_in_progress', 'git_lock_busy', 'unsupported_index', 'partial_staging', 'invalid_project_manifest',
@@ -411,55 +407,11 @@ export function safeChecks(checks: FinalCheck[]) {
 }
 
 // Only short, literal local branch names. Git's actual refs are the final allowlist.
-export function isSmartMergeBranch(name: string) {
+export function isLocalMergeBranch(name: string) {
   return typeof name === 'string' && !!name && name !== 'HEAD' && name !== '@' && !name.startsWith('-') &&
     !name.startsWith('refs/') && !name.startsWith('octopus/') && !name.includes('..') && !name.includes('@{') &&
     !name.endsWith('.') && !/[\x00-\x20\x7f~^:?*\[\\\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(name) &&
     name.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'));
-}
-
-export type SmartMergeSelection = {
-  runId: string;
-  turn: number;
-  targetBranch: string;
-  targetSource: 'default' | 'explicit';
-  retry?: true | undefined;
-  batchId?: string | undefined;
-};
-
-export type SmartMergeTarget = {
-  repoRoot: string;
-  branches: string[];
-  preferred?: string;
-};
-
-export function availableForSmartMerge(run: LocalAgentRunSnapshot) {
-  const wt = run.worktree;
-  return !!wt && wt.status === 'active' && !wt.openCodeEdit && !wt.acknowledgedWithoutProof && !wt.mergeCommit &&
-    !isLocalAgentRunLive(run.phase) && !run.queuedPrompts?.length;
-}
-
-export function canRetrySmartMerge(run: LocalAgentRunSnapshot) {
-  const prior = run.worktree?.agentMerge;
-  return availableForSmartMerge(run) && !!prior && prior.turn === (run.turns ?? 1) &&
-    prior.stage !== 'syncing_checkout' && prior.stage !== 'resolving' &&
-    !prior.commit && !prior.plannedCommit && !prior.checkoutSync && !prior.revertSync && !prior.plannedRevert && !prior.revertedBy &&
-    prior.status !== 'merged' && prior.actor !== 'user' && prior.reason !== 'user_skipped' &&
-    (!prior.outcome || ['skipped', 'blocked', 'conflict', 'diverged'].includes(prior.outcome)) &&
-    (prior.stage === 'complete' || prior.status === 'needs_attention' ||
-      (prior.rootReview === true && (prior.stage === 'checking' || prior.stage === 'reviewing') &&
-        !['integration_queued', 'checking_candidate'].includes(prior.reason ?? '')));
-}
-
-export type SmartMergeItem = WorktreeAgentMerge & { runId: string };
-
-export interface SmartMergeDecision {
-  sessionId: string;
-  runId: string;
-  turn: number;
-  batchId: string;
-  decisionToken: string;
-  action: 'resolve' | 'acknowledge' | 'skip' | 'revert' | 'restore_backups';
 }
 
 export interface LocalAgentWorktreeInfo {
@@ -676,10 +628,28 @@ export function isEmptyCleanedWorktree(worktree: LocalAgentWorktreeInfo): boolea
   return worktree.status === 'discarded' && worktree.reconcileState === 'empty';
 }
 
+export function hasPublicationJournal(tree: LocalAgentWorktreeInfo) {
+  const r = tree.agentMerge;
+  return !!r && !!(r.checkoutSync || r.revertSync || r.plannedCommit || r.plannedRevert || r.revertedBy ||
+    r.backupsRestored || r.manual || r.commit);
+}
+
+export function hasCheckoutBackups(tree: LocalAgentWorktreeInfo) {
+  const r = tree.agentMerge;
+  return !!r && !r.manual && !r.backupsRestored && Array.isArray(r.checkoutSync?.files) &&
+    r.checkoutSync.files.some(f => f?.result === 'merged' && f.before);
+}
+
+export function pendingPublication(tree: LocalAgentWorktreeInfo) {
+  const r = tree.agentMerge;
+  if (r && !r.revertedBy && (r.plannedRevert || r.revertSync)) return true;
+  if (tree.status === 'active' && (tree.acknowledgedWithoutProof || tree.mergeCommit ||
+      tree.mergedVia || tree.agentMerge?.status === 'merged')) return true;
+  return hasPublicationJournal(tree) && (tree.status === 'active' || tree.agentMerge?.stage !== 'complete');
+}
+
 export function isWorktreeClosedForResume(worktree: LocalAgentWorktreeInfo): boolean {
-  const journal = worktree.agentMerge;
-  if (journal && journal.stage !== 'complete' &&
-      (journal.checkoutSync || journal.revertSync || journal.plannedCommit || journal.plannedRevert)) return true;
+  if (pendingPublication(worktree)) return true;
   return worktree.status !== 'active' && !isEmptyCleanedWorktree(worktree);
 }
 

@@ -4,7 +4,7 @@ import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 import * as React from 'react';
 import {
-  formatRunDuration,
+  formatRunDuration, isMergeOid,
   isLocalAgentRunLive,
   summarizeRunTokens,
   type LocalAgentRunSnapshot,
@@ -16,8 +16,8 @@ import {
   useLocalAgentRuns,
 } from './local-agent-runs-client.ts';
 import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
-import { WorktreeAgentMergeNotice } from './WorktreeMergeNotice.tsx';
-import { hasReviewOnlyWorktree, isOpenCodeEditWorktree, readWorktreeAgentMerge } from './worktree-agent-merge.ts';
+import { WorktreeHistory } from './WorktreeMergeNotice.tsx';
+import { hasReviewOnlyWorktree, isOpenCodeEditWorktree } from './worktree-state.ts';
 import { classificationLabels } from './worktree-storage.ts';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
@@ -359,7 +359,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const supersededTurn = !runningCall && typeof latestRun?.turns === 'number' && latestRun.turns > (turn ?? 1);
   // The snapshot belongs to the latest turn. Never borrow its account, receipt,
   // actions or permissions for an older card when the same run was resumed.
-  const liveRun = supersededTurn ? undefined : latestRun;
+  const liveRun = supersededTurn || latestRun?.sessionId !== sessionId ? undefined : latestRun;
   const effectiveLive = runningCall || Boolean(liveRun && isLocalAgentRunLive(liveRun.phase));
 
   const agentId = (typeof data?.agent === 'string' && isLocalAgentId(data.agent) ? data.agent : undefined)
@@ -457,8 +457,8 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
       {!supersededTurn && liveRun && hasPendingWorktree(liveRun) && <div className="dtr-tv-card wt-card-status">
         <span className="wt-pill">{t('wtPending')}</span>
         {(resultRunId || (blockCallId && liveRun.callId === blockCallId))
-          ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} mergeLabel="wtQuickMerge" discard/>
-          : <WorktreeAgentMergeNotice worktree={liveRun.worktree} t={t} className="wt-feedback-agent"/>}
+          ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} discard/>
+          : <WorktreeHistory worktree={liveRun.worktree} t={t} className="wt-feedback-agent"/>}
       </div>}
       {!supersededTurn && liveRun && hasReviewOnlyWorktree(liveRun) && <div className="dtr-tv-card wt-card-status" data-review-only="true">
         <span className="wt-pill" data-review-only="true">{t('wtReviewOnlyLabel')}</span>
@@ -466,25 +466,8 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} discard reviewOnlyLabel={false}/>
           : null}
       </div>}
-      {worktree?.status === 'merged' && (() => {
-        const mergedOutcome = readWorktreeAgentMerge(worktree)?.outcome;
-        return <div className="dtr-tv-meta">{t(
-          mergedOutcome === 'ai_covered'
-            ? 'wtSmartMergeOutcomeAiCovered'
-            : worktree.acknowledgedWithoutProof || mergedOutcome === 'acknowledged'
-              ? 'wtAgentMergeMarkedOnly'
-              : worktree.mergedVia === 'external'
-                ? 'wtMergedExternal'
-                : worktree.mergedVia === 'agent'
-                  ? 'wtMergedAgent'
-                  : 'localAgentsWorktreeMerged'
-        )}</div>;
-      })()}
-      {!(!supersededTurn && liveRun && hasPendingWorktree(liveRun)) && readWorktreeAgentMerge(worktree) && (
-        <div className="dtr-tv-card wt-card-status">
-          <WorktreeAgentMergeNotice worktree={worktree} t={t} className="wt-feedback-agent"/>
-        </div>
-      )}
+      {!supersededTurn && worktree && !liveRun?.worktree?.openCodeEdit && !(liveRun && hasPendingWorktree(liveRun)) &&
+        <WorktreeHistory worktree={worktree} t={t}/>}
 
       {expanded && (
         <div className="dtr-tv-card">
@@ -674,8 +657,8 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
 }
 
 const worktreeActionLabels = {
-  pending: 'rootPendingAction', inspect: 'wtInspect', integrate: 'wtMerge', covered: 'rootCoveredAction',
-  retain: 'rootRetainAction', repair: 'rootRepairAction',
+  pending: 'rootPendingAction', inspect: 'mmReview', diff: 'wtViewDiff', file_diff: 'wtViewDiff', status: 'wtWorktrees',
+  integrate: 'mmHistory', covered: 'mmHistory', retain: 'mmHistory', repair: 'mmPrevious',
   merge: 'wtMerge', mark_merged: 'wtMarkMerged', discard: 'wtDiscard', reconcile: 'wtReconcile',
 } as const;
 
@@ -694,10 +677,11 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
   const summary = phase !== 'result' ? t('localAgentsPhaseRunning') : error
     ? t(data?.conflict ? 'wtConflict' : 'localAgentsPhaseFailed')
     : action === 'pending' ? t('rootPendingCount', { count: Array.isArray(data?.items) ? data.items.length : 0 })
-    : action === 'inspect' ? t('wtSmartMergeStageReviewing') : action === 'repair' ? t('rootRepairSent', { round: Number(data?.round) })
-    : action === 'integrate' ? t('wtMergedAgent') : action === 'covered' ? t('wtSmartMergeAiCoveredMeta')
-    : action === 'retain' ? t('wtSmartMergeKeptMeta') : data?.alreadyMerged ? t('wtAlreadyMerged') : action === 'mark_merged' ? t(data?.verified ? 'wtVerified' : 'wtUnverified')
-    : action === 'discard' ? t('localAgentsWorktreeDiscarded') : action === 'merge' ? t('wtMergedAgent') : t('wtReconciled');
+    : ['inspect', 'diff', 'file_diff', 'status'].includes(String(action)) ? t('mmReview') : action === 'repair' ? t('mmPrevious')
+    : action === 'integrate' || action === 'merge' ? t(isMergeOid(data?.commit ?? wt?.mergeCommit) ? 'wtMergedAgent' : 'wtUnverified')
+    : action === 'covered' ? t('mmCovered')
+    : action === 'retain' ? t('mmRetained') : data?.alreadyMerged ? t('wtAlreadyMerged') : action === 'mark_merged' ? t(data?.verified ? 'wtVerified' : 'wtUnverified')
+    : action === 'discard' ? t('localAgentsWorktreeDiscarded') : t('wtReconciled');
   const detail = error ? (typeof data?.error === 'string' ? data.error : block.error?.message ?? raw)
     : typeof data?.reason === 'string' ? data.reason : typeof data?.commit === 'string' ? data.commit : rec?.detail ?? (data?.result as { message?: string } | undefined)?.message;
   const wtStylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);

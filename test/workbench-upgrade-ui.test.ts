@@ -240,15 +240,9 @@ test('WorktreeDiffReviewer renders split & unified views cleanly without raw git
     onSendAnnotations: async () => {},
     confirmAction: null,
     onConfirmActionChange() {},
-    mergeStrategy: 'merge' as const,
-    onMergeStrategyChange() {},
-    commitMessage: '',
-    onCommitMessageChange() {},
     busyAction: null,
     feedback: { tone: 'error' as const, text: 'Merge conflict in demo.ts', conflict: true },
-    onMerge: async () => {},
     onDiscard: async () => {},
-    onResolveConflict: async () => {},
   };
 
   const splitHtml = renderToStaticMarkup(React.createElement(WorktreeDiffReviewer, baseProps));
@@ -268,14 +262,8 @@ test('WorktreeDiffReviewer renders split & unified views cleanly without raw git
   assert.match(splitHtml, /打包发送 1 条批注给 Agent 修改/);
   assert.match(splitHtml, /0\/1 已审阅/);
 
-  for (const [source, label] of [[['src/demo.ts'], '1 个源文件存在冲突'], [[], '仅需重新生成构建产物']] as const) {
-    const html = renderToStaticMarkup(React.createElement(WorktreeDiffReviewer, {
-      ...baseProps, confirmAction: 'merge', feedback: null,
-      preflight: { status: 'conflict', conflicts: { source, generated: ['dist/output.js'], onlyGenerated: !source.length } },
-    }));
-    assert.match(html, new RegExp(label));
-    assert.match(html, /<details><summary>1 个生成产物<\/summary>.*dist\/output.js/);
-  }
+  assert.match(splitHtml, /Merge conflict in demo.ts/);
+  assert.doesNotMatch(splitHtml, /name="dv-merge-|交给它自己解冲突/);
   const unifiedHtml = renderToStaticMarkup(React.createElement(WorktreeDiffReviewer, { ...baseProps, diffMode: 'unified', hideGenerated: false }));
   assert.match(unifiedHtml, /data-mode="unified"/);
   assert.match(unifiedHtml, /oct-dv-u-row/);

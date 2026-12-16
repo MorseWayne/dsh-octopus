@@ -25,12 +25,10 @@ import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { AgentSessions } from './AgentSessions.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import {
-  formatWorktreeAgentMergeSummary,
-  getSessionSmartMergeVersion,
+  historySummary,
   isOpenCodeEditWorktree,
   isRunPendingMerge,
-  subscribeSessionSmartMerge,
-} from './worktree-agent-merge.ts';
+} from './worktree-state.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
 import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
@@ -797,7 +795,6 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
   const clearFullDiffFocus = React.useCallback(() => {
     setFullDiffFocusFile(null);
   }, []);
-  React.useSyncExternalStore(subscribeSessionSmartMerge, getSessionSmartMergeVersion, getSessionSmartMergeVersion);
   const locale = t('language');
   const currentRuns = React.useMemo(() => list.runs.filter(run => !run.sessionArchived), [list.runs]);
   const counts = React.useMemo(() => ({
@@ -905,7 +902,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
             </div>
             {expanded && <div className="oct-group-runs">{group.runs.map(run => {
               const reviewOnly = isOpenCodeEditWorktree(run.worktree);
-              const agentMergeSummary = formatWorktreeAgentMergeSummary(run.worktree, t);
+              const agentMergeSummary = historySummary(run.worktree, t);
               const branchBadgeTitle = reviewOnly ? t('wtReviewOnlyLabel') : agentMergeSummary?.badge;
               const showBranchIcon = isLocalAgentRunLive(run.phase)
                 ? run.worktree?.status === 'active'
@@ -976,7 +973,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     {activeTab === 'sessions' && <div className="oct-page"><div className="oct-page-inner">
       <AgentSessions t={t} runs={list.runs} refresh={list.refresh}/>
     </div></div>}
-    {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel view={storageView} t={t} sessionsById={sessionsById}/></div></div>}
+    {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel runs={list.runs} disconnected={!!list.error} refreshRuns={list.refresh} view={storageView} t={t} sessionsById={sessionsById}/></div></div>}
     <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'sessions' || activeTab === 'worktrees'}>
       <div className="oct-page-inner">
         {renderEditor(activeTab, <TaskForm simulator sessionsById={sessionsById} dirtySectionLabels={draftDirtySections}

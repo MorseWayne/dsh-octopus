@@ -103,8 +103,7 @@ export function installOctopusCommand(
             'DSH Octopus · local agents',
             'Session: ' + (mode ?? 'no active root') + (ctx.get('agentPresets') ? '' : ' (presets unavailable)'),
             ...(mode === 'coordinator' && owner ? [
-              coordinatorPlanning(ctx, owner) ? 'Planning: read-only dispatch' : 'Edits: isolated worktrees · delivery: Smart Merge to the selected local branch',
-              'Smart Merge: ' + (local.worktreeAutoAgentMerge ? 'automatic review enabled' : 'manual start required in the workbench'),
+              coordinatorPlanning(ctx, owner) ? 'Planning: read-only dispatch' : 'Edits: isolated worktrees · delivery: user-initiated merge in the workbench',
               agyBridge?.() ? 'AGY bridge enabled. Strict launch requires Linux bwrap and a managed account with file credentials.' : 'AGY Coordinator unavailable: enable embedded AGY and its MCP bridge',
             ] : []),
             ...lines,

@@ -4,6 +4,7 @@ import type { LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 import { formatLocalAgentLabel } from '../core/local-agents.ts';
 import { sessionRequest } from './local-agent-runs-client.ts';
 import { openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
+import { ManualMergeButton } from './ManualMerge.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import { phaseLabel } from './octopus-labels.ts';
 import { formatCompactRelativeTime } from './workbench-grouping.ts';
@@ -102,11 +103,12 @@ export function AgentSessions({ t, runs, refresh }: {
   }, [act]);
   // The runs stream also contains frequent token updates. Only reload when
   // membership, turn or phase changes, never for each incoming token.
-  const version = runs.map(r => [r.runId, r.turns, r.phase, r.threadId, r.sessionTitle, r.sessionArchived, r.queuedPrompts?.length, r.worktree?.status].join('/')).join('|');
+  const version = runs.map(r => [r.runId, r.turns, r.phase, r.threadId, r.sessionTitle, r.sessionArchived, r.queuedPrompts?.length, r.worktree?.status, r.worktree?.branch, r.worktree?.directoryIdentity].join('/')).join('|');
   const seen = React.useRef(version);
   React.useEffect(() => {
     if (version !== seen.current && !busy) { seen.current = version; void act({ action: 'list' }); }
   }, [version, busy, act]);
+  const current = new Map(runs.map(r => [r.runId, r]));
   const groups = new Map<string, SessionSummary[]>();
   const needle = query.trim().toLocaleLowerCase();
   for (const row of [...rows].sort((a, b) => Number(b.live) - Number(a.live) || b.updatedAt - a.updatedAt)) {
@@ -148,6 +150,10 @@ export function AgentSessions({ t, runs, refresh }: {
               t('sessionTurns', { count: row.turns }), phaseLabel(row.phase, t)].filter(Boolean).join(' · ')}</small>
           </button>
           <small title={new Date(row.updatedAt).toLocaleString()}>{formatCompactRelativeTime(row.updatedAt, now, t('language'))}</small>
+          {!row.archived && !row.live && !row.pending && (row.activeWorktree || current.get(row.runId)?.worktree?.status === 'merged') && row.owner &&
+            current.get(row.runId)?.turns === row.turns && current.get(row.runId)?.sessionId === row.owner &&
+            current.get(row.runId)?.worktree?.branch === row.branch && current.get(row.runId)?.worktree?.repoRoot === row.project &&
+            <ManualMergeButton t={t} className="oct-session-merge" run={current.get(row.runId)} disabled={busy} onChange={refresh}/>}
           <button type="button" aria-expanded={expanded === row.runId} onClick={() => { setExpanded(expanded === row.runId ? '' : row.runId); notify(''); }}>
             {t('sessionMore')} {expanded === row.runId ? '▴' : '▾'}</button>
         </div>

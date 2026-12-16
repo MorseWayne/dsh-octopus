@@ -87,9 +87,9 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.match(guidance, /independent work first.*local_agent_wait.*Never poll.*terminal turns/);
   assert.doesNotMatch(guidance, /\bscout\b/);
   await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'merge' }), /action/);
-  await assert.rejects(h.tool(standard, 'local_agent_worktree', { action: 'merge' }, owner), /mode changed/);
+  await assert.rejects(h.tool(standard, 'local_agent_worktree', { action: 'pending' }, owner), /mode changed/);
   planning = true;
-  await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'integrate' }), /planning/);
+  await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'integrate' }), /action/);
   await assert.rejects(h.tool(owner, 'local_agent_delegate', { category: 'deep', prompt: 'test', description: 'test', worktree: true }), /read-only/);
   assert.equal(router.localAgents.tracker.list().length, 0);
   const discovery = t.mock.method(router.localAgents.discovery, 'detectActiveAgents', () => []);

@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { isMergeOid, syncInProgress, safeMergeReason, currentMergeProgress, safeChecks, type WorktreeAgentMerge, type MergeAttempt, safeSlice, type FinalCheck, type LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
+import { isMergeOid, syncInProgress, safeMergeReason, currentMergeProgress, safeChecks, type WorktreeAgentMerge, safeSlice, type FinalCheck, type LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
 import type { inspectRootMerge, rootReviewDiff } from './local-agent-worktree.ts';
 
 // Leave space for the tool envelope. Measure escaped JSON, including cursors.
@@ -58,14 +57,13 @@ function preview(text: string, bytes: number) {
   return safeSlice(text, length);
 }
 
-export function coordinatorInspection(run: LocalAgentRunSnapshot, pin: Awaited<ReturnType<typeof inspectRootMerge>>,
-  repairRounds: number, maxRepairs: number) {
+export function coordinatorInspection(run: LocalAgentRunSnapshot, pin: Awaited<ReturnType<typeof inspectRootMerge>>) {
   const prompt = run.transcript?.find(item => item.id === 'user-turn-1');
   const originalRequest = run.prompt ?? (prompt?.kind === 'user' ? prompt.text : run.description);
   const latestCorrection = run.latestDeliveredCorrection;
   const report = run.taskReport;
   const { changedPaths, ...identity } = pin;
-  const header = { runId: run.runId, turn: run.turns ?? 1, ...identity, repairRounds, maxRepairs,
+  const header = { runId: run.runId, turn: run.turns ?? 1, ...identity,
     totalFiles: changedPaths.length,
     diffGuide: 'Use diff for the manifest, then file_diff with an exact path. Pass runId, turn and snapshot on every page. Continue with nextOffset as offset. Reinspect after changes.' };
   // Paths have their own paged manifest. Keep the request and report intact
@@ -81,11 +79,6 @@ export function coordinatorInspection(run: LocalAgentRunSnapshot, pin: Awaited<R
     ...((compact !== full || count < changedPaths.length) && { truncated: true }) };
 }
 
-export function startMergeAttempt(memberCount: number): MergeAttempt {
-  const startedAt = Date.now();
-  return { id: randomUUID(), memberCount, startedAt, phase: 'queued', phaseAt: startedAt };
-}
-
 export function coordinatorChecks(raw: FinalCheck[]) {
   const checks = safeChecks(raw);
   const checksStatus = !checks.length ? 'not_run' : checks.every(c => c.status === 'passed') ? 'passed'
@@ -99,7 +92,7 @@ export function reviewStatus(receipt: WorktreeAgentMerge) {
   const plannedRevert = receipt.plannedRevert ?? receipt.revertSync?.commit;
   const checks = currentMergeProgress(receipt)?.findLast(event => event.checks &&
     (attempt || (receipt.snapshot && event.checkedSnapshot === receipt.snapshot && event.checkedTurn === receipt.turn)))?.checks;
-  const pending = stage === 'syncing_checkout' || (stage !== 'complete' &&
+  const pending = stage === 'syncing_checkout' || (!!plannedRevert && !receipt.revertedBy) || (stage !== 'complete' &&
     !!(plannedCommit || receipt.checkoutSync || receipt.plannedRevert || receipt.revertSync));
   const revertedBy = isMergeOid(receipt.revertedBy) ? receipt.revertedBy : undefined;
   const reason = pending ? (syncInProgress(receipt) ? 'syncing_checkout' : 'publication_unconfirmed')

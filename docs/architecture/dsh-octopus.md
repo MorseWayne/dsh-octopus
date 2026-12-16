@@ -15,7 +15,7 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 
 | 视图 | 用户要解决的问题 | 布局、操作与凭据 |
 | --- | --- | --- |
-| **多 Agent 会话与变更指挥舱** | 谁在执行，为什么选它，改了什么，是否介入或合并？ | **左栏并行任务轨**（跨会话/按项目汇总 UI 直派与 `local_agent_delegate` 任务）；**中栏多 Agent 专属会话流**（常驻智能选路决策条、折叠推理与工具输出、按轮 steer / stop / 追问排队 / 带工作树跨代理 handoff）；**右栏沉浸式变更审阅台**（独立工作树相对起点的文件树、宽屏 Diff 与验证结果，显式 Merge / Squash / Discard）。 |
+| **多 Agent 会话与变更指挥舱** | 谁在执行，为什么选它，改了什么，是否介入或合并？ | **左栏并行任务轨**（跨会话/按项目汇总 UI 直派与 `local_agent_delegate` 任务）；**中栏多 Agent 专属会话流**（常驻智能选路决策条、折叠推理与工具输出、按轮 steer / stop / 追问排队 / 带工作树跨代理 handoff）；**右栏沉浸式变更审阅台**（独立工作树相对起点的文件树、宽屏 Diff 与验证结果，手动合入为一个 squash 提交或丢弃）。 |
 | **代理与多账号中心** | 当前接入了哪些执行器与账号，健康度与权限如何？ | 按 `AgentCapabilityManifest` 宽屏卡片化展示所有适配器；完整承载 AGY 多账号 OAuth 登录、企业终端认证、5h/7d 分组额度条、代理与出口围栏、Reverse MCP 工具暴露预算，以及 Codex 限额/Fast Mode 与后续第三方执行器设置。 |
 | **智能路由控制台** | 路由策略与例外规则如何工作？ | 可视化管理 13+ 任务类别映射、能力图谱与基准分、例外规则及独立 Reviewer；提供**选路沙盒预演（Dry-Run）**，输入类别或约束即可实时预览选路结果与排除解释。 |
 
@@ -39,7 +39,7 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 
 同一模型上的账号先按额度和偏好比较，避免多个账号重复增加模型权重。一次性选择、类别例外、执行器全局例外、自动评分依次参与决策。缺少评分证据时使用符合约束的默认模型。解释记录规范模型、档位、账号、额度及排除明细。审核器改选候选时，执行与记录都采用最终候选的账号和模型。
 
-**第二层 · 任务工作台运行时**位于 `src/adapter/dsh/`。界面操作与 `local_agent_delegate` 共用运行记录、轮次、取消、队列、输出与续跑。派前检查先于建树。工作树从任务起点隔离脏工作区，保留可审查的 diff，由显式操作合并或丢弃。写边界决定可以改哪里，审批策略决定某项操作由谁批准，两者分别检查。每轮按授权建立 Reverse MCP 能力桥，随轮次回收。仅适配层可以引入 DSH 运行时包。UI 通过核心类型、工具结果和宿主路由读取状态，与适配层互不导入。
+**第二层 · 任务工作台运行时**位于 `src/adapter/dsh/`。界面操作与 `local_agent_delegate` 共用运行记录、轮次、取消、队列、输出与续跑。派前检查先于建树。工作树从任务起点隔离脏工作区，保留可审查的 diff，由用户选择本地目标手动合入或丢弃。写边界决定可以改哪里，审批策略决定某项操作由谁批准，两者分别检查。每轮按授权建立 Reverse MCP 能力桥，随轮次回收。仅适配层可以引入 DSH 运行时包。UI 通过核心类型、工具结果和宿主路由读取状态，与适配层互不导入。
 
 **第三层 · 执行器与协议**位于 `src/adapter/agents/`。向 `AgentAdapterRegistry` 注册含有 `manifest`、`probe`、`executeTurn` 的对象即可扩展。探测返回实时模型和可选账号，执行消费最终账号、模型、工作目录、写边界、取消信号及续跑上下文。CodexAdapter 通过 App Server JSON-RPC 探测和执行。第一阶段的 AGY 适配器沿用 CLI 探测与 ACP 执行。第二阶段将独立插件 `@morsewayne/dsh-agy-acp` 的完整实现并入 `src/adapter/engines/agy/`，由同一个进程内引擎服务主提供方与委派适配器。OpenCode 2.5.1 通过同一 SPI 接入。启用后可点名或绑定场景，另开 `autoParticipate` 才会把确认免费的免密模型和所有可执行的原生登录模型加入自动候选。具名账号按完整模型 ID 和账号绑定核验。工作树和直接写入还需满足各自的开关、全局策略、模型能力及父会话授权。见 [OpenCode 使用说明](../opencode.zh.md)。
 
@@ -68,4 +68,4 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 2. **完整 AGY ACP 进程内合并**。迁入独立插件的 provider、命令、OAuth、账号与额度管理和会话执行。验证主提供方与委派入口选中同一账号，旧账号无需重新登录，独立插件共装可诊断，重复注册与并发写入受到保护。
 3. **多轮委派、工作树约束与真实账号验证**。以真实 AGY 账号核对模型组额度、固定账号和原生会话续跑；验证多轮期间工作树内可写、越界写入被拒绝、审批策略独立生效，并记录会话与变更证据。
    ACP checks explicit tool targets against the worktree alone. In `auto`, approved repository scripts such as `npm test` are trusted within the OS sandbox. Linux `bwrap` confines the AGY process tree, including subprocesses. The only writable host directories are the worktree and the isolated account’s pre-created runtime state directories (`brain`, `conversations`, `daemon`, `log`, `cache`, `mcp`, `implicit`, and `annotations` under `<accountHome>/.gemini/antigravity-cli/`, plus `<accountHome>/.gemini/config`). The parent checkout, OAuth token, `installation_id`, `bin/`, `updater/`, and all other host paths stay kernel-read-only. The sandbox also provides a private temporary filesystem.
-4. **独立全宽工作台 UI 扩展与品牌切换**。基于 `sidebar.panellist` + `main` 全局主槽位交付独立 `Octopus Workbench`（多 Agent 会话与变更指挥舱、代理与多账号中心、智能路由控制台），并将原生设置页瘦身为跳转摘要卡、保留聊天流与可浮窗右栏轻触点；以“派发任务 → 理解路由 → 跟进执行 → 宽屏审阅并合并或丢弃变更”验收主路径，验证旧命令与存储兼容后切换 `dsh-octopus` 包名及 `/octo` 入口。
+4. **独立全宽工作台 UI 扩展与品牌切换**。基于 `sidebar.panellist` + `main` 全局主槽位交付独立 `Octopus Workbench`（多 Agent 会话与变更指挥舱、代理与多账号中心、智能路由控制台），并将原生设置页瘦身为跳转摘要卡、保留聊天流与可浮窗右栏轻触点；以“派发任务 → 理解路由 → 跟进执行 → 宽屏审阅并手动合入或丢弃变更”验收主路径，验证旧命令与存储兼容后切换 `dsh-octopus` 包名及 `/octo` 入口。

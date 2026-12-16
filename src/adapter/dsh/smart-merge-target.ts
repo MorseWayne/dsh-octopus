@@ -1,6 +1,6 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { isSmartMergeBranch, type LocalAgentWorktreeInfo, type WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
+import { isLocalMergeBranch, type LocalAgentWorktreeInfo, type WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 
 const exec = promisify(execFile);
 const origin = 'refs/remotes/origin/';
@@ -14,22 +14,13 @@ function parse(local: string, remote: string) {
   for (const row of local.split('\n')) {
     const [ref, type, oid, symref] = row.split('\0');
     const name = ref?.slice('refs/heads/'.length);
-    if (ref?.startsWith('refs/heads/') && name && isSmartMergeBranch(name) && type === 'commit' && !symref && oid)
+    if (ref?.startsWith('refs/heads/') && name && isLocalMergeBranch(name) && type === 'commit' && !symref && oid)
       heads.set(name, oid);
   }
   const cached = remote.startsWith(origin) ? remote.slice(origin.length).replace(/\r?\n$/, '') : '';
   const standard = ['main', 'master'].filter(name => heads.has(name));
   const preferred = heads.has(cached) ? cached : standard.length === 1 ? standard[0] : undefined;
   return { heads, preferred };
-}
-
-// Settlement is synchronous so the admission is durable in the same turn record.
-export function automaticTarget(cwd: string) {
-  const read = (args: string[]) => execFileSync('git', args, { ...options, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
-  let remote = '';
-  try { remote = read(symbolic); }
-  catch (error) { if ((error as { status?: number }).status !== 1) return; }
-  return parse(read(list()), remote).preferred;
 }
 
 export async function localTargets(cwd: string) {
@@ -42,7 +33,7 @@ export async function localTargets(cwd: string) {
 }
 
 export function targetRef(name: string) {
-  if (!isSmartMergeBranch(name)) throw new Error('invalid_target');
+  if (!isLocalMergeBranch(name)) throw new Error('invalid_target');
   return 'refs/heads/' + name;
 }
 

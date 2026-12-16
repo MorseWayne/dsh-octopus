@@ -133,6 +133,7 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
       localAgents: {
         priority: 'local-first', allowWrite: true, writePolicy: 'worktree',
         worktreeAutoCleanDays: 0, worktreeMergeRepairRounds: 0, worktreeSyncUncommitted: false,
+        worktreeAutoAgentMerge: true, worktreeCleanupAfterMerge: true, worktreeCheckTimeoutSeconds: 20, worktreeCheckBudgetSeconds: 60,
         agents: { codex: { enabled: false, fastMode: false }, agy: { enabled: true, fastMode: true } },
         exceptions: [{ agent: 'agy', scope: '*', model: 'legacy-model' }],
       },
@@ -162,7 +163,8 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.deepEqual(saved.localAgents.exceptions, original.localAgents.exceptions);
     assert.equal(saved.localAgents.priority, undefined);
     assert.equal(saved.localAgents.worktreeAutoCleanDays, 0);
-    assert.equal(saved.localAgents.worktreeMergeRepairRounds, 0);
+    for (const key of ['worktreeMergeRepairRounds', 'worktreeAutoAgentMerge', 'worktreeCleanupAfterMerge',
+      'worktreeCheckTimeoutSeconds', 'worktreeCheckBudgetSeconds']) assert.ok(!Object.hasOwn(saved.localAgents, key));
     assert.equal(saved.localAgents.worktreeSyncUncommitted, false);
     assert.equal(saved.localAgents.writePolicy, 'worktree');
     assert.doesNotMatch(await readFile(h.patchPath, 'utf8'), /allowWrite|reviewed|reviewer|candidatePool|preference|subagent-model-selection-settings/);

@@ -611,7 +611,7 @@ export const workbenchStyles = `
   display: flex;
   color: var(--oct-warn);
 }
-.oct-branch-icon[data-agent-merge="processing"] {
+.oct-branch-icon[data-agent-merge="needs_attention"] {
   color: var(--oct-info);
 }
 .oct-branch-icon[data-agent-merge="merged"] {
@@ -1440,6 +1440,24 @@ export const workbenchStyles = `
 }
 
 .oct-storage { container-type: inline-size; min-width: 0; overflow-wrap: anywhere; }
+.oct-storage .oct-storage-mode { gap: 2px; margin-bottom: 16px; padding: 3px; width: fit-content; max-width: 100%; border-radius: 9px; background: var(--oct-rail-bg); }
+.oct-storage .oct-storage-mode button { flex: 1 0 auto; color: inherit; background: transparent; border-color: transparent; }
+.oct-storage .oct-storage-mode button[aria-pressed=true] { color: var(--oct-accent); background: var(--oct-bg); border-color: var(--oct-line-strong); font-weight: 600; }
+.oct-storage .oct-storage-deletion { margin-block-end: 14px; }
+.oct-merge-scope { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.oct-merge-scope > div { display: grid; gap: 4px; min-width: 0; font-weight: 550; }
+.oct-merge-scope button.oct-sel-trigger { min-width: 0; max-width: 100%; min-height: 38px; padding-inline: 8px; background: var(--oct-bg); border: 1px solid var(--oct-line-strong); border-radius: 7px; color: inherit; font: inherit; font-weight: 400; }
+.oct-merge-select { line-height: 1.5; font-size: 14px; }
+.oct-merge-select > small, .oct-merge-task small { display: block; margin: 4px 0; font-size: 13px; color: var(--dsw-alias-label-secondary, inherit); }
+.oct-merge-select .oct-storage-actions { margin-block: 16px 8px; }
+.oct-merge-select .oct-storage-actions strong { margin-inline-end: auto; }
+.oct-merge-task { display: flex; align-items: center; padding: 10px 12px; gap: 12px; border-top: 1px solid var(--oct-line); cursor: pointer; }
+.oct-merge-task:hover { background: var(--oct-hover); }
+.oct-merge-task[data-selected=true] { background: color-mix(in srgb, var(--oct-accent) 9%, transparent); }
+.oct-merge-task span { min-width: 0; overflow-wrap: anywhere; }
+.oct-merge-task strong { font-weight: 550; }
+.oct-merge-task input { flex: none; width: 17px; height: 17px; margin: 0; accent-color: var(--oct-accent); }
+.oct-storage :is(button, select, input):focus-visible { outline: 2px solid var(--oct-accent); outline-offset: 2px; }
 .oct-storage-head, .oct-storage-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .oct-storage-head { justify-content: space-between; gap: 8px 16px; margin-bottom: 14px; }
 .oct-storage h2 { margin: 0; font-size: 1.25rem; }
@@ -1462,7 +1480,7 @@ export const workbenchStyles = `
 .oct-storage-stats dt { text-transform: uppercase; letter-spacing: .035em; }
 .oct-storage-stats dd { margin: 3px 0 0; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .oct-storage-stats small { margin-inline-start: 3px; font-weight: 400; }
-.oct-storage button { white-space: nowrap; }
+.oct-storage button:not(.oct-sel-trigger) { white-space: normal; overflow-wrap: anywhere; max-width: 100%; min-height: 34px; }
 .oct-storage-actions button, .oct-storage-rows button {
   color: inherit;
   background: var(--oct-bg);
@@ -1470,7 +1488,7 @@ export const workbenchStyles = `
   border-radius: 6px;
   padding: 4px 9px;
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   cursor: pointer;
 }
 .oct-storage button:disabled { opacity: .5; cursor: default; }
@@ -1520,7 +1538,7 @@ export const workbenchStyles = `
 }
 .oct-storage-group-meta {
   flex: none;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--dsw-alias-label-tertiary, GrayText);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1560,7 +1578,14 @@ export const workbenchStyles = `
 .oct-storage-badge[data-cls=orphan_dirty] { color: var(--oct-danger); }
 .oct-storage-meta { text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .oct-storage-meta time { display: block; }
+@media (pointer: coarse), (max-width: 530px) {
+  .oct-storage button:not(.oct-sel-trigger), .oct-merge-scope button.oct-sel-trigger, .oct-ins-actions .dtr-sv-btn, .oct-session [data-manual-merge], .oct-sessions [data-manual-merge] { min-height: 44px; }
+}
 @container (max-width: 530px) {
+  .oct-merge-scope { grid-template-columns: minmax(0, 1fr); }
+  .oct-storage .oct-storage-mode { width: 100%; }
+  .oct-storage .oct-storage-mode button { flex: 1 1 0; min-width: 0; padding-inline: 4px; }
+  .oct-merge-select .oct-storage-actions strong { flex: 1 0 100%; }
   .oct-storage-rows li { grid-template-columns: auto minmax(0, 1fr) auto; }
   .oct-storage-info { grid-column: 2 / -1; }
   .oct-storage-meta { grid-column: 2; text-align: start; }

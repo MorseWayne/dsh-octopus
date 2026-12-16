@@ -1,3 +1,4 @@
+import { applyCandidate } from './fixtures/agent-merge.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
@@ -5,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { parseLocalAgentsConfig } from '../src/core/local-agents.ts';
-import { createLocalAgentWorktree, getLocalAgentWorktreeDiff, inspectRootMerge, mergeLocalAgentWorktree, preflightLocalAgentWorktreeMerge, prepareLocalAgentWorktreeConflictResolution } from '../src/adapter/dsh/local-agent-worktree.ts';
+import { createLocalAgentWorktree, getLocalAgentWorktreeDiff, inspectRootMerge, MergeDecisionRequired } from '../src/adapter/dsh/local-agent-worktree.ts';
 
 for (const scenario of ['dirty', 'committed', 'conflict', 'stashed'] as const) {
   test(`synced workspace merges incremental edits when main is ${scenario}`, async t => {
@@ -69,10 +70,8 @@ for (const scenario of ['dirty', 'committed', 'conflict', 'stashed'] as const) {
     assert.deepEqual(preview.files.map(f => f.path).sort(), (scenario === 'stashed' ? ['clean', 'new'] : ['clean', 'new', binary]).sort());
     assert.match(preview.diff, /-original\n\+agent/);
     if (scenario === 'conflict') write(binary, Buffer.from([0, 222]));
-    let result = await mergeLocalAgentWorktree(scenario, info);
     if (scenario === 'dirty' || scenario === 'conflict') {
-      assert.equal(result.ok, false);
-      assert.match(result.message, /checkout_conflict: 二 进制/);
+      await assert.rejects(applyCandidate(info), /checkout_conflict: 二 进制|conflict/);
       assert.equal(readFileSync(join(repo, 'clean'), 'utf8'), 'original\n');
       assert.equal(existsSync(join(repo, 'new')), false);
       assert.deepEqual(readFileSync(join(repo, binary)), Buffer.from(scenario === 'dirty' ? [0, 255, 199] : [0, 222]));
@@ -82,16 +81,15 @@ for (const scenario of ['dirty', 'committed', 'conflict', 'stashed'] as const) {
       if (scenario === 'conflict') return;
       // Dropping the overlapping edit still allows the independent delta.
       wtGit('restore', '--source=' + info.baselineCommit, '--', binary);
-      result = await mergeLocalAgentWorktree(scenario, info);
     }
-    assert.equal(result.ok, true, result.message);
+    const result = await applyCandidate(info);
     assert.equal(readFileSync(join(repo, 'clean'), 'utf8'), 'agent\n');
     assert.equal(readFileSync(join(repo, 'new'), 'utf8'), 'new\n');
     if (scenario === 'stashed') assert.equal(existsSync(join(repo, binary)), false);
     else assert.deepEqual(readFileSync(join(repo, binary)), Buffer.from(scenario === 'dirty' ? [0, 255, 199] : [0, 218, 255]));
     if (scenario === 'dirty') {
-      assert.equal(git('rev-parse', 'HEAD'), base);
-      assert.deepEqual(index(), initialIndex);
+      assert.equal(git('rev-parse', 'HEAD^'), base);
+      assert.equal(git('show', ':staged'), 'staged');
       assert.equal(readFileSync(join(repo, 'unstaged'), 'utf8'), 'unfinished\n');
     } else {
       assert.equal(result.commit, git('rev-parse', 'HEAD'));
@@ -147,9 +145,7 @@ test('squash commits only the selected paths and preserves unrelated staged and 
   writeFileSync(join(repo, 'tracked'), 'staged');
   git('add', 'tracked');
   writeFileSync(join(repo, 'tracked'), 'dirty');
-  const options = { strategy: 'squash', commitMessage: 'requested message' } as const;
-  const merged = await mergeLocalAgentWorktree('clean', info, options);
-  assert.ok(merged.ok, merged.message);
+  await applyCandidate(info, 'requested message');
   assert.equal(git('log', '-1', '--format=%s'), 'requested message');
   assert.equal(git('show', 'HEAD:new'), 'agent');
   assert.equal(git('show', 'HEAD:tracked'), 'base');
@@ -199,23 +195,13 @@ for (const committed of [false, true]) {
     write(repo, 'file', 'a\nb\nMAIN\ndirty baseline\ne\n');
     if (committed) mainGit('commit', '-qam', 'main edit');
     const before = mainGit('rev-parse', 'HEAD');
-    const preview = await preflightLocalAgentWorktreeMerge('preview', info);
     if (!committed) {
-      assert.equal(preview.status, 'error');
-      assert.match(preview.message, /checkout_conflict: file/);
-      await assert.rejects(prepareLocalAgentWorktreeConflictResolution('preview', info), /checkout_conflict/);
-      assert.equal((await mergeLocalAgentWorktree('preview', info)).ok, false);
+      await assert.rejects(applyCandidate(info), /checkout_conflict/);
       assert.equal(mainGit('rev-parse', 'HEAD'), before);
       assert.equal(readFileSync(join(repo, 'file'), 'utf8'), 'a\nb\nMAIN\ndirty baseline\ne\n');
       return;
     }
-    assert.equal(preview.status, 'clean', preview.message);
-    assert.equal(preview.mode, 'three-way');
-    const prep = await prepareLocalAgentWorktreeConflictResolution('preview', info);
-    assert.equal(prep.alreadyClean, true);
-    assert.ok(existsSync(info.path));
-    const result = await mergeLocalAgentWorktree('preview', info);
-    assert.ok(result.ok, result.message);
+    const result = await applyCandidate(info);
     assert.equal(readFileSync(join(repo, 'file'), 'utf8'), 'AGENT\nb\nMAIN\ndirty baseline\ne\n');
     assert.ok(result.commit);
     assert.notEqual(mainGit('rev-parse', 'HEAD'), before);
@@ -223,7 +209,7 @@ for (const committed of [false, true]) {
 }
 
 for (const paths of [['src file'], ['dist/bundle.js'], ['src file', 'dist/bundle.js']]) {
-  test(`read-only preview, classified conflict and host-prepared file-only resolution of ${paths.join(', ')}`, async t => {
+  test(`private candidate reports literal conflicts and leaves both checkouts intact for ${paths.join(', ')}`, async t => {
     const { repo, git, mainGit, write, create } = mergeFixture(t);
     mkdirSync(join(repo, 'dist'));
     for (const path of paths) write(repo, path, 'original\n');
@@ -248,34 +234,12 @@ for (const paths of [['src file'], ['dist/bundle.js'], ['src file', 'dist/bundle
       files: paths.map(path => readFileSync(join(dir, path))),
     });
     const before = [state(repo), state(info.path)];
-    const preview = await preflightLocalAgentWorktreeMerge('preview', info);
-    assert.equal(preview.status, 'conflict', preview.message);
+    await assert.rejects(applyCandidate(info), error => {
+      assert.ok(error instanceof MergeDecisionRequired);
+      assert.deepEqual(error.paths.sort(), [...paths].sort());
+      return true;
+    });
     assert.deepEqual([state(repo), state(info.path)], before);
-    const expected = { source: paths.filter(p => !p.startsWith('dist/')), generated: paths.filter(p => p.startsWith('dist/')), onlyGenerated: paths.length === 1 && paths[0]!.startsWith('dist/') };
-    assert.deepEqual(preview.conflicts, expected);
-    const blocked = await mergeLocalAgentWorktree('preview', info);
-    assert.equal(blocked.conflict, true, blocked.message);
-    assert.deepEqual(blocked.conflicts, expected);
-    const prepared = await prepareLocalAgentWorktreeConflictResolution('preview', info);
-    assert.equal(prepared.alreadyClean, false);
-    assert.deepEqual(prepared.conflicts, expected);
-    assert.ok(prepared.conflictMessages.some(message => message.includes('CONFLICT')));
-    assert.ok(prepared.updatedWorktree);
-    assert.equal(prepared.updatedWorktree.baseCommit, before[0]!.head);
-    assert.equal(git(info.path, 'rev-parse', 'HEAD'), prepared.updatedWorktree.baselineCommit);
-    assert.equal(git(info.path, 'diff', '--cached', '--name-only'), '');
-    assert.equal((await preflightLocalAgentWorktreeMerge('preview', prepared.updatedWorktree)).status, 'conflict');
-    for (const path of paths) {
-      assert.match(readFileSync(join(info.path, path), 'utf8'), /<<<<<<<[^\n]*\nmain side\n=======\nagent side\n>>>>>>>/);
-      write(info.path, path, 'file-only resolution\n');
-    }
-    assert.deepEqual(state(repo).files, before[0]!.files);
-    const merged = await mergeLocalAgentWorktree('preview', prepared.updatedWorktree);
-    assert.ok(merged.ok, merged.message);
-    for (const path of paths) assert.equal(readFileSync(join(repo, path), 'utf8'), 'file-only resolution\n');
-    assert.equal(readFileSync(join(repo, 'agent-only'), 'utf8'), 'preserve this\n');
-    assert.deepEqual(state(repo).index, before[0]!.index);
-    assert.equal(mainGit('rev-parse', 'HEAD'), before[0]!.head);
   });
 }
 
@@ -296,20 +260,15 @@ test('preflight reports unsupported options and fatal merge-tree errors distinct
     writeFileSync(join(bin, 'git'), '#!/bin/sh\ncase " $* " in *" merge-tree "*) ' + command + ' ;; esac\nexec "' + realGit + '" "$@"\n', { mode: 0o755 });
   }
   intercept('echo "error: unknown option write-tree" >&2; exit 129');
-  const unsupported = await preflightLocalAgentWorktreeMerge('preview', info);
-  assert.equal(unsupported.status, 'error');
-  assert.match(unsupported.message, /unknown option write-tree/);
+  mainGit('commit', '--allow-empty', '-qm', 'advance');
+  await assert.rejects(applyCandidate(info), /unknown option write-tree/);
   write(repo, 'file', 'main\n');
   intercept('echo "not a tree"; echo "fatal merge failure" >&2; exit 1');
-  const fatal = await preflightLocalAgentWorktreeMerge('preview', info);
-  assert.equal(fatal.status, 'error');
-  assert.equal(fatal.mainDirty, true);
-  assert.equal(fatal.conflicts, undefined);
-  assert.match(fatal.message, /fatal merge failure/);
+  await assert.rejects(applyCandidate(info), /fatal merge failure/);
   assert.equal(readFileSync(join(repo, 'file'), 'utf8'), 'main\n');
 });
 
-test('commit rejection restores patch-applied files, index bytes and HEAD', { skip: process.platform === 'win32' }, async t => {
+test('hook rejection preserves files, index bytes and HEAD', { skip: process.platform === 'win32' }, async t => {
   const { repo, git, mainGit, write, create } = mergeFixture(t);
   write(repo, 'file', 'initial\n');
   mainGit('add', '.');
@@ -325,9 +284,7 @@ test('commit rejection restores patch-applied files, index bytes and HEAD', { sk
   writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const head = mainGit('rev-parse', 'HEAD');
   const index = readFileSync(join(repo, '.git/index'));
-  const result = await mergeLocalAgentWorktree('preview', info);
-  assert.equal(result.ok, false);
-  assert.equal(result.conflict, undefined);
+  await assert.rejects(applyCandidate(info), /repository_checks_required/);
   assert.equal(mainGit('rev-parse', 'HEAD'), head);
   assert.deepEqual(readFileSync(join(repo, '.git/index')), index);
   assert.equal(readFileSync(join(repo, 'file'), 'utf8'), 'dirty baseline\n');
@@ -339,12 +296,11 @@ test('an untracked target stays private even when its bytes match the candidate'
   const { repo, mainGit, write, create } = mergeFixture(t);
   mainGit('commit', '--allow-empty', '-qm', 'base');
   const info = await create();
-  assert.equal((await preflightLocalAgentWorktreeMerge('preview', info)).status, 'no_changes');
+  await assert.rejects(applyCandidate(info), /no_changes/);
   write(info.path, 'same', 'already present');
   write(repo, 'same', 'already present');
   const head = mainGit('rev-parse', 'HEAD');
-  assert.match((await preflightLocalAgentWorktreeMerge('preview', info)).message, /checkout_conflict: same/);
-  assert.equal((await mergeLocalAgentWorktree('preview', info)).ok, false);
+  await assert.rejects(applyCandidate(info), /checkout_conflict: same/);
   assert.equal(mainGit('ls-files', 'same'), '');
   assert.equal(mainGit('rev-parse', 'HEAD'), head);
   assert.equal(readFileSync(join(repo, 'same'), 'utf8'), 'already present');

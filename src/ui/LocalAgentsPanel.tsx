@@ -18,7 +18,6 @@ import {
   MAX_WORKTREE_AUTO_CLEAN_DAYS, MIN_WORKTREE_AUTO_CLEAN_DAYS,
   MAX_WORKTREE_SETUP_COMMAND_CHARS,
   MAX_WORKTREE_SHARED_DIRS,
-  WORKTREE_CHECK_DEFAULTS,
   effectiveHostCapabilitiesConfig,
   effectiveLocalAgentsConfig,
   localAgentEnabled,
@@ -66,7 +65,7 @@ import {
   sharedToolsBadgeClass,
 } from './shared-tools-status.ts';
 import { readStoredAgentsToolTab, writeStoredAgentsToolTab } from './workbench-layout.ts';
-import { readWorktreeMergeSettings, updateWorktreeMergeSettings } from './worktree-agent-merge.ts';
+import { ManualCleanupSetting } from './ManualMerge.tsx';
 
 type CopyKey = Parameters<Translate>[0];
 
@@ -460,7 +459,6 @@ export function LocalAgentsPanel({
   };
 
   const writePolicy = localCfg.writePolicy;
-  const mergeSettings = readWorktreeMergeSettings(localCfg);
 
   const setWritePolicy = (next: LocalAgentWritePolicy) => {
     if (next !== writePolicy) update({ writePolicy: next });
@@ -584,77 +582,12 @@ export function LocalAgentsPanel({
           <p className="dtr-muted">{t('wtAutomationHint')}</p>
         </div>
         <div className="dtr-card dtr-wt-automation-card">
-          <div className="dtr-toggle-row">
-            <div className="dtr-toggle-copy">
-              <strong id={`${instance}-wt-auto-merge-label`}>{t('wtAutoAgentMerge')}</strong>
-              <span id={`${instance}-wt-auto-merge-desc`} className="dtr-muted">{t('wtAutoAgentMergeHint')}</span>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={mergeSettings.worktreeAutoAgentMerge}
-              aria-labelledby={`${instance}-wt-auto-merge-label`}
-              aria-describedby={`${instance}-wt-auto-merge-desc`}
-              className="dtr-switch dtr-switch-sm"
-              disabled={disabled}
-              onClick={() => onChange(updateWorktreeMergeSettings(localCfg, {
-                worktreeAutoAgentMerge: !mergeSettings.worktreeAutoAgentMerge,
-              }))}
-            />
-          </div>
-          <div className="dtr-toggle-row">
-            <div className="dtr-toggle-copy">
-              <strong id={`${instance}-wt-cleanup-after-merge-label`}>{t('wtCleanupAfterMerge')}</strong>
-              <span id={`${instance}-wt-cleanup-after-merge-desc`} className="dtr-muted">{t('wtCleanupAfterMergeHint')}</span>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={mergeSettings.worktreeCleanupAfterMerge}
-              aria-labelledby={`${instance}-wt-cleanup-after-merge-label`}
-              aria-describedby={`${instance}-wt-cleanup-after-merge-desc`}
-              className="dtr-switch dtr-switch-sm"
-              disabled={disabled}
-              onClick={() => onChange(updateWorktreeMergeSettings(localCfg, {
-                worktreeCleanupAfterMerge: !mergeSettings.worktreeCleanupAfterMerge,
-              }))}
-            />
-          </div>
+          <ManualCleanupSetting t={t} disabled={disabled}/>
           <label className="dtr-toggle-row">
             {t('worktreeSyncUncommitted')}
             <input type="checkbox" role="switch" checked={localCfg.worktreeSyncUncommitted === true} disabled={disabled}
               onChange={event => onChange({ ...localCfg, worktreeSyncUncommitted: event.currentTarget.checked })}/>
           </label>
-          <details className="dtr-wt-advanced">
-            <summary>
-              <span>{t('wtAdvancedParamsTitle')}</span>
-              <span className="dtr-muted">
-                {t('wtAdvancedParamsSummary', {
-                  rounds: localCfg.worktreeMergeRepairRounds,
-                  timeout: localCfg.worktreeCheckTimeoutSeconds ?? WORKTREE_CHECK_DEFAULTS.worktreeCheckTimeoutSeconds,
-                  budget: localCfg.worktreeCheckBudgetSeconds ?? WORKTREE_CHECK_DEFAULTS.worktreeCheckBudgetSeconds,
-                })}
-              </span>
-            </summary>
-            <div className="dtr-wt-advanced-body">
-              <label className="dtr-toggle-row">{t('mergeRounds')}
-                <input type="number" min={0} max={3} step={1} disabled={disabled} value={localCfg.worktreeMergeRepairRounds}
-                  onChange={event => {
-                    const rounds = event.currentTarget.valueAsNumber;
-                    if (Number.isInteger(rounds) && rounds >= 0 && rounds <= 3) onChange({ ...localCfg, worktreeMergeRepairRounds: rounds });
-                  }}/>
-              </label>
-              {(['worktreeCheckTimeoutSeconds', 'worktreeCheckBudgetSeconds'] as const).map(key =>
-                <label key={key} className="dtr-toggle-row">{t(key === 'worktreeCheckTimeoutSeconds' ? 'checkTimeoutSetting' : 'checkBudgetSetting')}
-                  <input type="number" min={1} max={7200} step={1} disabled={disabled}
-                    value={localCfg[key] ?? WORKTREE_CHECK_DEFAULTS[key]}
-                    onChange={event => {
-                      const seconds = event.currentTarget.valueAsNumber;
-                      if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 7200) onChange({ ...localCfg, [key]: seconds });
-                    }}/>
-                </label>)}
-            </div>
-          </details>
         </div>
       </section>
       </fieldset>

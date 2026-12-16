@@ -229,8 +229,10 @@ function assertLegacySessionSettled(info: LocalAgentWorktreeInfo, directory?: st
 export function assertNativePublicationSettled(info: LocalAgentWorktreeInfo, expected?: string, session?: string) {
   if (!info.openCodeNative) return;
   const journal = nativeJournalPath(info.path);
-  if (lstatSync(journal, { throwIfNoEntry: false }))
-    reject('an interrupted publication requires inspection of ' + journal + ' before this worktree can be used');
+  const pending = lstatSync(journal, { throwIfNoEntry: false });
+  if (pending?.isDirectory() && lstatSync(join(journal, 'cleanup.json'), { throwIfNoEntry: false }))
+    reject('an interrupted cleanup requires inspection of ' + join(journal, 'cleanup.json'));
+  if (pending) reject('an interrupted publication requires inspection of ' + journal + ' before this worktree can be used');
   const seal = lstatSync(nativeSealPath(info.path), { bigint: true, throwIfNoEntry: false });
   if (seal || session) assertLegacySessionSettled(info, session);
   const current = seal && stamp(seal);

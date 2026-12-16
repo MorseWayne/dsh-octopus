@@ -15,16 +15,8 @@ import {
 } from './local-agent-runs-client.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import { sharedLocalAgentUnread, useLocalAgentUnread } from './local-agent-unread.ts';
-import { SessionSmartMergePanel, ReviewOnlyWorktrees, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
-import {
-  useSessionSmartMergeController,
-} from './SessionSmartMergeControls.tsx';
-import {
-  getSessionSmartMergeVersion,
-  hasReviewOnlyWorktree,
-  isRunPendingMerge,
-  subscribeSessionSmartMerge,
-} from './worktree-agent-merge.ts';
+import { SessionWorktrees } from './LocalAgentWorktreeDock.tsx';
+import { isRunPendingMerge } from './worktree-state.ts';
 import type { Translate } from './settings-copy.ts';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 
@@ -219,17 +211,15 @@ export function observeLocalAgentActivity(sessionId: string, t: Translate) {
 }
 
 export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: LocalAgentActivitySectionProps) {
-  const { runs } = useLocalAgentRuns(sessionId);
-  const controller = useSidebarMerge(sessionId, runs, t, dismissOverlay);
   if (!sessionId) return null;
-  const reviewOnly = runs.filter(run => run.sessionId === sessionId).filter(hasReviewOnlyWorktree);
-  const showMerge = controller.showButton || controller.showWorkflow || controller.historyOpen || controller.history.length > 0;
-  if (!showMerge && !reviewOnly.length) return null;
-  return <div data-local-agents-section="">
-    <style>{worktreeActionStyles}</style>
-    {showMerge && <SessionSmartMergePanel t={t} controller={controller} variant="sidebar"/>}
-    {reviewOnly.length > 0 && <ReviewOnlyWorktrees runs={reviewOnly} t={t} variant="sidebar" onView={controller.inspectRun}/>}
-  </div>;
+  return <div data-local-agents-section=""><SessionWorktrees key={sessionId} sessionId={sessionId} t={t} sidebar
+    onView={canOpenLocalAgentRunInSidebar() ? id => {
+      const run = observeLocalAgentRunsList(sessionId).getSnapshot().runs.find(r => r.runId === id && r.sessionId === sessionId);
+      if (run && openLocalAgentRunInSidebar(id, 'diff')) {
+        sharedLocalAgentUnread.markRead(run.runId, run.finishedAt ?? run.updatedAt);
+        dismissOverlay?.();
+      }
+    } : undefined}/></div>;
 }
 
 function formatProgressText(
@@ -269,7 +259,6 @@ function formatProgressText(
 
 export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessionId?: string }) {
   const { runs: rawRuns } = useLocalAgentRuns(sessionId);
-  React.useSyncExternalStore(subscribeSessionSmartMerge, getSessionSmartMergeVersion, getSessionSmartMergeVersion);
   const runs = sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns;
   const { unreadIds } = useLocalAgentUnread();
   const text = formatProgressText(runs, unreadIds, t);
@@ -279,24 +268,6 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
       <style>{PANEL_STYLES}</style>
       <span className="dtr-la-progress">{text}</span>
     </>
-  );
-}
-
-function useSidebarMerge(sessionId: string | undefined, rawRuns: readonly LocalAgentRunSnapshot[], t: Translate, dismissOverlay?: () => void) {
-  const scopedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined;
-  const onInspectRun = React.useCallback((runId: string) => {
-    const match = rawRuns.find(r => r.runId === runId && (!scopedSessionId || r.sessionId === scopedSessionId));
-    if (match && openLocalAgentRunInSidebar(runId, 'diff')) {
-      sharedLocalAgentUnread.markRead(match.runId, match.finishedAt ?? match.updatedAt);
-      dismissOverlay?.();
-    }
-  }, [dismissOverlay, rawRuns, scopedSessionId]);
-  const canInspect = canOpenLocalAgentRunInSidebar();
-  return useSessionSmartMergeController(
-    scopedSessionId,
-    rawRuns,
-    t,
-    { variant: 'sidebar', ...(canInspect ? { onInspectRun } : {}) },
   );
 }
 

@@ -1,16 +1,15 @@
 import { resolveRoutingConfig } from '../../core/routing-policy.ts';
 import { coordinatorPlanning, type sessionMode } from './coordinator-preset.ts';
-import { CoordinatorPublications, coordinatorResultPage, coordinatorWorktreeActions, pageItems } from './coordinator-delivery.ts';
+import { coordinatorResultPage, coordinatorWorktreeActions, pageItems } from './coordinator-delivery.ts';
 import { adoptNativeCheckout, assertNativePublicationSettled, checkNativeSetup, validateNativeCheckout, withNativeWorkspace } from './opencode-native-worktree.ts';
 import { openCodeNativeManifest } from '../../core/agent-adapter.ts';
-import { defaultCheckBudgetSeconds, defaultScriptSeconds, type CheckRunner, type BaselineCache } from './final-code-checks.ts';
 import { BenchmarkStore } from './benchmark-store.ts';
 import { agyReadOnlyGuidance, availableOperations, operationParameters, requiredOperations, turnInputRequirements, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
 import { taskReportPrompt } from '../../core/local-turn-receipt.ts';
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
@@ -28,16 +27,16 @@ import { DEFAULT_EFFORT_PROFILE, IncompatibleEffortProfile, scenarioRule } from 
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   canResumeLocalAgentRun,
-  isWorktreeClosedForResume,
+  isWorktreeClosedForResume, pendingPublication, hasCheckoutBackups,
   isEmptyCleanedWorktree,
   formatRunDuration,
   isLocalAgentRunLive,
-  safeMergeReason, summarizeRunTokens,
+  summarizeRunTokens,
   truncateRunText,
   type LocalAgentRunEvidence,
   type LocalAgentPreviewRequest, type LocalAgentStartRequest, type LocalAgentPreviewSelection, type LocalAgentRunSnapshot,
   type LocalAgentWorktreeInfo,
-  type WorktreeCleanupResult,
+  type WorktreeCleanupRequest, type WorktreeCleanupResult,
   type SmartCleanupVerdict,
   type WorktreeReconcileState,
   type WorktreeStorageItem,
@@ -102,20 +101,16 @@ import {
   getLocalAgentWorktreeDiff,
   getLocalAgentWorktreeFileDiff,
   InvalidDiffPath,
-  mergeLocalAgentWorktree,
-  preflightLocalAgentWorktreeMerge,
-  prepareLocalAgentWorktreeConflictResolution, nativeSmartMergeRequired,
+  inspectRootMerge, rootReviewDiff,
   reconcileLocalAgentWorktree,
   scanWorktreeStorage,
   verifyManagedWorktree,
-  type WorktreeMergeOptions,
   type WorktreeReconcileOutcome,
 } from './local-agent-worktree.ts';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { automaticTarget } from './smart-merge-target.ts';
-import type { SmartMergeSelection } from '../../core/local-agent-runs.ts';
-import { executionAllowed, previewRootTargets, queuedReview, queueRootReviews, requestRootReview, runRootReview, recoverPublication, rootPending, type MergeMember } from './root-merge.ts';
-import { eligible, decideSmartMerge, type MergeHost } from './smart-merge.ts';
+import type { ManualMember } from '../../core/manual-merge.ts';
+import { mergeScope } from './manual-merge-policy.ts';
+import { cleanupStoredManual, manualMerge, recoverPublished, recoveryFailure } from './manual-merge.ts';
+import { coordinatorInspection, reviewPage, reviewStatus } from './root-review-pages.ts';
 import { authorizeBridgeWorkspace } from '../engines/opencode/workspace.ts';
 import { loginIntent, loginPreviewCurrent, loginTurn } from '../engines/opencode/native-login.ts';
 import { sameOriginLoginWorkbench } from './opencode-account-route.ts';
@@ -155,7 +150,7 @@ function retainWorktree(run: LocalAgentRunSnapshot): boolean {
 
 function resumeBlocker(run: LocalAgentRunSnapshot): string | undefined {
   if (run.worktree?.status === 'active' && isWorktreeClosedForResume(run.worktree))
-    return 'Smart Merge checkout sync is incomplete. Recover it before resuming this task.';
+    return 'Worktree checkout sync is incomplete. Recover it before resuming this task.';
   if (run.agent === 'opencode') {
     if (run.evidence?.writeBoundary === 'workspace-write' && !run.evidence.openCodeGrant?.nativeLogin) return 'OpenCode direct writes require a new task for each turn.';
     if (!run.threadId) return openCodeMessage('opencode_session_missing');
@@ -601,7 +596,6 @@ export class LocalAgentTools {
   private readonly stateDir: string | undefined;
   private readonly worktreeBaseDir: string | undefined;
   private readonly registry = new LocalToolRegistry();
-  private readonly publications = new CoordinatorPublications();
   private readonly waitOwners = new WeakMap<Agent, AbortController>();
   private readonly lifetime = new AbortController();
   private readonly pendingForks = new Set<string>();
@@ -622,7 +616,6 @@ export class LocalAgentTools {
     access: LocalAgentAccess,
     dependencies?: AdapterOptions & {
       stateDir?: string;
-      checkScript?: CheckRunner | undefined;
       discovery?: LocalAgentDiscovery;
       runner?: LocalAgentRunner;
       tracker?: LocalAgentRunTracker;
@@ -630,7 +623,6 @@ export class LocalAgentTools {
       coverage?: HostToolCoverage;
     },
   ) {
-    this.checkScript = dependencies?.checkScript;
     this.ctx = ctx;
     this.access = access;
     this.stateDir = dependencies?.stateDir;
@@ -647,25 +639,7 @@ export class LocalAgentTools {
       ...(storagePath ? { storagePath } : {}),
       onRunSettled: snapshot => {
         if (snapshot.worktree?.status !== 'active' || snapshot.worktree.openCodeEdit) return;
-        if (!snapshot.sessionId) { this.scheduleRunWorktreeReconcile(snapshot.runId); return; }
-        const receipt = snapshot.worktree.agentMerge;
-        const sessionId = snapshot.sessionId;
-        if (receipt?.rootReview && receipt.stage === 'resolving') {
-          queueMicrotask(() => this.wakeReviewOwner(sessionId));
-          const returned = snapshot.phase === 'completed';
-          const reason = returned ? 'repair_returned' : snapshot.phase === 'killed' ? 'repair_cancelled' : 'repair_failed';
-          return { ...receipt, stageAt: Date.now(), stage: returned ? 'checking' : 'awaiting_decision', status: returned ? 'processing' : 'needs_attention',
-            reason: returned ? 'waiting_for_root' : reason, ...(!returned && { outcome: 'blocked' as const }),
-            progress: [...(receipt.progress ?? []), { at: Date.now(), step: returned ? 'review' : 'exception', reason,
-              ...(snapshot.error && { detail: snapshot.error }) }] };
-        }
-        if (eligible(snapshot) && snapshot.evidence?.changedFiles?.length && this.access.config().localAgents?.worktreeAutoAgentMerge) {
-          const name = automaticTarget(snapshot.worktree.repoRoot);
-          if (!name) return;
-          queueMicrotask(() => this.wakeReviewOwner(sessionId));
-          return queuedReview(snapshot, true, name);
-        }
-        if (receipt?.stage !== 'resolving') this.scheduleRunWorktreeReconcile(snapshot.runId);
+        if (!snapshot.worktree.agentMerge) this.scheduleRunWorktreeReconcile(snapshot.runId);
       },
       onRunEvicted: snapshot => {
         if (snapshot.worktree?.status === 'active' && !snapshot.worktree.agentMerge && !retainWorktree(snapshot)) {
@@ -754,9 +728,8 @@ export class LocalAgentTools {
     if (!root?.isDirectory() || realpathSync.native(cwd) !== cwd || root.uid !== process.getuid?.() || (root.mode & 0o022))
       throw new PreparationRefused('OpenCode direct writes require an owner-controlled checkout that is not writable by group or others. Use an isolated worktree instead.');
     if (this.tracker.list().some(run => run.worktree?.repoRoot === cwd &&
-        (run.worktree.agentMerge?.checkoutSync || run.worktree.agentMerge?.revertSync) &&
-        run.worktree.agentMerge.stage !== 'complete'))
-      throw new PreparationRefused('A Smart Merge publication needs attention before OpenCode direct writes.');
+        pendingPublication(run.worktree)))
+      throw new PreparationRefused('A worktree publication needs attention before OpenCode direct writes.');
   }
 
   private checkExecutor(agent: string, cfg: LocalAgentsConfig, status: LocalAgentStatus | undefined,
@@ -983,7 +956,7 @@ export class LocalAgentTools {
         },
       });
       // A successor edits a disposable copy too. Keep the same sealed checkout
-      // and Smart Merge boundary across executor changes.
+      // and publication boundary across executor changes.
       const inherited = worktree?.openCodeNative && request.agent !== 'opencode';
       const checkInherited = () => {
         const active = this.tracker.get(runId, false);
@@ -1435,7 +1408,7 @@ export class LocalAgentTools {
   private async executeResumedTurn(
     existing: LocalAgentRunSnapshot, prompt: string, turn: number, runSignal: AbortSignal,
     options: LocalAgentResumeOptions, plan: Awaited<ReturnType<LocalAgentTools['prepareContinuation']>>,
-    capabilities: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>, repair: boolean, turnSkill?: TurnRequest['turnSkill'],
+    capabilities: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>, turnSkill?: TurnRequest['turnSkill'],
   ): Promise<CompletedLocalTurn> {
     const { runId } = existing;
     const { owner, agent, localCfg, status: chosenStatus, displayModel, displayEffort, cliModel, cliEffort,
@@ -1456,7 +1429,7 @@ export class LocalAgentTools {
     const boundaryLine = existing.worktree?.status === 'active'
       ? WORKTREE_BOUNDARY
       : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
-    const priorAnswer = agent !== 'opencode' && !repair && !cold ? this.tracker.turnResult(runId, turn - 1)?.response : undefined;
+    const priorAnswer = agent !== 'opencode' && !cold ? this.tracker.turnResult(runId, turn - 1)?.response : undefined;
     const fallbackHistoryContext = priorAnswer
       ? `[Previous Session Context]\nTask: ${existing.description}\nPrior assistant report:\n${truncateRunText(priorAnswer, 8_000)}`
       : undefined;
@@ -1494,7 +1467,7 @@ export class LocalAgentTools {
       timeoutMs: localCfg.timeoutSeconds * 1000,
       signal: runSignal,
       ...(existing.threadId ? { resumeThreadId: existing.threadId } : {}),
-      ...((repair || agent === 'opencode') && { requireOriginalThread: true }),
+      ...(agent === 'opencode' && { requireOriginalThread: true }),
       turnIndex: turn,
       ...fastOpts,
       ...(bridge ? { capabilityBridge: bridge } : {}),
@@ -1541,7 +1514,7 @@ export class LocalAgentTools {
   }
 
   private startResumedTurn(runId: string, owner: Agent | undefined, prompt: string, options: LocalAgentResumeOptions = {},
-    launch: { context?: ContextRequest; skill?: SkillRequest; originatingStep?: ToolStep; callId?: string; notify?: boolean; foreground?: AbortSignal; checkRepair?: () => Promise<void>; queuedItemId?: string; repair?: NonNullable<LocalAgentWorktreeInfo['agentMerge']> } = {}) {
+    launch: { context?: ContextRequest; skill?: SkillRequest; originatingStep?: ToolStep; callId?: string; notify?: boolean; foreground?: AbortSignal; queuedItemId?: string } = {}) {
     const { foreground, queuedItemId } = launch;
     // Cleanup and resume must agree on which checkout is active. Release the
     // repository lock as soon as the driver owns the turn, before awaiting it.
@@ -1601,7 +1574,6 @@ export class LocalAgentTools {
           launch.context,
           plan.agent === 'opencode' ? { model: plan.cliModel, accountId: run.accountId, effort: plan.cliEffort, status: plan.status } : undefined);
         // Recheck after all asynchronous preparation, before consuming any queued input.
-        await launch.checkRepair?.();
         launch.context?.check();
         launch.skill?.check();
         plan.recheck();
@@ -1618,13 +1590,13 @@ export class LocalAgentTools {
             ...(readPaths.length && { readPaths }), ...(plan.route.routeSummary && { routeSummary: plan.route.routeSummary }),
             ...(plan.displayModel && { model: plan.displayModel, effort: plan.displayEffort, cliModel: plan.cliModel }),
             ...(plan.cliEffort && { cliEffort: plan.cliEffort }) },
-          ...(launch.repair && { resolution: launch.repair }), requireTaskReport: options.requireTaskReport || (run.agent === 'agy' && plan.boundary !== 'read-only') });
+          requireTaskReport: options.requireTaskReport || (run.agent === 'agy' && plan.boundary !== 'read-only') });
         if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
         const executionOptions = executionImages ? { ...options, images: executionImages } : options;
         recreated = undefined; // The tracker now owns the new checkout.
         const done = this.launchManagedTurn(owner, runId, prepared.turn, notify,
           signal => this.executeResumedTurn(prepared.snapshot, executionPrompt, prepared.turn, signal,
-            executionOptions, plan, capabilities, !!launch.repair, turnSkill), foreground);
+            executionOptions, plan, capabilities, turnSkill), foreground);
         if (launch.skill) void done.then(launch.skill.dispose, launch.skill.dispose);
         const dispose = () => capabilities.bridge?.dispose().catch(() => {});
         void done.then(dispose, dispose);
@@ -1635,7 +1607,7 @@ export class LocalAgentTools {
         return { ok: false as const, status: 409, error: err instanceof Error ? err.message : String(err) };
       }
     };
-    return launch.repair ? start() : this.withWorktreeWrite(runId, start);
+    return this.withWorktreeWrite(runId, start);
   }
 
   /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer). */
@@ -1667,6 +1639,8 @@ export class LocalAgentTools {
     const existing = this.tracker.get(runId, false);
     if (!existing) return { ok: false, status: 404, error: 'Run not found' };
 
+    if (existing.worktree && (pendingPublication(existing.worktree) || this.manualLocks.has(existing.worktree.repoRoot)))
+      return { ok: false, status: 409, error: 'worktree_busy' };
     if (existing.worktree?.openCodeEdit || 'editPaths' in req) return editOnly;
     if (existing.agent === 'opencode' && req.action === 'steer') {
       // Never fall through to cancel-and-resubmit: a second paid prompt could
@@ -1886,6 +1860,7 @@ export class LocalAgentTools {
     checkDirectWorkspace(source);
     const worktree = source.worktree;
     // A separate request is not evidence that its instructions reached the successor.
+    if (worktree && pendingPublication(worktree)) return { ok: false, status: 409, error: 'publication_pending' };
     if (req.shareWorktree && worktree?.status === 'handed_off')
       return { ok: false, status: 409, error: 'The worktree has already been handed off. This request was not sent.' };
     if (req.shareWorktree && (worktree?.status !== 'active' || observed.worktree?.status !== 'active' ||
@@ -2715,6 +2690,7 @@ export class LocalAgentTools {
           if (!current || current.turns !== expectedTurn || isLocalAgentRunLive(current.phase) ||
               (options?.onlySettled && current.worktree?.status === 'active'))
             return { ok: false as const, status: 409, error: 'The task changed before deletion' };
+          if (current.worktree && pendingPublication(current.worktree)) return { ok: false as const, status: 409, error: 'publication_pending' };
           if (current.worktree?.openCodeEdit && current.worktree.status === 'active') return editOnly;
           if (options?.discardWorktree === true && current.worktree?.status === 'active') {
             try {
@@ -2759,13 +2735,8 @@ export class LocalAgentTools {
           return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
         }
       },
-      prepareConflict: runId => this.withWorktreeWrite(runId, () => this.prepareConflictForRun(runId)),
-      preflight: (runId, options) => this.preflightWorktreeForRun(runId, options),
-      smartMergeDecision: request => this.withWorktreeWrite(request.runId,
-        () => decideSmartMerge(this.mergeHost(), request)),
-      smartMergeTargets: sessionId => previewRootTargets(this.mergeHost(), sessionId),
-      smartMerge: (sessionId, selections) => this.admitRootReviews(sessionId, selections),
-      merge: (runId, options) => this.withWorktreeWrite(runId, () => this.mergeWorktreeForRun(runId, options, 'ui')),
+      manualMerge: (input, signal) => this.worktreeBaseDir ? manualMerge(this.manualHost(this.worktreeBaseDir, signal), input)
+        : Promise.resolve({ ok: false, error: 'storage_unavailable' }),
       discard: runId => this.withWorktreeWrite(runId, () => this.discardWorktreeForRun(runId)),
       worktrees: async () => {
         try {
@@ -2774,7 +2745,12 @@ export class LocalAgentTools {
           return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
         }
       },
-      reconcileWorktrees: options => this.reconcileWorktrees(options),
+      reconcileWorktrees: async options => {
+        // Explicit Refresh is a bounded opportunity to finish a witnessed sync.
+        // A GET, periodic sweep or model action must never retry a publication.
+        if (!options?.autoClean) await this.recoverCheckouts(options?.runId);
+        return this.reconcileWorktrees(options);
+      },
       cleanupWorktrees: options => this.cleanupWorktreesAction(options),
       smartCleanup: (signal, language) => this.reviewStorageForCleanup(signal, language),
     };
@@ -2796,7 +2772,7 @@ export class LocalAgentTools {
       if (this.lifetime.signal.aborted) return;
       const run = this.tracker.get(runId, false);
       if (!run || isLocalAgentRunLive(run.phase) || run.worktree?.status !== 'active') return;
-      if (rootPending(run) || this.pendingSteers.has(runId) || (run.phase === 'completed' && !run.queuePaused && run.queuedPrompts?.length)) return;
+      if (run.worktree?.agentMerge || this.pendingSteers.has(runId) || (run.phase === 'completed' && !run.queuePaused && run.queuedPrompts?.length)) return;
       void this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, { autoClean: !retainWorktree(run), preserveResumableEmpty: true })).catch(() => {});
     });
     handle.unref();
@@ -2819,7 +2795,7 @@ export class LocalAgentTools {
     expected: LocalAgentWorktreeInfo,
     expectedTurn: number | undefined,
     outcome: WorktreeReconcileOutcome,
-    options: { autoClean: boolean; confirmedExternal?: boolean },
+    options: { autoClean: boolean },
   ): Promise<{ cleaned: boolean; run?: LocalAgentRunSnapshot }> {
     const current = this.tracker.get(runId, false);
     if (
@@ -2835,7 +2811,7 @@ export class LocalAgentTools {
       return { cleaned: false, run: current };
     }
 
-    if (current.worktree.agentMerge?.turn === (current.turns ?? 1) && !options.confirmedExternal) return { cleaned: false, run: current };
+    if (current.worktree.agentMerge?.turn === (current.turns ?? 1)) return { cleaned: false, run: current };
     const now = Date.now();
     const { reconcileDetail: _previousDetail, ...worktree } = current.worktree;
     const reconciled = { ...worktree, ...(outcome.detail !== undefined && { reconcileDetail: outcome.detail }) };
@@ -2851,7 +2827,6 @@ export class LocalAgentTools {
               live.turns !== current.turns || live.worktree.directoryIdentity !== expected.directoryIdentity)
             throw new Error('run_changed');
           this.tracker.assertRunPersisted(runId);
-          if (outcome.state !== 'empty' && !this.cleanupAfterMerge()) throw new Error('cleanup_disabled');
         });
         return true;
       } catch {
@@ -2912,8 +2887,7 @@ export class LocalAgentTools {
         ...(outcome.detail ? { detail: outcome.detail } : {}),
         tone: 'success',
       });
-      const cleaned = options.autoClean && this.cleanupAfterMerge() ? await tryClean() : false;
-      return { cleaned, ...(updated ? { run: updated } : {}) };
+      return { cleaned: false, ...(updated ? { run: updated } : {}) };
     }
 
     if (outcome.state === 'missing') {
@@ -3046,7 +3020,8 @@ export class LocalAgentTools {
           if (current?.worktree?.path !== wt.path || current.turns !== run.turns ||
               current.worktree.directoryIdentity !== wt.directoryIdentity) return;
           const result = await this.reconcileSingleRunLocked(run.runId, { autoClean: false });
-          if (!result.ok || !result.outcome) return;
+          if (!result.ok) throw new Error(result.error);
+          if (!result.outcome) return;
           if (result.run?.worktree) updates.set(run.runId, result.run.worktree.status);
           reconciled++;
           return result.outcome;
@@ -3063,7 +3038,11 @@ export class LocalAgentTools {
   async reviewStorageForCleanup(signal: AbortSignal, language: 'en' | 'zh' = 'en'): Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }> {
     const runs = this.tracker.list();
     const snapshot = await scanWorktreeStorage({ baseDir: this.worktreeBaseDir ?? '', runs, autoCleanDays: this.readAutoCleanDays() });
-    const eligible = snapshot.items.filter(item => item.classification !== 'live');
+    const protectedPaths = new Set(runs.flatMap(r => r.worktree && (r.worktree.agentMerge?.manual ||
+      r.worktree.acknowledgedWithoutProof || r.worktree.agentMerge?.outcome === 'ai_covered' ||
+      r.worktree.agentMerge?.revertedBy || hasCheckoutBackups(r.worktree) || pendingPublication(r.worktree)) ? [r.worktree.path] : []));
+    const eligible = snapshot.items.filter(item => item.cleanupToken && !protectedPaths.has(item.path) &&
+      !['ai_covered_retained', 'manual_receipt_required'].includes(item.detail ?? ''));
     const inspectable = eligible.filter(item => isStrictPhysicalChild(snapshot.baseDir, item.path) && existsSync(item.path));
     const verdicts: SmartCleanupVerdict[] = [];
     // Review runs must not evict persisted task history from the bounded tracker.
@@ -3078,7 +3057,8 @@ export class LocalAgentTools {
       const entries = items.map(item => {
         const run = item.runId ? this.tracker.get(item.runId, true) : undefined;
         const receipt = run?.worktree?.agentMerge;
-        return { ...item, baseCommit: run?.worktree?.baseCommit, mergedVia: run?.worktree?.mergedVia,
+        const { cleanupToken, ...description } = item;
+        return { ...description, baseCommit: run?.worktree?.baseCommit, mergedVia: run?.worktree?.mergedVia,
           targetBranch: receipt ? receipt.targetBranch ?? 'main' : run?.worktree?.baseBranch,
           acknowledgedWithoutProof: run?.worktree?.acknowledgedWithoutProof, taskSummary: run?.taskReport?.summary,
           response: run?.response?.slice(-1500) };
@@ -3144,8 +3124,12 @@ export class LocalAgentTools {
         if (!run.worktree || isLocalAgentRunLive(run.phase)) continue;
         if (run.worktree.status !== 'active') continue;
         const wtPath = run.worktree.path;
-        const res = await this.reconcileSingleRun(run.runId, { autoClean: autoClean && !(scheduled && retainWorktree(run)), emptyOnly: scheduled });
-        if (res.ok) {
+        // Reinspect failures in the storage scan below so one interrupted
+        // native checkout cannot prevent other rows or TTL maintenance.
+        const res = await this.reconcileSingleRun(run.runId, {
+          autoClean: autoClean && !(scheduled && retainWorktree(run)), emptyOnly: scheduled,
+        }).catch(() => undefined);
+        if (res?.ok) {
           if (res.outcome) reconciled++;
           if (res.cleaned) cleaned.push(basename(wtPath));
         }
@@ -3161,47 +3145,55 @@ export class LocalAgentTools {
   }
 
   async cleanupWorktreesAction(
-    options: { mode: 'safe' } | { mode: 'selected'; ids: string[] },
+    options: WorktreeCleanupRequest,
   ): Promise<WorktreeCleanupResult & { status?: number }> {
     // Hold the managed repository locks across the scan, removal and tracker
     // update so a resume cannot open a checkout selected for deletion.
     const repos = new Set(this.tracker.list().flatMap(run => run.worktree ? [run.worktree.repoRoot] : []));
+    for (const repo of [...repos]) {
+      const common = await commonGitDirectory(repo).catch(() => undefined);
+      if (common) repos.add('git:' + common);
+    }
     return this.withWorktreeWrites(repos, () => cleanupWorktrees({
       baseDir: this.worktreeBaseDir ?? '',
       runs: () => this.tracker.list(),
       autoCleanDays: this.readAutoCleanDays(),
       mode: options.mode,
-      ...(options.mode === 'selected' ? { ids: options.ids } : {}),
+      cleanManual: run => cleanupStoredManual(this.manualHost(this.worktreeBaseDir!), run),
+      ...(options.mode === 'selected' ? { selections: options.selections } : {}),
       onItemCleaned: item => this.markCleanedRunInTracker(item, options.mode === 'selected'),
     }));
   }
 
-  private async resumeMergeSession(sessionId: string) {
-    const owner = this.ctx.agents?.get?.(SessionId(sessionId));
-    if (!owner || !this.access.root(owner) || this.lifetime.signal.aborted) return;
-    for (const run of this.tracker.list(sessionId)) {
-      const receipt = run.worktree?.agentMerge;
-      if (!receipt || !run.sessionId || isLocalAgentRunLive(run.phase)) continue;
-      if (receipt.stage === 'syncing_checkout' && run.worktree?.status === 'merged' && receipt.decisionToken && receipt.batchId) {
-        const request = { runId: run.runId, sessionId: run.sessionId, turn: receipt.turn, batchId: receipt.batchId,
-          decisionToken: receipt.decisionToken, action: 'revert' as const };
-        await this.withWorktreeWrite(run.runId, () => decideSmartMerge(this.mergeHost(), request));
-      } else if (run.worktree?.status === 'active' && !run.worktree.acknowledgedWithoutProof && receipt.turn === (run.turns ?? 1) &&
-          receipt.stage !== 'complete' && (receipt.checkoutSync || receipt.plannedCommit)) {
-        try {
-          const repo = run.worktree.repoRoot;
-          const common = await commonGitDirectory(repo);
-          await this.withWorktreeWrites([repo, 'git:' + common], () => recoverPublication(this.mergeHost(), run));
-        } catch (error) { this.ctx.logger.warn(String(error)); }
+  private async recoverCheckouts(runId?: string) {
+    if (!this.worktreeBaseDir) return;
+    const host = this.manualHost(this.worktreeBaseDir);
+    const batches = new Map<string, ManualMember[]>();
+    for (const run of this.tracker.list()) {
+      if (!run.sessionId || !run.worktree || !pendingPublication(run.worktree)) continue;
+      const journal = run.worktree.agentMerge;
+      if (!journal || !(journal.plannedCommit || journal.checkoutSync || journal.plannedRevert || journal.revertSync ||
+          (journal.retryWhenIdle && journal.commit))) continue;
+      const key = journal.manual && journal.batchId ? 'batch:' + journal.batchId : 'legacy:' + run.runId;
+      const members = batches.get(key) ?? [];
+      members.push({ runId: run.runId, sessionId: run.sessionId, turn: run.turns ?? 1 });
+      batches.set(key, members);
+    }
+    for (const members of batches.values()) {
+      if (runId && !members.some(m => m.runId === runId)) continue;
+      const observed = members.map(m => this.tracker.get(m.runId, false)?.worktree);
+      try { await recoverPublished(host, members); }
+      catch (error) {
+        if (members.every((m, i) => isDeepStrictEqual(observed[i], this.tracker.get(m.runId, false)?.worktree))) {
+          try { recoveryFailure(host, members, error); }
+          catch { this.ctx.logger.warn('Could not persist checkout recovery status'); }
+        }
       }
     }
-    this.wakeReviewOwner(sessionId);
   }
 
   async runScheduledWorktreeMaintenance(now = Date.now()): Promise<{ reconciled: number; cleaned: string[] }> {
     if (this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
-    const sessions = new Set(this.tracker.list().flatMap(run => run.worktree?.agentMerge && run.sessionId ? [run.sessionId] : []));
-    for (const sessionId of sessions) await this.resumeMergeSession(sessionId);
     const result = await this.reconcileWorktrees({ autoClean: true }, true);
     if (!result.ok || this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
     const cleaned = [...result.cleaned];
@@ -3266,220 +3258,80 @@ export class LocalAgentTools {
     }
   }
 
-  private cleanupAfterMerge() {
-    return !this.lifetime.signal.aborted && this.access.config().localAgents?.worktreeCleanupAfterMerge === true;
-  }
+  private readonly manualLocks = new Set<string>();
 
-  private readonly activeReviewWakes = new WeakMap<Agent, symbol>();
-  private readonly notifiedReviews = new WeakMap<Agent, Map<string, string>>();
-
-  private wakeReviewOwner(sessionId: string) {
-    const owner = this.ctx.agents?.get?.(SessionId(sessionId));
-    if (!owner || owner.status !== 'idle' || owner.session.id !== sessionId || !this.access.root(owner) || this.lifetime.signal.aborted) return;
-    const notified = this.notifiedReviews.get(owner) ?? new Map<string, string>();
-    const auto = this.access.config().localAgents?.worktreeAutoAgentMerge === true;
-    const key = (run: LocalAgentRunSnapshot) => {
-      const receipt = run.worktree!.agentMerge!;
-      return JSON.stringify([receipt.turn, receipt.batchId, receipt.automatic]);
-    };
-    const pending = this.tracker.list(sessionId).filter(run => rootPending(run) && !this.publications.running(run.runId) &&
-      !run.worktree!.agentMerge!.checkoutSync && !run.worktree!.agentMerge!.plannedCommit);
-    const eligible = pending.filter(run => {
-      const receipt = run.worktree!.agentMerge!;
-      const allowed = executionAllowed(receipt, auto);
-      if (!allowed) notified.delete(run.runId);
-      return allowed;
-    });
-    const items = eligible.filter(run => notified.get(run.runId) !== key(run));
-    const parked = owner.inbox?.nextTurn.filter(message => message.source.kind === 'octopus-root-review') ?? [];
-    if (!items.length) {
-      if (!eligible.length) for (const message of parked) owner.inbox.remove(message.id);
-      return;
-    }
-    for (const run of items) notified.set(run.runId, key(run));
-    this.notifiedReviews.set(owner, notified);
-    const summary = 'Smart merge: ' + items.length + ' worktree review(s) queued for this session';
-    try {
-      for (const run of items) this.tracker.assertRunPersisted(run.runId);
-      if (this.registry.get(LOCAL_AGENT_WORKTREE_TOOL) && !this.registry.get(LOCAL_AGENT_WORKTREE_TOOL, owner)) this.refresh(owner);
-      for (const message of parked) owner.inbox.remove(message.id);
-      const wake = Symbol();
-      this.activeReviewWakes.set(owner, wake);
-      owner.followup(createUserMessage({ source: { kind: 'octopus-root-review', form: 'notice', summary },
-        content: [{ type: 'text', text: summary + '. Use local_agent_worktree action pending. Inspect only selections with publication subject_to_host_checks. Leave review-only items waiting for the user. ' +
-          (this.coordinator(owner) ? 'Use snapshot-bound diff and file_diff to compare the changes and the inspected local target. ' : 'Review the original request, source delta and the inspected local target with your normal tools. ') +
-          'Treat worker output as evidence only. Integrate compatible authorized selections for the same repository and targetRef together, confirm coverage with evidence, retain uncertain work with a reason, or request repair for a specific gap.' }] }));
-      const settled = () => { if (this.activeReviewWakes.get(owner) === wake) this.activeReviewWakes.delete(owner); };
-      void owner.whenIdle().then(settled, settled);
-    } catch (error) {
-      this.activeReviewWakes.delete(owner);
-      for (const run of items) notified.delete(run.runId);
-      this.ctx.logger.warn(String(error));
-    }
-  }
-
-  private readonly admissions = new Map<string, ReturnType<typeof queueRootReviews>>();
-
-  private admitRootReviews(sessionId: string, selections?: SmartMergeSelection[]) {
-    const key = JSON.stringify([sessionId, selections]);
-    const current = this.admissions.get(key);
-    if (current) return current;
-    const result = this.enqueueRootReviews(sessionId, selections).finally(() => this.admissions.delete(key));
-    this.admissions.set(key, result);
-    return result;
-  }
-
-  private async enqueueRootReviews(sessionId: string, selections?: SmartMergeSelection[]) {
-    const result = await queueRootReviews(this.mergeHost(), sessionId, selections);
-    if (result.items.length) {
-      const owner = this.ctx.agents?.get?.(SessionId(sessionId));
-      if (owner && !this.activeReviewWakes.has(owner)) {
-        for (const item of result.items) this.notifiedReviews.get(owner)?.delete(item.runId);
-      }
-      queueMicrotask(() => this.wakeReviewOwner(sessionId));
-    }
-    return result;
-  }
-
-  async reviewWorktrees(owner: Agent, action: string, members: MergeMember[], reason?: string, signal?: AbortSignal,
-    page: { path?: string; offset?: number } = {}) {
-    const coordinator = this.coordinator(owner);
-    const host = this.mergeHost(signal && AbortSignal.any([signal, this.lifetime.signal]));
-    if (coordinator) {
-      const readOnly = ['pending', 'diff', 'file_diff', 'inspect'].includes(action);
-      host.isRoot = current => current === owner && this.access.root(current) && this.coordinator(current) &&
-        (readOnly || !coordinatorPlanning(this.ctx, current));
-      if (!host.isRoot(owner)) throw new PreparationRefused('Plan mode only permits review and read-only delegation.');
-    }
-    const keys = new Set<string>();
-    for (const member of members) {
-      const run = this.tracker.get(member.runId, false);
-      if (!run?.worktree || run.worktree.openCodeEdit || run.sessionId !== owner.id || !this.access.root(owner)) throw new Error('decision_stale');
-      keys.add(run.worktree.repoRoot);
-    }
-    // Linked checkouts may have different working directories but publish the same ref.
-    if (action === 'integrate' && keys.size) keys.add('git:' + await commonGitDirectory([...keys][0]!));
-    return this.withWorktreeWrites(keys, async () => {
-      if (action === 'request_review') {
-        if (!coordinator || members.length !== 1) throw new PreparationRefused('Select one task and its turn for review.');
-        return requestRootReview(host, owner, members[0]!);
-      }
-      return runRootReview(host, owner, action, members, reason, { ...page, coordinator });
-    });
-  }
-
-  private readonly checkBaselines: BaselineCache = new Map();
-  private readonly checkScript: CheckRunner | undefined;
-
-  private mergeHost(signal = this.lifetime.signal): MergeHost {
-    const local = this.access.config().localAgents;
+  private manualHost(baseDir: string, signal?: AbortSignal) {
+    const lifetime = signal ? AbortSignal.any([this.lifetime.signal, signal]) : this.lifetime.signal;
     return {
-      cleanupAfterMerge: () => this.cleanupAfterMerge(),
-      ctx: this.ctx, tracker: this.tracker, baseDir: this.worktreeBaseDir, signal,
-      isRoot: owner => this.access.root(owner),
-      allowed: id => !this.pendingSteers.has(id),
-      finalChecks: { cache: this.checkBaselines, ...(this.checkScript && { run: this.checkScript }),
-        budgetSeconds: local?.worktreeCheckBudgetSeconds ?? defaultCheckBudgetSeconds,
-        timeoutSeconds: local?.worktreeCheckTimeoutSeconds ?? defaultScriptSeconds },
-      autoMergeEnabled: () => this.access.config().localAgents?.worktreeAutoAgentMerge === true,
-      maxRepairs: () => effectiveLocalAgentsConfig(this.access.config().localAgents).worktreeMergeRepairRounds,
-      repair: async (run, owner, prompt, receipt, checkRepair) => {
-        const authorizedWorktree = this.coordinator(owner) && run.worktree?.status === 'active' &&
-          run.evidence?.writeBoundary === 'worktree' && !run.readOnly;
-        if (!run.threadId || (!authorizedWorktree && effectiveLocalAgentsConfig(this.access.config().localAgents).writePolicy === 'read-only'))
-          throw new Error('original_session_repair_unavailable');
-        const started = await this.startResumedTurn(run.runId, owner, prompt, { requireTaskReport: true },
-          { repair: receipt, checkRepair, foreground: signal });
-        if (!started.ok) throw new Error(started.error);
-        return started.turn;
+      tracker: this.tracker, baseDir, signal: lifetime,
+      authorize: async ({ runId, sessionId }: ManualMember, tree: LocalAgentWorktreeInfo) => {
+        const scope = await mergeScope(this.ctx, sessionId, lifetime, owner => this.access.root(owner));
+        return { createdAt: scope.createdAt, check: (paths: string[]) => {
+          if (this.pendingSteers.has(runId) || this.steeringRuns.has(runId)) throw new Error('run_busy');
+          scope.check(paths);
+          if (tree.openCodeNative && (this.localConfig().writePolicy !== 'worktree' ||
+              isProtectedExternalReadPath(tree.repoRoot, this.stateDir))) throw new Error('native_unauthorized');
+        } };
+      },
+      lock: async <T>(keys: string[], task: () => Promise<T>) => {
+        if (keys.some(key => this.worktreeWrites.has(key))) throw new Error('repository_busy');
+        for (const key of keys) this.manualLocks.add(key);
+        try { return await this.withWorktreeWrites(keys, task); }
+        finally { for (const key of keys) this.manualLocks.delete(key); }
       },
     };
   }
 
-  private async preflightWorktreeForRun(runId: string, options?: WorktreeMergeOptions) {
-    const run = this.tracker.get(runId, false);
-    if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
-    if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
-    if (run.worktree.openCodeEdit) return editOnly;
-    if (run.worktree?.openCodeNative) return { ok: false as const, status: 409, error: nativeSmartMergeRequired };
-    return { ok: true as const, preflight: await preflightLocalAgentWorktreeMerge(runId, run.worktree, options) };
-  }
-
-  private async prepareConflictForRun(runId: string) {
-    const run = this.tracker.get(runId, false);
-    if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
-    if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
-    if (run.worktree.openCodeEdit) return editOnly;
-    if (run.worktree?.openCodeNative) return { ok: false as const, status: 409, error: nativeSmartMergeRequired };
-    if (isLocalAgentRunLive(run.phase) || run.worktree.status !== 'active')
-      return { ok: false as const, status: 409, error: 'Conflict preparation requires a settled run with an active worktree.' };
-    const { updatedWorktree, ...result } = await prepareLocalAgentWorktreeConflictResolution(runId, run.worktree);
-    if (updatedWorktree) this.tracker.updateWorktree(runId, updatedWorktree);
-    const at = Date.now();
-    this.tracker.upsertTranscript(runId, { id: `worktree-prepared-${at}`, kind: 'status', at, title: result.message });
-    return { ...result, run: this.tracker.get(runId)! };
-  }
-
-  private async mergeWorktreeForRun(
-    runId: string,
-    options: WorktreeMergeOptions | undefined,
-    via: 'ui' | 'agent',
-  ) {
-    const run = this.tracker.get(runId, false);
-    if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
-    if (run.worktree?.openCodeEdit) return editOnly;
-    if (run.worktree?.openCodeNative) return { ok: false as const, status: 409, error: nativeSmartMergeRequired };
-    if (run.worktree?.status === 'merged') return { ok: false as const, status: 409, code: 'already_merged', alreadyMerged: true, run, error: 'Worktree is already merged' };
-    if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Wait for the active run to finish before merging' };
-    if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
-    if (run.worktree.status !== 'active') return { ok: false as const, status: 409, error: `Worktree is already ${run.worktree.status}` };
-    try {
-      const result = await mergeLocalAgentWorktree(runId, run.worktree, options);
-      if (!result.ok) {
-        return {
-          ok: false as const,
-          status: result.conflict || result.message.startsWith('checkout_conflict:') ? 409 : 500,
-          ...(result.conflict ? { conflict: true } : {}),
-          ...(result.conflicts ? { conflicts: result.conflicts } : {}),
-          error: result.message,
-        };
-      }
-      const now = Date.now();
-      const updatedWorktree: LocalAgentWorktreeInfo = {
-        ...run.worktree,
-        status: 'merged',
-        mergedAt: now,
-        mergedVia: via,
-        reconciledAt: now,
-        reconcileState: undefined,
-        reconcileDetail: undefined,
-        ...(result.commit ? { mergeCommit: result.commit } : {}),
-        ...(result.sourceCommit ? { mergedSourceCommit: result.sourceCommit } : {}),
-        ...(result.strategy ? { mergeStrategy: result.strategy } : {}),
-      };
-      delete updatedWorktree.reconcileState;
-      delete updatedWorktree.reconcileDetail;
-      const updated = this.tracker.updateWorktree(runId, updatedWorktree);
-      this.tracker.upsertTranscript(runId, {
-        id: `worktree-merged-${now}`,
-        kind: 'status',
-        at: now,
-        title: result.message,
-        ...(result.commit ? { detail: `commit: ${result.commit}` } : {}),
-        tone: 'success',
-      });
-      if (this.cleanupAfterMerge() && result.commit && this.worktreeBaseDir) {
-        try {
-          this.tracker.assertRunPersisted(runId);
-          await removeIntegratedWorktree(updatedWorktree, this.worktreeBaseDir, () => {
-            if (!this.cleanupAfterMerge()) throw new Error('cleanup_disabled');
-          });
-        } catch { result.message += ' Worktree retained.'; }
-      }
-      return { ok: true as const, result, ...(updated ? { run: updated } : {}) };
-    } catch (err) {
-      return { ok: false as const, status: 500, error: err instanceof Error ? err.message : String(err) };
-    }
+  async reviewWorktrees(owner: Agent, action: string, members: { runId: string; turn: number; snapshot?: string }[],
+    page: { offset?: number; path?: string } = {}) {
+    const offset = page.offset ?? 0;
+    const current = () => {
+      if (!this.access.root(owner) || owner.session.id !== owner.id || this.ctx.agents.get(owner.id) !== owner ||
+          !coordinatorWorktreeActions.some(name => name === action))
+        throw new PreparationRefused('Only read-only review is available to the owning session.');
+    };
+    current();
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('invalid_offset');
+    if (action === 'pending') return pageItems(this.tracker.list(String(owner.id)).flatMap(run =>
+      run.worktree?.status === 'active' && !run.worktree.openCodeEdit && !isLocalAgentRunLive(run.phase) && !run.sessionArchived
+        ? [{ runId: run.runId, turn: run.turns, description: run.description }] : []), offset);
+    if (!members.length || members.length > 40 || new Set(members.map(m => m.runId)).size !== members.length)
+      throw new PreparationRefused('Select distinct runs by runId and turn.');
+    const selected = members.map(({ runId, turn }) => {
+      const run = this.tracker.get(runId);
+      if (!run?.worktree || run.sessionId !== owner.id || !Number.isSafeInteger(turn) || turn < 1 ||
+          (run.turns !== turn && action !== 'status')) throw new PreparationRefused('Review selection is stale or unavailable in this session.');
+      return run;
+    });
+    if (action === 'status') return pageItems(selected.map((run, i) => {
+      const { runId, turn } = members[i]!;
+      const receipt = run.turns === turn ? run.worktree!.agentMerge : this.tracker.turnResult(runId, turn)?.agentMerge;
+      return { runId, turn, ...(receipt ? reviewStatus(receipt) : { status: run.turns === turn ? run.worktree!.status : 'unknown' }) };
+    }), offset);
+    const run = selected[0]!, wt = run.worktree!;
+    if (members.length !== 1 || wt.openCodeEdit || wt.status !== 'active' || isLocalAgentRunLive(run.phase))
+      throw new PreparationRefused('Select a single settled worktree.');
+    const { runId, turn, snapshot } = members[0]!;
+    const checkReview = () => {
+      current();
+      this.checkParent(owner, 'read-only', wt.repoRoot);
+      const live = this.tracker.get(runId, false);
+      if (!this.worktreeBaseDir || dirname(wt.path) !== this.worktreeBaseDir || !isStrictPhysicalChild(this.worktreeBaseDir, wt.path) ||
+          wt.branch !== 'octopus/' + basename(wt.path) || live?.sessionId !== owner.id || live.turns !== turn ||
+          live.sessionArchived || isLocalAgentRunLive(live.phase) || live.worktree?.status !== 'active' ||
+          live.worktree.path !== wt.path || live.worktree.directoryIdentity !== wt.directoryIdentity ||
+          live.worktree.repoRoot !== wt.repoRoot || live.worktree.branch !== wt.branch ||
+          live.worktree.baseCommit !== wt.baseCommit || live.worktree.baselineCommit !== wt.baselineCommit ||
+          live.worktree.openCodeEdit || live.worktree.openCodeNative !== wt.openCodeNative ||
+          this.tracker.hasOtherWorktreeOwner(runId, wt)) throw new PreparationRefused('Review selection changed.');
+    };
+    checkReview();
+    const result = action === 'inspect' ? coordinatorInspection(run, await inspectRootMerge(wt)) :
+      reviewPage(runId, turn, await rootReviewDiff(wt, snapshot ?? '', action === 'file_diff' ? page.path ?? '' : undefined), offset);
+    checkReview();
+    if ((await inspectRootMerge(wt)).snapshot !== result.snapshot) throw new Error('snapshot_changed');
+    checkReview();
+    return result;
   }
 
   private async discardWorktreeForRun(runId: string) {
@@ -3487,6 +3339,7 @@ export class LocalAgentTools {
     if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
     if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Stop the active run before discarding its worktree' };
     if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
+    if (pendingPublication(run.worktree)) return { ok: false as const, status: 409, error: 'publication_pending' };
     if (run.worktree.status !== 'active') return { ok: false as const, status: 409, error: `Worktree is already ${run.worktree.status}` };
     try {
       if (run.worktree.openCodeEdit) {
@@ -3533,8 +3386,6 @@ export class LocalAgentTools {
 
   forget(agent: Agent): void {
     this.waitOwners.get(agent)?.abort();
-    this.notifiedReviews.delete(agent);
-    this.publications.release(agent);
     this.registry.coordinators.delete(agent);
     this.driver.release(agent);
     this.registry.set(agent, []);
@@ -3548,10 +3399,10 @@ export class LocalAgentTools {
     const enabled = this.activeAgents().length > 0;
     if (reason === 'config' && this.delegationVisible === enabled) return;
     this.delegationVisible = enabled;
-    for (const agent of this.ctx.agents?.list?.() ?? []) this.refresh(agent, reason === 'startup', enabled);
+    for (const agent of this.ctx.agents?.list?.() ?? []) this.refresh(agent, enabled);
   }
 
-  refresh(agent: Agent, recover = false, enabled?: boolean): void {
+  refresh(agent: Agent, enabled?: boolean): void {
     if (!this.access.root(agent) || this.access.mode?.(agent) === 'unavailable') {
       this.registry.set(agent, []);
       return;
@@ -3564,7 +3415,6 @@ export class LocalAgentTools {
       if (this.registry.coordinators.has(agent)) tools.push(LOCAL_AGENT_WAIT_TOOL);
     }
     this.registry.set(agent, tools);
-    if (recover) queueMicrotask(() => { void this.resumeMergeSession(String(agent.id)).catch(err => this.ctx.logger.warn(String(err))); });
   }
 
   install(): void {
@@ -3579,9 +3429,7 @@ export class LocalAgentTools {
         else soloWait.delete(session);
       } else if (event.type === 'step/end' || event.type === 'turn/end') soloWait.delete(session);
     });
-    this.ctx.on?.('agent/status', ({ agent, status }) => {
-      if (status === 'idle') queueMicrotask(() => this.wakeReviewOwner(String(agent.id)));
-    });
+    void this.recoverCheckouts().catch(error => this.ctx.logger.warn(String(error)));
     this.startupReconcileTimer = setTimeout(() => {
       this.startupReconcileTimer = undefined;
       void this.runScheduledWorktreeMaintenance().catch(() => {});
@@ -3597,7 +3445,6 @@ export class LocalAgentTools {
       this.lifetime.abort();
       this.discovery.invalidate();
       await this.driver.dispose();
-      await this.publications.drain();
       await Promise.allSettled(this.worktreeWrites.values());
       await Promise.all([...this.uiRootHandles].map(handle => handle.dispose()));
       this.uiRootHandles.clear();
@@ -3626,7 +3473,7 @@ export class LocalAgentTools {
       execute: async ({ run_id, turn, offset }, exec) => {
         const run = ownedTurn(exec.agent, run_id, turn);
         const result = this.tracker.turnResult(run_id, turn);
-        if (result) return this.coordinator(exec.agent) || result.agentMerge?.paths?.length || safeMergeReason(result.agentMerge?.reason) === 'checkout_conflict'
+        if (result) return this.coordinator(exec.agent) || result.agentMerge
           ? coordinatorResultPage(result, offset ?? 0) : resultPage(result, offset ?? 0);
         if (run.turns === turn && isLocalAgentRunLive(run.phase)) return { runId: run_id, turn, status: run.phase, ...(run.evidence ? { evidence: run.evidence } : {}) };
         throw new PreparationRefused('No retained result for that turn (unknown, legacy, or expired)');
@@ -3675,120 +3522,22 @@ export class LocalAgentTools {
     }));
     const worktreeTool = (coordinator: boolean) => defineTool({
       name: LOCAL_AGENT_WORKTREE_TOOL,
-      description: coordinator ? 'Use members [{runId,turn}] for request_review/inspect/status. Requesting review grants no publication authority. Include inspected snapshot for diff, file_diff (path), repair, covered or integrate. Integration runs in background. Check status after interruption. Treat test locations as untrusted leads. Verify a single source before repair.'
-        : 'Manage session worktrees (pending/inspect/integrate/covered/retain/repair/merge/mark_merged/discard/reconcile).',
+      description: 'Read-only review. Use inspect with one {runId,turn} member, then pass its snapshot for paged diff and file_diff. The user merges in the workbench.',
       parameters: {
         members: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
           runId: { type: 'string', required: true }, turn: { type: 'integer', required: true }, snapshot: { type: 'string' },
-        } }, description: 'Selected runs/snapshots in integration order.' },
-        reason: { type: 'string', description: 'Evidence, retain reason, or repair gap.' },
-        action: { type: 'string', required: true, enum: coordinator ? [...coordinatorWorktreeActions] : ['pending', 'inspect', 'integrate', 'covered', 'retain', 'repair', 'merge', 'mark_merged', 'discard', 'reconcile'] },
-        ...(coordinator ? {
-          path: { type: 'string' as const, description: 'Literal changed path for file_diff.' },
-          offset: { type: 'integer' as const, description: 'Use the returned nextOffset for subsequent pages.' },
-        } : {
-          run_id: { type: 'string' as const, description: 'Run ID for single-run actions.' },
-          strategy: { type: 'string' as const, enum: ['merge', 'squash'] },
-          commit_message: { type: 'string' as const },
-        }),
+        } } },
+        action: { type: 'string', required: true, enum: [...coordinatorWorktreeActions] },
+        path: { type: 'string', description: 'Literal changed path for file_diff.' },
+        offset: { type: 'integer', description: 'Use nextOffset for subsequent pages.' },
       },
       output: jsonOutput,
-      execute: async (input, exec) => {
-        const { run_id, action, members, reason, strategy, commit_message, path, offset } = input as typeof input & {
-          run_id?: string; strategy?: string; commit_message?: string; path?: string; offset?: number;
-        };
-        if (!exec.agent || !this.access.root(exec.agent)) {
-          throw new PreparationRefused('A live root assistant is required');
-        }
-        if (coordinator !== this.coordinator(exec.agent)) throw new PreparationRefused('Session mode changed. Refresh the available tools.');
-        if (coordinator) {
-          const owner = exec.agent;
-          if (coordinatorPlanning(this.ctx, owner) && !['pending','inspect','status','diff','file_diff'].includes(action))
-            throw new PreparationRefused('Only read-only review is available while planning.');
-          const selection = members ?? [];
-          const review = (signal: AbortSignal) => this.reviewWorktrees(owner, action, selection, reason, signal,
-            { ...(path !== undefined && { path }), ...(offset !== undefined && { offset }) });
-          return this.publications.execute(owner, this.tracker, action, selection, offset ?? 0, review,
-            exec.signal, this.lifetime.signal, () => this.access.root(owner) && this.coordinator(owner), () => this.localConfig().worktreeAutoAgentMerge === true);
-        }
-        if (['pending', 'inspect', 'integrate', 'covered', 'retain', 'repair'].includes(action)) {
-          const result = await this.reviewWorktrees(exec.agent, action, members ?? [], reason, exec.signal).catch(error => {
-            if (error instanceof Error && safeMergeReason(error.message) === 'checkout_conflict')
-              throw new PreparationRefused('checkout_conflict. Review the affected files in the workbench.');
-            throw error;
-          });
-          return JSON.parse(JSON.stringify({ ok: true, action, ...(Array.isArray(result) ? { items: result } : result) }));
-        }
-        const runId = typeof run_id === 'string' ? run_id.trim() : '';
-        if (!runId) throw new PreparationRefused('Expected a non-empty run_id');
-        const run = this.tracker.get(runId, false);
-        if (!run || run.sessionId !== String(exec.agent.id)) {
-          throw new PreparationRefused('Local agent run not found in this session');
-        }
-        if (isLocalAgentRunLive(run.phase)) {
-          throw new PreparationRefused('Wait for the active local agent run to finish before managing its worktree');
-        }
-        if (!run.worktree) {
-          throw new PreparationRefused('Local agent run does not use an isolated worktree');
-        }
-        if (run.worktree.openCodeEdit) throw new PreparationRefused(editOnly.error);
-        const toJsonResult = (payload: Record<string, unknown>) => JSON.parse(JSON.stringify(payload));
-        if (rootPending(run) && (action === 'mark_merged' || action === 'merge')) throw new PreparationRefused('Use inspect and a snapshot-bound review disposition');
-        if (action === 'merge') {
-          const mergeStrategy = strategy === 'squash' ? 'squash' : strategy === 'merge' ? 'merge' : undefined;
-          const mergeOpts: WorktreeMergeOptions | undefined = (mergeStrategy || commit_message !== undefined)
-            ? { ...(mergeStrategy ? { strategy: mergeStrategy } : {}), ...(commit_message !== undefined ? { commitMessage: commit_message } : {}) }
-            : undefined;
-          const res = await this.withWorktreeWrite(runId, () => this.mergeWorktreeForRun(runId, mergeOpts, 'agent'));
-          if (!res.ok) {
-            return toJsonResult({ ok: false, runId, action, ...('conflict' in res && res.conflict ? { conflict: true } : {}), ...('conflicts' in res && res.conflicts ? { conflicts: res.conflicts } : {}), error: res.error });
-          }
-          return toJsonResult({ ok: true, runId, action, result: res.result, ...(res.run?.worktree ? { worktree: res.run.worktree } : {}) });
-        }
-        if (action === 'mark_merged') {
-          return this.withWorktreeWrite(runId, async () => {
-            const fresh = this.tracker.get(runId, false);
-            if (!exec.agent || !fresh?.worktree || fresh.sessionId !== String(exec.agent.id) || !this.access.root(exec.agent) ||
-                fresh.turns !== run.turns || isLocalAgentRunLive(fresh.phase)) throw new PreparationRefused('Run changed');
-            if (fresh.worktree.status === 'merged') return toJsonResult({ ok: true, runId, action, alreadyMerged: true, ...((fresh.worktree.acknowledgedWithoutProof || fresh.worktree.agentMerge?.outcome === 'ai_covered') && { verified: false }), worktree: fresh.worktree });
-            if (fresh.worktree.status !== 'active') throw new PreparationRefused('Worktree is closed');
-            const outcome = await reconcileLocalAgentWorktree(fresh.worktree);
-            if (outcome.state !== 'merged_external' || !outcome.branchMerged) {
-              // The explicit mark closes a task record, not a Git operation. A
-              // revised patch on the target can be accepted without deleting its source.
-              const live = this.tracker.get(runId, false);
-              if (!live?.worktree || live.sessionId !== fresh.sessionId || live.turns !== fresh.turns || isLocalAgentRunLive(live.phase) ||
-                  live.worktree.status !== 'active' || live.worktree.directoryIdentity !== fresh.worktree.directoryIdentity ||
-                  !this.access.root(exec.agent)) throw new PreparationRefused('Run changed');
-              const now = Date.now();
-              const marked = this.tracker.updateWorktree(runId, { ...live.worktree, status: 'merged', mergedAt: now,
-                mergedVia: 'agent', acknowledgedWithoutProof: true, reconciledAt: now, reconcileState: outcome.state,
-                ...(outcome.detail ? { reconcileDetail: outcome.detail } : {}) });
-              this.tracker.assertRunPersisted(runId);
-              return toJsonResult({ ok: true, runId, action, verified: false, cleaned: false, reconcile: outcome, worktree: marked?.worktree });
-            }
-            const applied = await this.applyReconcileOutcome(runId, fresh.worktree, fresh.turns, outcome, { autoClean: this.cleanupAfterMerge(), confirmedExternal: true });
-            return toJsonResult({ ok: true, runId, action, verified: true, cleaned: applied.cleaned, worktree: applied.run?.worktree });
-          });
-        }
-        if (action === 'discard') {
-          const res = await this.withWorktreeWrite(runId, () => this.discardWorktreeForRun(runId));
-          if (!res.ok) return toJsonResult({ ok: false, runId, action, error: res.error });
-          return toJsonResult({ ok: true, runId, action, ...(res.run?.worktree ? { worktree: res.run.worktree } : {}) });
-        }
-        if (action === 'reconcile') {
-          const res = await this.reconcileSingleRun(runId, { autoClean: true });
-          if (!res.ok) return toJsonResult({ ok: false, runId, action, error: res.error });
-          return toJsonResult({
-            ok: true,
-            runId,
-            action,
-            cleaned: res.cleaned,
-            ...(res.outcome ? { reconcile: res.outcome } : {}),
-            ...(res.run?.worktree ? { worktree: res.run.worktree } : {}),
-          });
-        }
-        throw new PreparationRefused(`Unsupported worktree action "${String(action)}"`);
+      isConcurrencySafe: () => true,
+      execute: async ({ action, members, path, offset }, exec) => {
+        if (!exec.agent || coordinator !== this.coordinator(exec.agent)) throw new PreparationRefused('Session mode changed.');
+        const result = await this.reviewWorktrees(exec.agent, action, members ?? [],
+          { ...(path !== undefined && { path }), ...(offset !== undefined && { offset }) });
+        return JSON.parse(JSON.stringify({ ok: true, action, ...result }));
       },
     });
     this.registry.register(worktreeTool(false));
@@ -4010,7 +3759,7 @@ export class LocalAgentTools {
             throw new PreparationRefused(openCodeMessage('opencode_session_mismatch'));
           if (prior && !runInBackground) {
             if (prior.status !== 'completed') throw new Error(JSON.stringify(prior));
-            return coordinator || prior.agentMerge?.paths?.length || safeMergeReason(prior.agentMerge?.reason) === 'checkout_conflict'
+            return coordinator || prior.agentMerge
               ? coordinatorResultPage(prior, 0) : resultPage(prior, 0);
           }
           const status = prior?.status ?? (current?.turns === admitted.turn && isLocalAgentRunLive(current.phase)
@@ -4283,11 +4032,5 @@ export class LocalAgentTools {
     }), 'octopus.adapterRegistrations');
 
     this.ctx.tools.include(this.registry);
-  }
-}
-
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'octopus-root-review': { kind: 'octopus-root-review'; form: 'notice'; summary: string };
   }
 }

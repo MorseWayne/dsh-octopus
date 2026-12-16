@@ -7,7 +7,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import {
   finalWorktreeReceipt,
   canResumeLocalAgentRun,
-  isWorktreeClosedForResume,
+  isWorktreeClosedForResume, pendingPublication, hasPublicationJournal, hasCheckoutBackups,
   isEmptyCleanedWorktree,
   isLocalAgentRunLive,
   validateLocalAgentImages,
@@ -87,7 +87,7 @@ export interface LocalAgentTrackerChange {
 
 export interface LocalAgentTrackerOptions {
   storagePath?: string;
-  onRunSettled?: (snapshot: LocalAgentRunSnapshot) => LocalAgentWorktreeInfo['agentMerge'] | void;
+  onRunSettled?: (snapshot: LocalAgentRunSnapshot) => void;
   onRunEvicted?: (snapshot: LocalAgentRunSnapshot) => void;
 }
 
@@ -131,7 +131,7 @@ export class LocalAgentRunTracker {
   private readonly listeners = new Set<(change: LocalAgentTrackerChange) => void>();
   private readonly pendingNotifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly storagePath: string | undefined;
-  private readonly onRunSettled: ((snapshot: LocalAgentRunSnapshot) => LocalAgentWorktreeInfo['agentMerge'] | void) | undefined;
+  private readonly onRunSettled: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
   private readonly onRunEvicted: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly store?: LocalAgentRunStore;
@@ -459,7 +459,7 @@ export class LocalAgentRunTracker {
         delete snapshot.latestDeliveredCorrection;
         delete snapshot.response;
         if (wasLive) delete snapshot.responsePreview;
-        if (snapshot.worktree && committed?.agentMerge?.rootReview && committed.agentMerge.turn === (snapshot.turns ?? 1))
+        if (snapshot.worktree && !hasPublicationJournal(snapshot.worktree) && committed?.agentMerge?.rootReview && committed.agentMerge.turn === (snapshot.turns ?? 1))
           snapshot.worktree.agentMerge = committed.agentMerge;
         if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
         if (committed?.evidence) snapshot.evidence = committed.evidence;
@@ -467,31 +467,20 @@ export class LocalAgentRunTracker {
         if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
         const interrupted = snapshot.worktree?.agentMerge;
-        if (snapshot.worktree && interrupted?.rootReview && interrupted.stage === 'checking' &&
-            !interrupted.checkoutSync && !interrupted.plannedCommit &&
-            ['integration_queued', 'checking_candidate'].includes(interrupted.reason ?? '')) {
-          snapshot.worktree.agentMerge = { ...interrupted, status: 'needs_attention', stage: 'awaiting_decision',
-            outcome: 'blocked', reason: 'integration_interrupted', stageAt: now,
-            ...(interrupted.attempt && { attempt: { ...interrupted.attempt, finishedAt: now } }) };
-          this.dirty.add(item.runId);
-        }
-        if (snapshot.worktree && interrupted?.rootReview && interrupted.stage === 'syncing_checkout' &&
-            interrupted.attempt && !interrupted.attempt.finishedAt && (interrupted.checkoutSync || interrupted.plannedCommit)) {
-          // The process stopped. Keep the complete publication journal for Git recovery.
-          snapshot.worktree.agentMerge = { ...interrupted, attempt: { ...interrupted.attempt, finishedAt: now } };
-          this.dirty.add(item.runId);
-        }
-        if (wasLive && !committed && snapshot.worktree && interrupted?.rootReview && interrupted.stage === 'resolving') {
-          snapshot.worktree.agentMerge = { ...interrupted, status: 'needs_attention', stage: 'awaiting_decision',
-            outcome: 'blocked', reason: 'repair_interrupted', progress: [...(interrupted.progress ?? []),
-              { at: now, step: 'exception', reason: 'repair_interrupted', detail: restartDetail }] };
-        }
-        if (snapshot.worktree?.agentMerge?.status === 'processing' && !snapshot.worktree.agentMerge.rootReview && snapshot.worktree.agentMerge.stage !== 'syncing_checkout' &&
-            !(snapshot.worktree.agentMerge.stage === 'merging' && snapshot.worktree.agentMerge.plannedCommit)) {
-          snapshot.worktree.agentMerge = { ...snapshot.worktree.agentMerge, status: 'needs_attention', actor: 'host', reason: 'review_interrupted',
-            suggestedAction: 'Inspect the target and retained checkout before starting a new review.',
-            ...(snapshot.worktree.agentMerge.stage && { stage: 'awaiting_decision', outcome: 'blocked', decisionToken: randomUUID() }) };
-          this.dirty.add(item.runId);
+        if (snapshot.worktree && interrupted) {
+          const unfinished = interrupted.attempt && !interrupted.attempt.finishedAt;
+          if (unfinished || interrupted.status === 'processing') {
+            const journal = hasPublicationJournal(snapshot.worktree);
+            const merged = snapshot.worktree.status === 'merged' || interrupted.status === 'merged' ||
+              interrupted.outcome === 'already_integrated' || interrupted.outcome === 'newly_merged';
+            snapshot.worktree.agentMerge = { ...interrupted, stageAt: now,
+              ...(interrupted.status === 'processing' && { status: merged ? 'merged' : 'needs_attention',
+                stage: merged && !journal ? 'complete' : 'awaiting_decision',
+                reason: journal ? 'publication_unconfirmed' : 'review_interrupted',
+                ...(!journal && !merged && { outcome: 'blocked' as const, previousReview: interrupted }) }),
+              ...(unfinished && { attempt: { ...interrupted.attempt!, finishedAt: now } }) };
+            this.dirty.add(item.runId);
+          }
         }
         if (snapshot.worktree) snapshot.worktree = finalWorktreeReceipt(snapshot.worktree);
         if (snapshot.worktree?.agentMerge) history.recordMerge(snapshot.worktree.agentMerge);
@@ -603,7 +592,7 @@ export class LocalAgentRunTracker {
     const previousSnapshot = previousOwner?.snapshot;
     if (input.handoffFromRunId && input.worktree) {
       if (!previousOwner || !previousSnapshot || isLocalAgentRunLive(previousSnapshot.phase) ||
-          previousSnapshot.sessionId !== input.sessionId || previousSnapshot.worktree?.status !== 'active' ||
+          previousSnapshot.sessionId !== input.sessionId || previousSnapshot.worktree?.status !== 'active' || pendingPublication(previousSnapshot.worktree) ||
           previousSnapshot.worktree.path !== input.worktree.path || previousSnapshot.worktree.branch !== input.worktree.branch ||
           previousSnapshot.worktree.directoryIdentity !== input.worktree.directoryIdentity ||
           previousSnapshot.worktree.repoRoot !== input.worktree.repoRoot)
@@ -667,9 +656,8 @@ export class LocalAgentRunTracker {
   }
 
   prepareResume(runId: string, prompt: string, {
-    recreated, queuedItemId, images, callId, requireTaskReport, resolution, turnMeta,
+    recreated, queuedItemId, images, callId, requireTaskReport, turnMeta,
   }: {
-    resolution?: NonNullable<LocalAgentWorktreeInfo['agentMerge']>;
     callId?: string | undefined;
     requireTaskReport?: boolean | undefined;
     recreated?: LocalAgentWorktreeInfo | undefined;
@@ -709,14 +697,7 @@ export class LocalAgentRunTracker {
     delete rec.snapshot.receipt;
     delete rec.snapshot.taskReport;
     delete rec.snapshot.readPaths;
-    if (rec.snapshot.worktree) {
-      if (resolution) {
-        const prior = rec.snapshot.worktree.agentMerge;
-        rec.history.recordMerge({ ...resolution, status: 'needs_attention', stage: 'complete',
-          ...(prior?.attempt && prior.turn === resolution.turn && { attempt: prior.attempt }) });
-        rec.snapshot.worktree.agentMerge = { ...resolution, turn: nextTurn, stageAt: now };
-      } else delete rec.snapshot.worktree.agentMerge;
-    }
+    if (rec.snapshot.worktree) delete rec.snapshot.worktree.agentMerge;
     if (requireTaskReport) rec.snapshot.requireTaskReport = true;
     else delete rec.snapshot.requireTaskReport;
     if (callId) rec.snapshot.turnCallId = callId;
@@ -810,18 +791,27 @@ export class LocalAgentRunTracker {
   updateWorktree(runId: string, worktree: LocalAgentWorktreeInfo): LocalAgentRunSnapshot | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
-    worktree = finalWorktreeReceipt(worktree);
-    rec.snapshot.worktree = { ...worktree };
-    if (worktree.agentMerge) rec.history.recordMerge(worktree.agentMerge);
-    rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
-    rec.snapshot.updatedAt = Date.now();
-    this.emitChange({
-      type: 'upsert',
-      runId,
-      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
-    }, true);
-    this.schedulePersist(runId, true);
+    this.updateWorktrees([{ runId, worktree }]);
     return cloneSnapshot(rec, true);
+  }
+
+  /** Publish all journal shards with one manifest replacement, then notify observers. */
+  updateWorktrees(changes: { runId: string; worktree: LocalAgentWorktreeInfo }[]) {
+    const records = changes.map(({ runId, worktree }) => {
+      const rec = this.records.get(runId);
+      if (!rec) throw new Error('selection_stale');
+      return { runId, rec, worktree: finalWorktreeReceipt(worktree) };
+    });
+    for (const { rec, runId, worktree } of records) {
+      rec.snapshot.worktree = { ...worktree };
+      if (worktree.agentMerge) rec.history.recordMerge(worktree.agentMerge);
+      rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
+      rec.snapshot.updatedAt = Date.now();
+      if (this.store) this.dirty.add(runId);
+    }
+    this.flushToDisk();
+    for (const { rec, runId } of records)
+      this.emitChange({ type: 'upsert', runId, ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}) }, true);
   }
 
   setPhase(runId: string, phase: LocalAgentRunPhase, phaseDetail?: string, recordEvent = true): void {
@@ -1059,17 +1049,12 @@ export class LocalAgentRunTracker {
       this.appendEvent(runId, 'phase', outcome.phaseDetail ?? 'Stopped');
     }
 
-    // The turn body can reach disk before the run manifest. Record admission in both
-    // so a recovered completion keeps the policy decision made at settlement.
     if (this.onRunSettled && rec.snapshot.worktree?.status === 'active') {
-      try {
-        const review = this.onRunSettled(cloneSnapshot(rec, false));
-        if (review) rec.snapshot.worktree.agentMerge = review;
-      } catch { /* listener errors must not break finish */ }
+      try { this.onRunSettled(cloneSnapshot(rec, false)); }
+      catch { /* listener errors must not break finish */ }
     }
     const saved = rec.history.save({
       runId, turn, status: outcome.phase, receipt,
-      ...(rec.snapshot.worktree?.agentMerge?.rootReview && { agentMerge: rec.snapshot.worktree.agentMerge }),
       ...(taskReport ? { taskReport } : {}),
       ...(rec.snapshot.turnCallId ? { callId: rec.snapshot.turnCallId } : {}),
       ...(rec.snapshot.evidence ? { evidence: deepCloneJson(rec.snapshot.evidence) } : {}),
@@ -1260,9 +1245,19 @@ export class LocalAgentRunTracker {
     return rec ? cloneSnapshot(rec, includeDetail) : undefined;
   }
 
+  hasOtherWorktreeOwner(runId: string, tree: LocalAgentWorktreeInfo) {
+    for (const { snapshot } of this.records.values()) {
+      const other = snapshot.worktree;
+      if (snapshot.runId !== runId && other?.status === 'active' &&
+          (other.path === tree.path || other.directoryIdentity === tree.directoryIdentity ||
+            (other.repoRoot === tree.repoRoot && other.branch === tree.branch))) return true;
+    }
+    return false;
+  }
+
   delete(runId: string): boolean {
     const rec = this.records.get(runId);
-    if (!rec || this.imagePins.has(runId)) return false;
+    if (!rec || this.imagePins.has(runId) || (rec.snapshot.worktree && (pendingPublication(rec.snapshot.worktree) || hasCheckoutBackups(rec.snapshot.worktree)))) return false;
     this.records.delete(runId);
     const timer = this.pendingNotifyTimers.get(runId);
     if (timer) clearTimeout(timer);
@@ -1308,7 +1303,7 @@ export class LocalAgentRunTracker {
     const saved = rec ? undefined : this.store?.readSession(runId);
     const run = rec?.snapshot ?? saved?.snapshot;
     if (!run || (run.turns ?? 1) !== turn || isLocalAgentRunLive(run.phase) ||
-        run.queuedPrompts?.length || run.worktree?.agentMerge?.status === 'processing') throw new Error('session_busy');
+        run.queuedPrompts?.length || (run.worktree && pendingPublication(run.worktree))) throw new Error('session_busy');
     this.sessionLocks.add(runId);
     try {
       const change = await edit(run);
@@ -1353,7 +1348,7 @@ export class LocalAgentRunTracker {
   }
 
   private keepSession(run: LocalAgentRunSnapshot) {
-    return !!this.store && !!(run.sessionArchived || run.sessionTitle || (run.agent && run.threadId));
+    return !!this.store && !!(run.sessionArchived || run.sessionTitle || (run.agent && run.threadId) || run.worktree?.agentMerge?.manual);
   }
 
   private prune(protectId?: string): void {
@@ -1362,8 +1357,8 @@ export class LocalAgentRunTracker {
       .filter(rec => rec.snapshot.runId !== protectId && !this.sessionLocks.has(rec.snapshot.runId) &&
         !(this.keepSession(rec.snapshot) && (rec.snapshot.worktree?.status === 'active' || rec.snapshot.queuedPrompts?.length)) &&
         !(rec.snapshot.worktree?.openCodeEdit && rec.snapshot.worktree.status === 'active') &&
-        !isLocalAgentRunLive(rec.snapshot.phase) && rec.snapshot.worktree?.agentMerge?.status !== 'processing' &&
-        !(rec.snapshot.worktree?.agentMerge?.rootReview && rec.snapshot.worktree.status === 'active' && rec.snapshot.worktree.agentMerge.stage !== 'complete') && !this.imagePins.has(rec.snapshot.runId))
+        !isLocalAgentRunLive(rec.snapshot.phase) && !(rec.snapshot.worktree && (pendingPublication(rec.snapshot.worktree) || hasCheckoutBackups(rec.snapshot.worktree))) &&
+        !(rec.snapshot.worktree?.agentMerge && rec.snapshot.worktree.status === 'active') && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
     const toEvict: MutableRunRecord[] = [];
     const keepBatch = new Map<string, MutableRunRecord>();

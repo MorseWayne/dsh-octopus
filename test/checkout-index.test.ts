@@ -18,7 +18,7 @@ async function updateIndex(repo: string, records: string) {
   await command;
 }
 
-test('Smart Merge updates 53 tracked files across 13 ancestors including test and test/fixtures', async t => {
+test('Manual merge updates 53 tracked files across 13 ancestors including test and test/fixtures', async t => {
   const f = fixture(t);
   const group = (dir: string, count: number) => Array.from({ length: count }, (_, i) => dir + '/file-' + i);
   const paths = ['README.md', 'README.zh.md', ...group('docs', 1), ...group('locale', 2),
@@ -30,11 +30,11 @@ test('Smart Merge updates 53 tracked files across 13 ancestors including test an
   f.git(f.repo, 'add', '.');
   f.git(f.repo, 'commit', '-qm', 'tracked files');
   const head = f.git(f.repo, 'rev-parse', 'HEAD');
-  const { id, wt } = await f.start('many', 'README.md');
+  const { id, wt, member } = await f.start('many', 'README.md');
   for (const path of paths) write(wt.path, path, 'updated\n');
   f.finish(id);
-  const { result } = await f.post(id);
-  assert.equal(result.status, 'merged', result.reason);
+  const result = await f.publish([member]);
+  assert.equal(result.ok, true, result.error);
   assert.deepEqual(f.git(f.repo, 'diff', '--name-only', head, 'HEAD').split('\n'), paths.sort());
   assert.equal(f.git(f.repo, 'status', '--porcelain'), '');
   for (const path of paths) assert.equal(readFileSync(join(f.repo, path), 'utf8'), 'updated\n');
@@ -147,7 +147,7 @@ function interceptIndex(t: TestContext, repo: string) {
   };
 }
 
-test('each validation reads once and a concurrent stage forces a fresh private index',
+test('a concurrent stage preserves the new index without retrying publication',
   { skip: process.platform === 'win32' }, async t => {
     const paths = Array.from({ length: 65 }, (_, i) => 'src/file-' + i);
     const { repo, run, head, next } = candidate(t, paths);
@@ -162,9 +162,9 @@ test('each validation reads once and a concurrent stage forces a fresh private i
       else
         echo live >> ../reads
       fi`);
-    await advanceTarget(repo, 'main', head, next, () => {});
-    assert.equal(readFileSync(join(dirname(repo), 'reads'), 'utf8'), 'live\nlive\nprivate\nprivate\n');
-    assert.equal(run('diff', '--cached', '--name-only'), 'src/local');
+    await assert.rejects(advanceTarget(repo, 'main', head, next, () => {}), /checkout_conflict/);
+    assert.equal(readFileSync(join(dirname(repo), 'reads'), 'utf8'), 'live\nlive\nlive\nprivate\n');
+    assert.equal(run('diff', '--cached', '--name-only', '--', 'src/local'), 'src/local');
     assert.equal(run('show', ':src/local'), 'local');
     assert.equal(run('rev-parse', 'HEAD'), next);
   });

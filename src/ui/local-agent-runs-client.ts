@@ -8,9 +8,6 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
-  isSmartMergeBranch, type SmartMergeTarget, type SmartMergeSelection,
-  LOCAL_AGENT_SMART_MERGE_PATH, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
-  type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
   LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
   LOCAL_AGENT_RUNS_PATH,
@@ -20,26 +17,16 @@ import {
   LOCAL_AGENT_WORKTREES_CLEANUP_PATH,
   LOCAL_AGENT_WORKTREES_SMART_CLEANUP_PATH,
   type WorktreeStorageSnapshot,
-  type WorktreeCleanupResult,
+  type WorktreeCleanupRequest, type WorktreeCleanupResult,
   type SmartCleanupVerdict,
   isLocalAgentRunLive,
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
   type LocalAgentRunSnapshot,
-  type LocalAgentWorktreeMergeStrategy,
 } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
-import {
-  isSmartMergeDecisionAction,
-  observeSessionSmartMergeRuns,
-  parseSessionSmartMergeItem,
-  type SessionSmartMergeItem,
-  type SmartMergeDecisionAction,
-} from './worktree-agent-merge.ts';
-
-export { LOCAL_AGENT_SMART_MERGE_PATH };
-export const LOCAL_AGENT_SMART_MERGE_DECISION_PATH = `${LOCAL_AGENT_SMART_MERGE_PATH}/decision`;
+import { MANUAL_MERGE_PATH, type ManualMember, type ManualMergeRequest } from '../core/manual-merge.ts';
 
 export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-octopus:local-agent-run';
 export function localAgentImageUrl(runId: string, imageId: string, baseHref = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/', origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'): string | undefined {
@@ -394,298 +381,25 @@ export function fetchLocalAgentFileDiff(runId: string, path: string, options?: {
   return fetchDiff<LocalAgentFileDiffResponse>({ runId, file: path, ...(options?.force ? { force: '1' } : {}) }, options?.signal);
 }
 
-interface MergeRequestError {
-  ok: false;
-  error: string;
-  status?: number;
-  alreadyMerged?: boolean;
-  code?: string;
-  conflict?: boolean;
-  conflicts?: WorktreeConflictSummary;
-  run?: LocalAgentRunSnapshot;
+export async function requestManualMerge(input: ManualMergeRequest, signal?: AbortSignal) {
+  const response = await fetchRoute(MANUAL_MERGE_PATH, {
+    method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(input), ...(signal && { signal }),
+  });
+  if (!response) throw new Error('unavailable');
+  const data: unknown = await response.json();
+  if ((response.status >= 500 || response.status === 408) &&
+      (!data || typeof data !== 'object' || !('batchId' in data || 'plannedCommit' in data))) throw new Error('unavailable');
+  if (!response.ok && (!data || typeof data !== 'object' || !('ok' in data) || data.ok !== false))
+    throw new Error('invalid_response');
+  return data;
 }
 
-export async function preflightLocalAgentWorktreeMerge(runId: string, strategy?: LocalAgentWorktreeMergeStrategy):
-Promise<{ ok: true; preflight: WorktreeMergePreflight } | MergeRequestError> {
-  try {
-    const res = await fetchRoute(LOCAL_AGENT_PREFLIGHT_PATH, { method: 'GET', credentials: 'same-origin', cache: 'no-store' },
-      { runId, ...(strategy ? { strategy } : {}) });
-    if (!res) return { ok: false, error: 'unavailable' };
-    const body = await res.json();
-    if (!res.ok || !body.preflight) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
-    return { ok: true, preflight: body.preflight };
-  } catch (err) { return { ok: false, error: err instanceof Error ? err.message : 'request_failed' }; }
-}
-
-export async function prepareLocalAgentWorktreeConflict(runId: string):
-Promise<(WorktreeConflictPreparation & { run: LocalAgentRunSnapshot }) | MergeRequestError> {
-  try {
-    const res = await fetchRoute(LOCAL_AGENT_PREPARE_CONFLICT_PATH, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId }) });
-    if (!res) return { ok: false, error: 'unavailable' };
-    const body = await res.json();
-    if (!res.ok || !body.ok || !body.run) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
-    return body;
-  } catch (err) { return { ok: false, error: err instanceof Error ? err.message : 'request_failed' }; }
-}
-
-export async function mergeLocalAgentWorktree(
-  runId: string,
-  options?: { strategy?: LocalAgentWorktreeMergeStrategy; commitMessage?: string },
-): Promise<{ ok: true; message: string; run?: LocalAgentRunSnapshot } | MergeRequestError> {
-  try {
-    const res = await fetchRoute(LOCAL_AGENT_MERGE_PATH, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({
-        runId,
-        ...(options?.strategy ? { strategy: options.strategy } : {}),
-        ...(options?.commitMessage?.trim() ? { commitMessage: options.commitMessage.trim() } : {}),
-      }),
-      cache: 'no-store',
-    });
-    if (!res) return { ok: false, error: 'unavailable' };
-    const body = await res.json().catch(() => ({})) as {
-      ok?: boolean;
-      error?: string;
-      conflict?: boolean;
-      conflicts?: WorktreeConflictSummary;
-      code?: string;
-      alreadyMerged?: boolean;
-      result?: { message?: string };
-      run?: LocalAgentRunSnapshot;
-    };
-    if (!res.ok || body.ok === false) {
-      return {
-        ok: false,
-        status: res.status,
-        ...(body.alreadyMerged || (res.status === 409 && (body.code === 'already_merged' || /^worktree is already merged[.!]?$/i.test(body.error?.trim() ?? ''))) ? { alreadyMerged: true } : {}),
-        ...(body.code ? { code: body.code } : {}),
-        ...(body.conflicts ? { conflicts: body.conflicts } : {}),
-        ...(body.run ? { run: body.run } : {}),
-        ...(body.conflict ? { conflict: true } : {}),
-        error: body.error ?? `HTTP ${res.status}`,
-      };
-    }
-    return {
-      ok: true,
-      message: body.result?.message ?? 'Merged worktree changes.',
-      ...(body.run ? { run: body.run } : {}),
-    };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'merge_failed' };
-  }
-}
-
-export interface SessionSmartMergeSuccess {
-  ok: true;
-  items: SessionSmartMergeItem[];
-  batchId?: string;
-  message?: string;
-}
-
-export interface SessionSmartMergeError {
-  ok: false;
-  error: string;
-  status?: number;
-  code?: string;
-  alreadyProcessing?: boolean;
-  duplicate?: boolean;
-  reason?: string;
-}
-
-export type SessionSmartMergeResult = SessionSmartMergeSuccess | SessionSmartMergeError;
-
-export interface SmartMergeDecisionRequest {
-  sessionId: string;
-  runId: string;
-  turn: number;
-  batchId: string;
-  decisionToken: string;
-  action: SmartMergeDecisionAction;
-}
-
-export interface SmartMergeDecisionSuccess {
-  ok: true;
-  item: SessionSmartMergeItem;
-}
-
-export interface SmartMergeDecisionError {
-  ok: false;
-  error: string;
-  status?: number;
-  code?: string;
-  stale?: boolean;
-  unsupported?: boolean;
-  alreadyProcessing?: boolean;
-  duplicate?: boolean;
-}
-
-export type SmartMergeDecisionResult = SmartMergeDecisionSuccess | SmartMergeDecisionError;
-
-const inFlightSmartMerges = new Set<string>();
-const inFlightSmartMergeDecisions = new Set<string>();
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-
-export async function requestSessionSmartMerge(sessionId: string, selections?: SmartMergeSelection[]): Promise<SessionSmartMergeResult> {
-  const trimmedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
-  if (!trimmedSessionId) return { ok: false, error: 'missing_session_id' };
-  if (inFlightSmartMerges.has(trimmedSessionId)) {
-    return {
-      ok: false,
-      code: 'already_processing',
-      alreadyProcessing: true,
-      duplicate: true,
-      error: 'already_processing',
-    };
-  }
-  inFlightSmartMerges.add(trimmedSessionId);
-  try {
-    const res = await fetchRoute(LOCAL_AGENT_SMART_MERGE_PATH, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ sessionId: trimmedSessionId, selections }),
-      cache: 'no-store',
-    });
-    if (!res) return { ok: false, error: 'unavailable' };
-    const body = await res.json().catch(() => ({})) as Record<string, unknown>;
-    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim() : undefined;
-    const errorText = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : undefined;
-    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
-    const message = typeof body.message === 'string' && body.message.trim() ? body.message.trim() : undefined;
-    const batchId = typeof body.batchId === 'string' && body.batchId.trim() && !CONTROL_CHAR_RE.test(body.batchId)
-      ? body.batchId
-      : undefined;
-    const alreadyProcessing = body.alreadyProcessing === true
-      || code === 'already_processing'
-      || code === 'in_progress'
-      || (res.status === 409 && body.status === 'processing');
-
-    if (!res.ok || body.ok !== true || !Array.isArray(body.items)) {
-      return {
-        ok: false,
-        status: res.status,
-        ...(code ? { code } : {}),
-        ...(alreadyProcessing ? { alreadyProcessing: true } : {}),
-        ...(reason ? { reason } : {}),
-        error: errorText ?? reason ?? (res.ok ? 'invalid_smart_merge_result' : `HTTP ${res.status}`),
-      };
-    }
-
-    const items: SessionSmartMergeItem[] = [];
-    for (const rawItem of body.items) {
-      const parsed = parseSessionSmartMergeItem(rawItem);
-      if (!parsed) {
-        return {
-          ok: false,
-          status: res.status,
-          error: 'invalid_smart_merge_result',
-        };
-      }
-      items.push(parsed);
-    }
-
-    return {
-      ok: true,
-      items,
-      ...(batchId ? { batchId } : {}),
-      ...(message ? { message } : {}),
-    };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'smart_merge_failed' };
-  } finally {
-    inFlightSmartMerges.delete(trimmedSessionId);
-  }
-}
-
-export async function requestSmartMergeDecision(req: SmartMergeDecisionRequest): Promise<SmartMergeDecisionResult> {
-  const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
-  const runId = typeof req?.runId === 'string' ? req.runId.trim() : '';
-  const turn = typeof req?.turn === 'number' && Number.isSafeInteger(req.turn) && req.turn >= 1 ? req.turn : undefined;
-  const batchId = typeof req?.batchId === 'string' && req.batchId.trim() && !CONTROL_CHAR_RE.test(req.batchId) ? req.batchId : '';
-  const decisionToken = typeof req?.decisionToken === 'string' && req.decisionToken.trim() && !CONTROL_CHAR_RE.test(req.decisionToken)
-    ? req.decisionToken
-    : '';
-  const action = isSmartMergeDecisionAction(req?.action) ? req.action : undefined;
-  if (!sessionId || !runId || turn === undefined || !batchId || !decisionToken || !action) {
-    return { ok: false, error: 'invalid_decision_request' };
-  }
-
-  const key = `${sessionId}\0${runId}`;
-  if (inFlightSmartMergeDecisions.has(key)) {
-    return {
-      ok: false,
-      code: 'already_processing',
-      alreadyProcessing: true,
-      duplicate: true,
-      error: 'already_processing',
-    };
-  }
-  inFlightSmartMergeDecisions.add(key);
-  try {
-    const res = await fetchRoute(LOCAL_AGENT_SMART_MERGE_DECISION_PATH, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ sessionId, runId, turn, batchId, decisionToken, action }),
-      cache: 'no-store',
-    });
-    if (!res) return { ok: false, error: 'unavailable' };
-    const body = await res.json().catch(() => ({})) as Record<string, unknown>;
-    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim() : undefined;
-    const errorText = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : undefined;
-    const alreadyProcessing = body.alreadyProcessing === true
-      || code === 'already_processing'
-      || code === 'in_progress'
-      || (res.status === 409 && body.status === 'processing');
-    const stale = !alreadyProcessing && (
-      res.status === 409
-      || code === 'stale_decision'
-      || code === 'stale'
-      || code === 'invalid_decision_token'
-      || code === 'turn_changed'
-      || code === 'batch_changed'
-      || errorText === 'stale_decision'
-      || errorText === 'decision_stale'
-    );
-    const unsupported = res.status === 404
-      || res.status === 405
-      || res.status === 501
-      || code === 'unsupported_action'
-      || code === 'unsupported'
-      || errorText === 'unsupported_action';
-
-    if (!res.ok || body.ok !== true) {
-      return {
-        ok: false,
-        status: res.status,
-        ...(code ? { code } : {}),
-        ...(stale ? { stale: true } : {}),
-        ...(unsupported ? { unsupported: true } : {}),
-        ...(alreadyProcessing ? { alreadyProcessing: true } : {}),
-        error: errorText ?? (res.ok ? 'invalid_smart_merge_result' : `HTTP ${res.status}`),
-      };
-    }
-
-    const item = parseSessionSmartMergeItem(body.item);
-    // A scoped local worker can resolve in a new turn of the SAME run. No
-    // other action may advance a turn, and a resolution must match its batch.
-    const matchesTurn = item && (item.turn === turn || (action === 'resolve' && item.turn === turn + 1 && item.batchId === batchId));
-    if (!item || item.runId !== runId || !matchesTurn || (item.batchId !== undefined && item.batchId !== batchId)) {
-      return {
-        ok: false,
-        status: res.status,
-        error: 'invalid_smart_merge_result',
-      };
-    }
-    return { ok: true, item };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'smart_merge_failed' };
-  } finally {
-    inFlightSmartMergeDecisions.delete(key);
-  }
+export function refreshMergeRuns(members: ManualMember[]) {
+  for (const m of members) detailChannels.get(m.runId)?.refresh();
+  const sessions = new Set(members.map(m => m.sessionId));
+  for (const [id, channel] of listChannels) if (id === '__all__' || sessions.has(id)) void channel.refresh();
 }
 
 export async function discardLocalAgentWorktree(
@@ -749,7 +463,7 @@ export async function reconcileWorktrees(options?: { runId?: string; autoClean?:
     ? result.data : { ok: false, error: 'invalid_worktree_response' };
 }
 
-export async function cleanupWorktrees(options: { mode: 'safe' } | { mode: 'selected'; ids: string[] }): Promise<WorktreeCleanupResult> {
+export async function cleanupWorktrees(options: WorktreeCleanupRequest): Promise<WorktreeCleanupResult> {
   const result = await worktreeRequest<Extract<WorktreeCleanupResult, { ok: true }>>(LOCAL_AGENT_WORKTREES_CLEANUP_PATH, options);
   if (!result.ok) return result;
   return Array.isArray(result.data.cleaned) && Array.isArray(result.data.skipped) && typeof result.data.freedBytes === 'number'
@@ -923,35 +637,6 @@ class RunsListChannel {
 
   getSnapshot = (): LocalAgentRunsState => this.state;
 
-  private targets: SmartMergeTarget[] | null | undefined;
-  private targetRequest?: AbortController;
-  getTargets = () => this.targets;
-  refreshTargets = async () => {
-    if (!this.sessionId) return;
-    this.targetRequest?.abort();
-    const controller = this.targetRequest = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
-    try {
-      const response = await fetchRoute(LOCAL_AGENT_SMART_MERGE_PATH, {
-        method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
-      }, { sessionId: this.sessionId });
-      const data = await response?.json() as { ok: boolean; targets: SmartMergeTarget[] };
-      if (!response?.ok || data?.ok !== true || !Array.isArray(data.targets) ||
-          !data.targets.every(row => typeof row?.repoRoot === 'string' && Array.isArray(row.branches) &&
-            row.branches.every(isSmartMergeBranch) && (row.preferred === undefined || row.branches.includes(row.preferred))))
-        throw new Error('invalid_targets');
-      if (this.targetRequest === controller) this.targets = data.targets;
-    } catch {
-      if (this.targetRequest === controller) this.targets = null;
-    } finally {
-      clearTimeout(timer);
-      if (this.targetRequest === controller) {
-        delete this.targetRequest;
-        for (const notify of this.listeners) notify();
-      }
-    }
-  };
-
   subscribe = (listener: () => void): (() => void) => {
     if (this.evictTimer) {
       clearTimeout(this.evictTimer);
@@ -977,9 +662,6 @@ class RunsListChannel {
   private emit(next: LocalAgentRunsState): void {
     this.state = next;
     sharedLocalAgentUnread.observeRuns(next.runs, this.sessionId);
-    if (this.sessionId) {
-      observeSessionSmartMergeRuns(this.sessionId, next.runs);
-    }
     for (const listener of this.listeners) {
       try { listener(); } catch { /* ignore subscriber errors */ }
     }
@@ -1001,9 +683,6 @@ class RunsListChannel {
   }
 
   private stop(): void {
-    this.targetRequest?.abort();
-    delete this.targetRequest;
-    this.targets = undefined;
     this.active = false;
     this.generation++;
     if (this.retryTimer) {
@@ -1152,16 +831,12 @@ function getListChannel(sessionId?: string): RunsListChannel {
 
 export function observeLocalAgentRunsList(sessionId?: string): {
   getSnapshot: () => LocalAgentRunsState;
-  getTargets: RunsListChannel['getTargets'];
-  refreshTargets: RunsListChannel['refreshTargets'];
   refresh: () => Promise<void>;
   subscribe: (listener: () => void) => () => void;
 } {
   const channel = getListChannel(sessionId);
   return {
     getSnapshot: channel.getSnapshot,
-    getTargets: channel.getTargets,
-    refreshTargets: channel.refreshTargets,
     subscribe: channel.subscribe,
     refresh: channel.refresh,
   };

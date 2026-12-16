@@ -41,17 +41,12 @@ export const MAX_WORKTREE_SETUP_COMMAND_CHARS = 1024;
 export const DEFAULT_WORKTREE_AUTO_CLEAN_DAYS = 7;
 export const MIN_WORKTREE_AUTO_CLEAN_DAYS = 0;
 export const MAX_WORKTREE_AUTO_CLEAN_DAYS = 365;
-/** Apply at display and execution time so omitted check limits stay omitted in saved V3. */
-export const WORKTREE_CHECK_DEFAULTS = Object.freeze({
-  worktreeCheckTimeoutSeconds: 600,
-  worktreeCheckBudgetSeconds: 3600,
-});
+// Accept these retired V3 keys on input, but never include them in normalized settings.
+export const RETIRED_MERGE_KEYS = ['worktreeAutoAgentMerge', 'worktreeCleanupAfterMerge',
+  'worktreeCheckTimeoutSeconds', 'worktreeCheckBudgetSeconds', 'worktreeMergeRepairRounds'] as const;
 const WORKTREE_DEFAULTS = Object.freeze({
   worktreeAutoCleanDays: DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
-  worktreeMergeRepairRounds: 2,
-  worktreeAutoAgentMerge: false,
   worktreeSyncUncommitted: false,
-  worktreeCleanupAfterMerge: false,
 });
 
 export const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>> = Object.freeze({
@@ -303,7 +298,9 @@ export function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | unde
   const source = localAgents ?? createDefaultLocalAgentsConfig();
   const config = Object.hasOwn(source, 'allowWrite') || !isLocalAgentWritePolicy(source.writePolicy)
     ? parseLocalAgentsConfig(source) : source;
-  return { ...WORKTREE_DEFAULTS, ...config };
+  const current = { ...WORKTREE_DEFAULTS, ...config };
+  for (const key of RETIRED_MERGE_KEYS) delete current[key];
+  return current;
 }
 
 const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -401,12 +398,8 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     'worktreeSharedDirs',
     'worktreeSetupCommand',
     'worktreeAutoCleanDays',
-    'worktreeAutoAgentMerge',
-    'worktreeMergeRepairRounds',
-    'worktreeCheckBudgetSeconds',
-    'worktreeCheckTimeoutSeconds',
     'worktreeSyncUncommitted',
-    'worktreeCleanupAfterMerge',
+    ...RETIRED_MERGE_KEYS,
   ]);
   const defaults = createDefaultLocalAgentsConfig();
   if (src.codexTitlePrefix !== undefined && (typeof src.codexTitlePrefix !== 'string' ||
@@ -537,18 +530,17 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     if (trimmed.length > 0) worktreeSetupCommand = trimmed;
   }
 
-  const worktreeFlag = (key: 'worktreeAutoAgentMerge' | 'worktreeCleanupAfterMerge' | 'worktreeSyncUncommitted') => {
-    if (!Object.hasOwn(src, key)) return WORKTREE_DEFAULTS[key];
+  for (const key of ['worktreeAutoAgentMerge', 'worktreeCleanupAfterMerge', 'worktreeSyncUncommitted'] as const) {
+    if (!Object.hasOwn(src, key)) continue;
     const value = src[key];
     if (typeof value !== 'boolean') fail(`${basePath}.${key}`, 'must be a boolean');
-    return value;
-  };
+  }
   for (const key of ['worktreeCheckBudgetSeconds', 'worktreeCheckTimeoutSeconds'] as const) {
     const seconds = src[key];
     if (seconds !== undefined && (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > 7200))
       fail(basePath + '.' + key, 'expected 1–7200 seconds');
   }
-  const { worktreeMergeRepairRounds: rounds = WORKTREE_DEFAULTS.worktreeMergeRepairRounds } = src;
+  const { worktreeMergeRepairRounds: rounds = 0 } = src;
   if (typeof rounds !== 'number' || !Number.isInteger(rounds) || rounds < 0 || rounds > 3) fail(basePath + '.worktreeMergeRepairRounds', 'expected 0–3');
   let worktreeAutoCleanDays = DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
   if (Object.hasOwn(src, 'worktreeAutoCleanDays') && src.worktreeAutoCleanDays !== undefined) {
@@ -568,12 +560,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     writePolicy,
     timeoutSeconds,
     worktreeAutoCleanDays,
-    worktreeMergeRepairRounds: rounds,
-    ...(typeof src.worktreeCheckBudgetSeconds === 'number' && { worktreeCheckBudgetSeconds: src.worktreeCheckBudgetSeconds }),
-    ...(typeof src.worktreeCheckTimeoutSeconds === 'number' && { worktreeCheckTimeoutSeconds: src.worktreeCheckTimeoutSeconds }),
-    worktreeAutoAgentMerge: worktreeFlag('worktreeAutoAgentMerge'),
-    worktreeSyncUncommitted: worktreeFlag('worktreeSyncUncommitted'),
-    worktreeCleanupAfterMerge: worktreeFlag('worktreeCleanupAfterMerge'),
+    worktreeSyncUncommitted: src.worktreeSyncUncommitted === true,
     ...(worktreeSharedDirs !== undefined ? { worktreeSharedDirs } : {}),
     ...(worktreeSetupCommand ? { worktreeSetupCommand } : {}),
   };

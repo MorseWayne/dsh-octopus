@@ -9,7 +9,7 @@ import {
 } from '../src/ui/routing-editor.ts';
 import type { RoutingForm, RoutingFormSnapshot, RoutingFormValue, RoutingMutation } from '../src/ui/routing-editor.ts';
 import { createDefaultHostCapabilitiesConfig } from '../src/core/host-tool-policy.ts';
-import { createDefaultLocalAgentsConfig, WORKTREE_CHECK_DEFAULTS } from '../src/core/local-agents.ts';
+import { createDefaultLocalAgentsConfig, RETIRED_MERGE_KEYS } from '../src/core/local-agents.ts';
 
 function v3(): RoutingFormValue { return { routing: createDefaultRoutingConfig() }; }
 
@@ -484,10 +484,14 @@ describe('shared routing draft boundaries', () => {
     const editor = new RoutingEditor(form);
     const draft = () => editor.getSnapshot().draft!;
     const local = createDefaultLocalAgentsConfig();
-    editor.edit({ ...draft(), localAgents: { ...local, worktreeCheckTimeoutSeconds: 42 } });
-    assert.deepEqual(editor.getSnapshot().dirtySections, ['basics']);
+    for (const key of RETIRED_MERGE_KEYS) {
+      editor.edit({ ...draft(), localAgents: { ...local, [key]: key.includes('Check') ? 42 : key.includes('Repair') ? 1 : true } });
+      assert.deepEqual(editor.getSnapshot().dirtySections, []);
+      assert.equal(editor.getSnapshot().dirty, false);
+      assert.equal(await editor.save(), false);
+    }
     editor.edit({ ...draft(), localAgents: {
-      ...local, ...WORKTREE_CHECK_DEFAULTS, hostCapabilities: createDefaultHostCapabilitiesConfig(),
+      ...local, hostCapabilities: createDefaultHostCapabilitiesConfig(),
       worktreeSharedDirs: [], agyPermissionReview: false,
     } });
     assert.equal(draft().localAgents, undefined);

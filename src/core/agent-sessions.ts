@@ -1,4 +1,4 @@
-import { isLocalAgentRunLive, safeSlice, type LocalAgentRunSnapshot } from './local-agent-runs.ts';
+import { pendingPublication, isLocalAgentRunLive, safeSlice, type LocalAgentRunSnapshot } from './local-agent-runs.ts';
 
 export const SESSION_PATH = 'api/octopus/sessions';
 export const DEFAULT_TITLE_PREFIX = '🐙';
@@ -20,7 +20,7 @@ export function sessionSummary(run: LocalAgentRunSnapshot) {
     project: run.worktree?.repoRoot || run.cwd, branch: run.worktree?.branch,
     updatedAt: run.finishedAt ?? run.updatedAt, turns: run.turns ?? 1, phase: run.phase,
     archived: !!run.sessionArchived, live: isLocalAgentRunLive(run.phase),
-    pending: !!run.queuedPrompts?.length || run.worktree?.agentMerge?.status === 'processing',
+    pending: !!run.queuedPrompts?.length || !!run.worktree && pendingPublication(run.worktree),
     activeWorktree: run.worktree?.status === 'active',
   };
 }

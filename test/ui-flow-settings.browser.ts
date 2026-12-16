@@ -624,6 +624,11 @@ export async function run(scenario: string) {
   let probes = 0;
   Object.assign(window, {
     fetch: async (url: URL | string, init?: RequestInit) => {
+      if (String(url).endsWith('/api/octopus/worktrees/manual-merge')) {
+        const body = JSON.parse(String(init?.body));
+        equal(body.action, 'settings', 'Only cleanup preferences may be requested in settings');
+        return Response.json({ ok: true, action: 'settings', autoCleanup: body.autoCleanup ?? false });
+      }
       if (nativeText && String(url) === 'https://settings.test/api/octopus/opencode/providers')
         return nativeText.handle(init);
       if (nativeText && String(url) === 'https://settings.test/api/octopus/opencode/native-login')

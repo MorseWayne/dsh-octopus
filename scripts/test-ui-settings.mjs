@@ -15,6 +15,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { build } from 'esbuild';
 
+const selected = process.env.DTR_TEST_SCENARIOS?.split(',').map(s => s.trim()).filter(Boolean);
+if (selected) assert(selected.length, 'DTR_TEST_SCENARIOS must select at least one scenario');
+
 const repo = fileURLToPath(new URL('../', import.meta.url));
 
 async function executable(names) {
@@ -57,7 +60,7 @@ assert(modules.has('react-dom/client.js') && modules.has('react/jsx-runtime.js')
   'Installed DSH UI React plugin lacks the expected React CJS source map; no real-DOM test was run');
 const react = (await build({
   stdin: { contents: `globalThis.dtrTestRuntime = {
-    react: require('react'), 'react/jsx-runtime': require('react/jsx-runtime'), dom: require('react-dom/client'), 'react-dom': require('react-dom'),
+    react: require('react'), 'react/jsx-runtime': require('react/jsx-runtime'), dom: require('react-dom/client'), 'react-dom/client': require('react-dom/client'), 'react-dom': require('react-dom'),
   };` },
   bundle: true, write: false, target: 'es2022', platform: 'browser',
   define: { 'process.env.NODE_ENV': '"production"' },
@@ -211,11 +214,16 @@ try {
       { scenario: 'work-style-mobile-preview', window: '960,920', png: join(previews, 'work-style-mobile.png') },
     ]),
   ];
+  if (selected) {
+    for (const name of selected) assert(browsers.some(b => b.scenario === name), 'Unknown scenario ' + name);
+  }
+  const scenarios = browsers.filter(b => !selected || selected.includes(b.scenario));
+  assert(scenarios.length, 'No browser scenarios to run');
   const version = spawnSync(chrome, ['--version'], { env: chromeEnv, encoding: 'utf8', timeout: 5_000 });
   assert.equal(version.status, 0, version.error?.message ?? version.stderr);
   console.log(`${version.stdout.trim()} | offline settings.section fixture`);
   let failed = false;
-  for (const { scenario, window, png } of browsers) {
+  for (const { scenario, window, png } of scenarios) {
     const html = join(scratch, `${scenario}.html`);
     const framed = wideFrames.has(scenario) || ['narrow','accounts-narrow','accounts-native-text-narrow','accounts-native-login-narrow'].includes(scenario) || scenario.endsWith('-mobile-preview');
     await writeFile(html, framed ? framedPage(scenario) : page(scenario));
@@ -246,6 +254,7 @@ try {
     const report = JSON.parse(Buffer.from(data, 'hex').toString());
     assert.match(report.react ?? '', /^19\.3\./, 'Expected shared React 19.3');
     assert.equal(report.renderer, report.react, 'Expected matching host ReactDOM renderer');
+    if (report.ok) assert(Array.isArray(report.steps) && report.steps.length, scenario + ': no completed assertion steps');
     if (report.ok && png) {
       await access(png, constants.R_OK);
       if (scenario.startsWith('accounts-opencode-picker')) {

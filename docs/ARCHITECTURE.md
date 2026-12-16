@@ -6,10 +6,19 @@ DSH 0.3.0-rc.2 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 - 聊天统一使用 `local_agent_delegate`。工作台预演与派单共用 [prepareRoute](../src/adapter/dsh/local-agent-tools.ts) 和 [本地候选排序](../src/core/local-agents.ts)。启用状态、自动参与、账号授权和写入权限分别校验。
 - [V3 读取](../src/core/routing-policy.ts)兼容原优先级，保留本地候选。仅有原生目标时用 `needsLocalTarget` 暂停自动派单，避免误中更宽的规则。原生首选下的 OpenCode 登录或账号备选须经用户确认。只有显式保存才写回，旧 Team 记录不重放。
-- 原生和 PTC 工具均由宿主管理。插件保留根会话身份、执行主机、目录、工具撤权和回执校验。配置保存时，仅当本地派单入口需要显示或隐藏才批量刷新工具。新会话和预设变更单独刷新。安装和恢复会话时才触发相应的合并恢复，定期维护继续运行。
+- 原生和 PTC 工具均由宿主管理。插件保留根会话身份、执行主机、目录、工具撤权和回执校验。配置保存时，仅当本地派单入口需要显示或隐藏才批量刷新工具。新会话和预设变更单独刷新。定期维护独立于合入。
 - 共享工具目录先按已知名称和 MCP 服务分组。选择“按来源插件分组”后，请求才携带 `origins=1` 并解析函数来源。来源信息仅影响展示。
 - Web 通过 `sessionPanelActivities` 订阅当前会话。原生 `local-agents` 活动行负责计时、折叠、详情、跳转与停止确认。`local-agent-review` 单独展示工作树验收、合并记录和仅审阅的修改。
-- [工作树验收](../src/adapter/dsh/root-merge.ts)由主会话处理。续改、取消和查收绑定原任务与轮次。
+- 续改、取消和查收绑定原任务与轮次。模型工具仅可审查所属会话的工作树，不能发布。
+
+## 手动合入与恢复
+
+[共享契约](../src/core/manual-merge.ts)通过需认证、同源的 `POST /api/octopus/worktrees/manual-merge` 暴露。[手动合入服务](../src/adapter/dsh/manual-merge.ts)按会话、任务、轮次从 tracker 获取工作树。每个成员都要核对用户权限、写入边界、目录身份、原生登记及未完成日志。离线会话只读已保存状态，不能确认时拒绝写入。
+
+- `targets` 列出已有本地分支。`preflight` 只接受同一 Git 公共目录、同一完整目标引用下的 1–100 个成员。在临时对象库和私有索引中构造一个 squash 候选，绑定成员快照、目标提交、说明和清理偏好。只读审查用记录的工作树基线，支持无默认分支与部分暂存，按快照分页。部分暂存不能提交。
+- `commit` 在仓库锁内复验并记录同步计划，使用一次 Git 比较并交换更新分支。冲突阻止整组发布。合入不运行模型、项目脚本或自动补修。客户端在当前标签页保留未知结果的成员和目标，关闭弹窗后可核对原批次。
+- [检出同步](../src/adapter/dsh/checkout-sync.ts)在安装或用户刷新对账时仅续做能证明已发布的同步。目标、身份或文件前像无法核实时保留日志。只有提交号的旧记录无法重建文件前像。旧备份需用户明确确认 `restore_backups`。恢复不重新发布或自动回退。
+- `settings` 单独保存 `manual-merge.json`，自动清理默认关闭。旧合入配置只兼容读取。`cleanup` 逐成员核对成功批次、实际目标、来源 HEAD、树、索引和所有权，区分已移除、保留和部分完成。清理失败不撤销合入。独立存储清理按扫描时的目录与任务身份复验，不能跳过手动合入凭据。
 
 ## 本机 CLI Agent 协同（Codex / AGY / OpenCode）
 
@@ -28,13 +37,13 @@ DSH 0.3.0-rc.2 提供主会话、工具执行、权限和设置。Octopus 仅向
 - [本机任务](../src/adapter/dsh/local-agent-tools.ts)使用[统一执行接口](../src/adapter/dsh/local-agent-executor.ts)。[内置 AGY](../src/adapter/agents/agy-adapter.ts) 通过 `agy acp` 在受限子会话中执行。后台派单立即返回 `runId` 和 `turn`，完成后尽力通知主会话。用 `local_agent_result({ run_id, turn, offset? })` 分页读结果，用 `local_agent_cancel({ run_id, turn })` 停止指定轮次，用 `local_agent_delegate({ resume_run_id })` 续聊。
 - **SSE 推流与历史保存（[local-agent-run-routes.ts](<../src/adapter/dsh/local-agent-run-routes.ts>)、[local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)、[local-agent-run-store.ts](<../src/adapter/dsh/local-agent-run-store.ts>)）**：`GET /api/octopus/runs/stream` 仍推送实时快照。磁盘上的 v3 索引 `<stateDir>/local-agent-runs.json` 只列任务及其详情文件；更新时只写有变化的任务到旁边的 `.runs` 目录，再原子替换索引。互相关联的任务（例如 worktree 交接双方）一起发布。启动可读取并迁移 v1/v2 索引；备份或回退旧版本前应停掉宿主并备份整个状态目录，不要只复制索引，也不要让不同版本共用同一份运行中的历史。
 - **重启与查看**：完整回执仍按轮放在 `.turns` 目录。重启时，若有已提交的对应回执就恢复真实结果，否则中断的活跃任务记为 `killed`，不会自动重跑。每个任务保留最近 32 个结束轮次，全局目标为 40 条，不淘汰活跃任务。前端仍可折叠已结束的思考/工具步骤，查看隔离区改动和后台完成提醒。
-- **Git Worktree 隔离环境准备与批注闭环（[local-agent-worktree.ts](<../src/adapter/dsh/local-agent-worktree.ts>)、[diff-annotations.ts](<../src/core/diff-annotations.ts>)）**：支持三档写入策略（只读 / 自动隔离分支 / 直接写工作区）；普通执行器创建隔离分支 `octopus/<runId>` 时自动复制 `.worktreeinclude` 中的忽略文件、软链配置的共享忽略目录并可选运行初始化命令（忽略/软链项不进入 Diff 与提交）。OpenCode 原生工作树从 HEAD 创建，不支持这些准备步骤和未提交改动同步。右侧栏支持行级批注一键打包发回修改、普通/Squash 合并与自定义提交说明，以及冲突自动回滚保护与一键交给 Agent 解冲突。
+- **Git Worktree 隔离环境准备与批注闭环（[local-agent-worktree.ts](<../src/adapter/dsh/local-agent-worktree.ts>)、[diff-annotations.ts](<../src/core/diff-annotations.ts>)）**：支持三档写入策略（只读 / 自动隔离分支 / 直接写工作区）；普通执行器创建隔离分支 `octopus/<runId>` 时自动复制 `.worktreeinclude` 中的忽略文件、软链配置的共享忽略目录并可选运行初始化命令（忽略/软链项不进入 Diff 与提交）。OpenCode 原生工作树可同步符合条件的未提交改动，使用只读依赖快照和隔离初始化。右侧栏可查看基线差异、按行批注、发回修改或手动合入当前任务。
 
 ## 宿主兼容性验证
 
 日常先用 `npm run test:fast`，改动特定模块时用 `npm run test:focus -- local-agent-bridge`。若只跑集成层，先确保 `lib/` 对应当前源码，工作台测试会读取构建产物。新增 `test/*.test.ts` 默认进入集成层，在确认测试足够轻量且不污染进程后可加入 [快速测试清单](../scripts/run-tests.mjs)。
 
-全量和集成测试按文件隔离进程。Node 编译缓存默认放在 `node_modules/.cache/octopus-tests/`，也可通过 `NODE_COMPILE_CACHE` 指定目录。缓存仅复用编译产物，每轮都重新执行测试。用 `npm run test:focus -- agent-merge` 检查合并和恢复，用 `npm run test:focus -- opencode-native-worktree opencode-signed-workspace` 检查工作树和登录态写入。设置下述环境变量后，真实 CLI 通过模拟登录目录和本机提供商运行两种写入模式。工作树验收还会在独立检出中执行项目检查。
+全量和集成测试按文件隔离进程。Node 编译缓存默认放在 `node_modules/.cache/octopus-tests/`，也可通过 `NODE_COMPILE_CACHE` 指定目录。缓存仅复用编译产物，每轮都重新执行测试。用 `npm run test:focus -- manual-merge agent-merge` 检查合并和恢复，用 `npm run test:focus -- opencode-native-worktree opencode-signed-workspace` 检查工作树和登录态写入。设置下述环境变量后，真实 CLI 通过模拟登录目录和本机提供商运行两种写入模式。项目测试与构建由开发者或 CI 独立执行。
 
 升级宿主或准备发布时，使用已安装的 RC.2、固定版本 OpenCode、可用的 bwrap 和 Chromium，在独立终端运行以下检查。检查 Node 测试摘要中的跳过数，确认本机可选测试已执行。
 

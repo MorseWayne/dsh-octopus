@@ -473,6 +473,16 @@ button.oct-sel-trigger[aria-expanded="true"] .oct-sel-chevron {
   font-size: 12.5px;
   font-weight: 450;
 }
+button.oct-sel-trigger.oct-merge-branch .oct-sel-label,
+.oct-sel-menu.oct-merge-branches .oct-sel-option-label {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+@media (pointer: coarse), (max-width: 530px) {
+  .oct-sel-menu.oct-merge-branches .oct-sel-option { min-height: 44px; }
+}
 .oct-sel-option[aria-selected="true"] .oct-sel-option-label {
   font-weight: 560;
 }

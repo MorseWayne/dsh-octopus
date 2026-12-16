@@ -191,10 +191,8 @@ test('native approval → registered delegate → private Git worktree, actual d
   assert.ok(preview.ok);
   assert.equal(preview.diff.diff, diff.diff.diff);
   assert.equal((await actions.fileDiff!(runId, '.git', { force: true })).ok, false);
-  assert.equal((await actions.merge!(runId)).ok, false);
-  assert.equal((await actions.preflight!(runId)).ok, false);
-  assert.equal((await actions.prepareConflict!(runId)).ok, false);
-  await actions.smartMerge!(String(f.owner.id));
+  assert.equal((await actions.manualMerge!({ action: 'preflight', strategy: 'squash', targetRef: 'refs/heads/main',
+    members: [{ sessionId: String(f.owner.id), runId, turn: 1 }] })).ok, false);
   await local.runScheduledWorktreeMaintenance();
   assert.equal(local.tracker.get(runId)!.worktree!.agentMerge, undefined);
   for (const action of ['merge', 'mark_merged', 'discard', 'reconcile', 'integrate', 'repair', 'inspect', 'covered'])

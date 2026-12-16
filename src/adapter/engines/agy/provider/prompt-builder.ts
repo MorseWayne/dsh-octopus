@@ -4,7 +4,7 @@ import { copyBoundedText } from '../acp/payload-bounds.ts'
 import type { PromptContentBlock } from '../acp/protocol.ts'
 import { systemPromptBlockHash, systemPromptBlocks } from '../runtime/prompt-hashes.ts'
 import { SUBAGENT_REPLACEMENT_GUIDANCE } from '../../../../core/agy-mcp-tool-policy.ts'
-import { COORDINATOR_WAIT_GUIDANCE } from '../../../../core/coordinator.ts'
+import { COORDINATOR_WAIT_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } from '../../../../core/coordinator.ts'
 import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
@@ -136,7 +136,7 @@ function coordinatorGuidance(names: ReadonlySet<string>): string {
     'Dispatch with ToolName="local_agent_delegate" using category, prompt and description. Give workers clear boundaries and checks. Parallelize independent tasks when authorized. Reuse resume_run_id for follow-ups.',
     names.has('local_agent_wait') && COORDINATOR_WAIT_GUIDANCE,
     'Use background notifications and local_agent_result with run_id and turn for evidence. For long output follow the returned pagination fields, passing nextOffset as offset where supported. Never infer missing text or repeat a mutation to fetch output.',
-    names.has('local_agent_worktree') && 'Use local_agent_worktree to inspect pending changes and snapshots. Check the diff and tests before reporting integration. A worker finishing does not merge its work. Respect authorization for integration and destructive actions.',
+    names.has('local_agent_worktree') && WORKTREE_REVIEW_GUIDANCE,
     names.has('local_agent_cancel') && 'Use local_agent_cancel only to stop a specific run and turn.',
     names.has('local_agent_status') && 'Use local_agent_status for routing or availability questions. Avoid polling.',
     'Keep routine decisions within granted authority. Batch essential questions. If permission is denied or a required tool is unavailable, stop that action, report the blocker once, and answer what existing evidence supports. Never retry through another route or ask for repeated approval.',

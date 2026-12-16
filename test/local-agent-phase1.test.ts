@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import {
-  buildConflictResolutionPrompt,
   formatDiffAnnotationsPrompt,
   parseUnifiedDiff,
 } from '../src/core/diff-annotations.ts';
@@ -14,17 +13,15 @@ import {
   parseLocalAgentsConfig,
 } from '../src/core/local-agents.ts';
 import { envForLocalAgent } from '../src/adapter/dsh/local-agent-discovery.ts';
-import { localAgentMergeRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
+import { applyCandidate } from './fixtures/agent-merge.ts';
 import {
   createLocalAgentWorktree,
   discardLocalAgentWorktree,
   getLocalAgentWorktreeDiff,
-  mergeLocalAgentWorktree,
-  type WorktreeMergeOptions,
 } from '../src/adapter/dsh/local-agent-worktree.ts';
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
 function createTempRepo(): { dir: string; worktreeBase: string; cleanup: () => void } {
@@ -46,7 +43,7 @@ function createTempRepo(): { dir: string; worktreeBase: string; cleanup: () => v
   };
 }
 
-describe('phase 1: diff annotations & conflict prompt', () => {
+describe('phase 1: diff annotations', () => {
   test('parseUnifiedDiff tracks exact old/new line numbers across files and hunks', () => {
     const sample = [
       'diff --git a/src/foo.ts b/src/foo.ts',
@@ -105,26 +102,6 @@ describe('phase 1: diff annotations & conflict prompt', () => {
     assert.doesNotMatch(prompt, /ignored/);
   });
 
-  test('host-prepared prompt describes file-only resolution and regeneration', () => {
-    for (const source of [[], ['app.ts']]) {
-      const prompt = buildConflictResolutionPrompt('agent', 'main', undefined, {
-        conflicts: { source, generated: ['dist/bundle.js'], onlyGenerated: !source.length },
-        conflictMessages: ['Git conflict detail'],
-      });
-      assert.match(prompt, /Host has already synced/);
-      assert.match(prompt, /Do NOT run git merge, git rebase, git commit, or mutate .git metadata/);
-      assert.match(prompt, source.length ? /source conflicts first[\s\S]*app.ts/ : /All source files merged cleanly/);
-      assert.match(prompt, /project build command[\s\S]*dist\/bundle.js/);
-      assert.match(prompt, /Git conflict detail/);
-      assert.match(prompt, /no conflict markers remain[\s\S]*typecheck[\s\S]*Merge to main/);
-    }
-  });
-  test('buildConflictResolutionPrompt names both branches and conflict detail', () => {
-    const prompt = buildConflictResolutionPrompt('octopus/run-9', 'main', 'CONFLICT (content): Merge conflict in app.txt');
-    assert.match(prompt, /octopus\/run-9/);
-    assert.match(prompt, /`main`/);
-    assert.match(prompt, /CONFLICT \(content\)/);
-  });
 });
 
 describe('phase 1: config validation & AGY auto-update guard', () => {
@@ -208,14 +185,8 @@ describe('phase 1: worktree env prep, squash merge & conflict rollback', () => {
       writeFileSync(join(wt.path, 'extra.txt'), 'brand new file\n');
 
       const beforeCount = Number(git(dir, ['rev-list', '--count', 'HEAD']));
-      const res = await mergeLocalAgentWorktree('run-squash', wt, {
-        strategy: 'squash',
-        commitMessage: 'feat: apply squashed worktree change',
-      });
-
-      assert.equal(res.ok, true);
-      assert.equal(res.strategy, 'squash');
-      assert.equal(res.filesChanged, 2);
+      const res = await applyCandidate(wt, 'feat: apply squashed worktree change');
+      assert.equal(res.paths.length, 2);
       const afterCount = Number(git(dir, ['rev-list', '--count', 'HEAD']));
       assert.equal(afterCount, beforeCount + 1);
       assert.equal(git(dir, ['log', '-1', '--pretty=%s']), 'feat: apply squashed worktree change');
@@ -235,9 +206,7 @@ describe('phase 1: worktree env prep, squash merge & conflict rollback', () => {
       git(dir, ['add', 'app.txt']);
       git(dir, ['commit', '-m', 'conflicting main commit']);
 
-      const res = await mergeLocalAgentWorktree('run-conflict', wt, { strategy: 'squash' });
-      assert.equal(res.ok, false);
-      assert.equal(res.conflict, true);
+      await assert.rejects(applyCandidate(wt), /conflict/);
       // Main checkout must remain clean and on its own content.
       assert.equal(git(dir, ['status', '--porcelain']), '');
       assert.equal(readFileSync(join(dir, 'app.txt'), 'utf8'), 'main change\nline 2\nline 3\n');
@@ -248,28 +217,5 @@ describe('phase 1: worktree env prep, squash merge & conflict rollback', () => {
     } finally {
       cleanup();
     }
-  });
-
-  test('localAgentMergeRoute forwards strategy and commitMessage options', async () => {
-    let seen: { runId: string; options?: WorktreeMergeOptions } | undefined;
-    const route = localAgentMergeRoute({
-      merge: async (runId, options) => {
-        seen = { runId, options };
-        return {
-          ok: true,
-          result: { ok: true, filesChanged: 1, strategy: options?.strategy ?? 'merge', message: 'Merged' },
-        };
-      },
-    });
-    const response = await route.fetch(new Request('http://local/api/octopus/runs/merge', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ runId: 'r-42', strategy: 'squash', commitMessage: 'fix: tidy patch' }),
-    }));
-    assert.equal(response.status, 200);
-    assert.deepEqual(seen, {
-      runId: 'r-42',
-      options: { strategy: 'squash', commitMessage: 'fix: tidy patch' },
-    });
   });
 });

@@ -4,10 +4,10 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { preflightLocalAgentWorktreeMerge, inspectRootMerge, getLocalAgentWorktreeDiff, getLocalAgentWorktreeFileDiff,
-  removeIntegratedWorktree, scanWorktreeStorage, verifyRootMerge } from '../src/adapter/dsh/local-agent-worktree.ts';
+import { inspectRootMerge, getLocalAgentWorktreeDiff, getLocalAgentWorktreeFileDiff,
+  removeIntegratedWorktree, scanWorktreeStorage, withManualCandidate } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { withDirectWorkspace } from '../src/adapter/dsh/opencode-direct-workspace.ts';
-import { nativeInventory, nativeJournalPath, withNativeWorkspace } from '../src/adapter/dsh/opencode-native-worktree.ts';
+import { nativeInventory, nativeJournalPath, nativeSealPath, withNativeWorkspace } from '../src/adapter/dsh/opencode-native-worktree.ts';
 import { nativeCompletion } from '../src/adapter/engines/opencode/native-provider.ts';
 import { stageNativeState } from '../src/adapter/engines/opencode/native-state.ts';
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
@@ -39,7 +39,7 @@ test('OpenCode ignores legacy write flags and preserves global, parent and accou
   await assert.rejects(f.dispatch({ agent: 'opencode', worktree: true, editPaths: files }), /editPaths|opencode_denied/);
 });
 
-test('ordinary native dispatch publishes actual multi-file changes, resumes and feeds Smart Merge checks', async t => {
+test('ordinary native dispatch publishes actual multi-file changes, resumes and supports manual merge and receipt cleanup', async t => {
   const f = await fixture(t);
   f.setHook(async input => {
     assert.ok(input.nativeWorkspace);
@@ -67,27 +67,48 @@ test('ordinary native dispatch publishes actual multi-file changes, resumes and 
   assert.ok(files.every(file => readFileSync(join(f.project, file), 'utf8') === base));
   const review = await inspectRootMerge(worktree);
   assert.deepEqual(review.changedPaths, files);
-  const checked = await verifyRootMerge([{ worktree, snapshot: review.snapshot }], new AbortController().signal, {
-    run: async (checkout, args, script) => {
-      assert.equal(script, 'test');
-      assert.equal(existsSync(join(checkout, '.git')), false);
-      assert.equal(existsSync(join(checkout, '.env')), false);
-      assert.ok(args.includes('--unshare-net') && !args.includes(join(f.project, 'node_modules')));
-      assert.equal(readFileSync(join(checkout, files[1]!), 'utf8'), after + '// resumed\n');
-      return { status: 'passed', output: 'Synthetic check runner' };
-    },
-  });
-  assert.equal(checked.checks[0]?.status, 'passed');
-  assert.deepEqual((await git(f.project, 'diff', '--name-only', checked.main, checked.commit)).split('\n'), files);
-  assert.equal(await git(f.project, 'rev-parse', 'HEAD'), checked.main);
+  const merge = f.local.routeActions().manualMerge!;
+  const members = [{ runId: first.runId, sessionId: String(f.owner.id), turn: 2 }];
+  const input = { action: 'preflight', members, targetRef: 'refs/heads/main', strategy: 'squash' } as const;
   f.config.writePolicy = 'read-only';
   f.update();
   await assert.rejects(f.dispatch({ agent: 'opencode', resume_run_id: first.runId, prompt: 'Denied follow-up' }));
-  await assert.rejects(preflightLocalAgentWorktreeMerge(first.runId, worktree), /Smart Merge/);
-  const manual = await f.local.routeActions().merge!(first.runId);
-  assert.equal(manual.ok, false);
-  if (!manual.ok) assert.match(manual.error, /Smart Merge/);
+  assert.equal((await merge(input)).ok, false);
+  f.config.writePolicy = 'worktree';
+  f.update();
+  const ready = await merge(input);
+  assert.ok(ready.ok && ready.action === 'preflight', JSON.stringify(ready));
   assert.equal(readFileSync(join(f.project, files[1]!), 'utf8'), base);
+  const result = await merge({ action: 'commit', ...ready.plan });
+  assert.ok(result.ok && result.action === 'commit', JSON.stringify(result));
+  assert.equal(readFileSync(join(f.project, files[1]!), 'utf8'), after + '// resumed\n');
+  assert.equal(await git(f.project, 'rev-parse', 'HEAD'), result.commit);
+  const cleaned = await merge({ action: 'cleanup', members, batchId: result.batchId, commit: result.commit });
+  assert.ok(cleaned.ok && cleaned.action === 'cleanup' && cleaned.items[0]?.status === 'removed', JSON.stringify(cleaned));
+  assert.equal(existsSync(worktree.path), false);
+});
+
+test('manual native submission refuses a missing seal or changed authorization after inspection', async t => {
+  const f = await fixture(t);
+  f.setHook(async input => writeFileSync(join(input.nativeWorkspace!, files[0]!), after));
+  const { runId } = await f.dispatch({ agent: 'opencode' });
+  // Finish the settlement scan before isolating the permission and seal checks.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await f.local.reconcileSingleRun(runId);
+  const wt = f.local.tracker.get(runId)!.worktree!;
+  const merge = f.local.routeActions().manualMerge!;
+  const members = [{ runId, turn: 1, sessionId: String(f.owner.id) }];
+  const ready = await merge({ action: 'preflight', strategy: 'squash', targetRef: 'refs/heads/main', members });
+  assert.ok(ready.ok && ready.action === 'preflight', JSON.stringify(ready));
+  const submit = () => merge({ action: 'commit', ...ready.plan });
+  f.policy.mode = 'read-only';
+  assert.equal((await submit()).ok, false);
+  f.policy.mode = 'workspace-write';
+  unlinkSync(nativeSealPath(wt.path));
+  assert.equal((await submit()).ok, false);
+  assert.equal(await git(f.project, 'rev-parse', 'main'), ready.plan.targetCommit);
+  assert.equal(readFileSync(join(wt.path, files[0]!), 'utf8'), after);
+  assert.equal(f.seen.length, 1);
 });
 
 test('unsafe output and cancellation discard the copy without publishing files', async t => {
@@ -479,6 +500,9 @@ test('native Git refusal leaves the registered checkout intact while a verified 
     assert.equal((await f.local.routeActions().discard!(f.first.runId)).ok, false);
     assert.equal(readFileSync(join(f.worktree.path, files[0]!), 'utf8'), base);
     assert.match(await git(f.project, 'worktree', 'list', '--porcelain'), /locked/);
+    assert.ok(!existsSync(nativeJournalPath(f.worktree.path)));
+    await git(f.project, 'worktree', 'unlock', f.worktree.path);
+    assert.ok((await f.local.routeActions().discard!(f.first.runId)).ok);
   });
   await t.test('owned dirty worktree is discarded through Git quarantine', async t => {
     const f = await fixture(t);
@@ -495,7 +519,8 @@ test('native Git refusal leaves the registered checkout intact while a verified 
 
 test('selected storage cleanup uses the native quarantine and preserves task history', async t => {
   const f = await newNativeRun(t);
-  const result = await f.local.cleanupWorktreesAction({ mode: 'selected', ids: [f.first.runId] });
+  const token = (await f.local.inspectWorktrees()).items.find(row => row.runId === f.first.runId)!.cleanupToken!;
+  const result = await f.local.cleanupWorktreesAction({ mode: 'selected', selections: [{ id: f.first.runId, token }] });
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.deepEqual(result.cleaned, [f.first.runId]);
@@ -564,7 +589,7 @@ test('native writeback with a failed DB rename retains first-turn recovery and f
   const blocked = /interrupted publication/;
   await assert.rejects(f.dispatch({ agent: 'opencode', resume_run_id: run.runId }), blocked);
   await assert.rejects(inspectRootMerge(worktree), blocked);
-  await assert.rejects(verifyRootMerge([{ worktree, snapshot: 'interrupted' }], t.signal), blocked);
+  await assert.rejects(withManualCandidate([{ worktree }], 'main', undefined, t.signal, async () => assert.fail()), blocked);
   await assert.rejects(getLocalAgentWorktreeDiff(run.runId, worktree), blocked);
   await assert.rejects(getLocalAgentWorktreeFileDiff(run.runId, worktree, files[0]!), blocked);
   await assert.rejects(removeIntegratedWorktree(worktree, dirname(worktree.path)), blocked);
@@ -679,4 +704,99 @@ test('dependency projection rebuilds only internal links and never changes sourc
     unlinkSync(link);
   }
   assert.throws(() => nativeInventory(source, t.signal, true), /excluded|link|path/);
+});
+
+for (const kind of ['cancel', 'changed', 'occupied', 'duplicate', 'auto'] as const)
+  test('native manual cleanup checks quarantine and branch ownership: ' + kind, async t => {
+    const f = await fixture(t);
+    f.setHook(async input => writeFileSync(join(input.nativeWorkspace!, files[0]!), after));
+    const { runId } = await f.dispatch({ agent: 'opencode' });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await f.local.reconcileSingleRun(runId);
+    const wt = f.local.tracker.get(runId)!.worktree!;
+    const journal = nativeJournalPath(wt.path);
+    const members = [{ runId, sessionId: String(f.owner.id), turn: 1 }];
+    const merge = f.local.routeActions().manualMerge!;
+    if (kind === 'auto') await merge({ action: 'settings', autoCleanup: true });
+    const preview = await merge({ action: 'preflight', members, targetRef: 'refs/heads/main', strategy: 'squash' });
+    assert.ok(preview.ok && preview.action === 'preflight', JSON.stringify(preview));
+    const result = await merge({ action: 'commit', ...preview.plan });
+    assert.ok(result.ok && result.action === 'commit', JSON.stringify(result));
+    if (kind === 'auto') {
+      assert.equal(result.items[0]!.status, 'removed', JSON.stringify(result));
+      assert.ok(!existsSync(wt.path) && !existsSync(journal));
+      return;
+    }
+    const controller = new AbortController();
+    let injected = false;
+    const other = join(f.stateDir, 'additional');
+    if (kind === 'duplicate') await git(f.project, 'worktree', 'add', '--force', other, wt.branch);
+    else Object.defineProperty(f.policy, 'mode', { configurable: true, get() {
+      if (!injected && !existsSync(wt.path) && existsSync(join(journal, 'cleanup.json'))) {
+        injected = true;
+        if (kind === 'changed') {
+          const path = JSON.parse(readFileSync(join(journal, 'cleanup.json'), 'utf8')).quarantined;
+          writeFileSync(join(path, 'personal.js'), 'new local file');
+        } else {
+          if (kind === 'occupied') {
+            mkdirSync(wt.path);
+            writeFileSync(join(wt.path, 'replacement'), 'preserve me');
+          }
+          controller.abort();
+        }
+      }
+      return 'workspace-write';
+    } });
+    const clean = (signal?: AbortSignal) => merge({ action: 'cleanup', members, batchId: result.batchId, commit: result.commit }, signal);
+    const response = await clean(controller.signal);
+    assert.ok(response.ok && response.action === 'cleanup');
+    assert.equal(await git(f.project, 'rev-parse', 'main'), result.commit);
+    assert.equal(await git(f.project, 'rev-parse', wt.branch), wt.baseCommit);
+    if (kind === 'duplicate') {
+      assert.equal(response.items[0]?.reason, 'branch_checked_out_elsewhere');
+      assert.ok(existsSync(other) && existsSync(wt.path) && !existsSync(journal));
+      return;
+    }
+    assert.ok(injected);
+    if (kind === 'occupied') {
+      assert.equal(response.items[0]?.status, 'partial');
+      assert.equal(readFileSync(join(wt.path, 'replacement'), 'utf8'), 'preserve me');
+      const path = JSON.parse(readFileSync(join(journal, 'cleanup.json'), 'utf8')).quarantined;
+      assert.equal(readFileSync(join(path, files[0]!), 'utf8'), after);
+      return;
+    }
+    assert.equal(response.items[0]?.status, 'retained', JSON.stringify(response));
+    assert.equal(existsSync(journal), false);
+    assert.equal(readFileSync(join(wt.path, files[0]!), 'utf8'), after);
+    if (kind === 'changed') assert.equal(readFileSync(join(wt.path, 'personal.js'), 'utf8'), 'new local file');
+    else {
+      const retry = await clean();
+      assert.ok(retry.ok && retry.action === 'cleanup' && retry.items[0]?.status === 'removed', JSON.stringify(retry));
+    }
+  });
+
+test('an interrupted native cleanup isolates the active row during scan, reconciliation and expiry', async t => {
+  const f = await newNativeRun(t);
+  const wt = f.worktree, journal = nativeJournalPath(wt.path);
+  const other = join(dirname(wt.path), 'clean-orphan');
+  mkdirSync(other);
+  mkdirSync(journal);
+  const quarantined = join(journal, 'checkout');
+  writeFileSync(join(journal, 'cleanup.json'), JSON.stringify({ quarantined }));
+  for (const moved of [false, true]) {
+    if (moved) await git(f.project, 'worktree', 'move', wt.path, quarantined);
+    const snapshot = await f.local.inspectWorktrees();
+    const item = snapshot.items.find(row => row.runId === f.first.runId)!;
+    assert.match(item.detail ?? '', /interrupted cleanup.*cleanup\.json/);
+    assert.equal(item.safeToAutoClean, false);
+    assert.equal(item.cleanupToken, undefined);
+    const refreshed = await f.local.routeActions().reconcileWorktrees!({ autoClean: false });
+    assert.ok(refreshed.ok);
+    assert.match(refreshed.snapshot.items.find(row => row.runId === f.first.runId)?.detail ?? '', /interrupted cleanup.*cleanup\.json/);
+    const swept = await f.local.runScheduledWorktreeMaintenance(Date.now() + 400 * 86400000);
+    if (!moved) assert.ok(swept.cleaned.includes('clean-orphan'));
+    assert.equal(f.local.tracker.get(f.first.runId)?.worktree?.status, 'active');
+    assert.ok(existsSync(join(journal, 'cleanup.json')));
+    assert.ok(existsSync(moved ? quarantined : wt.path));
+  }
 });

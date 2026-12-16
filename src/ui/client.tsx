@@ -1,3 +1,4 @@
+import { closeManualMerge } from './ManualMerge.tsx';
 import { ScenarioRoutes } from './ScenarioRoutes.tsx';
 import { effectiveLocalAgentsConfig, localDiscoveryKey } from '../core/local-agents.ts';
 import { localStatusView } from './local-agent-status.ts';
@@ -371,6 +372,7 @@ export function apply(ctx: Context): void {
     </svg>
   ))), 'octopus: local agents activity icon');
 
+  ctx.effect(() => closeManualMerge, 'octopus: manual merge dialog');
   ctx.effect(() => client.slots.inject('conversation.input.dock', () => client.slots.register({
     name: 'conversation.input.dock', id: 'local-agent-worktrees', order: 25, locale: NS,
   }, LocalAgentWorktreeDock)), 'octopus: pending worktrees');

@@ -1,3 +1,4 @@
+import { applyCandidate } from './fixtures/agent-merge.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -53,7 +54,6 @@ import {
   createLocalAgentWorktree,
   discardLocalAgentWorktree,
   getLocalAgentWorktreeDiff,
-  mergeLocalAgentWorktree,
 } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
 import { localAgentsEn, localAgentsZh } from '../src/ui/local-agents-copy.ts';
@@ -1203,9 +1203,8 @@ test('P1: isolated Git worktree lifecycle supports diff, clean merge, conflict s
     assert.match(diff1.diff, /line 2 edited/);
     assert.match(diff1.diff, /export const ok = true;/);
 
-    const merged = await mergeLocalAgentWorktree('lar-wt-1', wt1);
-    assert.equal(merged.ok, true);
-    assert.equal(merged.filesChanged, 2);
+    const merged = await applyCandidate(wt1);
+    assert.equal(merged.paths.length, 2);
     assert.equal(readFileSync(join(repoDir, 'hello.txt'), 'utf8'), 'line 1\nline 2 edited\n');
     assert.equal(readFileSync(join(repoDir, 'added.ts'), 'utf8'), 'export const ok = true;\n');
     assert.equal(existsSync(wt1.path), true);
@@ -1217,9 +1216,7 @@ test('P1: isolated Git worktree lifecycle supports diff, clean merge, conflict s
     git(repoDir, ['commit', '-m', 'main change']);
 
     writeFileSync(join(wt2.path, 'hello.txt'), 'worktree branch version\n', 'utf8');
-    const conflictRes = await mergeLocalAgentWorktree('lar-wt-2', wt2);
-    assert.equal(conflictRes.ok, false);
-    assert.equal(conflictRes.conflict, true);
+    await assert.rejects(applyCandidate(wt2), /conflict/);
     // Main repo must remain clean (merge aborted) and worktree preserved for inspection/discard.
     assert.equal(readFileSync(join(repoDir, 'hello.txt'), 'utf8'), 'main branch version\n');
     assert.equal(existsSync(wt2.path), true);

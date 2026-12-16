@@ -1,5 +1,5 @@
 import { isLocalAgentRunLive, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
-import { isRunPendingMerge } from './worktree-agent-merge.ts';
+import { isRunPendingMerge } from './worktree-state.ts';
 
 export interface WorkbenchSessionInfo { retainedBy?: { mainView?: number }; title?: string; displayTitle?: string; cwd?: string; running?: boolean; updatedAt?: number }
 export type WorkbenchSessions = Readonly<Record<string, WorkbenchSessionInfo>>;

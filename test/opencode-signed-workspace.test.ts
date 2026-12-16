@@ -46,8 +46,8 @@ async function loadSignedCli() {
   try {
     const { loginSession } = await import('../src/adapter/engines/opencode/login-session.ts');
     const { after, base, files, fixture } = await import('./fixtures/opencode-native-worktree.ts');
-    const { inspectRootMerge, verifyRootMerge } = await import('../src/adapter/dsh/local-agent-worktree.ts');
-    return { loginSession, after, base, files, fixture, inspectRootMerge, verifyRootMerge };
+    const { inspectRootMerge } = await import('../src/adapter/dsh/local-agent-worktree.ts');
+    return { loginSession, after, base, files, fixture, inspectRootMerge };
   } finally { hooks.deregister(); }
 }
 
@@ -232,7 +232,7 @@ for (const mode of ['worktree', 'workspace-write'] as const) {
     skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout: 90_000,
   }, async t => {
     const command = process.env.OPENCODE_SMOKE_BIN || join(homedir(), '.opencode/bin/opencode');
-    const { after, base, files, fixture, inspectRootMerge, verifyRootMerge } = await loadSignedCli();
+    const { after, base, files, fixture, inspectRootMerge } = await loadSignedCli();
     const { check } = await offlineProvider(t, [
       isolated,
       ...files.map(file => `grep -Fx '${base.trim()}' ${file}`),
@@ -259,9 +259,10 @@ for (const mode of ['worktree', 'workspace-write'] as const) {
       assert.ok(run.worktree?.openCodeNative);
       const review = await inspectRootMerge(run.worktree);
       assert.deepEqual(review.changedPaths, files);
-      const plan = await verifyRootMerge([{ worktree: run.worktree, snapshot: review.snapshot }], t.signal);
-      assert.deepEqual(plan.checks.map(c => [c.script, c.status]), [['test', 'passed']], JSON.stringify(plan.checks));
-      assert.match(plan.checks[0]!.output, /\nverified-both-edits$/);
+      const plan = await f.local.routeActions().manualMerge!({ action: 'preflight', strategy: 'squash',
+        targetRef: 'refs/heads/main', members: [{ sessionId: String(f.owner.id), runId: result.runId, turn: 1 }] });
+      assert.ok(plan.ok && plan.action === 'preflight', JSON.stringify(plan));
+      assert.deepEqual(plan.paths, files);
     }
     for (const file of files) {
       if (run.worktree) assert.equal(await readFile(join(run.worktree.path, file), 'utf8'), after);

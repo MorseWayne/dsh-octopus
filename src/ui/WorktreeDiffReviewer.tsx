@@ -1,7 +1,7 @@
-import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeAgentMergeStyles } from './WorktreeMergeNotice.tsx';
-import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
-import { isOpenCodeEditWorktree, needsOpenCodeSmartMerge, readWorktreeAgentMerge } from './worktree-agent-merge.ts';
-import { OpenCodeSmartMergeEntry } from './SessionSmartMergeControls.tsx';
+import { WorktreeHistory, worktreeHistoryStyles } from './WorktreeMergeNotice.tsx';
+import { ManualMergeButton } from './ManualMerge.tsx';
+import { pendingPublication } from '../core/local-agent-runs.ts';
+import { isOpenCodeEditWorktree, sameReviewTree } from './worktree-state.ts';
 import * as React from 'react';
 import type { DiffAnnotation, ParsedDiffFile, ParsedDiffLine } from '../core/diff-annotations.ts';
 import { tokenizeSyntaxLine, type DiffLanguage } from '../core/diff-syntax.ts';
@@ -21,7 +21,7 @@ import type {
   LocalAgentDiffFile,
   LocalAgentDiffResponse,
   LocalAgentWorktreeInfo,
-  LocalAgentWorktreeMergeStrategy,
+  LocalAgentRunSnapshot,
 } from '../core/local-agent-runs.ts';
 import { createDiffLoadScheduler, INITIAL_PREFETCH_FILE_COUNT, MAX_AUTO_LOAD_UNTRACKED_BYTES, shouldDeferFileDiffAutoLoad } from '../core/diff-load-scheduler.ts';
 import type { Translate } from './settings-copy.ts';
@@ -87,7 +87,8 @@ export function FileDiffLoadNotice({ file, state, isZh, onRequest, compact = fal
 
 export interface WorktreeDiffReviewerProps {
   runId: string;
-  sessionId?: string | undefined;
+  run?: LocalAgentRunSnapshot;
+  onMerged: () => void;
   worktree: LocalAgentWorktreeInfo;
   diffData: LocalAgentDiffResponse | null;
   parsedFiles?: readonly ParsedDiffFile[];
@@ -116,18 +117,11 @@ export interface WorktreeDiffReviewerProps {
   onDeleteAnnotation: (id: string) => void;
   onClearAnnotations: () => void;
   onSendAnnotations: () => Promise<void>;
-  preflight?: WorktreeMergePreflight | null;
-  confirmAction: 'merge' | 'discard' | null;
-  onConfirmActionChange: (action: 'merge' | 'discard' | null) => void;
-  mergeStrategy: LocalAgentWorktreeMergeStrategy;
-  onMergeStrategyChange: (strategy: LocalAgentWorktreeMergeStrategy) => void;
-  commitMessage: string;
-  onCommitMessageChange: (message: string) => void;
-  busyAction: 'merge' | 'discard' | 'resolve' | 'notes' | null;
-  feedback: { tone: 'info' | 'success' | 'warning' | 'error'; text: string; conflict?: boolean; conflicts?: WorktreeConflictSummary } | null;
-  onMerge: () => Promise<void>;
+  confirmAction: 'discard' | null;
+  onConfirmActionChange: (action: 'discard' | null) => void;
+  busyAction: 'merge' | 'discard' | 'notes' | null;
+  feedback: { tone: 'info' | 'success' | 'warning' | 'error'; text: string } | null;
   onDiscard: () => Promise<void>;
-  onResolveConflict: () => Promise<void>;
 }
 
 const STYLE_ID = 'oct-diff-reviewer-styles';
@@ -400,7 +394,7 @@ export const diffReviewerStyles = `
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
-/* Sub-banners (merge/discard confirmation & status feedback) */
+/* Discard confirmation and status feedback */
 .oct-dv-subbar {
   flex: none;
   display: flex;
@@ -423,25 +417,6 @@ export const diffReviewerStyles = `
 .oct-dv-subbar[data-tone="warning"] {
   background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 10%, var(--dv-chrome));
   color: var(--dsw-alias-state-warn-label, #c48f36);
-}
-.oct-dv-subbar input[type="text"] {
-  flex: 1 1 260px;
-  min-width: 160px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 7px;
-  border: 1px solid var(--dv-line-strong);
-  background: var(--dv-canvas);
-  color: var(--dv-ink);
-  font: inherit;
-  font-size: 12px;
-}
-.oct-dv-radio {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  cursor: pointer;
-  color: var(--dv-ink);
 }
 
 /* Main 2-pane layout */
@@ -1106,7 +1081,10 @@ export const diffReviewerStyles = `
     display: none;
   }
 }
-${worktreeAgentMergeStyles}
+${worktreeHistoryStyles}
+@media (pointer: coarse), (max-width: 530px) {
+  .oct-dv [data-manual-merge], .oct-dv .oct-dv-btn-danger { min-height: 44px; }
+}
 `;
 
 function ensureDiffReviewerStyles(): void {
@@ -1276,22 +1254,12 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     onClearAnnotations,
     onSendAnnotations,
     confirmAction,
-    preflight,
     onConfirmActionChange,
-    mergeStrategy,
-    onMergeStrategyChange,
-    commitMessage,
-    onCommitMessageChange,
     busyAction,
     feedback,
-    onMerge,
     onDiscard,
-    onResolveConflict,
   } = props;
   const reviewOnly = isOpenCodeEditWorktree(worktree);
-  const native = needsOpenCodeSmartMerge(worktree);
-  const agentMerge = readWorktreeAgentMerge(worktree);
-  const processingAgentMerge = agentMerge?.status === 'processing';
 
   const isZh = t('language') === 'zh';
   const copy = React.useMemo(() => ({
@@ -1893,21 +1861,14 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
           {!live && worktree.status === 'active' && (
             <>
               <span className="oct-dv-sep" aria-hidden="true" />
-              {native ? <OpenCodeSmartMergeEntry runId={runId} sessionId={props.sessionId} t={t} className="oct-dv-btn oct-dv-btn-primary"/>
-                : !reviewOnly && (
-                <button
-                  type="button"
-                  className="oct-dv-btn oct-dv-btn-primary"
-                  disabled={busyAction !== null || processingAgentMerge || (diffData !== null && !diffData.hasChanges)}
-                  onClick={() => onConfirmActionChange(confirmAction === 'merge' ? null : 'merge')}
-                >
-                  {t('localAgentsWorktreeMerge')}
-                </button>
-              )}
+              <ManualMergeButton run={props.run?.runId === runId && sameReviewTree(props.run.worktree, worktree) &&
+                  (!diffData || (diffData.runId === runId && sameReviewTree(diffData.worktree, worktree))) ? props.run : undefined}
+                t={t} className="oct-dv-btn oct-dv-btn-primary" onChange={props.onMerged}
+                disabled={busyAction !== null || confirmAction !== null || diffData?.hasChanges === false}/>
               <button
                 type="button"
                 className="oct-dv-btn oct-dv-btn-danger"
-                disabled={busyAction !== null || processingAgentMerge}
+                disabled={busyAction !== null || pendingPublication(worktree)}
                 onClick={() => onConfirmActionChange(confirmAction === 'discard' ? null : 'discard')}
               >
                 {t('localAgentsWorktreeDiscard')}
@@ -1917,49 +1878,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
         </div>
       </header>
 
-      <WorktreeAgentMergeNotice worktree={worktree} t={t} className="oct-dv-subbar" />
-
-      {!live && !reviewOnly && !native && worktree.status === 'active' && confirmAction === 'merge' && (
-        <div className="oct-dv-subbar">
-          <WorktreeMergeNotice preview={preflight ?? null} t={t}/>
-          <label className="oct-dv-radio">
-            <input
-              type="radio"
-              name={`dv-merge-${runId}`}
-              checked={mergeStrategy === 'merge'}
-              onChange={() => onMergeStrategyChange('merge')}
-            />
-            {t('localAgentsWorktreeMergeStrategyMerge')}
-          </label>
-          <label className="oct-dv-radio">
-            <input
-              type="radio"
-              name={`dv-merge-${runId}`}
-              checked={mergeStrategy === 'squash'}
-              onChange={() => onMergeStrategyChange('squash')}
-            />
-            {t('localAgentsWorktreeMergeStrategySquash')}
-          </label>
-          <input
-            type="text"
-            value={commitMessage}
-            disabled={busyAction !== null}
-            placeholder={t('localAgentsWorktreeCommitPlaceholder')}
-            onChange={(e) => onCommitMessageChange(e.currentTarget.value)}
-          />
-          <button
-            type="button"
-            className="oct-dv-btn oct-dv-btn-primary"
-            disabled={busyAction !== null}
-            onClick={() => { void onMerge(); }}
-          >
-            {t('localAgentsWorktreeConfirmMerge')}
-          </button>
-          <button type="button" className="oct-dv-btn" disabled={busyAction !== null} onClick={() => onConfirmActionChange(null)}>
-            {t('localAgentsWorktreeCancel')}
-          </button>
-        </div>
-      )}
+      <WorktreeHistory worktree={worktree} t={t} className="oct-dv-subbar" />
 
       {!live && worktree.status === 'active' && confirmAction === 'discard' && (
         <div className="oct-dv-subbar" data-tone="error">
@@ -1982,17 +1901,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
 
       {feedback && (
         <div className="oct-dv-subbar" role={feedback.tone === 'error' ? 'alert' : 'status'} data-tone={feedback.tone}>
-          <div style={{ flex: '1 1 auto' }}>{feedback.conflicts ? <ConflictFiles conflicts={feedback.conflicts} t={t}/> : feedback.text}</div>
-          {feedback.conflict && !reviewOnly && !native && canResume && !live && worktree.status === 'active' && (
-            <button
-              type="button"
-              className="oct-dv-btn oct-dv-btn-primary"
-              disabled={busyAction !== null}
-              onClick={() => { void onResolveConflict(); }}
-            >
-              {busyAction === 'resolve' ? t('localAgentsWorktreeResolvingConflict') : t('localAgentsWorktreeResolveConflict')}
-            </button>
-          )}
+          <div style={{ flex: '1 1 auto' }}>{feedback.text}</div>
         </div>
       )}
 

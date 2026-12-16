@@ -2,7 +2,7 @@
 
 **这里生成一份供审阅或丢弃的单文件建议。** 在本地 DSH 项目主会话明确要求修改一个文件后，主助手调用原生 `local_agent_delegate`，每个新任务单独确认。自动选模和场景规则不能代替这次确认。
 
-要让 OpenCode 自己编辑多份文件、运行本地检查并交由智能合入复核，请用[原生受管工作树](architecture/opencode-native-worktree.md)，省略 `editPaths`。需要一次性写回当前项目时，另见[直接写入](architecture/opencode-direct-workspace.md)。
+要让 OpenCode 自己编辑多份文件、运行本地检查并由你手动合入，请用[原生受管工作树](architecture/opencode-native-worktree.md)，省略 `editPaths`。需要一次性写回当前项目时，另见[直接写入](architecture/opencode-direct-workspace.md)。
 
 ## 使用条件
 
@@ -33,7 +33,7 @@
 1. 核对原生审批提示中的项目、文件、提交和实际模型。确认后，任务与该文件内容会经 OpenCode Zen 发给免密模型，或通过你明确指定的原生登录发送给对应供应商。后者使用空工作区、禁用全部工具，只接收提示中获准发送的文件正文，内容可能保留在原生历史中。拒绝、取消、关闭审批或未能取得授权时不会提交模型提示。已发出的数据无法撤回。
 2. 后台回执只说明宿主接单。用同一个 `runId` 和 `turn` 调用 `local_agent_result({"run_id":"<runId>","turn":1})`。运行中可用同一组参数调用 `local_agent_cancel`。
 3. 对于 `completed` 的任务，核对 `evidence.writeBoundary` 为 `worktree`，且 `evidence.changedFiles` 仅含获批文件。在工作台该任务的差异视图核对增删。成功仅证明宿主已写入并读回实际差异，不包含编译、测试或正确性保证。
-4. 工作台标明「仅审阅，不写回原项目」。不采纳时选择**丢弃**并确认。若要采纳，请先审阅差异，再自行将需要的改动应用到原项目。专用工作树不参与自动清理、智能合并、冲突处理或手动合并。助手不能用 `local_agent_worktree` 代替用户处置它。修改需求请新建任务，再次审批。
+4. 工作台标明「仅审阅，不写回原项目」。不采纳时选择**丢弃**并确认。若要采纳，请先审阅差异，再自行将需要的改动应用到原项目。专用工作树不参与自动清理、冲突处理或手动合入。助手不能用 `local_agent_worktree` 代替用户处置它。修改需求请新建任务，再次审批。
 
 ## 实现与限制
 

@@ -39,11 +39,11 @@ test('worktree clients use prefixed same-origin endpoints and preserve backend o
   const cleaned = { ok: true, cleaned: ['one'], freedBytes: 123, skipped: [{ id: 'two', reason: 'live' }], snapshot };
   response = Response.json(cleaned);
   assert.deepEqual(await cleanupWorktrees({ mode: 'safe' }), cleaned);
-  assert.deepEqual(await cleanupWorktrees({ mode: 'selected', ids: ['one', 'two'] }), cleaned);
+  assert.deepEqual(await cleanupWorktrees({ mode: 'selected', selections: [{ id: 'one', token: 'a'.repeat(64) }, { id: 'two', token: 'b'.repeat(64) }] }), cleaned);
   assert.deepEqual(requests, [
     [base, 'GET', undefined], [base + '/reconcile', 'POST', {}],
     [base + '/reconcile', 'POST', { runId: 'run1', autoClean: true }], [base + '/smart-cleanup', 'POST', { language: 'en' }], [base + '/cleanup', 'POST', { mode: 'safe' }],
-    [base + '/cleanup', 'POST', { mode: 'selected', ids: ['one', 'two'] }],
+    [base + '/cleanup', 'POST', { mode: 'selected', selections: [{ id: 'one', token: 'a'.repeat(64) }, { id: 'two', token: 'b'.repeat(64) }] }],
   ]);
 
   for (const request of [fetchWorktreeStorage, reconcileWorktrees, () => cleanupWorktrees({ mode: 'safe' })]) {
@@ -141,4 +141,14 @@ test('workbench reuses an in-flight scan and the latest display, but refreshes a
   await view.load();
   assert.equal(view.cached()?.scannedAt, 1);
   assert.equal(fetch.mock.callCount(), 4);
+});
+
+test('offline UI runner rejects an explicitly empty scenario set before probing the browser', async () => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  for (const value of ['', ' , , ']) {
+    await assert.rejects(promisify(execFile)(process.execPath, ['scripts/test-ui-settings.mjs'], {
+      env: { ...process.env, PATH: '', DTR_TEST_SCENARIOS: value },
+    }), /DTR_TEST_SCENARIOS must select at least one scenario/);
+  }
 });

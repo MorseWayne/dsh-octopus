@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sameOrigin } from './account-route.ts';
 import { sessionsRoute, type ManageSessions } from './agent-sessions.ts';
 import { focuses, workloads } from '../../core/reviewed-routing.ts';
 import type { Context } from '@deepseek-ai/cordis';
@@ -10,8 +11,7 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
-  LOCAL_AGENT_SMART_MERGE_PATH, isSmartMergeBranch, type SmartMergeSelection, type SmartMergeTarget, type SmartMergeItem, type SmartMergeDecision, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
-  type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
+  isLocalMergeBranch,
   LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
   LOCAL_AGENT_RUNS_PATH,
@@ -27,12 +27,12 @@ import {
   type LocalAgentTranscriptItem,
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
-  type WorktreeCleanupResult,
+  type WorktreeCleanupRequest, type WorktreeCleanupResult,
   type SmartCleanupVerdict,
   type WorktreeStorageSnapshot,
 } from '../../core/local-agent-runs.ts';
 import { isDelegatedApprovalPolicy, isLocalAgentId, type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
-import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
+import { MANUAL_MERGE_PATH, MAX_MANUAL_MEMBERS, type ManualMergeRequest, type ManualMergeResult } from '../../core/manual-merge.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 
@@ -296,19 +296,14 @@ export interface LocalAgentRouteActions {
   handoff?: (runId: string, req: LocalAgentHandoffRequest, request?: Request) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   fileDiff?: (runId: string, path: string, options: { force: boolean }) => Promise<{ ok: true; diff: LocalAgentFileDiffResponse } | { ok: false; status: number; error: string }>;
   diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
-  preflight?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; preflight: WorktreeMergePreflight } | { ok: false; status: number; error: string }>;
-  prepareConflict?: (runId: string) => Promise<(WorktreeConflictPreparation & { run: LocalAgentRunSnapshot }) | { ok: false; status: number; error: string }>;
-  smartMergeDecision?: (request: SmartMergeDecision) => Promise<{ ok: true; item: SmartMergeItem } | { ok: false; error: string }>;
-  smartMergeTargets?: (sessionId: string) => Promise<SmartMergeTarget[]>;
-  smartMerge?: (sessionId: string, selections?: SmartMergeSelection[]) => Promise<{ ok: true; items: SmartMergeItem[] }>;
-  merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean; conflicts?: WorktreeConflictSummary; alreadyMerged?: boolean; code?: string; run?: LocalAgentRunSnapshot }>;
+  manualMerge?: (input: ManualMergeRequest, signal?: AbortSignal) => Promise<ManualMergeResult>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
   worktrees?: () => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
   reconcileWorktrees?: (options?: { runId?: string; autoClean?: boolean }) => Promise<
     | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
     | { ok: false; status: number; error: string }
   >;
-  cleanupWorktrees?: (options: { mode: 'safe' } | { mode: 'selected'; ids: string[] }) => Promise<WorktreeCleanupResult & { status?: number }>;
+  cleanupWorktrees?: (options: WorktreeCleanupRequest) => Promise<WorktreeCleanupResult & { status?: number }>;
   smartCleanup?: (signal: AbortSignal, language: 'en' | 'zh') => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }>;
 }
 
@@ -757,116 +752,40 @@ export function localAgentDiffRoute(actions: LocalAgentRouteActions) {
   };
 }
 
-function localAgentMergeReviewRoute(action: 'preflight' | 'prepareConflict', actions: LocalAgentRouteActions) {
-  const read = action === 'preflight';
-  const method = read ? 'GET' : 'POST';
-  return {
-    path: '/' + (read ? LOCAL_AGENT_PREFLIGHT_PATH : LOCAL_AGENT_PREPARE_CONFLICT_PATH),
-    methods: [method] as const,
-    requestBody: 'buffered' as const,
-    auth: 'required' as const,
-    async fetch(request: Request) {
-      const query = new URL(request.url).searchParams;
-      const body = read ? null : await request.json().catch(() => null);
-      const id = read ? query.get('runId') : body?.runId;
-      if (request.signal.aborted || request.method !== method || typeof id !== 'string' || !id.trim())
-        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
-      try {
-        const result = read ? await actions.preflight?.(id.trim(), { strategy: query.get('strategy') === 'squash' ? 'squash' : 'merge' })
-          : await actions.prepareConflict?.(id.trim());
-        if (!result) return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
-        return Response.json(result, { status: result.ok ? 200 : result.status, headers: noStore });
-      } catch (err) {
-        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
-      }
-    },
+export function manualMergeRoute(actions: LocalAgentRouteActions) {
+  const id = z.string().min(1).max(256).refine(v => v.trim() === v);
+  const member = z.strictObject({ runId: id, sessionId: id, turn: z.number().int().positive() });
+  const members = z.array(member).min(1).max(MAX_MANUAL_MEMBERS);
+  const oid = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
+  const plan = {
+    strategy: z.literal('squash'),
+    targetRef: z.string().max(4096).refine(v => v.startsWith('refs/heads/') && isLocalMergeBranch(v.slice(11))),
+    commitMessage: z.string().max(500).refine(v => !!v.trim() && !v.includes('\0')).optional(),
   };
-}
-
-export function localAgentSmartMergeDecisionRoute(actions: LocalAgentRouteActions) {
-  const id = z.string().min(1).max(256).refine(s => s === s.trim());
-  const schema = z.strictObject({ sessionId: id, runId: id, batchId: id, decisionToken: id,
-    turn: z.number().int().positive(), action: z.enum(['resolve', 'acknowledge', 'skip', 'revert', 'restore_backups']) });
+  const schema = z.discriminatedUnion('action', [
+    z.strictObject({ action: z.literal('settings'), autoCleanup: z.boolean().optional() }),
+    z.strictObject({ action: z.literal('targets'), members }),
+    z.strictObject({ action: z.literal('preflight'), members, ...plan }),
+    z.strictObject({ action: z.literal('commit'), ...plan, targetCommit: oid,
+      members: z.array(member.extend({ snapshot: z.string().regex(/^[a-f0-9]{64}$/) })).min(1).max(MAX_MANUAL_MEMBERS) }),
+    z.strictObject({ action: z.literal('restore_backups'), member, commit: oid, targetRef: plan.targetRef }),
+    z.strictObject({ action: z.literal('cleanup'), members, batchId: z.string().uuid(), commit: oid }),
+  ]);
   return {
-    path: '/' + LOCAL_AGENT_SMART_MERGE_PATH + '/decision',
+    path: '/' + MANUAL_MERGE_PATH,
     methods: ['POST'] as const, requestBody: 'buffered' as const, auth: 'required' as const,
     async fetch(request: Request) {
-      const body = schema.safeParse(await request.json().catch(() => null));
-      if (request.method !== 'POST' || request.signal.aborted || !body.success || !actions.smartMergeDecision)
+      const url = new URL(request.url);
+      if (!sameOrigin(request, url) || url.href !== url.origin + '/' + MANUAL_MERGE_PATH)
+        return Response.json({ ok: false, error: 'forbidden' }, { status: 403, headers: noStore });
+      if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(request.headers.get('content-type') ?? ''))
         return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
-      try {
-        const result = await actions.smartMergeDecision(body.data);
-        return Response.json(result, { status: result.ok ? 200 : 409, headers: noStore });
-      } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        return Response.json({ ok: false, error }, { status: error === 'decision_stale' ? 409 : 503, headers: noStore });
-      }
-    },
-  };
-}
-
-export function localAgentSmartMergeRoute(actions: LocalAgentRouteActions) {
-  const id = z.string().min(1).max(256).refine(value => value.trim() === value);
-  const selection = z.strictObject({ runId: id, turn: z.number().int().positive(), targetBranch: z.string().refine(isSmartMergeBranch),
-    targetSource: z.enum(['default', 'explicit']), batchId: id.optional(), retry: z.literal(true).optional() });
-  const schema = z.strictObject({ sessionId: id, selections: z.array(selection).min(1).optional() });
-  return {
-    path: '/' + LOCAL_AGENT_SMART_MERGE_PATH,
-    methods: ['GET', 'POST'] as const,
-    requestBody: 'buffered' as const,
-    auth: 'required' as const,
-    async fetch(request: Request) {
-      const invalid = () => Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
-      try {
-        if (request.method === 'GET') {
-          const params = new URL(request.url).searchParams;
-          const session = id.safeParse(params.get('sessionId'));
-          if (!session.success || params.size !== 1 || request.signal.aborted || !actions.smartMergeTargets) return invalid();
-          return Response.json({ ok: true, targets: await actions.smartMergeTargets(session.data) }, { headers: noStore });
-        }
-        const body = schema.safeParse(await request.json().catch(() => null));
-        if (request.method !== 'POST' || request.signal.aborted || !body.success || !actions.smartMerge) return invalid();
-        const { sessionId, selections } = body.data;
-        if (selections && new Set(selections.map(s => s.runId)).size !== selections.length) return invalid();
-        return Response.json(await actions.smartMerge(sessionId, selections), { headers: noStore });
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        const status = ['decision_stale', 'target_changed', 'target_required'].includes(reason) ? 409 : 503;
-        return Response.json({ ok: false, error: reason }, { status, headers: noStore });
-      }
-    },
-  };
-}
-
-export function localAgentMergeRoute(actions: LocalAgentRouteActions) {
-  return {
-    path: `/${LOCAL_AGENT_MERGE_PATH}`,
-    methods: ['POST'] as const,
-    requestBody: 'buffered' as const,
-    async fetch(request: Request): Promise<Response> {
-      if (request.signal.aborted || request.method !== 'POST' || !actions.merge) {
-        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
-      }
-      try {
-        const body = await request.json() as { runId?: unknown; strategy?: unknown; commitMessage?: unknown };
-        const runId = textInput(body?.runId);
-        if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
-        const strategy = body?.strategy === 'squash' ? 'squash' : body?.strategy === 'merge' ? 'merge' : undefined;
-        const commitMessage = typeof body?.commitMessage === 'string' ? body.commitMessage : undefined;
-        const options: WorktreeMergeOptions | undefined = (strategy || commitMessage !== undefined)
-          ? { ...(strategy ? { strategy } : {}), ...(commitMessage !== undefined ? { commitMessage } : {}) }
-          : undefined;
-        const result = await actions.merge(runId, options);
-        if (!result.ok) {
-          return Response.json(
-            result,
-            { status: result.status, headers: noStore },
-          );
-        }
-        return Response.json(result, { headers: noStore });
-      } catch {
-        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
-      }
+      const body = schema.safeParse(await request.json().catch(() => null));
+      if (request.method !== 'POST' || request.signal.aborted || !body.success || !actions.manualMerge)
+        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      const result = await actions.manualMerge(body.data, request.signal);
+      const status = result.ok ? 200 : ['target_write_denied', 'native_unauthorized'].includes(result.error) ? 403 : 409;
+      return Response.json(result, { status, headers: noStore });
     },
   };
 }
@@ -1024,34 +943,17 @@ function localAgentWorktreesCleanupRoute(actions: LocalAgentRouteActions) {
     requestBody: 'buffered' as const,
     auth: 'required' as const,
     async fetch(request: Request): Promise<Response> {
-      const body = await request.json().catch(() => null) as { mode?: unknown; ids?: unknown } | null;
-      if (request.signal.aborted || request.method !== 'POST' || !body || typeof body !== 'object' || Array.isArray(body)) {
+      const body = z.discriminatedUnion('mode', [
+        z.strictObject({ mode: z.literal('safe') }),
+        z.strictObject({ mode: z.literal('selected'), selections: z.array(z.strictObject({
+          id: z.string().min(1).max(256), token: z.string().regex(/^[0-9a-f]{64}$/),
+        })).min(1).max(MAX_SELECTED_WORKTREE_CLEANUP_IDS) }),
+      ]).safeParse(await request.json().catch(() => null));
+      if (request.signal.aborted || request.method !== 'POST' || !body.success)
         return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
-      }
-      if (!actions.cleanupWorktrees) {
+      if (!actions.cleanupWorktrees)
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
-      }
-      let options: { mode: 'safe' } | { mode: 'selected'; ids: string[] };
-      if (body.mode === 'safe') {
-        if (body.ids !== undefined) {
-          return Response.json({ ok: false, error: 'ids_not_allowed_for_safe_mode' }, { status: 400, headers: noStore });
-        }
-        options = { mode: 'safe' };
-      } else if (body.mode === 'selected') {
-        if (!Array.isArray(body.ids) || body.ids.length > MAX_SELECTED_WORKTREE_CLEANUP_IDS) {
-          return Response.json({ ok: false, error: 'invalid_ids' }, { status: 400, headers: noStore });
-        }
-        const ids: string[] = [];
-        for (const entry of body.ids) {
-          if (typeof entry !== 'string' || !entry.trim()) {
-            return Response.json({ ok: false, error: 'invalid_ids' }, { status: 400, headers: noStore });
-          }
-          ids.push(entry.trim());
-        }
-        options = { mode: 'selected', ids };
-      } else {
-        return Response.json({ ok: false, error: 'invalid_mode' }, { status: 400, headers: noStore });
-      }
+      const options = body.data;
       try {
         const result = await actions.cleanupWorktrees(options);
         if (!result.ok) {
@@ -1141,11 +1043,7 @@ export function installLocalAgentRunRoutes(
       ...(actions.queue ? [localAgentQueueRoute(actions)] : []),
       ...(actions.handoff ? [localAgentHandoffRoute(actions)] : []),
       ...(actions.diff || actions.fileDiff ? [localAgentDiffRoute(actions)] : []),
-      ...(actions.preflight ? [localAgentMergeReviewRoute('preflight', actions)] : []),
-      ...(actions.prepareConflict ? [localAgentMergeReviewRoute('prepareConflict', actions)] : []),
-      ...(actions.smartMergeDecision ? [localAgentSmartMergeDecisionRoute(actions)] : []),
-      ...(actions.smartMerge ? [localAgentSmartMergeRoute(actions)] : []),
-      ...(actions.merge ? [localAgentMergeRoute(actions)] : []),
+      ...(actions.manualMerge ? [manualMergeRoute(actions)] : []),
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
       ...(actions.delete ? [localAgentDeleteRoute(actions)] : []),
       ...(actions.worktrees ? [localAgentWorktreesRoute(actions)] : []),

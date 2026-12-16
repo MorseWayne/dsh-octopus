@@ -5,27 +5,28 @@ import { type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from '../src/
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { parseUnifiedDiff } from '../src/core/diff-annotations.ts';
 import { groupWorkbenchRuns } from '../src/ui/workbench-grouping.ts';
-import { clearSessionSmartMergeState, hasPendingWorktree, hasReviewOnlyWorktree, isOpenCodeEditWorktree, isRunPendingMerge, readWorktreeAgentMerge } from '../src/ui/worktree-agent-merge.ts';
+import { hasPendingWorktree, hasReviewOnlyWorktree, isOpenCodeEditWorktree, isRunPendingMerge, historySummary } from '../src/ui/worktree-state.ts';
 import { makeRun, makeWorktree, makeOpenCodeEditWorktree } from './fixtures/opencode-ui.ts';
 import { loadStatefulUiBundle } from './fixtures/stateful-ui.ts';
 import { makeT } from './native-ui-helpers.ts';
 
 const tZh = makeT('zh');
 const tEn = makeT('en');
+const receipt = { source: 'worker', delivery: 'answer', acceptance: 'not_requested', sideEffects: 'unknown' } as const;
 
-test('isOpenCodeEditWorktree type guard and merge-list exclusion keep openCodeEdit out of smart/auto merge while preserving Codex/AGY', () => {
+test('isOpenCodeEditWorktree type guard and merge-list exclusion keep openCodeEdit out of manual merge while preserving Codex/AGY', () => {
   const ocWt = makeOpenCodeEditWorktree();
-  const codexWt = makeWorktree();
+  const codexWt = makeWorktree({ directoryIdentity: '1/2' });
   assert.equal(isOpenCodeEditWorktree(ocWt), true);
   assert.equal(isOpenCodeEditWorktree(codexWt), false);
   assert.equal(isOpenCodeEditWorktree(undefined), false);
-  assert.equal(isOpenCodeEditWorktree({ ...codexWt, openCodeEdit: { project: '/repo' } } as LocalAgentWorktreeInfo), false);
+  assert.equal(isOpenCodeEditWorktree({ ...codexWt, openCodeEdit: { project: '/repo' } } as LocalAgentWorktreeInfo), true, 'partial metadata must still prevent publication');
 
   const ocWithFakeAgentMerge = makeOpenCodeEditWorktree({
     acknowledgedWithoutProof: true,
     agentMerge: { status: 'needs_attention', stage: 'awaiting_decision', outcome: 'conflict', turn: 1 },
   });
-  assert.equal(readWorktreeAgentMerge(ocWithFakeAgentMerge), undefined);
+  assert.equal(historySummary(ocWithFakeAgentMerge, tEn), undefined);
 
   const ocRun = makeRun({ runId: 'oc-1', agent: 'opencode', worktree: ocWt });
   const codexRun = makeRun({ runId: 'cx-1', agent: 'codex', worktree: codexWt });
@@ -41,7 +42,7 @@ test('isOpenCodeEditWorktree type guard and merge-list exclusion keep openCodeEd
   assert.equal(groups[0]!.pendingMergeCount, 1);
 });
 
-test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from smart/generic merge, keep View Diff on success, and execute confirmed Discard only', async t => {
+test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from manual merge, keep View Diff on success, and execute confirmed Discard only', async t => {
   const posts: Array<{ url: string; body: unknown }> = [];
   const openedSidebar: Array<{ runId: string; view?: string }> = [];
   const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
@@ -60,7 +61,6 @@ test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from smart
     export { LocalAgentActivityBadge, LocalAgentActivitySection } from './src/ui/LocalAgentActivitySection.tsx';
     export { LocalAgentDelegateToolView } from './src/ui/LocalAgentToolViews.tsx';
     export { observeLocalAgentRunsList, registerLocalAgentSidebarOpener } from './src/ui/local-agent-runs-client.ts';
-    export { clearSessionSmartMergeState } from './src/ui/worktree-agent-merge.ts';
   `;
 
   const h = await loadStatefulUiBundle(entrySource, {
@@ -100,18 +100,11 @@ test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from smart
           },
         }));
       }
-      if (init.method === 'GET' && parsed.pathname.endsWith('/runs/smart-merge')) {
-        assert.equal(parsed.searchParams.get('sessionId'), 'sess-mix');
-        return Response.json({ ok: true, targets: [{ repoRoot: '/repo', preferred: 'master', branches: ['master'] }] });
-      }
       if (init.method === 'POST') {
         const body = init.body ? JSON.parse(String(init.body)) : undefined;
         posts.push({ url: parsed.pathname, body });
         if (parsed.pathname.endsWith('/discard')) {
           return Response.json({ ok: true });
-        }
-        if (parsed.pathname.endsWith('/smart-merge')) {
-          return Response.json({ ok: true, batchId: 'b-1', items: [] });
         }
         return Response.json({ ok: false, error: 'unexpected_post' }, { status: 400 });
       }
@@ -120,8 +113,6 @@ test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from smart
   });
 
   t.after(() => {
-    h.exports.clearSessionSmartMergeState();
-    clearSessionSmartMergeState();
     for (const c of streams.values()) c.close();
   });
 
@@ -198,13 +189,13 @@ test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from smart
   assert.match(actFailed.html, />丢弃</);
   assert.match(actFailed.html, /仅审阅，不写回原项目/);
 
-  // 3. Mixed session (Codex mergeable + OpenCode openCodeEdit): smart merge only counts Codex (1), never includes openCodeEdit.
+  // 3. Mixed session (Codex mergeable + OpenCode openCodeEdit): only the Codex row offers a merge.
   const codexPending = makeRun({
     runId: 'cx-pend',
     sessionId: 'sess-mix',
     agent: 'codex',
     description: 'Codex feature change',
-    worktree: makeWorktree({ branch: 'octopus/cx-pend' }),
+    receipt, worktree: makeWorktree({ branch: 'octopus/cx-pend', directoryIdentity: '1/2' }),
   });
   const ocReview = makeRun({
     runId: 'oc-rev',
@@ -217,21 +208,9 @@ test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from smart
 
   h.resetHooks();
   const mixedDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix', t: tZh });
-  assert.match(mixedDock.html, /智能合入（1）/);
-  assert.doesNotMatch(mixedDock.html, /智能合入（2）/);
   assert.match(mixedDock.html, /仅审阅，不写回原项目/);
-  const mixedButton = () => h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix', t: tZh })
-    .controls.find(c => c.tag === 'button' && c.props['data-smart-merge-action'] === 'session')!;
-  await t.waitFor(() => assert.equal(mixedButton().props.disabled, false));
-  assert.equal(posts.some(p => p.url.endsWith('/smart-merge')), false);
-  mixedButton().props.onClick({});
-  await t.waitFor(() => assert.equal(posts.some(p => p.url.endsWith('/smart-merge')), true));
-  assert.deepEqual(posts.filter(p => p.url.endsWith('/smart-merge')), [{
-    url: '/dsh/api/octopus/runs/smart-merge',
-    body: { sessionId: 'sess-mix', selections: [
-      { runId: 'cx-pend', turn: 1, targetBranch: 'master', targetSource: 'default' },
-    ] },
-  }]);
+  assert.deepEqual(mixedDock.controls.filter(c => c.props['data-manual-merge']).map(c => c.props['data-manual-merge']), ['cx-pend']);
+  assert.equal(posts.length, 1, 'no merge requests while rendering');
 
   // 4. Activity Badge & Section + ToolView respect review-only isolation.
   const badge = h.render(h.exports.LocalAgentActivityBadge, { sessionId: 'sess-mix', t: tZh });
@@ -385,20 +364,14 @@ test('LocalAgentSessionView and WorktreeDiffReviewer hide unsupported merge/conf
     onSendAnnotations: async () => {},
     confirmAction: 'merge', // Even if passed 'merge', openCodeEdit must never render merge confirmation banner.
     onConfirmActionChange() {},
-    mergeStrategy: 'merge',
-    onMergeStrategyChange() {},
-    commitMessage: '',
-    onCommitMessageChange() {},
     busyAction: null,
     feedback: { tone: 'error', text: 'conflict', conflict: true },
-    onMerge: async () => {},
     onDiscard: async () => {},
-    onResolveConflict: async () => {},
   });
 
   assert.match(ocDiffView.html, /仅审阅，不写回原项目/);
   assert.match(ocDiffView.html, />丢弃改动</);
-  assert.doesNotMatch(ocDiffView.html, />合并到主分支</);
+  assert.doesNotMatch(ocDiffView.html, />合入</);
   assert.doesNotMatch(ocDiffView.html, />确认合并</);
   assert.doesNotMatch(ocDiffView.html, />交给它自己解冲突</);
   assert.doesNotMatch(ocDiffView.html, /打包发送/);
@@ -438,26 +411,21 @@ test('LocalAgentSessionView and WorktreeDiffReviewer hide unsupported merge/conf
     onSendAnnotations: async () => {},
     confirmAction: 'discard',
     onConfirmActionChange() {},
-    mergeStrategy: 'merge',
-    onMergeStrategyChange() {},
-    commitMessage: '',
-    onCommitMessageChange() {},
     busyAction: null,
     feedback: null,
-    onMerge: async () => {},
     onDiscard: async () => { discarded = true; },
-    onResolveConflict: async () => {},
   });
   assert.match(ocDiscardView.html, />确认丢弃</);
   const confirmBtn = ocDiscardView.controls.find(c => c.tag === 'button' && c.text === '确认丢弃')!;
   await confirmBtn.props.onClick();
   assert.equal(discarded, true);
 
-  // Control: ordinary Codex worktree keeps Merge, Resolve Conflict, Send Notes, and enabled gutter buttons.
+  // Control: ordinary Codex worktree keeps Merge, Send Notes, and enabled gutter buttons.
   h.resetHooks();
-  const codexWt = makeWorktree();
+  const codexWt = makeWorktree({ directoryIdentity: '1/2' });
   const cxDiffView = h.render(h.exports.WorktreeDiffReviewer, {
     runId: 'cx-sess-1',
+    run: makeRun({ runId: 'cx-sess-1', receipt, worktree: codexWt }),
     worktree: codexWt,
     diffData: { ...diffPayload, runId: 'cx-sess-1', worktree: codexWt },
     parsedFiles,
@@ -485,20 +453,14 @@ test('LocalAgentSessionView and WorktreeDiffReviewer hide unsupported merge/conf
     onSendAnnotations: async () => {},
     confirmAction: null,
     onConfirmActionChange() {},
-    mergeStrategy: 'merge',
-    onMergeStrategyChange() {},
-    commitMessage: '',
-    onCommitMessageChange() {},
     busyAction: null,
     feedback: { tone: 'error', text: 'conflict', conflict: true },
-    onMerge: async () => {},
     onDiscard: async () => {},
-    onResolveConflict: async () => {},
   });
   assert.doesNotMatch(cxDiffView.html, /仅审阅，不写回原项目/);
-  assert.match(cxDiffView.html, />合并到主分支</);
+  assert.match(cxDiffView.html, />合入</);
   assert.match(cxDiffView.html, />丢弃改动</);
-  assert.match(cxDiffView.html, />交给它自己解冲突</);
+  assert.doesNotMatch(cxDiffView.html, />交给它自己解冲突</);
   assert.match(cxDiffView.html, /打包发送 1 条批注/);
   assert.equal(posts.length, 0);
 });
@@ -554,7 +516,7 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
     description: 'Codex normal edit',
     phase: 'completed',
     canResume: true,
-    worktree: makeWorktree({ branch: 'octopus/cx-sv' }),
+    receipt, worktree: makeWorktree({ branch: 'octopus/cx-sv', directoryIdentity: '1/2' }),
   });
 
   const entrySource = `
@@ -626,8 +588,8 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
       if (parsed.pathname.endsWith('/diff')) {
         return Response.json({
           mode: 'summary',
-          runId: 'oc-sv-done',
-          worktree: ocWt,
+          runId: parsed.searchParams.get('runId'),
+          worktree: allRuns.find(r => r.runId === parsed.searchParams.get('runId'))?.worktree,
           files: [{ path: 'src/app.ts', status: 'modified', additions: 1, deletions: 0 }],
           diff: '',
           truncated: false,
@@ -669,7 +631,7 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
   assert.match(svDone.html, /仅审阅，不写回原项目/);
   assert.match(svDone.html, />查看 Diff</);
   assert.match(svDone.html, />丢弃改动</);
-  assert.doesNotMatch(svDone.html, />合并到主分支</);
+  assert.doesNotMatch(svDone.html, />合入</);
   assert.doesNotMatch(svDone.html, />交接给其他 Agent</);
   assert.doesNotMatch(svDone.html, /queued-not-supported/);
   assert.doesNotMatch(svDone.html, /class="dtr-sv-composer/);
@@ -682,7 +644,7 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
   assert.match(wbDone.html, /仅审阅，不写回原项目/);
   assert.match(wbDone.html, />全屏审阅 Diff</);
   assert.match(wbDone.html, />丢弃改动</);
-  assert.doesNotMatch(wbDone.html, />合并到主分支</);
+  assert.doesNotMatch(wbDone.html, />合入</);
   assert.doesNotMatch(wbDone.html, />交接给其他 Agent</);
   assert.doesNotMatch(wbDone.html, /class="dtr-sv-composer/);
 
@@ -716,7 +678,7 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
   const svCodex = h.render(h.exports.LocalAgentSessionInner, { runId: 'cx-sv-done', t: tZh });
   assert.doesNotMatch(svCodex.html, /仅审阅，不写回原项目/);
   assert.match(svCodex.html, />查看 Diff</);
-  assert.match(svCodex.html, />合并到主分支</);
+  assert.match(svCodex.html, />合入</);
   assert.match(svCodex.html, />丢弃改动</);
   assert.match(svCodex.html, /class="dtr-sv-composer"/);
 
@@ -746,10 +708,10 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
   assert.match(posts[0]!, /\/runs\/discard$/);
 });
 
-test('native OpenCode worktrees open a scoped review before any Smart merge POST across the dock, session and diff views', async t => {
+test('native OpenCode worktrees expose one manual merge button per current task across the dock, session and diff views', async t => {
   const sessionId = 'native-owner';
   const native = makeRun({runId:'native', sessionId, agent:'opencode', description:'Native changes',
-    worktree:makeWorktree({openCodeNative:true}), canResume:true, threadId:'test-thread'});
+    receipt,worktree:makeWorktree({openCodeNative:true,directoryIdentity:'1/2'}), canResume:true, threadId:'test-thread'});
   const runs = [native,
     makeRun({runId:'other',sessionId,description:'Second pending task',agent:'codex'}),
     makeRun({runId:'external',sessionId:'other-owner',description:'Wrong session'}),
@@ -761,7 +723,6 @@ test('native OpenCode worktrees open a scoped review before any Smart merge POST
     export { LocalAgentSessionInner } from './src/ui/LocalAgentSessionView.tsx';
     export { WorktreeDiffReviewer } from './src/ui/WorktreeDiffReviewer.tsx';
     export { observeLocalAgentRunsList } from './src/ui/local-agent-runs-client.ts';
-    export { clearSessionSmartMergeState, updateDockDisclosure } from './src/ui/worktree-agent-merge.ts';
   `,{
     window:{location:new URL('https://example.test/'),addEventListener(){},removeEventListener(){}},
     document:{baseURI:'https://example.test/',visibilityState:'visible',addEventListener(){},removeEventListener(){}},
@@ -772,11 +733,6 @@ test('native OpenCode worktrees open a scoped review before any Smart merge POST
         return Response.json({ok:true,items:[{runId:native.runId,turn:1,status:'processing',stage:'reviewing'}]});
       }
       reads.push(url.pathname);
-      if (url.pathname.endsWith('/runs/smart-merge')) {
-        assert.equal(init.method, 'GET');
-        assert.equal(url.searchParams.get('sessionId'), sessionId);
-        return Response.json({ok:true, targets:[{repoRoot:'/repo', preferred:'release/current', branches:['main','release/current']}]});
-      }
       if (url.pathname.endsWith('/stream')) {
         const data=url.searchParams.has('runId') ? {run:native} : {runs};
         return new Response(new ReadableStream({start(controller) {
@@ -791,10 +747,10 @@ test('native OpenCode worktrees open a scoped review before any Smart merge POST
   });
   const list=h.exports.observeLocalAgentRunsList(sessionId);
   const unsubscribe=list.subscribe(()=>{});
-  t.after(()=>{unsubscribe();h.resetHooks();h.exports.clearSessionSmartMergeState();});
+  t.after(()=>{unsubscribe();h.resetHooks();});
   await t.waitFor(()=>assert.equal(list.getSnapshot().loading,false));
   const safe = (html:string) => {
-    assert.match(html,/进入智能合入/);
+    assert.match(html,/data-manual-merge="native"/);
     assert.doesNotMatch(html,/>合并到主分支<|>合入主分支<|>一键合入<|>交给它自己解冲突<|name="(?:dtr|dv)-merge-/);
     assert.match(html,/>丢弃(?:改动)?</);
   };
@@ -808,55 +764,27 @@ test('native OpenCode worktrees open a scoped review before any Smart merge POST
       assert.match(view.html,workbench ? /全屏审阅 Diff/ : /查看 Diff/);
     });
     safe(view.html);
+    assert.match(view.html, /button\.dtr-sv-btn\[data-manual-merge\] \{ min-height: 44px/);
     assert.match(view.html,/class="dtr-sv-composer"/);
   }
   h.resetHooks();
-  const diff=h.render(h.exports.WorktreeDiffReviewer,{
-    ...sessionProps,sessionId,worktree:native.worktree,live:false,canResume:true,diffMode:'split',focusFile:null,
-    diffData:{files:[],diff:'',hasChanges:true,truncated:false},parsedFiles:[],loadingDiff:false,
+  const diffProps = {
+    ...sessionProps,run:native,worktree:native.worktree,live:false,canResume:true,diffMode:'split',focusFile:null,
+    diffData:{runId:native.runId,worktree:native.worktree,files:[],diff:'',hasChanges:true,truncated:false},parsedFiles:[],loadingDiff:false,
     viewedFiles:new Set<string>(),annotations:[{id:'n',file:'a',line:1,side:'new',code:'line',note:'inspect'}],
     confirmAction:'merge',feedback:{tone:'error',text:'conflict',conflict:true},busyAction:null,
-    onMerge:assert.fail,onResolveConflict:assert.fail,onConfirmActionChange:assert.fail,
-  });
+  };
+  const diff = h.render(h.exports.WorktreeDiffReviewer, diffProps);
   safe(diff.html);
+  for (const stale of [{ directoryIdentity: '2/3' }, { path: '/replacement' }, { repoRoot: '/different' }]) {
+    const changed = { ...native.worktree, ...stale };
+    for (const props of [{ ...diffProps, worktree: changed }, { ...diffProps, diffData: { ...diffProps.diffData, worktree: changed } }])
+      assert.doesNotMatch(h.render(h.exports.WorktreeDiffReviewer, props).html, /data-manual-merge="native"/);
+  }
   assert.match(diff.html,/打包发送 1 条批注/);
   h.resetHooks();
-  h.exports.updateDockDisclosure(sessionId,{type:'toggle'});
   const dock=h.render(h.exports.LocalAgentWorktreeDock,{sessionId,t:tZh});
-  assert.ok(dock.controls.some(c=>c.props['data-smart-merge-open']==='native'));
-  assert.equal(dock.controls.filter(c=>c.text===zh.wtMerge).length,1,'only the Codex row has a generic merge');
-  h.resetHooks();
-  const ownerless=h.render(h.exports.WorktreeActions,{run:{...native,sessionId:undefined},t:tEn});
-  assert.ok(ownerless.html.includes(en.wtSmartMergeNextOwner));
-  assert.ok(!ownerless.controls.some(c=>c.props['data-smart-merge-open'] || c.props['data-smart-merge-action']));
-  const stale=()=>h.render(h.exports.WorktreeActions,{run:{...native,runId:'gone'},t:tEn});
-  stale().controls.find(c=>c.props['data-smart-merge-open'])!.props.onClick();
-  assert.ok(stale().html.includes(en.wtNativeSmartMissing));
-  assert.ok(!stale().controls.some(c=>c.props['data-smart-merge-action']));
-  h.resetHooks();
-  const render=()=>h.render(h.exports.WorktreeActions,{run:native,t:tZh,mergeLabel:'wtQuickMerge'});
-  const quick=render();
-  safe(quick.html);
-  quick.controls.find(c=>c.props['data-smart-merge-open']==='native')!.props.onClick();
-  const scope=render();
-  assert.match(scope.html,/全部 2 个待合入工作树/);
-  assert.match(scope.html,/Second pending task/);
-  assert.doesNotMatch(scope.html,/Wrong session|Single-file proposal/);
-  assert.equal(posts.length,0,'opening only inspects the session scope');
-  assert.ok(!reads.some(path=>/preflight|conflict/.test(path)));
-  const startButton=()=>render().controls.find(c=>c.props['data-smart-merge-action']==='session')!;
-  await t.waitFor(()=>assert.equal(startButton().props.disabled,false));
-  assert.ok(reads.includes('/api/octopus/runs/smart-merge'));
-  assert.match(render().html,/目标分支 release\/current/);
-  assert.equal(posts.length,0);
-  const start=startButton();
-  assert.equal(start.props.disabled,false);
-  start.props.onClick();
-  start.props.onClick();
-  await t.waitFor(()=>assert.equal(posts.length,1));
-  assert.deepEqual(posts,[{path:'/api/octopus/runs/smart-merge',body:{sessionId,selections:[
-    {runId:'native',turn:1,targetBranch:'release/current',targetSource:'default'},
-    {runId:'other',turn:1,targetBranch:'release/current',targetSource:'default'},
-  ]}}]);
-  assert.ok(!posts.some(p=>/decision|prepare|preflight/.test(p.path)));
+  assert.deepEqual(dock.controls.filter(c => c.props['data-manual-merge']).map(c => c.props['data-manual-merge']), ['native']);
+  assert.doesNotMatch(dock.html, /Wrong session/);
+  assert.deepEqual(posts, []);
 });

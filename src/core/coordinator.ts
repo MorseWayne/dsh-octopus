@@ -18,3 +18,7 @@ const allowed = new Set([
 export function isCoordinatorTool(name: string): boolean {
   return allowed.has(name);
 }
+
+export const WORKTREE_REVIEW_GUIDANCE =
+  'Use local_agent_worktree for read-only inspect, diff and file_diff. Report findings and conflicts. ' +
+  'Only the user can merge or discard a worktree in the workbench. Never do so through tools, delegation, HTTP or shell.';

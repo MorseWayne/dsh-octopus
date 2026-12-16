@@ -1,4 +1,3 @@
-import type { WorktreeConflictSummary } from './local-agent-runs.ts';
 /**
  * Pure, browser-safe unified diff parser and line-anchored review annotation
  * prompt builder (used by both the right-sidebar UI and unit tests).
@@ -271,47 +270,6 @@ export function formatDiffAnnotationsPrompt(
 
   lines.push('After making the edits, run any relevant checks/tests for the touched areas and summarize what you changed for each note.');
   return lines.join('\n');
-}
-
-interface ConflictResolutionOptions {
-  conflicts?: WorktreeConflictSummary;
-  conflictMessages?: string[];
-  hostPrepared?: boolean;
-}
-
-export function buildConflictResolutionPrompt(
-  branch: string,
-  baseBranch: string,
-  detail?: string | ConflictResolutionOptions,
-  prepared?: ConflictResolutionOptions,
-): string {
-  const options = typeof detail === 'object' ? detail : prepared;
-  const errorDetail = typeof detail === 'string' ? detail : undefined;
-  const target = baseBranch && baseBranch !== 'HEAD' ? baseBranch : 'the base branch';
-  if (options?.hostPrepared || options?.conflicts) {
-    const conflicts = options.conflicts;
-    return [
-      `The Host has already synced the latest ${target} baseline into ${branch} and written standard conflict markers where Git supports them.`,
-      'Edit files only. Do NOT run git merge, git rebase, git commit, or mutate .git metadata.',
-      ...(conflicts?.onlyGenerated ? ['All source files merged cleanly. Only generated outputs need regeneration.'] :
-        ['Resolve source conflicts first, preserving intended changes from both sides.', ...(conflicts?.source ?? [])]),
-      ...(conflicts?.generated.length ? ['Regenerate these outputs with the project build command instead of hand-editing them:', ...conflicts.generated] : []),
-      ...(errorDetail ? [errorDetail] : []),
-      ...(options.conflictMessages ?? []),
-      'Verify no conflict markers remain, run the relevant typecheck and tests, and report back so the user can click "Merge to main".',
-    ].join('\n');
-  }
-  const parts = [
-    `Merging this isolated worktree branch (\`${branch}\`) into \`${target}\` stopped due to merge conflicts.`,
-    ...(errorDetail ? [`Conflict detail: ${errorDetail}`] : []),
-    '',
-    'Please resolve the conflicts cleanly inside this worktree:',
-    `1. Inspect the latest \`${target}\` branch and merge \`${target}\` into the current worktree branch (\`${branch}\`).`,
-    '2. Resolve every conflict carefully without dropping intended changes from either side.',
-    '3. Run relevant checks/tests to verify the merged result builds and passes.',
-    '4. Commit the resolved state on this worktree branch (do NOT push to remotes or modify files outside this worktree) and report a brief summary so I can merge it cleanly.',
-  ];
-  return parts.join('\n');
 }
 
 export interface HandoffPromptInput {

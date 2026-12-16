@@ -70,15 +70,15 @@ Open **Dispatch Center → Work style → Default mode for new sessions**:
 
 ![One chat assigns the fix and tests to separate worktrees, then reviews the combined changes before merging](docs/dispatch.svg)
 
-Suppose the investigation found that concurrent requests each start their own token refresh. Open the Git repository in a session with write access. Choose **Work style → File write policy → Isolated branch (Worktree)** and **Save changes**. Leave **Auto smart merge** off if you want to review the changes first.
+Suppose the investigation found that concurrent requests each start their own token refresh. Open the Git repository in a session with write access. Choose **Work style → File write policy → Isolated branch (Worktree)** and **Save changes**.
 
 Send this to the coordinator:
 
-> When a login expires, concurrent requests should trigger just one refresh. Agree on the expected behavior first. Split the implementation and regression tests into two parallel worktrees. One task should only change the request logic. The other should only add tests for concurrent requests and a failed refresh. Report what changed, which checks ran, and what remains unverified. Wait for my review before merging.
+> When a login expires, concurrent requests should trigger just one refresh. Agree on the expected behavior first. Split the implementation and regression tests into two parallel worktrees. One task should only change the request logic. The other should only add tests for concurrent requests and a failed refresh. Report what changed, which checks ran, and what remains unverified. Leave both worktrees for me to review and merge.
 
 1. **Follow the work.** Open both task cards in the Workbench. Use **Steer now** on supported runs to correct course, or **Queue** a follow-up for the next turn. **Hand off** to another agent if needed. The next agent gets editing access to an eligible worktree only if you explicitly transfer it.
 2. **Review the diffs.** Each diff shows changes against that task's starting point. Leave a comment on a line, such as “If refresh fails, pending requests must also finish.” Continue with the original agent when supported. The test branch may fail without the fix, so verify both changes together.
-3. **Merge.** Check the parent session and the target branch for each repository before choosing **Smart merge**. The parent chat reviews the batch, requests repairs when needed, and runs applicable checks on the combined result. A successful merge updates **only the displayed local branch**. It never pushes to a remote. No applicable checks is not a passing test result.
+3. **Merge the two tasks.** In **Worktrees → Batch merge**, select the repository, local target and both tasks. The selection starts empty. Choose **Review merge**, check the files and optional commit message, then confirm. For just one task, choose **Merge** on its card.
 
 <details>
 <summary>Write policies, uncommitted changes, and merge scope</summary>
@@ -86,10 +86,10 @@ Send this to the coordinator:
 - **Read-only** is the default policy. `scout` and `code-review` default to read-only. In plan mode, the coordinator can delegate only read-only research and cannot start edits or merge. Shell commands are blocked throughout plan mode, including pending entry and exit.
 - **Isolated branch (Worktree)** starts from `HEAD` by default. If the fix depends on local edits, enable **Copy uncommitted changes into new worktrees** before dispatch, or commit the baseline first. You can configure shared ignored directories and setup commands. OpenCode uses read-only dependency snapshots.
 - **Direct workspace write** is for eligible Standard sessions. Coordinator edits use isolated worktrees even when the global policy permits direct writes.
-- Smart merge uses the local branch named by the cached symbolic `origin/HEAD` when available. Otherwise it uses `main` or `master` if exactly one exists. If both or neither exist, choose a local branch in Workbench. Automatic merge waits for your choice. Octopus worktree branches are excluded. No fetch, branch creation, checkout switch or push is required.
-- To retry a retained worktree after a missing `main` error, select **Retry review**, verify the target, then choose **Retry selected**. Only checked worktrees enter this review. Clear all selections to return to the regular batch. Checkout recovery and revert use the original publication branch.
-- A regular merge targets the checked-out branch. Smart merge is required for native OpenCode worktree edits. If you have uncommitted changes in a target file, even on different lines, preserve them before retrying.
-- Auto smart merge is off by default. Enabling it queues only newly completed worktrees with changes, for review when the parent chat is idle. It does not replay the backlog. The repair limit defaults to two rounds and can be set to 0–3. Post-merge cleanup is a separate switch.
+- A batch can include up to 100 eligible worktrees from sessions you control. One repository (the same Git common directory) and one local branch make one group. Each group produces **one squash commit**. Submit other groups separately. Conflicts, overlapping local edits, partial staging or changed snapshots block the whole group before the branch moves.
+- Check the suggested branch. Octopus looks for a local branch matching the cached `origin/HEAD`, then an unambiguous `main` or `master`. You can select another existing local branch. Octopus excludes its work branches and never fetches, switches branches or pushes during a merge.
+- Ordinary and native OpenCode worktrees use the same manual flow. Single-file proposals are review or discard only. The merge runs Git safety checks without calling models or running project scripts. Run tests separately. If the reply is lost, choose **Check merge result**. Check the target history and use **Refresh & reconcile** in Worktrees. Recovery can finish a recorded checkout sync only after verifying publication. It never resubmits the commit.
+- **Automatically clean up worktrees after future manual merges** is off by default. Change it in Work style or the success dialog. It saves immediately, independently of other edits and storage cleanup. Cleanup checks the batch receipt, target commit and source state. Changed or unverifiable worktrees stay in place. Retry only retained items. Inspect partial cleanup in task history.
 
 </details>
 
@@ -161,7 +161,7 @@ Add `requiresShell: true` only when commands are necessary. Inspect capabilities
 | Changing the default didn't change my chat | Only new sessions inherit the default. You can switch a single blank session before sending its first message. |
 | The CLI isn't found, or a listed model can't take the task | Run `/octo doctor`. Check the executable on the DSH host, sign-in, quota, and required tools. A catalog listing does not confirm authorization for this turn. |
 | An OpenCode workspace tool failed | Check the task card's error code for an invalid request, authorization check, or execution error. Don't broaden write permissions as a first step. See the [diagnostics (中文)](docs/opencode.zh.md). |
-| A task finished but the checkout looks unchanged | Check whether it was read-only or used an isolated worktree. Review the latter before merging. With Auto smart merge off, a review alone does not authorize integration. |
+| A task finished but the checkout looks unchanged | Check the write policy and selected local branch. Review an isolated worktree and explicitly confirm its merge. A branch without a checkout only updates its Git ref. |
 
 ## Installation and upgrades
 

@@ -1291,7 +1291,8 @@ test('native edit approval sends only approved bytes, host replaces one private 
   const diff = await actions.diff!(runId);
   assert.ok(diff.ok);
   assert.match(diff.diff.diff, /-SOURCE_WITNESS\n\+REPLACED/);
-  assert.equal((await actions.merge!(runId)).ok, false);
+  assert.equal((await actions.manualMerge!({ action: 'preflight', strategy: 'squash', targetRef: 'refs/heads/main',
+    members: [{ sessionId: String(f.owner.id), runId, turn: 1 }] })).ok, false);
   assert.equal((await actions.resume!(runId, 'again')).ok, false);
   assert.ok((await actions.discard!(runId)).ok);
   assert.equal(existsSync(wt.path), false);
