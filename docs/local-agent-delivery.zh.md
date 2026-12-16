@@ -8,13 +8,13 @@
 | AGY 因策略拒绝而停下 | 查看本轮拒绝原因和已观察到的动作；插件拒绝不是用户亲手点了拒绝。不要为取得一个成功状态而扩大权限或换号重试。 |
 | 正式任务交回报告 | 对照原要求核对结果、证据和未完成项。写任务检查实际 diff，必要时独立跑测试；报告里说“通过了”不代替验收。 |
 | 写到一半被打断 | 保留现场，先核对已有变更，再决定是否显式续同一任务。没有 diff 或没有捕捉到工具调用，不能证明没有其他副作用。 |
-| OpenCode 修改代码 | 查本轮 `evidence.changedFiles` 并核对实际差异。[受管工作树](architecture/opencode-native-worktree.md)可在成功完成后续改，由用户审阅并手动合入。[直接写入](architecture/opencode-direct-workspace.md)只执行一轮，发布后取消不会撤销变更。[单文件建议](opencode-worktree.zh.md)只能审阅或丢弃。 |
+| OpenCode 修改代码 | 与 AGY / Codex 共用标准隔离工作树（`octopus/<runId>`）与统一 OS 沙箱（支持在自身分支安全 `git commit`）。完成后检查实际 diff、按需续聊、丢弃或由用户手动合入。详见 [OpenCode 使用说明](opencode.zh.md) 与 [ADR-0001](architecture/execution-foundation-adr.md)。 |
 | 看历史或重启后恢复 | 用派单回执的 `runId` **和** `turn` 查询 `local_agent_result`。不要把最新一轮的答复借给上一轮，也不要从旧版的“已完成”反推新回执。 |
 
 ## 怎么派一单
 
 - `smart_subagent` 的 `image` 或 `constraints.requiresImage` 只筛选视觉模型。实际附图用 `imagePaths`，申请本轮额外只读文件或目录用 `readPaths`。本地直派对应 `image_paths` 和 `read_paths`，续聊时需重新提供。
-- Codex 支持图片，当前 RPC 没有单独授予额外只读根的接口。嵌入式 AGY 支持两类输入，读写都需要可隔离的子会话，图片还需模型和 ACP 会话支持。OpenCode、普通 DSH 子助手和原生 Team 当前不接收这两类输入。预演只检查是否需要交付，实际提交仍会校验路径和权限。没有符合既有规则的候选时会拒绝派单，路径不会改写进 DSH 提示词。
+- Codex 支持图片，当前 RPC 没有单独授予额外只读根的接口。嵌入式 AGY 与受限 OpenCode 均支持两类输入（图片还需所选模型声明 `imageInput`）。普通 DSH 子助手和原生 Team 当前不接收这两类输入。预演只检查是否需要交付，实际提交仍会校验路径和权限。没有符合既有规则的候选时会拒绝派单，路径不会改写进 DSH 提示词。
 - 只需读几个文件：派单时给出工作区内的文件路径，不用要求 shell。必须自己找文件时，派单方可在 `constraints` 声明 `requiresDirectoryListing`（列目录）或 `requiresWorkspaceSearch`（跨文件搜内容）。只有确实要执行命令时才声明 `requiresShell`。没法满足的候选在开跑前被筛掉，路由不会因此扩大权限。旧版 POSIX ACP 允许的少数固定目录查询，不等于通用终端或全文搜索。
 - 需要正式产物：`local_agent_delegate` 用 `require_task_report: true`，`smart_subagent` 用 `requireTaskReport: true`。后者不会回退给不支持本地回执的执行器。可写 AGY 自动要求报告；其他执行器也可显式要求，普通问答不必套模板。
 

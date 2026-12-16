@@ -1,5 +1,7 @@
 # DSH Octopus 架构与实施基线
 
+> 核心架构决策另见 [ADR-0001：统一本地执行与 OS 沙箱安全底座](execution-foundation-adr.md) 与 [ADR-0002：架构分层治理、通用 ACP 适配与前端单轨统一](platform-evolution-adr.md)。
+
 DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心是智能路由，即「1 个中央智能路由主脑 + 多条独立工作树执行触手」。默认交互是提交任务，由路由器选择执行器、账号、模型和推理档位。用户可以固定其中一项，查看选择依据，并在执行中接管任务。
 
 ## v4 工作台接口
@@ -41,7 +43,7 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 
 **第二层 · 任务工作台运行时**位于 `src/adapter/dsh/`。界面操作与 `local_agent_delegate` 共用运行记录、轮次、取消、队列、输出与续跑。派前检查先于建树。工作树从任务起点隔离脏工作区，保留可审查的 diff，由用户选择本地目标手动合入或丢弃。写边界决定可以改哪里，审批策略决定某项操作由谁批准，两者分别检查。每轮按授权建立 Reverse MCP 能力桥，随轮次回收。仅适配层可以引入 DSH 运行时包。UI 通过核心类型、工具结果和宿主路由读取状态，与适配层互不导入。
 
-**第三层 · 执行器与协议**位于 `src/adapter/agents/`。向 `AgentAdapterRegistry` 注册含有 `manifest`、`probe`、`executeTurn` 的对象即可扩展。探测返回实时模型和可选账号，执行消费最终账号、模型、工作目录、写边界、取消信号及续跑上下文。CodexAdapter 通过 App Server JSON-RPC 探测和执行。第一阶段的 AGY 适配器沿用 CLI 探测与 ACP 执行。第二阶段将独立插件 `@morsewayne/dsh-agy-acp` 的完整实现并入 `src/adapter/engines/agy/`，由同一个进程内引擎服务主提供方与委派适配器。OpenCode 2.5.1 通过同一 SPI 接入。启用后可点名或绑定场景，另开 `autoParticipate` 才会把确认免费的免密模型和所有可执行的原生登录模型加入自动候选。具名账号按完整模型 ID 和账号绑定核验。工作树和直接写入还需满足各自的开关、全局策略、模型能力及父会话授权。见 [OpenCode 使用说明](../opencode.zh.md)。
+**第三层 · 执行器与协议**位于 `src/adapter/agents/`，共享底层位于 `src/adapter/sandbox/` 与 `src/adapter/acp/`（严格禁止反向依赖 `engines/`、`agents/`、`dsh/` 或宿主包）。向 `AgentAdapterRegistry` 注册含有 `manifest`、`probe`、`executeTurn` 的对象即可扩展。探测返回实时模型和可选账号，执行消费最终账号、模型、工作目录、写边界、取消信号及续跑上下文。内置实现包括 Codex（App Server JSON-RPC）、嵌入式 AGY 引擎（`src/adapter/engines/agy/`）与 OpenCode（语义版本 `>= 2.0.0`，走统一 OS 沙箱 + 共享 ACP 运行时，见 [OpenCode 使用说明](../opencode.zh.md)）；此外提供配置驱动的 [通用 ACP v1 适配器](../../src/adapter/agents/generic-acp-adapter.ts)，支持按需热注册任意遵循标准 ACP v1（JSON-RPC over stdio）的本机 CLI（内置 Gemini CLI / Goose / Custom ACP CLI 命令模板，暂不接入 Claude Code）。前端已统一为单一 React + TSX 架构（`src/ui/design/`、`src/ui/store/`、`src/ui/features/`），彻底废除旧双轨 `src/ui/agy/`。
 
 ### 接入下一个执行器：先做一个只能回答文本的版本
 

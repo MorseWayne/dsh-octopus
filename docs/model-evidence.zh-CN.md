@@ -76,5 +76,5 @@
 ## 如何维护
 
 1. 新增或更新订阅模型时，先核验官方订阅/退役页面与精确模型 ID，再核对 AA 同一主版本（当前 v5.0.2）的同档位对比页；缺失分数必须留 `null`。
-2. 产品规格与所属订阅改 [capability-atlas.ts](<../src/core/capability-atlas.ts>)，模型级同口径跑分与渠道特有覆盖改 [model-evidence.ts](<../src/core/model-evidence.ts>)，一键推荐名单改 [recommendations.ts](<../src/core/recommendations.ts>)，并同步版本号与本文。
+2. 产品规格与所属订阅改 [capability-atlas.ts](<../src/core/capability-atlas.ts>)，模型级同口径跑分与渠道特有覆盖改 [model-evidence.ts](<../src/core/model-evidence.ts>)，场景路由推荐改 [scenario-routing.ts](<../src/core/scenario-routing.ts>)，并同步版本号与本文。
 3. 每次更新后在项目目录运行 `npm run check`（依次执行类型检查、全部单元测试与本地 `lib/` 产物构建），沿用本地 `link:` 安装方式更新插件即可。
