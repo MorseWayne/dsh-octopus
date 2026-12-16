@@ -4,7 +4,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-session-data';
 import { realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
+import { isWithinRoots } from '../sandbox/path-policy.ts';
 
 const keys = ['sandboxMode', 'workingDirectory', 'workingDirectoryHost'] as const;
 function denied(): never { throw new Error('target_write_denied'); }

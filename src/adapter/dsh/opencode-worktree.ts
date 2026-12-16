@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import type { LocalAgentDiffResponse, LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
-import { isProtectedExternalReadPath } from '../engines/agy/runtime/permission-manager.ts';
+import { isProtectedExternalReadPath } from '../sandbox/path-policy.ts';
 
 const limit = 16 * 1024;
 const refused = () => new PreparationRefused('[opencode_denied] Cannot verify this single-file worktree or its original Git source.');

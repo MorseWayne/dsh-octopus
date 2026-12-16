@@ -10,7 +10,7 @@ import { createAgentConfinement } from '../sandbox/confinement.ts';
 import type { HostSandboxConfine } from '../sandbox/types.ts';
 import { createAccountCodexAdapter } from '../agents/codex-account-adapter.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
-import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
+import { isWithinRoots } from '../sandbox/path-policy.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
 import { createManagedService } from '../engines/opencode/managed-service.ts';
 import { createNativeLogin } from '../engines/opencode/native-login.ts';

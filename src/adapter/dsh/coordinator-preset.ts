@@ -6,7 +6,7 @@ import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME } from '../../core/agy-types.ts';
 import { COORDINATOR_PRESET, isCoordinatorTool } from '../../core/coordinator.ts';
-import { hasSensitiveTargetInRoots, isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
+import { hasSensitiveTargetInRoots, isWithinRoots } from '../sandbox/path-policy.ts';
 
 export const name = 'octopus-coordinator-tools';
 export const inject = ['agents', 'tools', 'workingDirectory'];

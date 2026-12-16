@@ -26,7 +26,7 @@ import {
 } from '../../core/host-tool-policy.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { safeSlice } from '../../core/local-agent-runs.ts';
-import { sanitizeAdditionalReadRoots } from '../engines/agy/runtime/permission-manager.ts';
+import { sanitizeAdditionalReadRoots } from '../sandbox/path-policy.ts';
 import { verifiedToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
 import { resolveStdioBridgeInvocation } from './local-agent-stdio-bridge.ts';
 
