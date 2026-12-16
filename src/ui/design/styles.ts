@@ -6,8 +6,11 @@
 export const UNIFIED_UI_STYLE_ID = 'oct-unified-design-system';
 
 export const UNIFIED_DESIGN_CSS = `
-:root {
-  --oct-bg: var(--dsw-alias-bg-base, transparent);
+.oct-ds-root,
+.oct-ds-modal-backdrop,
+.oct-ds-modal-dialog,
+.oct-ds-header-trigger {
+  --oct-bg: var(--dsw-alias-bg-base, Canvas);
   --oct-surface: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.04));
   --oct-surface-raised: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.07));
   --oct-surface-hover: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.1));
@@ -17,6 +20,9 @@ export const UNIFIED_DESIGN_CSS = `
   --oct-text-muted: var(--dsw-alias-label-secondary, rgba(127, 127, 127, 0.82));
   --oct-accent: var(--dsw-alias-brand-primary, #3b82f6);
   --oct-accent-soft: color-mix(in srgb, var(--oct-accent) 12%, transparent);
+  --oct-btn-primary-bg: var(--dsw-alias-button-primary-fill, var(--oct-accent));
+  --oct-btn-primary-hover: var(--dsw-alias-button-primary-hover, var(--oct-btn-primary-bg));
+  --oct-btn-primary-fg: var(--dsw-alias-label-primary-foreground, var(--dsw-alias-label-on-color, #ffffff));
   --oct-success: var(--dsw-alias-state-success-primary, #2e9b60);
   --oct-success-soft: color-mix(in srgb, var(--oct-success) 13%, transparent);
   --oct-warn: var(--dsw-alias-state-warn-label, #c68616);
@@ -115,7 +121,7 @@ export const UNIFIED_DESIGN_CSS = `
 .oct-ds-seg-item[data-active="true"] {
   background: var(--oct-bg);
   color: var(--oct-text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), inset 0 0 0 1px var(--oct-border);
 }
 
 .oct-ds-btn {
@@ -142,11 +148,13 @@ export const UNIFIED_DESIGN_CSS = `
   cursor: not-allowed;
 }
 .oct-ds-btn[data-tone="primary"] {
-  background: var(--oct-accent);
-  border-color: var(--oct-accent);
-  color: #fff;
+  background: var(--oct-btn-primary-bg);
+  border-color: var(--oct-btn-primary-bg);
+  color: var(--oct-btn-primary-fg);
 }
 .oct-ds-btn[data-tone="primary"]:hover:not(:disabled) {
+  background: var(--oct-btn-primary-hover);
+  border-color: var(--oct-btn-primary-hover);
   opacity: 0.92;
 }
 .oct-ds-btn[data-tone="danger"] {
@@ -249,7 +257,7 @@ export const UNIFIED_DESIGN_CSS = `
   box-sizing: border-box;
   border: 1px solid var(--oct-border-strong);
   border-radius: var(--oct-radius-sm);
-  background: var(--oct-bg);
+  background: var(--dsw-specific-input-major, var(--oct-bg));
   color: var(--oct-text);
   font-size: var(--oct-text-md);
   padding: 6px 10px;
@@ -261,7 +269,7 @@ export const UNIFIED_DESIGN_CSS = `
   border-color: var(--oct-accent);
 }
 .oct-ds-mono {
-  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-variant-numeric: tabular-nums;
 }
 .oct-ds-num {
@@ -305,7 +313,7 @@ export const UNIFIED_DESIGN_CSS = `
   position: fixed;
   inset: 0;
   z-index: 1200;
-  background: rgba(15, 20, 28, 0.56);
+  background: var(--dsw-alias-bg-mask-1, rgba(15, 20, 28, 0.56));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -314,7 +322,7 @@ export const UNIFIED_DESIGN_CSS = `
 .oct-ds-modal-dialog {
   width: min(920px, 100%);
   max-height: min(86vh, 860px);
-  background: var(--dsw-alias-bg-layer-0, #fff);
+  background: var(--dsw-alias-bg-base, #fff);
   color: var(--oct-text);
   border: 1px solid var(--oct-border-strong);
   border-radius: var(--oct-radius-lg);

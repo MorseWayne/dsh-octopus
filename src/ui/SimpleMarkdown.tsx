@@ -120,7 +120,7 @@ const MARKDOWN_STYLES = `
 }
 .dtr-md th {
   font-weight: 600;
-  background: var(--dsw-alias-bg-subtle, rgba(128,128,128,.08));
+  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,.08));
 }
 `;
 

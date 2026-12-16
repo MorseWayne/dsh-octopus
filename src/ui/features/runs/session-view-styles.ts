@@ -21,7 +21,7 @@ ${routeEvidenceStyles}
   gap: 6px;
   padding: 12px 16px 10px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
-  background: var(--dsw-alias-bg-surface, transparent);
+  background: var(--dsw-alias-bg-layer-1, transparent);
 }
 .dtr-sv-top {
   display: flex;
@@ -56,7 +56,7 @@ ${routeEvidenceStyles}
 .dtr-sv .oct-routing-details[open] { position: static; }
 .dtr-sv .oct-routing-tray { position: absolute; z-index: 5; right: 12px; top: calc(100% - 6px); box-sizing: border-box; width: min(390px, 100% - 24px);
   max-height: min(50vh, 460px); overflow: auto; overflow-wrap: anywhere; line-height: 1.5; font-size: 12px;
-  color: var(--dsw-alias-label-secondary, color-mix(in srgb, CanvasText 74%, Canvas)); padding: 12px; border: 1px solid var(--dsw-alias-border-l2, #888); border-radius: 8px; background: var(--dsw-alias-bg-surface, Canvas); box-shadow: 0 6px 20px rgba(0,0,0,.15); }
+  color: var(--dsw-alias-label-secondary, color-mix(in srgb, CanvasText 74%, Canvas)); padding: 12px; border: 1px solid var(--dsw-alias-border-l2, #888); border-radius: 8px; background: var(--dsw-alias-bg-layer-2, Canvas); box-shadow: 0 6px 20px rgba(0,0,0,.15); }
 .dtr-sv .oct-routing-tray p { margin: 4px 0; }
 .dtr-sv-scroll-wrap { position: relative; display: flex; flex: 1 1 auto; min-height: 0; }
 .dtr-sv-scroll-wrap .dtr-sv-scroll-bottom { position: absolute; bottom: 12px; right: 24px; z-index: 2; border-radius: 50%; }
@@ -103,7 +103,7 @@ ${routeEvidenceStyles}
   gap: 4px;
   padding: 1px 6px;
   border-radius: var(--dsw-radius-xs, 4px);
-  background: var(--dsw-alias-bg-subtle, rgba(128,128,128,.12));
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12));
   color: var(--dsw-alias-label-secondary, inherit);
   font-size: 11px;
   line-height: 16px;
@@ -237,7 +237,7 @@ ${routeEvidenceStyles}
   gap: 10px;
   padding: 9px 16px;
   border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
-  background: var(--dsw-alias-bg-surface, transparent);
+  background: var(--dsw-alias-bg-layer-1, transparent);
   font-size: 12px;
   color: var(--dsw-alias-label-tertiary, #888);
 }
@@ -539,7 +539,7 @@ ${routeEvidenceStyles}
   padding: 7px 10px;
   border-radius: 8px;
   border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
-  background: var(--dsw-alias-bg-subtle, rgba(128,128,128,.06));
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.06));
   font-size: 12px;
 }
 .dtr-sv-queue-head {
@@ -623,7 +623,7 @@ ${routeEvidenceStyles}
   gap: 6px;
   padding: 10px 14px;
   border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2));
-  background: var(--dsw-alias-bg-surface, transparent);
+  background: var(--dsw-alias-bg-base, transparent);
 }
 .dtr-sv-composer-row {
   display: grid;
@@ -634,7 +634,7 @@ ${routeEvidenceStyles}
   padding: 8px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
   border-radius: 16px;
-  background: var(--dsw-alias-bg-surface, transparent);
+  background: var(--dsw-alias-bg-layer-1, transparent);
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: end;
   gap: 8px;
