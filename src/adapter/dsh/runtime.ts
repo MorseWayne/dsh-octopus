@@ -9,6 +9,7 @@ import { signedInOpenCodeAdapter } from '../agents/opencode-adapter.ts';
 import { createAgentConfinement } from '../sandbox/confinement.ts';
 import type { HostSandboxConfine } from '../sandbox/types.ts';
 import { createAccountCodexAdapter } from '../agents/codex-account-adapter.ts';
+import { createGenericAcpAdapter } from '../agents/generic-acp-adapter.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { isWithinRoots } from '../sandbox/path-policy.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
@@ -35,7 +36,7 @@ import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-
 import { installLocalAgentRunRoutes } from './local-agent-run-routes.ts';
 import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { effectiveLocalAgentsConfig, localAgentWritePolicySummary } from '../../core/local-agents.ts';
+import { effectiveLocalAgentsConfig, genericAcpConfigFingerprint, localAgentWritePolicySummary } from '../../core/local-agents.ts';
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
 import { promptString, CATEGORY_METADATA_BOUNDARY } from '../../core/prompt-metadata.ts';
 import { scenarioRule } from '../../core/scenario-routing.ts';
@@ -57,6 +58,9 @@ export class OctopusRouter {
   readonly codexAccounts: CodexAccounts;
   private readonly ctx: Context;
   private readonly configuration: Config;
+  private readonly customAcpIds = new Set<string>();
+  private customAcpDigest = '';
+  private readonly syncCustomAcpAdapters: () => void;
   constructor(ctx: Context, configuration: Config, dependencies?: AdapterOptions & {
     coverage?: HostToolCoverage;
     localAgentDiscovery?: LocalAgentDiscovery;
@@ -106,19 +110,35 @@ export class OctopusRouter {
     login.checkSettings();
     this.providerLifetime.signal.addEventListener('abort', login.dispose, { once: true });
     ctx.on('loader/volatile-update', login.checkSettings);
+    const confinement = createAgentConfinement({
+      hostSandbox: ctx.get('sandbox') as HostSandboxConfine | undefined,
+      stateDir,
+    });
+    const adapterRegistry = dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
+      createAccountCodexAdapter(this.codexAccounts), createEmbeddedAgyAdapter(this.agyEngine),
+      signedInOpenCodeAdapter(stateDir, login, confinement),
+    ]);
+    this.syncCustomAcpAdapters = () => {
+      if (this.stopped) return;
+      const custom = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).customAcpAgents ?? [];
+      const digest = genericAcpConfigFingerprint(custom);
+      if (digest === this.customAcpDigest) return;
+      this.customAcpDigest = digest;
+      const changed = adapterRegistry.syncManaged(
+        this.customAcpIds,
+        custom.map(spec => createGenericAcpAdapter(spec, { confinement, stateDir })),
+      );
+      if (changed) this.localAgents?.discovery.invalidate();
+    };
+    this.syncCustomAcpAdapters();
+    ctx.on('loader/volatile-update', this.syncCustomAcpAdapters);
     this.localAgents = new LocalAgentTools(ctx, {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
       mode: a => sessionMode(ctx, a),
       waitBinding: (owner, callId) => this.agyEngine.active ? this.agyEngine.waitBinding(owner.id, callId) : undefined,
     }, {
-      adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
-        createAccountCodexAdapter(this.codexAccounts), createEmbeddedAgyAdapter(this.agyEngine),
-        signedInOpenCodeAdapter(stateDir, login, createAgentConfinement({
-          hostSandbox: ctx.get('sandbox') as HostSandboxConfine | undefined,
-          stateDir,
-        })),
-      ]),
+      adapterRegistry,
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
       policy: configuration.localAgentExecution,

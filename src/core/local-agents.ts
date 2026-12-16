@@ -14,7 +14,9 @@ import {
   IncompatibleEffortProfile, endpointRank, resolveScenarioEffort, selectedModelEffort, scenarioRule, SCENARIO_GROUPS,
   type Difficulty, type EffortProfile, type RouteEndpoint, type ScenarioRouteRule
 } from './scenario-routing.ts';
+import { genericAcpConfigFingerprint, parseGenericAcpAgents, type GenericAcpAgentConfig } from './generic-acp.ts';
 export * from './agent-adapter.ts';
+export * from './generic-acp.ts';
 
 export * from './host-tool-policy.ts';
 
@@ -91,6 +93,8 @@ export interface LocalAgentsConfig {
   agyPermissionReview?: boolean;
   hostCapabilities?: LocalAgentHostCapabilitiesConfig;
   agents: Record<'codex' | 'agy', LocalAgentEntryConfig> & Record<string, LocalAgentEntryConfig>;
+  /** User-configured generic ACP v1 local CLI executors (e.g. Gemini CLI, Goose, custom ACP). */
+  customAcpAgents?: GenericAcpAgentConfig[];
   exceptions: LocalAgentException[];
   /** Three-tier write policy: read-only (default), automatic isolated Git worktree, or direct workspace-write. */
   writePolicy: LocalAgentWritePolicy;
@@ -216,13 +220,18 @@ export function participatesInRoute(id: string, manifest: AgentCapabilityManifes
   if (request.agent) return false;
   if (id === 'opencode' && config?.agents.opencode?.enabled && automaticParticipation(id, config) &&
       !request.rule?.primary && !request.rule?.fallback) return true;
+  if (!isBuiltinLocalAgentId(id) && config?.agents[id]?.enabled && config.agents[id]?.autoParticipate === true &&
+      !request.rule?.primary && !request.rule?.fallback) return true;
   return [request.rule?.primary, request.rule?.fallback].some(e => e?.channel === 'local' && e.agent === id && (!request.model || e.model === request.model));
 }
 
 export function localDiscoveryKey(config: LocalAgentsConfig): string {
   const extra = Object.keys(config.agents).filter(id => !isBuiltinLocalAgentId(id)).sort();
-  return JSON.stringify([...LOCAL_AGENT_IDS.map(id => [localAgentEnabled(config, id), config.agents[id]?.command ?? '']),
-    ...extra.map(id => [id, config.agents[id]!.enabled, config.agents[id]!.command ?? ''])]);
+  return JSON.stringify([
+    ...LOCAL_AGENT_IDS.map(id => [localAgentEnabled(config, id), config.agents[id]?.command ?? '']),
+    ...extra.map(id => [id, config.agents[id]!.enabled, config.agents[id]!.command ?? '']),
+    ...(config.customAcpAgents?.length ? [genericAcpConfigFingerprint(config.customAcpAgents)] : []),
+  ]);
 }
 
 export function isLocalAgentId(value: unknown): value is LocalAgentId {
@@ -392,6 +401,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     'hostCapabilities',
     'priority',
     'agents',
+    'customAcpAgents',
     'exceptions',
     'allowWrite',
     'writePolicy',
@@ -411,6 +421,11 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
   }
 
   if (Object.hasOwn(src, 'priority') && src.priority !== 'dsh-first' && src.priority !== 'local-first') fail(basePath + '.priority','unknown legacy priority');
+  const customAcpAgents = Object.hasOwn(src, 'customAcpAgents') && src.customAcpAgents !== undefined
+    ? parseGenericAcpAgents(src.customAcpAgents, `${basePath}.customAcpAgents`)
+    : [];
+  const customAcpIds = new Set(customAcpAgents.map(a => a.id));
+
   const agents: LocalAgentsConfig['agents'] = {
     codex: { ...defaults.agents.codex },
     agy: { ...defaults.agents.agy },
@@ -425,8 +440,8 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
       if (typeof entry.enabled !== 'boolean') fail(`${entryPath}.enabled`, 'must be a boolean');
       const parsed: LocalAgentEntryConfig = { enabled: entry.enabled };
       if (Object.hasOwn(entry, 'autoParticipate')) {
-        if (!isBuiltinLocalAgentId(id) || typeof entry.autoParticipate !== 'boolean')
-          fail(entryPath + '.autoParticipate', 'expected a boolean for a built-in agent');
+        if ((!isBuiltinLocalAgentId(id) && !customAcpIds.has(id)) || typeof entry.autoParticipate !== 'boolean')
+          fail(entryPath + '.autoParticipate', 'expected a boolean for a built-in or custom ACP agent');
         parsed.autoParticipate = entry.autoParticipate;
       }
       if (Object.hasOwn(entry, 'fastMode')) {
@@ -557,6 +572,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     ...(typeof src.agyPermissionReview === 'boolean' ? { agyPermissionReview: src.agyPermissionReview } : {}),
     ...(Object.hasOwn(src, 'hostCapabilities') ? { hostCapabilities: parseHostCapabilities(src.hostCapabilities, `${basePath}.hostCapabilities`) } : {}),
     agents,
+    ...(customAcpAgents.length ? { customAcpAgents } : {}),
     exceptions,
     writePolicy,
     timeoutSeconds,

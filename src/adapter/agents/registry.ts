@@ -18,6 +18,42 @@ export class AgentAdapterRegistry {
     for (const listener of this.listeners) listener();
   }
 
+  unregister(id: string): boolean {
+    if (!this.entries.delete(id)) return false;
+    for (const listener of this.listeners) listener();
+    return true;
+  }
+
+  /**
+   * Atomically synchronizes a managed set of dynamic adapters (e.g. user-configured
+   * Generic ACP CLIs) without disturbing built-in or externally registered adapters.
+   */
+  syncManaged(managedIds: Set<string>, nextAdapters: readonly AgentAdapter[]): boolean {
+    let changed = false;
+    const nextIds = new Set(nextAdapters.map(a => a.manifest.id));
+    for (const oldId of [...managedIds]) {
+      if (!nextIds.has(oldId)) {
+        if (this.entries.delete(oldId)) changed = true;
+        managedIds.delete(oldId);
+      }
+    }
+    for (const adapter of nextAdapters) {
+      const id = adapter.manifest.id;
+      if (!isValidAgentId(id)) throw new TypeError(`Invalid adapter ID: ${id}`);
+      if (this.entries.has(id) && !managedIds.has(id)) {
+        // Never overwrite a built-in or externally registered adapter.
+        continue;
+      }
+      this.entries.set(id, adapter);
+      managedIds.add(id);
+      changed = true;
+    }
+    if (changed) {
+      for (const listener of this.listeners) listener();
+    }
+    return changed;
+  }
+
   onRegister(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };

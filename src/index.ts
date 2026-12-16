@@ -9,3 +9,5 @@ export type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResul
 export { createOpenCodeAdapter } from './adapter/agents/opencode-adapter.ts';
 export { createCodexAdapter } from './adapter/agents/codex-adapter.ts';
 export { createEmbeddedAgyAdapter } from './adapter/agents/agy-adapter.ts';
+export { createGenericAcpAdapter } from './adapter/agents/generic-acp-adapter.ts';
+export { GENERIC_ACP_TEMPLATES, parseGenericAcpAgents, type GenericAcpAgentConfig, type GenericAcpTemplate } from './core/generic-acp.ts';
