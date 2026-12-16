@@ -2,6 +2,7 @@ import {
   BUILTINS, BUILTIN_IDS, CLASSIC7_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES,
   generateCustomCategoryId, isBuiltinId,
 } from '../core/categories.ts';
+import { DEFAULT_TITLE_PREFIX } from '../core/agent-sessions.ts';
 import type { BuiltinId } from '../core/categories.ts';
 import {
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, MIN_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS,
@@ -138,6 +139,12 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
     else delete local.hostCapabilities;
   }
   for (const key of RETIRED_MERGE_KEYS) delete local[key];
+  for (const key of ['codexSessionStorage', 'opencodeSessionStorage'] as const) {
+    if (baseline?.[key] === undefined && local[key] === 'shared') delete local[key];
+  }
+  if (baseline?.codexTitlePrefix === undefined && local.codexTitlePrefix === DEFAULT_TITLE_PREFIX) delete local.codexTitlePrefix;
+  if (baseline?.codexAutoArchive === undefined && local.codexAutoArchive === true) delete local.codexAutoArchive;
+  if (baseline?.nativeCleanupOnForget === undefined && local.nativeCleanupOnForget === 'archive') delete local.nativeCleanupOnForget;
   if (baseline?.agyPermissionReview === undefined && local.agyPermissionReview === false) delete local.agyPermissionReview;
   for (const id of LOCAL_AGENT_IDS) {
     const entry = local.agents[id];
@@ -332,6 +339,11 @@ export function routingDraftIssue(draft: RoutingDraft): RoutingValidationIssue |
         return { section: 'default', field: 'localAgents', reason: 'structure', detail: `Duplicate exception for ${rule.agent} (${rule.scope})` };
       }
       seen.add(key);
+    }
+    // Keep storage modes and cleanup choices subject to the same strict parser as a saved config.
+    try { parseLocalAgentsConfig(draft.localAgents); }
+    catch (error) {
+      return { section: 'default', field: 'localAgents', reason: 'structure', detail: error instanceof Error ? error.message : String(error) };
     }
   }
 

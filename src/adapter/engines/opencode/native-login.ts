@@ -1,6 +1,6 @@
 import { createManagedService } from './managed-service.ts';
 import { loginModel, withLoginModels, type NativeLoginStatus } from '../../../core/opencode-login.ts';
-import type { LocalAgentModelEntry, LocalAgentStatus } from '../../../core/local-agents.ts';
+import type { NativeStorage, LocalAgentModelEntry, LocalAgentStatus } from '../../../core/local-agents.ts';
 import {
   canProjectLogin,
   type OpenCodeVersion,
@@ -97,9 +97,48 @@ const catalogMs = 15_000;
 export function createNativeLogin(
   command: () => string | undefined,
   _automatic: () => boolean,
-  _stateDir?: string,
-  managed = createManagedService(command),
+  stateDir?: string,
+  shared = createManagedService(command),
+  storage: () => NativeStorage = () => 'shared',
+  isolated = createManagedService(command, { stateDir, nativeStorage: 'isolated' }),
 ) {
+  const scopes = { shared: createLoginScope(command, shared), isolated: createLoginScope(command, isolated) };
+  let current = storage();
+  function dispose() {
+    scopes.shared.dispose();
+    scopes.isolated.dispose();
+  }
+  function select(mode?: NativeStorage) {
+    const next = storage();
+    if (next !== current) {
+      dispose();
+      current = next;
+    }
+    return scopes[mode ?? current];
+  }
+  // Owner routes follow settings. Resume probes explicitly select the original
+  // catalog without publishing those credentials or model leases to the owner.
+  const managed: typeof shared = {
+    use: (caller, run, ms) => select().managed.use(caller, run, ms),
+    checkSettings: () => select().managed.checkSettings(),
+    dispose,
+  };
+  return {
+    managed, dispose,
+    checkSettings() { select(); scopes.shared.checkSettings(); scopes.isolated.checkSettings(); },
+    invalidateCatalog() { select().invalidateCatalog(); },
+    providerReader: (source: ProviderReader): ProviderReader => (...args) => select().providerReader(source)(...args),
+    status: (force = false) => select().status(force),
+    canResume: (runId: string, turn: number) => select().canResume(runId, turn),
+    forget: scopes.shared.forget,
+    load: (base: LocalAgentStatus, force: boolean, requested?: string, mode?: NativeStorage) =>
+      select(mode).load(base, force, requested),
+    project: (base: LocalAgentStatus, defaultModel?: string, mode?: NativeStorage) =>
+      select(mode).project(base, defaultModel),
+  };
+}
+
+function createLoginScope(command: () => string | undefined, managed: ReturnType<typeof createManagedService>) {
   let active: Scope | undefined;
   function dispose() {
     managed.dispose();

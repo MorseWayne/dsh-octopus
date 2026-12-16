@@ -258,7 +258,7 @@ export function resumeBoundary(run: LocalAgentRunSnapshot): LocalAgentWritePolic
 
 export function sameRunBinding(a: LocalAgentRunSnapshot, b: LocalAgentRunSnapshot) {
   return a.sessionId === b.sessionId && a.agent === b.agent && a.turns === b.turns && a.phase === b.phase &&
-    a.accountId === b.accountId && a.threadId === b.threadId && a.model === b.model && a.cliModel === b.cliModel &&
+    (a.nativeStorage ?? 'shared') === (b.nativeStorage ?? 'shared') && a.accountId === b.accountId && a.threadId === b.threadId && a.model === b.model && a.cliModel === b.cliModel &&
     a.effort === b.effort && a.cliEffort === b.cliEffort && a.cwd === b.cwd && a.cwdIdentity === b.cwdIdentity && a.readOnly === b.readOnly &&
     a.evidence?.writeBoundary === b.evidence?.writeBoundary && a.evidence?.approvalPolicy === b.evidence?.approvalPolicy &&
     a.worktree?.status === b.worktree?.status && a.worktree?.path === b.worktree?.path &&

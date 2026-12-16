@@ -771,3 +771,52 @@ describe('local-only profile migration', () => {
     assert.ok(scenarioRule(auto.scenarioRoutes,'quick')?.needsLocalTarget);
   });
 });
+
+describe('session storage and native cleanup routing settings', () => {
+  const defaults = { codexSessionStorage: 'shared', opencodeSessionStorage: 'shared',
+    codexAutoArchive: true, nativeCleanupOnForget: 'archive' } as const;
+  const changed = { codexSessionStorage: 'isolated', opencodeSessionStorage: 'isolated',
+    codexAutoArchive: false, nativeCleanupOnForget: 'delete' } as const;
+  for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) {
+    it(key + ' belongs to agents, reverts to omitted, persists on save and rejects invalid input', async () => {
+      const form = new FakeForm();
+      const editor = new RoutingEditor(form);
+      const draft = () => editor.getSnapshot().draft!;
+      const edit = (value: unknown) => editor.edit({ ...draft(), localAgents: {
+        ...createDefaultLocalAgentsConfig(), [key]: value,
+      } });
+      edit(changed[key]);
+      assert.deepEqual(editor.getSnapshot().dirtySections, ['agents']);
+      edit(defaults[key]);
+      assert.equal(editor.getSnapshot().dirty, false);
+      assert.equal(draft().localAgents, undefined);
+      for (const invalid of [null, 'invalid', 1, key === 'codexAutoArchive' ? 'false' : true]) {
+        edit(invalid);
+        assert.equal(routingDraftIssue(draft())?.field, 'localAgents');
+        assert.equal(await editor.save(), false);
+        assert.deepEqual(form.writes, []);
+      }
+      edit(changed[key]);
+      assert.equal(await editor.save(), true);
+      assert.equal(editor.getSnapshot().dirty, false);
+      assert.equal(form.state.value!.routing!.localAgents?.[key], changed[key]);
+      assert.equal(routingConfigToDraft(form.state.value!.routing).localAgents?.[key], changed[key]);
+      editor.dispose();
+    });
+  }
+
+  it('unrelated saves preserve implicit and explicit defaults and intentional empty prefixes', async () => {
+    for (const saved of [{}, defaults, { ...changed, nativeCleanupOnForget: 'none' as const }]) {
+      const localAgents = { ...createDefaultLocalAgentsConfig(), codexTitlePrefix: '', ...saved };
+      const form = new FakeForm({ routing: { ...createDefaultRoutingConfig(), localAgents } });
+      const editor = new RoutingEditor(form);
+      const draft = editor.getSnapshot().draft!;
+      editor.edit({ ...draft, localAgents: { ...draft.localAgents!, ...defaults, ...saved } });
+      assert.deepEqual(editor.getSnapshot().dirtySections, []);
+      editHistory(editor);
+      assert.ok(await editor.save());
+      assert.deepEqual(form.state.value!.routing!.localAgents, localAgents);
+      editor.dispose();
+    }
+  });
+});

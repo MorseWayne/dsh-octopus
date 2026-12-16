@@ -98,11 +98,11 @@ export function envForLocalAgent(
   return env;
 }
 
-async function readVersion(id: LocalAgentId, command: string, signal?: AbortSignal): Promise<string | undefined> {
+async function readVersion(id: LocalAgentId, command: string, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string | undefined> {
   try {
     const { stdout, stderr } = await execFileAsync(command, ['--version'], {
       timeout: VERSION_TIMEOUT_MS,
-      env: envForLocalAgent(id, command),
+      env: envForLocalAgent(id, command, env),
       ...(signal ? { signal } : {}),
     });
     const text = (stdout || stderr).trim().split(/\r?\n/)[0]?.trim() ?? '';
@@ -118,13 +118,13 @@ export type ProbeOutput = Pick<LocalAgentStatus, 'models' | 'signedIn' | 'quota'
   unavailableReason?: LocalAgentStatus['unavailableReason'];
 };
 
-export function cliProbe(id: string, label: string, probeModels: (command: string, signal?: AbortSignal) => Promise<ProbeOutput>): AgentAdapter['probe'] {
+export function cliProbe(id: string, label: string, probeModels: (command: string, signal?: AbortSignal) => Promise<ProbeOutput>, env?: NodeJS.ProcessEnv): AgentAdapter['probe'] {
   return async (entry: LocalAgentEntryConfig, options) => {
     options?.signal?.throwIfAborted();
     const base = { id, label, enabled: entry.enabled, probedAt: Date.now() };
     const { command, error } = resolveLocalAgentCommand(id, entry.command);
     if (!command) return { ...base, available: false, unavailableReason: 'missing-executable', models: [], ...(error ? { error } : {}) };
-    const versionPromise = readVersion(id, command, options?.signal);
+    const versionPromise = readVersion(id, command, options?.signal, env);
     try {
       const [version, probe] = await Promise.all([versionPromise, probeModels(command, options?.signal)]);
       const { available: explicitAvailable, unavailableReason: explicitReason, ...restProbe } = probe;

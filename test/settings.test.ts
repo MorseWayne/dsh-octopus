@@ -231,6 +231,30 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.equal(readRoutingConfig(h.live()).localAgents!.writePolicy, 'read-only');
   });
 
+  it('saves session storage and linked cleanup through the native form and restores them on restart', async t => {
+    const h = await settingsFixture(t);
+    const editor = h.editor();
+    const localAgents = {
+      ...createDefaultLocalAgentsConfig(),
+      codexSessionStorage: 'isolated' as const,
+      opencodeSessionStorage: 'isolated' as const,
+      codexAutoArchive: false,
+      nativeCleanupOnForget: 'none' as const,
+      codexTitlePrefix: '',
+    };
+    editor.edit({ ...editor.getSnapshot().draft!, localAgents });
+    assert.deepEqual(editor.getSnapshot().dirtySections, ['agents']);
+    assert.ok(await editor.save());
+    editor.dispose();
+    assert.deepEqual(readRoutingConfig(h.live()).localAgents, localAgents);
+    await h.stop();
+    await h.start();
+    const reopened = h.editor();
+    assert.deepEqual(reopened.getSnapshot().draft?.localAgents, localAgents);
+    assert.equal(reopened.getSnapshot().dirty, false);
+    reopened.dispose();
+  });
+
   it('separates participation, global write policy and enablement across native save and reload', async t => {
     const h = await settingsFixture(t);
     const localAgents = createDefaultLocalAgentsConfig();

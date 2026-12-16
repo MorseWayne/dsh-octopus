@@ -984,6 +984,8 @@ export class AcpSessionPool extends EventEmitter {
 
   // Existing processes cannot acquire a new mount mask in place. Do not create
   // the first credential while a pre-existing, unmasked client can still see it.
+  private unmaskedIsolatedHomes = 0
+  get hasUnmaskedIsolatedHomes() { return this.unmaskedIsolatedHomes > 0 }
   private unmaskedClients = 0
   get hasUnmaskedClients() { return this.unmaskedClients > 0 }
 
@@ -1035,6 +1037,7 @@ export class AcpSessionPool extends EventEmitter {
       additionalWritableRoots: filePolicy.additionalWritableRoots, additionalReadRoots: delegation?.additionalReadRoots,
     }
     const unmasked = !!this.deps.stateDir && !codexStoreInUse(join(this.deps.stateDir, 'codex-accounts'))
+    const isolatedVisible = !!this.deps.stateDir && !codexStoreInUse(join(this.deps.stateDir, 'isolated-homes'))
     if (!delegation || separator < 0) {
       argv = maskCodexAccounts(argv, command, { ...mounts, ...(hasTmp && { privateTmpRoot: '/tmp' }) }, !!delegation)
     }
@@ -1083,6 +1086,10 @@ export class AcpSessionPool extends EventEmitter {
     const temp = isolated ?? createPrivateProcessTemp(env, { argv })
     const childEnv: NodeJS.ProcessEnv = { ...temp.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
     const closed = Promise.withResolvers<void>()
+    if (isolatedVisible) {
+      this.unmaskedIsolatedHomes++
+      void closed.promise.then(() => { this.unmaskedIsolatedHomes-- })
+    }
     if (unmasked) {
       this.unmaskedClients++
       void closed.promise.then(() => { this.unmaskedClients-- })
@@ -1912,6 +1919,40 @@ export class AcpSessionPool extends EventEmitter {
     await this.runCatalogProbe(cwd, 'manual')
     this.reconcileMenuAccounts()
     return this.publicModels()
+  }
+
+  async deleteDelegatedSession(accountId: string, id: string, caller: AbortSignal) {
+    const reserved = () => [...this.sessions.values()].some(s => s.acpSessionId === id) ||
+      this.deps.sessionIndex?.hasNativeSession(id)
+    if (!id || reserved() || !this.accountProvider.acquireQuotaLease || this.disposed) return 'skipped'
+    const signal = AbortSignal.any([caller, this.lifetime.signal, this.generation(accountId).controller.signal, AbortSignal.timeout(4000)])
+    signal.throwIfAborted()
+    const lease = await this.acquireVerificationLease(accountId)
+    try {
+      signal.throwIfAborted()
+      if (lease.accountId !== accountId || reserved()) return 'skipped'
+      await this.assertEgressAllowed(accountId, lease.env, signal)
+      const policy: FilePolicy = { sessionId: '__cleanup__', mode: 'read-only',
+        workspaceRoot: this.deps.getConfig().workspaceRoot || process.cwd() }
+      const { client, initResult } = await this.newClient(accountId, policy, lease.env, signal)
+      const stop = () => client.dispose(signal.reason)
+      signal.addEventListener('abort', stop, { once: true })
+      try {
+        const capability = initResult.agentCapabilities?.sessionCapabilities?.delete
+        if (capability !== true && !(capability && typeof capability === 'object' && !Array.isArray(capability))) return 'unsupported'
+        signal.throwIfAborted()
+        this.assertAccountEnabled(accountId)
+        if (!client.isRunning || reserved()) return 'skipped'
+        await client.request('session/delete', { sessionId: id }, 1000)
+        return 'deleted'
+      } catch (error) {
+        if (error instanceof AcpRpcError) {
+          if (error.code === -32601) return 'unsupported'
+          if (/session.*(?:missing|not found|does not exist)|unknown session/i.test(error.message)) return 'already_missing'
+        }
+        throw error
+      } finally { signal.removeEventListener('abort', stop); client.dispose() }
+    } finally { lease.release() }
   }
 
   // Only the child which just created this disposable session may retire it. If the peer

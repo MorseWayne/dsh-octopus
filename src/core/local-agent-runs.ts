@@ -3,7 +3,7 @@ import type { TurnInputRequirements, WorkspaceRequirement, WorkspaceRequirements
 import type { LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
 export type { LocalTurnReceipt, LocalTaskReport } from './local-turn-receipt.ts';
 import type { DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
-import type { LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
+import type { NativeStorage, LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 export type { RouteDecision } from './route-decision.ts';
 export type { LocalAgentRunEvidence } from './agent-adapter.ts';
 
@@ -600,6 +600,7 @@ export interface LocalAgentRunSnapshot {
   description: string;
   sessionTitle?: string;
   sessionArchived?: boolean;
+  nativeStorage?: NativeStorage;
   prompt?: string;
   agent?: LocalAgentId;
   agentLabel?: string;

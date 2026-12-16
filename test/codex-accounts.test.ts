@@ -86,7 +86,7 @@ require('node:readline').createInterface({input:fs.createReadStream(null,{fd:0,a
   } else if(method==='thread/read') {
     if(params.threadId !== 'thread-'+id) return error();
     result({thread:{id:params.threadId,name:'named'}});
-  } else if(method==='thread/name/set') {
+  } else if(method==='thread/name/set' || method==='thread/delete' || method==='thread/archive') {
     if(params.threadId !== 'thread-'+id) return error();
     result({});
   } else if(method==='turn/start') {
@@ -338,6 +338,8 @@ test('runtime owner route → discovery → common selection → real adapter �
   const before = await delegate({ agent: 'codex', model: 'shared' });
   assert.equal(before.accountId, undefined);
   assert.equal(before.response, 'executed cli');
+  const autoArchived = (await events()).filter(e => e.method === 'thread/archive');
+  assert.deepEqual(autoArchived.map(e => e.threadId), ['thread-cli']);
   isolation.mock.mockImplementationOnce(async () => false);
   const blocked = await call(route(), { action: 'start' }, 409);
   assert.equal(blocked.error, 'account_isolation_unavailable');
@@ -527,11 +529,12 @@ test('managed session operations recheck the original identity and never fall ba
   const request = { command, accountId, signal: controller.signal, threadId: 'thread-' + accountId, name: 'new' };
   assert.deepEqual(await adapter.manageSession!({ ...request, action: 'sync' }), { name: 'named' });
   await adapter.manageSession!({ ...request, action: 'rename' });
+  await adapter.manageSession!({ ...request, action: 'delete', nativeStorage: 'isolated' });
   await mode('changed');
   await assert.rejects(adapter.manageSession!({ ...request, action: 'rename' }));
   await call(route, { action: 'setEnabled', accountId, enabled: false });
   await assert.rejects(adapter.manageSession!({ ...request, action: 'sync' }));
   const operations = (await events()).filter(e => e.method?.startsWith('thread/'));
-  assert.deepEqual(operations.map(e => e.method), ['thread/read', 'thread/read', 'thread/name/set']);
+  assert.deepEqual(operations.map(e => e.method), ['thread/read', 'thread/read', 'thread/name/set', 'thread/delete']);
   assert.ok(operations.every(e => e.id === accountId && e.threadId === request.threadId));
 });

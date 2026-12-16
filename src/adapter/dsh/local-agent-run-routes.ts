@@ -1,3 +1,4 @@
+import type { NativeCleanupSummary } from '../../core/agent-sessions.ts';
 import { z } from 'zod';
 import { sameOrigin } from './account-route.ts';
 import { sessionsRoute, type ManageSessions } from './agent-sessions.ts';
@@ -290,7 +291,7 @@ export interface LocalAgentHandoffRequest {
 export interface LocalAgentRouteActions {
   sessions?: ManageSessions;
   allowFollowUp?: (runId: string, request: Request, path: string) => boolean;
-  delete?: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; status: number; error: string }>;
+  delete?: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string; nativeCleanup?: NativeCleanupSummary } | { ok: false; status: number; error: string }>;
   start?: (req: LocalAgentStartRequest, request?: Request) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   preview?: (req: LocalAgentPreviewRequest, request?: Request) => Promise<
     | { ok: true; selection: LocalAgentPreviewSelection }

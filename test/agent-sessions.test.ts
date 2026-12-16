@@ -20,6 +20,8 @@ const task = { background: true, category: 'scout', readOnly: true, description:
   sessionId: 'owner', cwd: '/repo', agent: 'codex', prompt: 'private prompt' };
 const registry = new AgentAdapterRegistry();
 const config = createDefaultLocalAgentsConfig();
+// Never contact the developer's interactive CLI for synthetic thread IDs.
+config.agents.codex.command = '/missing/octopus-fixture';
 const signal = new AbortController().signal;
 
 function storage(t: TestContext) {
@@ -241,8 +243,9 @@ test('mixed hot and cold batches publish once, backfill old manifests, and recla
   const adapter = createCodexAdapter();
   const adapters = new AgentAdapterRegistry([{ ...adapter, manifest: { ...adapter.manifest, id: 'opencode' },
     nativeLogin: { async load() {}, project: base => base, forget: id => forgotten.push(id) } }]);
-  const result = await manageSession({ action: 'batchForget', targets }, tracker, adapters, config, signal);
-  assert.deepEqual(result.batch, { action: 'batchForget', requested: 2, succeeded: 2, skipped: [], freedBytes });
+  const result = await manageSession({ action: 'batchForget', targets, nativeCleanup: 'none' }, tracker, adapters, config, signal);
+  assert.deepEqual(result.batch, { action: 'batchForget', requested: 2, succeeded: 2, skipped: [], freedBytes,
+    nativeCleanup: { archived: 0, deleted: 0, failed: 0, unsupported: 0, skipped: 1 } });
   assert.deepEqual(forgotten, [cold, hot]);
   assert.equal(commits.mock.callCount(), 3);
   assert.equal(notifications, 3);

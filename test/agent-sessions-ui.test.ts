@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { sessionSummary, type SessionAction, type SessionSummary } from '../src/core/agent-sessions.ts';
+import { createDefaultLocalAgentsConfig, type LocalAgentsConfig } from '../src/core/local-agents.ts';
+import { sessionSummary, type NativeCleanupSummary, type SessionAction, type SessionSummary } from '../src/core/agent-sessions.ts';
 import { makeRun } from './fixtures/opencode-ui.ts';
 import { loadStatefulUiBundle } from './fixtures/stateful-ui.ts';
 import { makeT } from './native-ui-helpers.ts';
@@ -20,7 +21,8 @@ const fixtures = [
 ] satisfies SessionSummary[];
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 
-async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: SessionSummary[] = fixtures) {
+async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: SessionSummary[] = fixtures,
+  config?: Partial<LocalAgentsConfig>, receipts: NativeCleanupSummary[] = []) {
   let sessions = initial;
   const posts: SessionAction[] = [];
   const copied: string[] = [];
@@ -47,7 +49,8 @@ async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: Se
         const freedBytes = deleted ? sessions.reduce((sum, row) => sum + (done.includes(row.runId) ? row.storageBytes! : 0), 0) : 0;
         sessions = deleted ? sessions.filter(row => !done.includes(row.runId)) :
           sessions.map(row => done.includes(row.runId) ? { ...row, archived: input.action === 'batchArchive' } : row);
-        return Response.json({ sessions, batch: { action: input.action, requested: ids.length, succeeded: done.length,
+        const nativeCleanup = deleted ? receipts.shift() : undefined;
+        return Response.json({ sessions, nativeCleanup, batch: { nativeCleanup, action: input.action, requested: ids.length, succeeded: done.length,
           freedBytes, freedWorktrees, skipped: ids.filter(key => skipped.has(key)).map(runId => ({ runId, reason: deleted ? 'worktree_failed' : 'busy' })) } });
       }
       if (input.action === 'forget' && skipped.has(input.runId))
@@ -56,13 +59,13 @@ async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: Se
         sessions.some(row => row.runId === input.runId && row.worktreeStatus);
       if (input.action === 'forget') sessions = sessions.filter(row => row.runId !== input.runId);
       if (input.action === 'rename') sessions = sessions.map(row => row.runId === input.runId ? { ...row, title: input.title } : row);
-      return Response.json({ sessions, freedWorktree });
+      return Response.json({ sessions, freedWorktree, nativeCleanup: input.action === 'forget' ? receipts.shift() : undefined });
     },
   });
   const unbind = h.exports.bindOctopusLayout({ selectPanel() {} });
   ctx.after(() => { h.resetHooks(); unbind(); });
   const snapshot = { items: [{ runId: id(3), sizeBytes: 2 * 1024 ** 3 }] };
-  const props = { t, runs: [], refresh: () => refreshes++, sessionsById: { main: { title: 'Launch plan' } },
+  const props = { t, runs: [], ...(config && { localAgentsConfig: { ...createDefaultLocalAgentsConfig(), ...config } }), refresh: () => refreshes++, sessionsById: { main: { title: 'Launch plan' } },
     storageView: { cached: () => snapshot, load: async () => {
       loads++;
       return { ok: true, snapshot: { items: snapshot.items.filter(item => sessions.some(row => row.runId === item.runId)) } };
@@ -142,7 +145,7 @@ test('force off limits a mixed group to safe records and reports worktree cleanu
   h.skipped.add(id(2));
   h.click('Delete');
   await tick();
-  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', force: false,
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', nativeCleanup: 'archive', force: false,
     targets: [{ runId: id(1), turn: 2 }, { runId: id(2), turn: 2 }] });
   assert.match(h.render().html, /Deleted · 1 · Freed 1 KB · Skipped · 1 · Worktree cleanup failures · 1/);
   assert.equal(h.navigation.snapshot().selectedRunId, undefined);
@@ -160,7 +163,7 @@ test('each row offers immediate delete including live, active and pending sessio
     if (row.activeWorktree || row.live || row.pending) assert.ok(h.control(h.t('sessionForce'), 'input').checked);
     h.click('Delete');
     await tick();
-    assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: row.runId, turn: 2, force: true });
+    assert.deepEqual(h.posts.at(-1), { action: 'forget', nativeCleanup: 'archive', runId: row.runId, turn: 2, force: true });
     if (row.activeWorktree) {
       assert.match(h.render().html, /Session and associated worktree deleted/);
       assert.doesNotMatch(h.render().html, /2 GB worktrees/);
@@ -178,7 +181,7 @@ test('retained sessions clean worktree artifacts without an extra toggle', async
   assert.doesNotMatch(h.render().html, /oct-sm-warning/);
   h.click('Delete');
   await tick();
-  assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: id(1), turn: 2, force: true });
+  assert.deepEqual(h.posts.at(-1), { action: 'forget', nativeCleanup: 'archive', runId: id(1), turn: 2, force: true });
 });
 
 for (const mode of ['owner', 'project'] as const) test(mode + ' headers delete the entire all-active group', async ctx => {
@@ -194,7 +197,7 @@ for (const mode of ['owner', 'project'] as const) test(mode + ' headers delete t
   h.check(h.t('sessionForce'));
   h.click('Delete');
   await tick();
-  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', force: true,
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', nativeCleanup: 'archive', force: true,
     targets: [{ runId: id(2), turn: 2 }, { runId: id(1), turn: 2 }] });
   assert.match(h.render().html, /Deleted · 2 · Worktrees removed · 2 · Freed 15 MB/);
   assert.equal(h.loads(), 2);
@@ -213,20 +216,30 @@ for (const mode of ['By main session', 'By project', 'Flat list']) test(mode + '
   h.click('Delete selected');
   h.click('Delete');
   await tick();
-  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', force: true,
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', nativeCleanup: 'archive', force: true,
     targets: fixtures.slice(0, 5).map(({ runId }) => ({ runId, turn: 2 })) });
 });
 
 test('force batches preserve every chunk and aggregate removals, skips and bytes before one reload', async ctx => {
   const many = Array.from({ length: 502 }, (_, index) => ({ ...fixtures[2]!, runId: id(index + 1), storageBytes: 1024 }));
-  const h = await harness(ctx, 'en', many);
+  const h = await harness(ctx, 'en', many, { nativeCleanupOnForget: 'none' }, [
+    { archived: 0, deleted: 494, skipped: 2, unsupported: 3, failed: 1 },
+    { archived: 0, deleted: 0, skipped: 0, unsupported: 0, failed: 1 },
+  ]);
   h.skipped.add(id(501));
   h.click('Collapse all');
   h.check('Select all');
   h.click('Delete selected');
+  const label = h.t('sessionCleanupLabel');
+  assert.equal(h.control(label, 'picker').value, 'none');
+  assert.ok(h.render().html.includes(h.t('sessionCleanupNoneHint')));
+  h.pick(label, 'delete');
+  assert.match(h.render().html, /This cannot be undone/);
   h.click('Delete');
   await tick();
   const parts = h.posts.filter(post => post.action === 'batchForget');
+  assert.deepEqual(parts.map(part => part.nativeCleanup), ['delete', 'delete']);
+  assert.match(h.render().html, /Native sessions deleted · 494 · Native cleanup skipped · 2 · Native cleanup unsupported · 3 · Native cleanup failed · 2/);
   assert.deepEqual(parts.map(part => [part.targets.length, part.force]), [[500, true], [2, true]]);
   assert.deepEqual(parts.flatMap(part => part.targets), many.map(({ runId }) => ({ runId, turn: 2 })));
   assert.match(h.render().html, /Deleted · 501 · Worktrees removed · 501 · Freed 501 KB · Skipped · 1/);
@@ -286,7 +299,7 @@ test('single actions copy IDs, support Codex naming, require confirmations and o
   assert.match(h.render().html, /Sessions to delete · 1/);
   h.click('Delete');
   await tick();
-  assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: id(1), turn: 2, force: true });
+  assert.deepEqual(h.posts.at(-1), { action: 'forget', nativeCleanup: 'archive', runId: id(1), turn: 2, force: true });
   h.click('Second');
   await tick();
   assert.equal(h.navigation.snapshot().selectedRunId, id(2));
@@ -377,4 +390,180 @@ test('Chinese quick presets and group confirmation explain the scope and receipt
   h.click('删除');
   await tick();
   assert.match(h.render().html, /已删除 5 个子会话 · 已清理 1 个 Worktree · 已释放 15 MB/);
+});
+
+test('current modes link to agents and historical storage controls the Codex desktop link', async ctx => {
+  const rows = [
+    fixtures[0]!, { ...fixtures[1]!, nativeStorage: 'isolated' as const },
+    { ...fixtures[2]!, accountId: 'cx-fixture' }, { ...fixtures[3]!, threadId: 'invalid' },
+  ];
+  const h = await harness(ctx, 'en', rows, { codexSessionStorage: 'isolated', opencodeSessionStorage: 'shared' });
+  const html = h.render().html;
+  assert.match(html, /Codex<\/strong> Isolated/);
+  assert.match(html, /OpenCode<\/strong> Shared/);
+  assert.doesNotMatch(html, /Auto-archive/);
+  assert.equal(html.match(/data-tone="isolated"/g)?.length, 1);
+  for (const row of rows) {
+    h.click('Manage ' + row.title);
+    assert.equal(h.render().html.includes('codex://threads/' + threadId), row.runId === id(1));
+    h.click('Close');
+  }
+  h.click('Configure');
+  assert.equal(h.navigation.snapshot().activeTab, 'agents');
+});
+
+test('standalone sessions show shared storage with auto-archive by default', async ctx => {
+  const h = await harness(ctx);
+  assert.match(h.render().html, /Codex<\/strong> Shared · Auto-archive/);
+  assert.match(h.render().html, /OpenCode<\/strong> Shared/);
+  h.click('Delete First');
+  assert.equal(h.control(h.t('sessionCleanupLabel'), 'picker').value, 'archive');
+  assert.match(h.render().html, /Archive linked Codex threads and permanently delete/);
+  assert.doesNotMatch(h.render().html, /Native threads are preserved/);
+});
+
+test('per-deletion choices change warnings and report the native result separately', async ctx => {
+  const h = await harness(ctx, 'en', fixtures, { codexAutoArchive: false, nativeCleanupOnForget: 'delete' }, [
+    { archived: 1, deleted: 0, skipped: 0, unsupported: 0, failed: 0 },
+    { archived: 0, deleted: 0, skipped: 1, unsupported: 0, failed: 0 },
+  ]);
+  assert.doesNotMatch(h.render().html, /Auto-archive/);
+  const label = h.t('sessionCleanupLabel');
+  h.click('Delete First');
+  assert.equal(h.control(label, 'picker').value, 'delete');
+  assert.match(h.render().html, /This cannot be undone/);
+  h.pick(label, 'archive');
+  assert.ok(h.render().html.includes(h.t('sessionCleanupArchiveHint')));
+  assert.doesNotMatch(h.render().html, /This cannot be undone/);
+  h.click('Delete');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: id(1), turn: 2, force: true, nativeCleanup: 'archive' });
+  assert.match(h.render().html, /Session deleted · Native sessions archived · 1/);
+  h.check('Select Second');
+  h.click('Delete selected');
+  assert.equal(h.control(label, 'picker').value, 'delete');
+  h.pick(label, 'none');
+  assert.ok(h.render().html.includes(h.t('sessionCleanupNoneHint')));
+  assert.doesNotMatch(h.render().html, /permanently delete linked|This cannot be undone/i);
+  h.click('Delete');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', targets: [{ runId: id(2), turn: 2 }], force: true, nativeCleanup: 'none' });
+  assert.match(h.render().html, /Native cleanup skipped · 1/);
+});
+
+test('only eligible targets show the native cleanup selector, including after force changes', async ctx => {
+  const h = await harness(ctx, 'en', [
+    { ...fixtures[0]!, threadId: undefined }, { ...fixtures[1]!, agent: 'custom-acp' }, { ...fixtures[2]!, agent: 'agy' },
+  ]);
+  h.check('Select all');
+  h.click('Delete selected');
+  assert.ok(h.control(h.t('sessionCleanupLabel'), 'picker'));
+  h.check(h.t('sessionForce'), false);
+  assert.doesNotMatch(h.render().html, /External native sessions/);
+  h.click('Delete');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', targets: [{ runId: id(1), turn: 2 }, { runId: id(2), turn: 2 }],
+    nativeCleanup: 'none', force: false });
+});
+
+test('Chinese mode summary, OpenCode delete warning and failure receipt use localized copy', async ctx => {
+  const h = await harness(ctx, 'zh', [{ ...fixtures[0]!, agent: 'opencode', nativeStorage: 'isolated' }],
+    { opencodeSessionStorage: 'isolated', nativeCleanupOnForget: 'none' },
+    [{ archived: 0, deleted: 0, failed: 1, unsupported: 0, skipped: 0 }]);
+  assert.match(h.render().html, /共享 · 自动归档/);
+  assert.match(h.render().html, /OpenCode<\/strong> 独立隔离/);
+  h.click(h.t('sessionDeleteRow', { name: 'First' }));
+  assert.match(h.render().html, /保留外部原生会话/);
+  h.pick('外部原生会话处理方式', 'delete');
+  assert.match(h.render().html, /此操作无法撤销/);
+  assert.doesNotMatch(h.render().html, /保留外部原生会话/);
+  h.click('删除');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: id(1), turn: 2, nativeCleanup: 'delete', force: true });
+  assert.match(h.render().html, /已删除子会话 · 原生清理失败 · 1/);
+  h.click('切换模式');
+  assert.equal(h.navigation.snapshot().activeTab, 'agents');
+});
+
+for (const locale of ['en', 'zh'] as const) test(locale + ' storage settings are visible, editable and honor read-only mode', async ctx => {
+  const t = makeT(locale);
+  const h = await loadStatefulUiBundle(`export { LocalAgentsPanel } from './src/ui/LocalAgentsPanel.tsx';`);
+  ctx.after(h.resetHooks);
+  const savedAgents = createDefaultLocalAgentsConfig();
+  let localAgents = savedAgents;
+  const render = (disabled = false) => h.render(h.exports.LocalAgentsPanel, {
+    t, locale, view: 'agents', instance: 'test', initialToolTab: 'codex', savedAgents, disabled,
+    agyStatus: null, statusSnapshot: { agents: [], busy: false }, draft: { localAgents, custom: [] },
+    onChange: (next: LocalAgentsConfig) => { localAgents = next; },
+  });
+  const control = (label: string, tag = 'picker') => render().controls.find(c => c.tag === tag && c.props['aria-label'] === label)!.props;
+  const html = render().html;
+  assert.ok(html.indexOf('dtr-session-storage') >= 0 && html.indexOf('dtr-session-storage') < html.indexOf('dtr-advanced'));
+  assert.ok(html.includes(t('sessionCodexSharedHint')) && html.includes(t('sessionOpenCodeSharedHint')));
+  const prefix = () => render().controls.find(c => c.props.id === 'test-codex-prefix')!.props;
+  assert.equal(prefix().value, '🐙');
+  prefix().onChange({ currentTarget: { value: '' } });
+  for (const field of ['sessionCodexStorage', 'sessionOpenCodeStorage'] as const) {
+    assert.equal(control(t(field)).value, 'shared');
+    control(t(field)).onChange('isolated');
+  }
+  assert.ok(render().html.includes('SQLite'));
+  assert.ok(render().html.includes(t('sessionCodexIsolatedHint')));
+  assert.ok(render().html.includes(t('sessionCodexManagedHint')));
+  const toggle = control(t('sessionAutoArchive'), 'input');
+  assert.equal(toggle.checked, true);
+  toggle.onChange({ currentTarget: { checked: false } });
+  assert.equal(control(t('sessionCleanupDefault')).value, 'archive');
+  control(t('sessionCleanupDefault')).onChange('delete');
+  assert.ok(render().html.includes(t('sessionCleanupDeleteHint')));
+  assert.deepEqual({ ...localAgents }, { ...savedAgents, codexTitlePrefix: '', codexSessionStorage: 'isolated',
+    opencodeSessionStorage: 'isolated', codexAutoArchive: false, nativeCleanupOnForget: 'delete' });
+  const locked = render(true).controls;
+  for (const id of ['test-codex-prefix', 'test-auto-archive', 'test-codexSessionStorage', 'test-opencodeSessionStorage']) {
+    assert.ok(locked.find(c => c.props.id === id)?.props.disabled, id);
+  }
+  assert.ok(locked.find(c => c.props['aria-label'] === t('sessionCleanupDefault'))?.props.disabled);
+});
+
+test('Workbench passes saved storage to Sessions and describes the configured cleanup for single and group task deletion', async ctx => {
+  const t = makeT('en');
+  const h = await loadStatefulUiBundle(`
+    export { OctopusWorkbench } from './src/ui/OctopusWorkbench.tsx';
+    export { createDefaultRoutingConfig } from './src/core/routing-policy.ts';
+    export { observeLocalAgentRunsList } from './src/ui/local-agent-runs-client.ts';
+    export { bindOctopusLayout, openWorkbench } from './src/ui/octopus-navigation.ts';
+  `, {
+    document: { baseURI: 'https://example.test/', addEventListener() {}, removeEventListener() {} },
+    window: { location: new URL('https://example.test/'), addEventListener() {}, removeEventListener() {} },
+    fetch: async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/runs/stream')) return new Response(null, { status: 404 });
+      if (path.endsWith('/runs')) return Response.json({ runs: [{ ...plain, phase: 'completed', agent: 'codex', threadId }] });
+      if (path.endsWith('/sessions')) return Response.json({ sessions: fixtures });
+      return Response.json({ items: [], agents: [] });
+    },
+  });
+  const channel = h.exports.observeLocalAgentRunsList();
+  const unsubscribe = channel.subscribe(() => {});
+  const unbind = h.exports.bindOctopusLayout({ selectPanel() {} });
+  ctx.after(() => { unsubscribe(); unbind(); h.resetHooks(); });
+  await ctx.waitFor(() => assert.equal(channel.getSnapshot().runs.length, 1));
+  const config = { ...h.exports.createDefaultRoutingConfig(), localAgents: {
+    ...createDefaultLocalAgentsConfig(), opencodeSessionStorage: 'isolated', nativeCleanupOnForget: 'delete',
+  } };
+  const render = () => h.render(h.exports.OctopusWorkbench, { t, config, renderEditor: () => null });
+  const click = (label: string) => {
+    const button = render().controls.find(c => c.tag === 'button' && c.props['aria-label'] === label);
+    assert.ok(button, 'Missing ' + label);
+    button.props.onClick({ stopPropagation() {} });
+  };
+  click(t('octopusDelete'));
+  assert.ok(render().html.includes(t('sessionCleanupDeleteHint')));
+  click(t('octopusClose'));
+  config.localAgents.nativeCleanupOnForget = 'none';
+  click(t('octopusClearSettled'));
+  assert.ok(render().html.includes(t('sessionCleanupNoneHint')));
+  click(t('octopusClose'));
+  h.exports.openWorkbench('sessions');
+  assert.match(render().html, /OpenCode<\/strong> Isolated/);
 });

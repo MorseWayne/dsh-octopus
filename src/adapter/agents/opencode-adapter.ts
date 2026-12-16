@@ -1,6 +1,7 @@
+import { deleteOpenCodeSession } from '../engines/opencode/delete-session.ts';
 import { realpath } from 'node:fs/promises';
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
-import { type LocalAgentStatus } from '../../core/local-agents.ts';
+import { type LocalAgentStatus, type NativeStorage } from '../../core/local-agents.ts';
 import {
   openCodeAbort,
   OpenCodeFailure,
@@ -29,6 +30,7 @@ const ALL_WORKSPACE_OPERATIONS = [
 ] as const;
 
 export interface OpenCodeAdapterOptions {
+  readonly checkIsolated?: (() => void) | undefined;
   readonly confinement?: AgentConfinement | undefined;
   readonly login?: NativeLogin | undefined;
   readonly authCooldown?: OpenCodeAuthCooldown | undefined;
@@ -43,8 +45,9 @@ export function signedInOpenCodeAdapter(
   stateDir: string,
   login: NativeLogin,
   confinement?: AgentConfinement,
+  checkIsolated?: () => void,
 ): AgentAdapter {
-  return createOpenCodeAdapter(stateDir, { confinement, login });
+  return createOpenCodeAdapter(stateDir, { confinement, login, checkIsolated });
 }
 
 export function createOpenCodeAdapter(
@@ -53,13 +56,15 @@ export function createOpenCodeAdapter(
 ): AgentAdapter {
   const confinement = adapterOptions.confinement ?? createAgentConfinement({ stateDir });
   const login = adapterOptions.login;
-  const authCooldown = adapterOptions.authCooldown ?? createOpenCodeAuthCooldown();
-  let observedDefaultModel = adapterOptions.defaultModel ?? readConfiguredOpenCodeDefaultModel();
+  const cooldown = { shared: adapterOptions.authCooldown ?? createOpenCodeAuthCooldown(), isolated: createOpenCodeAuthCooldown() };
+  const defaults: Record<NativeStorage, string | undefined> = {
+    shared: adapterOptions.defaultModel ?? readConfiguredOpenCodeDefaultModel(), isolated: adapterOptions.defaultModel,
+  };
 
-  const applyModelPreferences = (status: LocalAgentStatus): LocalAgentStatus => {
+  const applyModelPreferences = (status: LocalAgentStatus, mode: NativeStorage): LocalAgentStatus => {
     if (!status.models.length) return status;
     // Preserve exact row object references so WeakMap login leases remain valid.
-    const filtered = authCooldown.filterHealthyModels(status.models);
+    const filtered = cooldown[mode].filterHealthyModels(status.models);
     return filtered.length === status.models.length ? status : { ...status, models: filtered };
   };
 
@@ -88,7 +93,7 @@ export function createOpenCodeAdapter(
     requiresParent: Boolean(login),
     ...(login && {
       nativeLogin: {
-        project: (base: LocalAgentStatus) => applyModelPreferences(login.project(base, observedDefaultModel)),
+        project: (base, mode = 'shared') => applyModelPreferences(login.project(base, defaults[mode], mode), mode),
         load: login.load,
         forget: login.forget,
         previewCurrent: loginPreviewCurrent,
@@ -99,8 +104,9 @@ export function createOpenCodeAdapter(
     }),
 
     async probe(entry, options): Promise<LocalAgentStatus> {
-      authCooldown.clear();
-      observedDefaultModel = adapterOptions.defaultModel ?? readConfiguredOpenCodeDefaultModel() ?? observedDefaultModel;
+      const mode = options?.nativeStorage ?? 'shared';
+      cooldown[mode].clear();
+      if (mode === 'shared') defaults.shared = adapterOptions.defaultModel ?? readConfiguredOpenCodeDefaultModel() ?? defaults.shared;
       const manifest = buildManifest();
       const base = {
         manifest,
@@ -128,7 +134,10 @@ export function createOpenCodeAdapter(
       const timeout = AbortSignal.timeout(20_000);
       const probeSignal = options?.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
       try {
-        const { version, declared } = await probeOpenCodeAcp(command, confinement, probeSignal);
+        if (options?.nativeStorage === 'isolated') adapterOptions.checkIsolated?.();
+        const { version, declared } = await probeOpenCodeAcp(command, confinement, probeSignal, {
+          stateDir, nativeStorage: options?.nativeStorage,
+        });
         probeSignal.throwIfAborted();
         if (!supportedOpenCodeVersion(version)) {
           throw new OpenCodeFailure('opencode_handshake');
@@ -153,6 +162,12 @@ export function createOpenCodeAdapter(
       }
     },
 
+    async manageSession(request) {
+      if (request.action !== 'delete' || request.accountId !== undefined) return { status: 'unsupported' };
+      if (request.nativeStorage === 'isolated') adapterOptions.checkIsolated?.();
+      return { status: await deleteOpenCodeSession(stateDir, confinement, request) };
+    },
+
     async executeTurn(run: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> {
       if (run.agent !== 'opencode') throw new OpenCodeFailure('opencode_session_mismatch');
       if (!run.command) throw new OpenCodeFailure('opencode_missing');
@@ -165,13 +180,17 @@ export function createOpenCodeAdapter(
         throw new OpenCodeFailure('opencode_workspace');
       });
 
+      if (run.nativeStorage === 'isolated') adapterOptions.checkIsolated?.();
+      const storage = run.nativeStorage ?? 'shared';
+      const authCooldown = cooldown[storage];
       const dialect = createOpenCodeDialect({
         command: run.command,
+        nativeStorage: run.nativeStorage,
         runId: run.runId ?? 'opencode-turn',
         stateDir,
         systemInstructions: run.systemInstructions,
         onObservedDefaultModel: modelId => {
-          observedDefaultModel = modelId;
+          defaults[storage] = modelId;
         },
       });
 

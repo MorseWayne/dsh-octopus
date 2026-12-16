@@ -18,7 +18,7 @@ import {
   type LocalAgentWorktreeInfo,
 } from '../../../core/local-agent-runs.ts';
 import {
-  effectiveLocalAgentsConfig,
+  effectiveLocalAgentsConfig, sessionStorageFor,
   executorInputRefusal,
   formatLocalAgentLabel,
   localAgentEnabled,
@@ -486,6 +486,7 @@ function commitHandoff(
     evidence: { approvalPolicy, writeBoundary, ...(selection.accountId && { accountId: selection.accountId }) },
     requireTaskReport: req.requireTaskReport === true || (req.targetAgent === 'agy' && effectiveAllowWrite),
     agent: req.targetAgent,
+    nativeStorage: sessionStorageFor(localCfg, req.targetAgent, selection.accountId),
     ...route,
     agentLabel: targetStatus.label,
     model: chosenModel,

@@ -52,7 +52,7 @@ import {
   routeSummary,
   formatLocalAgentLabel,
   effectiveHostCapabilitiesConfig, hostMcpBridgeKind,
-  effectiveLocalAgentsConfig, openCodeWriteAllowed,
+  effectiveLocalAgentsConfig, openCodeWriteAllowed, sessionStorageFor,
   findModelInAgent,
   isLocalAgentId,
   selectLocalAgentTarget, LocalCandidatesUnavailable,
@@ -212,7 +212,7 @@ export class LocalAgentTools {
       throw new TypeError('Discovery and execution require the same adapter registry');
     }
     this.adapterRegistry = resolveAdapterRegistry({ ...dependencies, ...(shared ? { adapterRegistry: shared } : {}) });
-    this.discovery = dependencies?.discovery ?? new LocalAgentDiscovery({ adapterRegistry: this.adapterRegistry });
+    this.discovery = dependencies?.discovery ?? new LocalAgentDiscovery({ adapterRegistry: this.adapterRegistry, stateDir: this.stateDir });
     const storagePath = dependencies?.stateDir ? join(dependencies.stateDir, 'local-agent-runs.json') : undefined;
     this.worktreeBaseDir = dependencies?.stateDir ? join(dependencies.stateDir, 'worktrees') : undefined;
     this.tracker = dependencies?.tracker ?? new LocalAgentRunTracker({
@@ -556,9 +556,17 @@ export class LocalAgentTools {
         });
       }
       const snapshot = this.tracker.get(runId, false);
+      const nativeStorage = snapshot?.nativeStorage ?? 'shared';
+      const archive = this.access.config().localAgents?.codexAutoArchive;
       const sessionTitle = request.agent === 'codex' && snapshot
         ? nativeTitle(snapshot.sessionTitle || snapshot.description, this.access.config().localAgents?.codexTitlePrefix) : '';
-      const execute = (cwd: string) => this.runner({ ...request, cwd, ...(sessionTitle && { sessionTitle }), ...(ownerSessionId && { runId, ownerSessionId, checkOpenCodeTurn }),
+      const execute = (cwd: string) => this.runner({ ...request, cwd, nativeStorage,
+        ...(this.stateDir && { stateDir: this.stateDir }),
+        ...(request.agent === 'codex' && {
+          autoArchive: archive ?? (nativeStorage === 'shared' && !request.accountId),
+          hasQueuedPrompts: () => !!this.tracker.get(runId, false)?.queuedPrompts?.length,
+        }),
+        ...(sessionTitle && { sessionTitle }), ...(ownerSessionId && { runId, ownerSessionId, checkOpenCodeTurn }),
         ...(native && { openCodeNative: native }), approvalPolicy, inWorktree: worktree?.status === 'active',
         ...(timer ? { onAgyPhase: phase => {
           if (phase === 'execution' || phase === 'activity' || phase === 'recovery') onSubmission?.();
@@ -899,6 +907,12 @@ export class LocalAgentTools {
     const routing = this.access.config();
     const fingerprint = routingConfigFingerprint(routing);
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
+    const storage = run.nativeStorage ?? 'shared';
+    if (storage !== 'shared' && storage !== 'isolated') throw new PreparationRefused('Invalid original session storage.');
+    const discovery = storage === sessionStorageFor(localCfg, agent, run.accountId)
+      ? this.discovery : this.discovery.forHistoricalRun();
+    if (agent === 'codex' && !run.accountId) localCfg.codexSessionStorage = storage;
+    if (agent === 'opencode') localCfg.opencodeSessionStorage = storage;
     const boundary = resumeBoundary(run);
     const approval = turnApproval(agent, localCfg, options.approvalPolicy, run.evidence?.approvalPolicy);
     const workspace = run.worktree?.repoRoot ?? run.cwd;
@@ -965,11 +979,11 @@ export class LocalAgentTools {
       checkPolicy();
     };
     recheck();
-    let statuses = await this.discovery.probeAll(localCfg, { signal, route: { agent }, boundAgent: agent,
+    let statuses = await discovery.probeAll(localCfg, { signal, route: { agent }, boundAgent: agent,
       forceRefresh: forceRefresh || (logged && constraints.requiresShell === true), includeNativeLogin: logged });
     status = statuses.find(s => s.id === agent);
     if (!forceRefresh && (!status?.available || (model && !status.models.some(m => m.id === model)))) {
-      statuses = await this.discovery.probeAll(localCfg, { signal, route: { agent }, boundAgent: agent,
+      statuses = await discovery.probeAll(localCfg, { signal, route: { agent }, boundAgent: agent,
         forceRefresh: true, includeNativeLogin: logged });
       status = statuses.find(s => s.id === agent);
     }
@@ -1748,6 +1762,7 @@ export class LocalAgentTools {
         ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
         cwd: baseCwd, cwdIdentity: directWorkspaceIdentity(baseCwd),
         routeDecision: decision(), routeSummary: selection.explanation.summary, evidence: initialEvidence,
+        nativeStorage: sessionStorageFor(localCfg, finalAgent, chosen.accountId),
         agent: finalAgent, agentLabel: chosen.label, model: finalModel, effort: finalEffort ?? null,
         cliModel: finalCliModel, ...(finalCliEffort && { cliEffort: finalCliEffort }),
         ...(chosen.accountId && { accountId: chosen.accountId }),

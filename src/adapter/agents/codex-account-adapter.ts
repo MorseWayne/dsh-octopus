@@ -68,15 +68,15 @@ function combine(cli: LocalAgentStatus, additional: Array<{ accountId: string; l
   };
 }
 
-export function createAccountCodexAdapter(manager: CodexAccounts): AgentAdapter {
-  const cli = createCodexAdapter();
+export function createAccountCodexAdapter(manager: CodexAccounts, stateDir?: string, checkIsolated?: () => void): AgentAdapter {
+  const cli = createCodexAdapter(stateDir, checkIsolated);
   const lifetime = manager.lifetime.signal;
   const manifest = { ...cli.manifest, multiAccount: true, implicitAccountId: cliSelector };
   return {
     ...cli, manifest,
     async probe(entry, options) {
       const signal = options?.signal ? AbortSignal.any([lifetime, options.signal]) : lifetime;
-      const status = { ...await cli.probe(entry, { signal }), manifest };
+      const status = { ...await cli.probe(entry, { ...options, signal }), manifest };
       const { command } = status;
       if (!command || !entry.enabled) return status;
       let enabled;
@@ -110,7 +110,7 @@ export function createAccountCodexAdapter(manager: CodexAccounts): AgentAdapter 
       try {
         signal.throwIfAborted();
         return await manager.store.use(accountId, command, (home, identity) =>
-          executeCodexTurn({ ...request, signal }, {
+          executeCodexTurn({ ...(stateDir && { stateDir }), ...request, signal }, {
             home, accountId,
             async verify(rpc) {
               const data = await inventory(rpc, identity);

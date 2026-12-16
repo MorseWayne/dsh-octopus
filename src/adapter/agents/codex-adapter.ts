@@ -2,11 +2,11 @@ import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import type { NativeSessionRequest } from './types.ts';
-import { connectCodex, type CodexConnection, runCodexRpcTask, type CodexRpcExecutionRequest } from '../dsh/local-agent-codex-rpc.ts';
+import type { NativeSessionRequest, NativeSessionResult } from './types.ts';
+import { codexCliLaunch, connectCodex, type CodexConnection, runCodexRpcTask, type CodexRpcExecutionRequest } from '../dsh/local-agent-codex-rpc.ts';
 import { parseCodexModelList, parseCodexRateLimits, type LocalAgentModelEntry, type LocalAgentQuotaInfo } from '../../core/local-agents.ts';
 import type { LocalAgentContinuationMode } from '../dsh/local-agent-executor.ts';
-import { cliProbe, envForLocalAgent, type ProbeOutput } from './cli.ts';
+import { cliProbe, envForLocalAgent, resolveLocalAgentCommand, type ProbeOutput } from './cli.ts';
 
 const CODEX_PROBE_TIMEOUT_MS = 12_000;
 const CODEX_ACCOUNT_TIMEOUT_MS = 5_000;
@@ -22,12 +22,12 @@ function readServiceTierFromConfigResult(result: unknown): string | undefined {
   return typeof tier === 'string' && tier.trim() ? tier.trim() : undefined;
 }
 
-async function probeCodexAppServer(command: string, signal?: AbortSignal): Promise<ProbeOutput> {
+async function probeCodexAppServer(command: string, signal?: AbortSignal, launch?: ReturnType<typeof codexCliLaunch>): Promise<ProbeOutput> {
   signal?.throwIfAborted();
   return new Promise<ProbeOutput>((resolveProbe, rejectProbe) => {
-    const child = spawn(command, ['app-server'], {
+    const child = spawn(command, launch?.args ?? ['app-server'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: envForLocalAgent('codex', command),
+      env: envForLocalAgent('codex', command, launch?.env),
       detached: process.platform !== 'win32',
       windowsHide: true,
     });
@@ -239,6 +239,10 @@ export async function executeCodexTurn(request: LocalAgentExecutionRequest, mana
   try {
     const outcome = await runCodexRpcTask({
       ...(managed && { managed, accountId: managed.accountId }),
+      ...(request.nativeStorage && { nativeStorage: request.nativeStorage }),
+      ...(request.stateDir && { stateDir: request.stateDir }),
+      ...(request.autoArchive && { autoArchive: true }),
+      ...(request.hasQueuedPrompts && { hasQueuedPrompts: request.hasQueuedPrompts }),
       command: request.command,
       cliModel: request.cliModel,
       ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
@@ -280,9 +284,36 @@ export async function executeCodexTurn(request: LocalAgentExecutionRequest, mana
   }
 }
 
-export async function editCodexSession(rpc: CodexConnection, request: NativeSessionRequest) {
+export async function editCodexSession(rpc: CodexConnection, request: NativeSessionRequest): Promise<NativeSessionResult> {
+  const { action, threadId, signal } = request;
+  try {
+    return await applyCodexEdit(rpc, request);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    const unsupported = ('code' in error && error.code === -32601) ||
+      /method[ -](?:not[ -]found|not supported)|unknown method|unsupported method/i.test(error.message);
+    if (action === 'delete' || action === 'archive') {
+      if (unsupported) return { status: 'unsupported' };
+      if (/no rollout found|not found|does not exist|unknown thread|already deleted/i.test(error.message))
+        return { status: 'already_missing' };
+      if (action === 'archive' && /\b(?:already|is) archived\b/i.test(error.message)) return { status: 'archived' };
+      if (/\b(?:active|busy|in use)\b/i.test(error.message)) return { status: 'busy' };
+    }
+    if ((action !== 'rename' && action !== 'sync') || !/\barchived\b/i.test(error.message)) throw error;
+    signal.throwIfAborted();
+    await rpc.call('thread/unarchive', { threadId });
+    try { return await applyCodexEdit(rpc, request); }
+    finally { await rpc.call('thread/archive', { threadId }); }
+  }
+}
+
+async function applyCodexEdit(rpc: CodexConnection, request: NativeSessionRequest): Promise<NativeSessionResult> {
   const { threadId, action, name, signal } = request;
   signal.throwIfAborted();
+  if (action === 'delete') {
+    await rpc.call('thread/delete', { threadId });
+    return { status: 'deleted' };
+  }
   if (action === 'restore') {
     await rpc.call('thread/unarchive', { threadId });
     return {};
@@ -290,7 +321,8 @@ export async function editCodexSession(rpc: CodexConnection, request: NativeSess
   const { thread } = await rpc.call('thread/read', { threadId, includeTurns: false }) as {
     thread?: { id: string; name?: string; status?: { type?: string } };
   };
-  if (thread?.id !== threadId || thread.status?.type === 'active') throw new Error('Thread unavailable');
+  if (thread?.id !== threadId) throw new Error('Thread unavailable');
+  if (thread.status?.type === 'active') throw new Error('Thread active');
   signal.throwIfAborted();
   if (action === 'archive') await rpc.call('thread/archive', { threadId });
   else if (action === 'sync' && thread.name?.trim()) return { name: thread.name };
@@ -302,12 +334,39 @@ export async function editCodexSession(rpc: CodexConnection, request: NativeSess
 async function manageSession(request: NativeSessionRequest) {
   if (request.accountId !== undefined) throw new Error('Managed account required');
   request.signal.throwIfAborted();
-  const rpc = connectCodex({ command: request.command, signal: request.signal, cwd: homedir(), timeoutMs: 12_000 }, () => {});
+  const rpc = connectCodex({ ...request, cwd: homedir(), maintenance: true,
+    timeoutMs: 12_000 }, () => {});
   try { return await Promise.race([rpc.failure, rpc.initialize().then(() => editCodexSession(rpc, request))]); }
   finally { await rpc.close(); }
 }
 
-export function createCodexAdapter(): AgentAdapter {
+export function createCodexAdapter(stateDir?: string, checkIsolated?: () => void): AgentAdapter {
   const manifest = BUILTIN_AGENT_MANIFESTS.codex;
-  return { manifest, manageSession, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeCodexAppServer), executeTurn: executeCodexTurn };
+  return {
+    manifest, requiresExecutable: true,
+    async manageSession(request) {
+      if (request.nativeStorage === 'isolated') checkIsolated?.();
+      return manageSession({ ...request, ...(stateDir && { stateDir }) });
+    },
+    async executeTurn(request) {
+      if (request.nativeStorage === 'isolated') checkIsolated?.();
+      return executeCodexTurn({ ...request, ...(stateDir && { stateDir }) });
+    },
+    async probe(entry, options) {
+      options?.signal?.throwIfAborted();
+      let launch: ReturnType<typeof codexCliLaunch> | undefined;
+      if (options?.nativeStorage === 'isolated') {
+        try {
+          checkIsolated?.();
+          launch = codexCliLaunch(stateDir ?? options.stateDir);
+        } catch {
+          // An unsafe CLI directory must not suppress independently managed accounts.
+          const { command } = resolveLocalAgentCommand(manifest.id, entry.command);
+          return { id: manifest.id, label: manifest.label, enabled: entry.enabled, available: false,
+            ...(command && { command }), models: [], probedAt: Date.now(), error: 'Isolated Codex home unavailable' };
+        }
+      }
+      return cliProbe(manifest.id, manifest.label, (command, signal) => probeCodexAppServer(command, signal, launch), launch?.env)(entry, options);
+    },
+  };
 }

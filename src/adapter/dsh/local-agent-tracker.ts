@@ -1,3 +1,4 @@
+import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason } from '../../core/agent-sessions.ts';
 import { openCodeMessage } from '../../core/opencode.ts';
@@ -71,6 +72,7 @@ type ForgetCandidate = {
 type SessionEdits = Map<string, StoredRun | null>;
 
 export interface StartTrackedRunInput {
+  nativeStorage?: 'shared' | 'isolated';
   requireTaskReport?: boolean;
   sessionId?: string;
   callId?: string;
@@ -591,6 +593,7 @@ export class LocalAgentRunTracker {
       category: input.category,
       description: truncateRunText(input.description, 200),
       ...(input.agent ? { agent: input.agent } : {}),
+      nativeStorage: input.nativeStorage ?? 'shared',
       ...(input.accountId ? { accountId: input.accountId } : {}),
       ...(input.routeSummary ? { routeSummary: input.routeSummary } : {}),
       ...(input.routeDecision && { routeDecision: structuredClone(input.routeDecision), selectionMode: input.routeDecision.selectionMode }),
@@ -820,6 +823,7 @@ export class LocalAgentRunTracker {
   ): void {
     const rec = this.records.get(runId);
     if (!rec) return;
+    if ('nativeStorage' in patch) throw new Error('Cannot change session storage');
     if (patch.agent && patch.agent !== rec.snapshot.agent) delete rec.snapshot.accountId;
     const accountChanged = patch.accountId !== undefined && patch.accountId !== rec.snapshot.accountId;
     if (accountChanged) delete rec.snapshot.threadId;
@@ -1308,12 +1312,8 @@ export class LocalAgentRunTracker {
   delete(runId: string): boolean {
     const rec = this.records.get(runId);
     if (!rec || this.imagePins.has(runId) || (rec.snapshot.worktree && (pendingPublication(rec.snapshot.worktree) || hasCheckoutBackups(rec.snapshot.worktree)))) return false;
-    this.records.delete(runId);
-    const timer = this.pendingNotifyTimers.get(runId);
-    if (timer) clearTimeout(timer);
-    this.pendingNotifyTimers.delete(runId);
-    this.emitChange({ type: 'delete', runId, ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}) }, true);
-    this.schedulePersist(runId, true);
+    if (this.loadFailed || this.sessionLocks.has(runId)) return false;
+    this.commitSessionEdits(new Map([[runId, null]]));
     return true;
   }
 
@@ -1382,9 +1382,9 @@ export class LocalAgentRunTracker {
   }
 
   async batchEditSessions(action: SessionBatchResult['action'], targets: Array<{ runId: string; turn: number }>,
-    busy?: ReadonlySet<string>, force?: ForceForget): Promise<{ batch: SessionBatchResult; forgottenOpenCodeRunIds: string[] }> {
+    busy?: ReadonlySet<string>, force?: ForceForget): Promise<{ batch: SessionBatchResult; forgottenOpenCodeRunIds: string[]; forgotten?: NativeDescriptor[] }> {
     const batch: SessionBatchResult = { action, requested: 0, succeeded: 0, skipped: [], freedBytes: 0 };
-    const forgottenOpenCodeRunIds: string[] = [];
+    const forgotten: NativeDescriptor[] = [];
     const edits: SessionEdits = new Map();
     const seen = new Map<string, number>();
     const pending = new Map<string, ForgetCandidate>();
@@ -1416,7 +1416,7 @@ export class LocalAgentRunTracker {
       }
       if (action === 'batchForget') {
         edits.set(runId, null);
-        if (run.agent === 'opencode') forgottenOpenCodeRunIds.push(runId);
+        forgotten.push(nativeDescriptor(run));
       } else {
         const archived = action === 'batchArchive';
         if (!!run.sessionArchived !== archived)
@@ -1436,13 +1436,14 @@ export class LocalAgentRunTracker {
           if (reason) {
             edits.delete(id);
             batch.skipped.push({ runId: id, reason });
-          } else if (candidate.run.agent === 'opencode') forgottenOpenCodeRunIds.push(id);
+          } else forgotten.push(nativeDescriptor(candidate.run));
         }
         batch.skipped.sort((a, b) => seen.get(a.runId)! - seen.get(b.runId)!);
       }
       batch.succeeded = seen.size - batch.skipped.length;
       batch.freedBytes = this.commitSessionEdits(edits);
-      return { batch, forgottenOpenCodeRunIds };
+      return { batch, forgottenOpenCodeRunIds: forgotten.filter(r => r.agent === 'opencode').map(r => r.runId),
+        ...(forgotten.length && { forgotten }) };
     } finally {
       for (const id of pending.keys()) this.sessionLocks.delete(id);
     }

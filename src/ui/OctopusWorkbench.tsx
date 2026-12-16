@@ -24,6 +24,7 @@ import { leaveAgy, type AgyUnsavedGuard } from './features/agy/AgyConsoleSection
 import { DispatchStats } from './RouteEvidence.tsx';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { WorkbenchIcon, WorkbenchModal } from './WorkbenchControls.tsx';
+import { nativeCleanupHint } from './NativeCleanupSelect.tsx';
 import { AgentSessions } from './AgentSessions.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import {
@@ -927,7 +928,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
       )}
     </div> : null}
     {activeTab === 'sessions' && <div className="oct-page"><div className="oct-page-inner oct-page-wide">
-      <AgentSessions t={t} runs={list.runs} refresh={list.refresh} sessionsById={sessionsById} storageView={storageView}/>
+      <AgentSessions t={t} localAgentsConfig={config?.localAgents} runs={list.runs} refresh={list.refresh} sessionsById={sessionsById} storageView={storageView}/>
     </div></div>}
     {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel runs={list.runs} disconnected={!!list.error} refreshRuns={list.refresh} view={storageView} t={t} sessionsById={sessionsById}/></div></div>}
     <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'sessions' || activeTab === 'worktrees'}>
@@ -940,6 +941,9 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     {target && <WorkbenchModal title={t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')} close={closeDelete}>
       <div className="oct-modal-head"><h2>{t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} disabled={deleting} onClick={closeDelete}>×</button></div>
       {target.kind === 'run' && targetRun ? <><p>{t('octopusDeleteDescription')}</p><p className="oct-delete-title"><strong>{targetRun.sessionTitle || targetRun.description}</strong><br/><span>{[targetRun.agentLabel, targetRun.model, targetRun.effort].filter(Boolean).join(' · ')}</span></p>{isLocalAgentRunLive(targetRun.phase) && <p className="oct-delete-warning">{t('octopusDeleteLive')}</p>}{targetRun.worktree?.status === 'active' && <><code className="oct-branch-pill"><WorkbenchIcon name="branch"/>{targetRun.worktree.branch}</code><label className="oct-discard-option"><input type="checkbox" checked={discardBranch === targetRun.worktree.branch} disabled={deleting} onChange={event => setDiscardBranch(event.currentTarget.checked ? targetRun.worktree!.branch : '')}/>{t('octopusDiscardWithDelete')}</label></>}</> : target.kind === 'group' && <p>{t('octopusClearDescription', { title: target.group.title, count: target.group.settledDeletableIds.length })}</p>}
+      <p className="oct-native-delete-note" data-cleanup={config?.localAgents?.nativeCleanupOnForget ?? 'archive'}>
+        {nativeCleanupHint(t, config?.localAgents?.nativeCleanupOnForget ?? 'archive')}
+      </p>
       {deleteError && <p role="alert">{deleteError}</p>}<div className="oct-modal-actions"><button type="button" disabled={deleting} onClick={closeDelete}>{t('localAgentsWorktreeCancel')}</button><button type="button" className="oct-danger" disabled={deleting} onClick={event => { event.currentTarget.closest<HTMLElement>('[role="dialog"]')?.focus(); void confirmDelete(); }}>{deleting ? t('octopusDeleting') : t('octopusDeleteAction')}</button></div>
     </WorkbenchModal>}
   </main>;

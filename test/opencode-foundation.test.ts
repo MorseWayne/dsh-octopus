@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, statSync, symlinkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import {
   providerPrefixOfModel,
   readConfiguredOpenCodeDefaultModel,
 } from '../src/adapter/engines/opencode/auth-cooldown.ts';
-import { buildOpenCodeConfig, mapOpenCodeError } from '../src/adapter/engines/opencode/dialect.ts';
+import { createOpenCodeDialect, buildOpenCodeConfig, mapOpenCodeError } from '../src/adapter/engines/opencode/dialect.ts';
 import { openNativeDirectory } from '../src/adapter/engines/opencode/native-directory.ts';
 import { AcpRpcError } from '../src/adapter/acp/index.ts';
 import { createAgentConfinement } from '../src/adapter/sandbox/confinement.ts';
@@ -40,8 +40,9 @@ function writeMockOpenCodeCli(dir: string, version = '2.6.3'): string {
   const bin = join(dir, 'mock-opencode.mjs');
   const script = `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
+import { createReadStream, writeSync } from 'node:fs';
 
-const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + String.fromCharCode(10));
+const send = msg => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...msg }) + String.fromCharCode(10));
 let pendingPromptId;
 let pendingChecks = [];
 let permOutcomes = [];
@@ -78,7 +79,7 @@ function nextCheck() {
   });
 }
 
-const rl = createInterface({ input: process.stdin });
+const rl = createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }) });
 rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
@@ -413,4 +414,73 @@ test('OpenCode auth cooldown, API_KEY_INVALID classification, and default model 
   assert.equal(cooldown.filterHealthyModels(projected.models, 2_000).length, 3);
   // Expiry restores all providers automatically.
   assert.equal(cooldown.isCooledDown('opencode-go/deepseek-v4.1-flash-fast', 62_000), false);
+});
+
+test('isolated launch, probe and confined deletion share a private XDG root and reject redirected storage', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'oc-private-'));
+  const cwd = join(base, 'project'), stateDir = join(base, 'state'), shared = join(base, 'shared');
+  const data = join(stateDir, 'isolated-homes', 'opencode', 'data');
+  const root = join(data, 'opencode');
+  mkdirSync(cwd);
+  mkdirSync(join(shared, 'opencode'), { recursive: true });
+  const db = join(shared, 'opencode', 'opencode.db');
+  writeFileSync(db, 'private');
+  const old = { XDG_DATA_HOME: process.env.XDG_DATA_HOME, OPENCODE_DB: process.env.OPENCODE_DB };
+  process.env.XDG_DATA_HOME = shared;
+  process.env.OPENCODE_DB = db;
+  t.after(() => {
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(base, { recursive: true, force: true });
+  });
+  const command = join(base, 'opencode.cjs');
+  const options = { command, runId: 'test', stateDir, nativeStorage: 'isolated' as const };
+  const signal = new AbortController().signal;
+  const input = { cwd, signal, mode: 'read-only' as const, prompt: 'hello', timeoutMs: 5000, approvalMode: 'auto' as const };
+  const dialect = createOpenCodeDialect(options);
+  const launch = await dialect.buildLaunch(input);
+  assert.equal(launch.env?.XDG_DATA_HOME, data);
+  assert.equal(Object.hasOwn(launch.env!, 'OPENCODE_DB'), false);
+  assert.deepEqual(launch.confinement.engineWritableRoots, [root]);
+  assert.equal(statSync(data).mode & 0o777, 0o700);
+  assert.equal(statSync(root).mode & 0o777, 0o700);
+  assert.equal(existsSync(join(root, 'opencode.db')), false);
+  const normal = await createOpenCodeDialect({ ...options, nativeStorage: 'shared' }).buildLaunch(input);
+  assert.equal(normal.env?.XDG_DATA_HOME, shared);
+  await assert.rejects(dialect.buildLaunch({ ...input, cwd: stateDir }), /opencode_workspace/);
+  const launches: string[][] = [];
+  const confinement: AgentConfinement = {
+    canConfine: () => true,
+    async prepare(argv, spec) {
+      assert.equal(spec.activeAccountHome, root);
+      assert.equal(spec.mode, 'read-only');
+      launches.push([...argv]);
+      return { argv: [...argv], cwd: spec.workspaceRoot, backend: 'bwrap', enforcement: 'full' };
+    },
+  };
+  const adapter = createOpenCodeAdapter(stateDir, { confinement });
+  const probe = await adapter.probe({ enabled: true, command: writeMockOpenCodeCli(base) }, options);
+  assert.equal(probe.available, true);
+  writeFileSync(command, '#!' + process.execPath + '\n' + `
+const fs = require('node:fs');
+fs.writeFileSync(__filename + '.log', JSON.stringify([process.env.XDG_DATA_HOME, process.env.OPENCODE_DB]));
+if(process.argv[4] === 'missing') { fs.writeSync(2, 'session not found'); process.exit(1); }
+if(process.argv[4] === 'old') { fs.writeSync(2, 'Unknown command delete'); process.exit(1); }
+`, { mode: 0o700 });
+  const remove = (threadId: string) => adapter.manageSession!({ ...options, cwd, threadId, signal, action: 'delete', name: '' });
+  assert.equal((await remove('ses_123')).status, 'deleted');
+  assert.deepEqual(launches.at(-1), [command, 'session', 'delete', 'ses_123']);
+  assert.deepEqual(JSON.parse(readFileSync(command + '.log', 'utf8')), [data, null]);
+  assert.equal((await remove('missing')).status, 'already_missing');
+  assert.equal((await remove('old')).status, 'unsupported');
+  assert.equal((await remove('--all')).status, 'skipped');
+  assert.equal(launches.length, 4);
+  symlinkSync(db, join(root, 'opencode.db'));
+  await assert.rejects(remove('ses_123'), /opencode_data_directory/);
+  rmSync(data, { recursive: true });
+  symlinkSync(shared, data);
+  await assert.rejects(dialect.buildLaunch(input), /opencode_data_directory/);
+  assert.equal(readFileSync(db, 'utf8'), 'private');
 });

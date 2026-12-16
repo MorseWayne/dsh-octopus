@@ -6,7 +6,7 @@ import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
-  findModelInAgent, projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, participatesInRoute, hasAutomaticOpenCodeModel,
+  findModelInAgent, projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, sessionStorageFor, participatesInRoute, hasAutomaticOpenCodeModel,
   type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -20,9 +20,11 @@ function commandTarget(command: string | undefined) {
 
 const noStore = { 'cache-control': 'no-store' };
 
-export async function probeSingleLocalAgent(id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal): Promise<LocalAgentStatus> {
+export async function probeSingleLocalAgent(id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal, stateDir?: string): Promise<LocalAgentStatus> {
   const adapter = new AgentAdapterRegistry().get(id);
-  return adapter.probe(config.agents[id] ?? { enabled: localAgentEnabled(config, id, adapter.manifest) }, signal ? { signal } : {});
+  return adapter.probe(config.agents[id] ?? { enabled: localAgentEnabled(config, id, adapter.manifest) }, {
+    nativeStorage: sessionStorageFor(config, id), ...(signal && { signal }), ...(stateDir && { stateDir }),
+  });
 }
 
 export type LocalAgentProbeFn = (id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal) => Promise<LocalAgentStatus>;
@@ -36,11 +38,18 @@ export class LocalAgentDiscovery {
   private readonly inflight = new Map<string, Promise<LocalAgentStatus>>();
   private controller = new AbortController();
 
-  constructor(options?: AdapterOptions & { probeFn?: LocalAgentProbeFn; ttlMs?: number }) {
+  constructor(options?: AdapterOptions & { stateDir?: string | undefined; probeFn?: LocalAgentProbeFn; ttlMs?: number }) {
     this.adapterRegistry = resolveAdapterRegistry(options);
     this.probeFn = options?.probeFn ?? ((id, config, signal) => this.adapterRegistry.get(id)
-      .probe(config.agents[id] ?? { enabled: true }, signal ? { signal } : {}));
+      .probe(config.agents[id] ?? { enabled: true }, {
+        nativeStorage: sessionStorageFor(config, id), ...(signal && { signal }), ...(options?.stateDir && { stateDir: options.stateDir }),
+      }));
     this.ttlMs = options?.ttlMs ?? LOCAL_AGENT_STATUS_TTL_MS;
+  }
+
+  /** A historical binding must not abort current inventory probes or publish into their cache. */
+  forHistoricalRun() {
+    return new LocalAgentDiscovery({ adapterRegistry: this.adapterRegistry, probeFn: this.probeFn, ttlMs: this.ttlMs });
   }
 
   private key(config: LocalAgentsConfig) {
@@ -49,7 +58,7 @@ export class LocalAgentDiscovery {
 
   // Cache catalog evidence only. Confinement and host bindings can change within its TTL.
   private currentStatus(status: LocalAgentStatus, config: LocalAgentsConfig, includeLogin = false) {
-    if (includeLogin && status.id === 'opencode') status = this.adapterRegistry.get(status.id).nativeLogin?.project(status) ?? status;
+    if (includeLogin && status.id === 'opencode') status = this.adapterRegistry.get(status.id).nativeLogin?.project(status, sessionStorageFor(config, 'opencode')) ?? status;
     const projected = projectProbeStatus(this.adapterRegistry.manifest(status.id)!, status);
     return isBuiltinLocalAgentId(status.id)
       ? { ...projected, autoParticipate: automaticParticipation(status.id, config) }
@@ -194,7 +203,7 @@ export class LocalAgentDiscovery {
         const fallback = route?.rule?.fallback;
         const requested = route?.model ?? [primary, fallback].find(nativeEndpoint)?.model;
         try {
-          await login?.load(base, options?.forceRefresh === true, requested);
+          await login?.load(base, options?.forceRefresh === true, requested, sessionStorageFor(config, 'opencode'));
         } catch (error) {
           // Discovery failures must not disable independent Zen/legacy routes,
           // nor a usable non-native primary when only a native fallback failed.

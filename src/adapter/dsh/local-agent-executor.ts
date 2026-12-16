@@ -10,7 +10,7 @@ import type {
   LocalAgentStreamEvent,
   LocalAgentWorktreeInfo,
 } from '../../core/local-agent-runs.ts';
-import type { LocalAgentId } from '../../core/local-agents.ts';
+import type { LocalAgentId, NativeStorage } from '../../core/local-agents.ts';
 import type { OpenCodeExecutionTarget } from '../../core/opencode.ts';
 import type { NativeLoginIntent } from '../agents/types.ts';
 import type { AgyAcpMcpServerSpec } from './agy-transcript.ts';
@@ -35,6 +35,10 @@ export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: string) => Promise<T>) => Promise<T>;
 
 export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, NativeLoginIntent {
+  nativeStorage?: NativeStorage;
+  stateDir?: string;
+  autoArchive?: boolean;
+  hasQueuedPrompts?: boolean | (() => boolean);
   sessionTitle?: string;
   runId?: string;
   ownerSessionId?: string;

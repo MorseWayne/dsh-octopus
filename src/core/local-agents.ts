@@ -87,7 +87,21 @@ export interface LocalAgentException {
   effort?: string;
 }
 
+export type NativeStorage = 'shared' | 'isolated';
+export type NativeCleanup = 'none' | 'archive' | 'delete';
+
+export function sessionStorageFor(config: LocalAgentsConfig, agent: string, accountId?: string): NativeStorage {
+  if (agent === 'codex' && !accountId) return config.codexSessionStorage ?? 'shared';
+  if (agent === 'opencode') return config.opencodeSessionStorage ?? 'shared';
+  // Named Codex accounts always use their own private home, independent of the CLI setting.
+  return 'shared';
+}
+
 export interface LocalAgentsConfig {
+  codexSessionStorage?: NativeStorage;
+  opencodeSessionStorage?: NativeStorage;
+  codexAutoArchive?: boolean;
+  nativeCleanupOnForget?: NativeCleanup;
   codexTitlePrefix?: string;
   /** Separate opt-in, ineffective without an executor-owned confined action. */
   agyPermissionReview?: boolean;
@@ -228,6 +242,7 @@ export function participatesInRoute(id: string, manifest: AgentCapabilityManifes
 export function localDiscoveryKey(config: LocalAgentsConfig): string {
   const extra = Object.keys(config.agents).filter(id => !isBuiltinLocalAgentId(id)).sort();
   return JSON.stringify([
+    sessionStorageFor(config, 'codex'), sessionStorageFor(config, 'opencode'),
     ...LOCAL_AGENT_IDS.map(id => [localAgentEnabled(config, id), config.agents[id]?.command ?? '']),
     ...extra.map(id => [id, config.agents[id]!.enabled, config.agents[id]!.command ?? '']),
     ...(config.customAcpAgents?.length ? [genericAcpConfigFingerprint(config.customAcpAgents)] : []),
@@ -396,7 +411,7 @@ function parseHostCapabilities(input: unknown, path: string): LocalAgentHostCapa
 
 export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.localAgents'): LocalAgentsConfig {
   const src = ownRecord(input, basePath, [
-    'codexTitlePrefix',
+    'codexTitlePrefix', 'codexSessionStorage', 'opencodeSessionStorage', 'codexAutoArchive', 'nativeCleanupOnForget',
     'agyPermissionReview',
     'hostCapabilities',
     'priority',
@@ -413,6 +428,23 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     ...RETIRED_MERGE_KEYS,
   ]);
   const defaults = createDefaultLocalAgentsConfig();
+  const settings: Partial<LocalAgentsConfig> = {};
+  for (const key of ['codexSessionStorage', 'opencodeSessionStorage'] as const) {
+    if (!Object.hasOwn(src, key)) continue;
+    const value = src[key];
+    if (value !== 'shared' && value !== 'isolated') fail(basePath + '.' + key, 'expected shared or isolated');
+    settings[key] = value;
+  }
+  if (Object.hasOwn(src, 'codexAutoArchive')) {
+    if (typeof src.codexAutoArchive !== 'boolean') fail(basePath + '.codexAutoArchive', 'must be a boolean');
+    settings.codexAutoArchive = src.codexAutoArchive;
+  }
+  if (Object.hasOwn(src, 'nativeCleanupOnForget')) {
+    const mode = src.nativeCleanupOnForget;
+    if (mode !== 'none' && mode !== 'archive' && mode !== 'delete')
+      fail(basePath + '.nativeCleanupOnForget', 'expected none, archive or delete');
+    settings.nativeCleanupOnForget = mode;
+  }
   if (src.codexTitlePrefix !== undefined && (typeof src.codexTitlePrefix !== 'string' ||
       src.codexTitlePrefix.length > 32 || UNSAFE_TEXT.test(src.codexTitlePrefix)))
     fail(basePath + '.codexTitlePrefix', 'expected a single line of up to 32 characters');
@@ -568,6 +600,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
   }
 
   return {
+    ...settings,
     ...(typeof src.codexTitlePrefix === 'string' && { codexTitlePrefix: src.codexTitlePrefix.trim() }),
     ...(typeof src.agyPermissionReview === 'boolean' ? { agyPermissionReview: src.agyPermissionReview } : {}),
     ...(Object.hasOwn(src, 'hostCapabilities') ? { hostCapabilities: parseHostCapabilities(src.hostCapabilities, `${basePath}.hostCapabilities`) } : {}),

@@ -1,4 +1,4 @@
-import type { AgentCapabilityManifest, LocalAgentEntryConfig, LocalAgentModelEntry, LocalAgentStatus } from '../../core/local-agents.ts';
+import type { NativeStorage, AgentCapabilityManifest, LocalAgentEntryConfig, LocalAgentModelEntry, LocalAgentStatus } from '../../core/local-agents.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../dsh/local-agent-executor.ts';
 
 export type { LocalAgentExecutionRequest, LocalAgentExecutionResult };
@@ -31,8 +31,8 @@ export interface NativeLoginIntent {
 }
 
 export interface NativeLoginLifecycle {
-  load(base: LocalAgentStatus, force: boolean, requested?: string): Promise<void>;
-  project(base: LocalAgentStatus): LocalAgentStatus;
+  load(base: LocalAgentStatus, force: boolean, requested?: string, storage?: NativeStorage): Promise<void>;
+  project(base: LocalAgentStatus, storage?: NativeStorage): LocalAgentStatus;
   forget(runId: string): void;
   previewCurrent?(row: LocalAgentModelEntry): () => boolean;
   authorizeWorkspace?(root: string, cwd: string): Promise<NativeLoginWorkspace>;
@@ -46,17 +46,25 @@ export interface NativeLoginLifecycle {
   readTurn?(request: NativeLoginIntent): NativeLoginTurnView | undefined;
 }
 
+export type NativeSessionResult = {
+  name?: string;
+  status?: 'unsupported' | 'already_missing' | 'skipped' | 'busy' | 'failed' | 'deleted' | 'archived';
+};
+
 export interface NativeSessionRequest {
+  nativeStorage?: NativeStorage;
+  cwd?: string;
+  stateDir?: string;
   command: string;
   signal: AbortSignal;
   threadId: string;
   accountId?: string;
-  action: 'sync' | 'rename' | 'archive' | 'restore';
-  name: string;
+  action: 'sync' | 'rename' | 'archive' | 'restore' | 'delete';
+  name?: string;
 }
 
 export interface AgentAdapter {
-  manageSession?(request: NativeSessionRequest): Promise<{ name?: string }>;
+  manageSession?(request: NativeSessionRequest): Promise<NativeSessionResult>;
   /** Only project the current native catalog for an owner. Keep it out of the shared CLI cache. */
   readonly nativeLogin?: NativeLoginLifecycle;
   /** CLI-backed adapters require a probed executable. In-process adapters can run without one. */
@@ -68,6 +76,6 @@ export interface AgentAdapter {
   hasConfiguration?(): boolean;
   /** An explicit-only adapter can detect a conflicting pin without starting its CLI. */
   hasRoutingAccount?(accountId: string, model?: string): Promise<boolean>;
-  probe(entry: LocalAgentEntryConfig, options?: { signal?: AbortSignal }): Promise<LocalAgentStatus>;
+  probe(entry: LocalAgentEntryConfig, options?: { signal?: AbortSignal; nativeStorage?: NativeStorage; stateDir?: string }): Promise<LocalAgentStatus>;
   executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
 }

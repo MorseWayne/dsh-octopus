@@ -1,3 +1,4 @@
+import type { NativeCleanup } from './local-agents.ts';
 import { pendingPublication, isLocalAgentRunLive, runTokenCount, safeSlice, type LocalAgentRunSnapshot } from './local-agent-runs.ts';
 
 export const SESSION_PATH = 'api/octopus/sessions';
@@ -27,6 +28,7 @@ export function sessionSummary(run: LocalAgentRunSnapshot, storage?: SessionStor
   const totalTokens = runTokenCount(run.usage);
   return {
     runId: run.runId, owner: run.sessionId, title: run.sessionTitle || run.description,
+    ...(run.nativeStorage && { nativeStorage: run.nativeStorage }),
     agent: run.agent, accountId: run.accountId, threadId: run.threadId, model: run.model,
     project: run.worktree?.repoRoot || run.cwd, branch: run.worktree?.branch,
     updatedAt: run.finishedAt ?? run.updatedAt, turns: run.turns ?? 1, phase: run.phase,
@@ -48,7 +50,9 @@ export function isSessionSafelyDeletable(row: Pick<SessionSummary, 'live' | 'pen
 }
 
 export type SessionBatchSkipReason = 'missing' | 'stale' | 'live' | 'pending' | 'active_worktree' | 'busy' | 'worktree_failed';
+export type NativeCleanupSummary = Record<'archived' | 'deleted' | 'skipped' | 'unsupported' | 'failed', number>;
 export type SessionBatchResult = {
+  nativeCleanup?: NativeCleanupSummary;
   action: 'batchArchive' | 'batchRestore' | 'batchForget';
   requested: number;
   succeeded: number;
@@ -59,9 +63,9 @@ export type SessionBatchResult = {
 
 export type SessionAction =
   | { action: 'list' }
-  | { action: 'batchForget'; targets: Array<{ runId: string; turn: number }>; force?: boolean; runId?: never }
+  | { action: 'batchForget'; targets: Array<{ runId: string; turn: number }>; nativeCleanup?: NativeCleanup | undefined; force?: boolean; runId?: never }
   | { action: 'batchArchive' | 'batchRestore'; targets: Array<{ runId: string; turn: number }>; runId?: never }
   | { action: 'open' | 'archive' | 'restore' | 'sync' | 'nativeArchive' | 'nativeRestore'; runId: string; turn: number }
-  | { action: 'forget'; runId: string; turn: number; force?: boolean }
+  | { action: 'forget'; runId: string; turn: number; nativeCleanup?: NativeCleanup | undefined; force?: boolean }
   | { action: 'rename'; runId: string; turn: number; title: string; native: boolean };
-export type SessionResult = { sessions: SessionSummary[]; batch?: SessionBatchResult; freedWorktree?: boolean; native?: 'named' | 'imported' | 'archived' | 'restored' };
+export type SessionResult = { nativeCleanup?: NativeCleanupSummary; sessions: SessionSummary[]; batch?: SessionBatchResult; freedWorktree?: boolean; native?: 'named' | 'imported' | 'archived' | 'restored' };

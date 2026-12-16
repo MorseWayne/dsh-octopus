@@ -20,6 +20,7 @@ const HOST_MASKED_DIRS = [
   '.docker',
   path.join('.config', 'gh'),
   '.codex',
+  path.join('.local', 'share', 'opencode'),
   '.gemini',
   '.claude',
 ] as const;
@@ -106,7 +107,22 @@ export async function probeCodexIsolation(signal?: AbortSignal): Promise<void> {
   );
 }
 
-/** Masks managed Codex account storage so sibling agents cannot read Codex credentials. */
+/** Codex applies its own write policy inside the app server. Hide inactive
+ * storage from that server and all its children without altering its write roots. */
+export function maskCodexTurn(command: string, args: string[], stateDir?: string, isolated = false) {
+  if (!stateDir) return { command, args };
+  const root = path.resolve(stateDir, 'isolated-homes');
+  const inactive = isolated ? path.join(root, 'opencode') : root;
+  if (!codexStoreInUse(inactive)) return { command, args };
+  if (realpathSync.native(inactive) !== inactive) throw new Error('Unsafe isolated storage');
+  return {
+    command: trustedBwrap(),
+    args: ['--bind', '/', '/', '--unshare-pid', '--proc', '/proc', '--die-with-parent',
+      '--tmpfs', inactive, '--remount-ro', inactive, '--', command, ...args],
+  };
+}
+
+/** Masks private session storage so sibling agents cannot read credentials. */
 export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] {
   const visible = [
     options.workspaceRoot,
@@ -124,6 +140,19 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
     if (!codexStoreInUse(root)) continue;
     const store = realpathSync.native(root);
     if (masked.has(store)) continue;
+    const active = canonicalIfExists(options.activeAccountHome);
+    if (path.basename(root) === 'isolated-homes' && active === path.join(store, 'opencode', 'data', 'opencode')) {
+      if (store !== root || visible.some(p => p !== active && (p === store || isSubpath(p, store))))
+        throw new Error('Agent launch path overlaps isolated storage');
+      const sibling = path.join(store, 'codex');
+      if (lstatSync(sibling, { throwIfNoEntry: false }) &&
+          !(tmp && isSubpath(sibling, tmp) && !visible.some(p => isSubpath(p, tmp) && isSubpath(sibling, p)))) {
+        if (realpathSync.native(sibling) !== sibling) throw new Error('Unsafe isolated storage');
+        masks.push('--tmpfs', sibling, '--remount-ro', sibling);
+      }
+      masked.add(store);
+      continue;
+    }
     if (visible.some(p => p === store || isSubpath(p, store))) {
       throw new Error('Agent launch path overlaps protected Codex account storage');
     }
@@ -250,6 +279,7 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
     maskAgyRoot(path.join(hostHome, '.dsh', 'agy-acp'));
     maskAgyRoot(path.join(hostHome, '.dsh', 'storages', 'octopus', 'agy-acp'));
   }
+  if (process.env.XDG_DATA_HOME) maskEntry(path.join(process.env.XDG_DATA_HOME, 'opencode'), 'dir');
   const customDshHome = canonicalIfExists(process.env.DSH_HOME?.trim());
   if (customDshHome) {
     maskAgyRoot(path.join(customDshHome, 'agy-acp'));

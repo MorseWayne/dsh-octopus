@@ -1,3 +1,5 @@
+import { maskCodexTurn } from '../sandbox/bwrap-masks.ts';
+import { isolatedHome } from '../sandbox/isolated-home.ts';
 import { spawn } from 'node:child_process';
 import { delimiter, isAbsolute } from 'node:path';
 import { dataUrlForImage, safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
@@ -71,7 +73,21 @@ function replyToServer(method: string): Fields {
   }
 }
 
-class RpcError extends Error {}
+export class RpcError extends Error {
+  readonly code: number | undefined;
+  constructor(message: string, code?: unknown) {
+    super(message);
+    this.code = typeof code === 'number' ? code : undefined;
+  }
+}
+
+export function codexCliLaunch(stateDir?: string, workspace?: string) {
+  const home = isolatedHome(stateDir, 'codex', workspace);
+  return {
+    env: { ...process.env, CODEX_HOME: home },
+    args: ['app-server', '-c', 'cli_auth_credentials_store="file"'],
+  };
+}
 
 function checkManagedConfig(config: Fields) {
   // A managed login must never reuse a profile, custom provider or inherited servers.
@@ -86,16 +102,19 @@ function checkManagedConfig(config: Fields) {
 }
 
 // A session owns one subprocess. Transport failures wake both the handshake and an idle active turn.
-export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs'> & { signal?: AbortSignal },
+export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir'> & { signal?: AbortSignal; maintenance?: boolean },
   notify: (method: string, params: Fields) => void, home?: string) {
   // Start outside the project and user home. thread/start supplies the actual workspace.
+  const isolated = !home && req.nativeStorage === 'isolated' ? codexCliLaunch(req.stateDir, req.maintenance ? undefined : req.cwd) : undefined;
   const env = home ? {
     HOME: home, CODEX_HOME: home, USERPROFILE: home,
     PATH: (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter),
-  } : process.env;
-  const args = home ? ['app-server', '-c', 'cli_auth_credentials_store="file"', '-c', 'model_provider="openai"'] : ['app-server'];
-  const child = spawn(req.command, args, {
-    cwd: home ?? req.cwd, env: envForLocalAgent('codex', req.command, env), stdio: ['pipe', 'pipe', 'pipe'],
+  } : isolated?.env ?? process.env;
+  const args = home ? ['app-server', '-c', 'cli_auth_credentials_store="file"', '-c', 'model_provider="openai"'] : isolated?.args ?? ['app-server'];
+  const launch = maskCodexTurn(req.command, args, req.maintenance ? undefined : req.stateDir, !!isolated);
+  const child = spawn(launch.command, launch.args, {
+    cwd: home ?? (req.maintenance ? isolated?.env.CODEX_HOME : undefined) ?? req.cwd,
+    env: envForLocalAgent('codex', req.command, env), stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32', windowsHide: true,
   });
   const pending = new Map<number, ReturnType<typeof deferred<Fields>>>();
@@ -127,7 +146,7 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
     } else if (typeof msg.id === 'number') {
       const call = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error) call?.reject(new RpcError(string(fields(msg.error).message) || 'Codex RPC error'));
+      if (msg.error) call?.reject(new RpcError(string(fields(msg.error).message) || 'Codex RPC error', fields(msg.error).code));
       else call?.resolve(fields(msg.result));
     }
   }
@@ -517,6 +536,21 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     if (!response) throw new Error('Codex completed without a text response');
     return { response, threadId, fastApplied, continuationMode, durationMs: Date.now() - startedAt, ...(usage ? { usage } : {}) };
   }
-  try { return await Promise.race([execute(), rpc.failure]); }
-  finally { active = false; await rpc.close(); }
+  try {
+    const outcome = await Promise.race([execute(), rpc.failure]);
+    // The turn has succeeded. Even a transport failure or exit during archive
+    // must not win the execution race and discard a validated response.
+    if (req.autoArchive && !req.signal.aborted) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        if (typeof req.hasQueuedPrompts === 'function' ? req.hasQueuedPrompts() : req.hasQueuedPrompts) return outcome;
+        await Promise.race([
+          rpc.call('thread/archive', { threadId: outcome.threadId }),
+          new Promise<void>(resolve => { timer = setTimeout(resolve, 1500); }),
+        ]);
+      } catch { /* Optional native list housekeeping. */ }
+      finally { clearTimeout(timer); }
+    }
+    return outcome;
+  } finally { active = false; await rpc.close(); }
 }

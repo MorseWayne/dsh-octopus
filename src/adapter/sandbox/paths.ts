@@ -57,7 +57,7 @@ export function codexAccountRoots(stateDir?: string, hostHome = os.homedir()): s
   const states = [path.join(hostHome, '.dsh', 'storages', 'octopus')];
   if (custom) states.push(path.join(custom, 'storages', 'octopus'));
   if (stateDir) states.push(stateDir);
-  return [...new Set(states.map(dir => path.resolve(dir, 'codex-accounts')))];
+  return [...new Set(states.flatMap(dir => [path.resolve(dir, 'codex-accounts'), path.resolve(dir, 'isolated-homes')]))];
 }
 
 // Reservations, disabled identities and unfinished removals all have entries.

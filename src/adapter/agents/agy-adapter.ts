@@ -97,6 +97,14 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       return { ...status, manifest: this.manifest, models, accounts, signedIn, available: Boolean(command && signedIn && models.length),
         ...(command ? { command } : { unavailableReason: 'missing-executable' as const }) };
     },
+    async manageSession(request) {
+      if (request.action !== 'delete') return { status: 'unsupported' };
+      const { accountId, threadId, signal } = request;
+      if (!engine.active || !accountId || !engine.getConfig().enabled ||
+          !engine.pool.getAccountHealthSnapshots().some(a => a.id === accountId && accountStatus(a, Date.now()).signedIn))
+        return { status: 'skipped' };
+      return { status: await engine.pool.deleteDelegatedSession(accountId, threadId, signal) };
+    },
     async executeTurn(request) {
       request.signal.throwIfAborted();
       if (!engine.active) throw new Error('Embedded AGY ACP unavailable');

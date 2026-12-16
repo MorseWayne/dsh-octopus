@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { sessionStorageStyles } from './octopus-styles.ts';
 
 const CSS = `
 .dtr-editor {
@@ -1103,4 +1104,4 @@ const CSS = `
 @media (prefers-reduced-motion: reduce) { .dtr-editor *, .dtr-editor *::before, .dtr-editor *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; } }
 `;
 
-export const editorStyles = <style>{CSS}</style>;
+export const editorStyles = <style>{CSS + sessionStorageStyles}</style>;

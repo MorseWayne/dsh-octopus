@@ -14,6 +14,7 @@ const bwrapUsable =
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd,
+    stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -225,4 +226,31 @@ test('Linux read-only confinement refuses non-bwrap backends and DSH version gua
   assert.equal(isCompatibleDshVersion('0.3.0-rc.1'), false);
   assert.equal(isCompatibleDshVersion('0.4.0'), false);
   assert.equal(isCompatibleDshVersion('0.2.9'), false);
+});
+
+test('delegated masks hide inactive isolated homes and the host OpenCode database', async t => {
+  const { buildDelegatedBwrapMaskArgs } = await import('../src/adapter/sandbox/bwrap-masks.ts');
+  const { isProtectedExternalReadPath } = await import('../src/adapter/sandbox/path-policy.ts');
+  const base = mkdtempSync(join(process.cwd(), '.masks-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const stateDir = join(base, 'state');
+  const hostHome = join(base, 'home');
+  const workspaceRoot = join(base, 'project');
+  const isolated = join(stateDir, 'isolated-homes');
+  const shared = join(hostHome, '.local', 'share', 'opencode');
+  const active = join(isolated, 'opencode', 'data', 'opencode');
+  const codex = join(isolated, 'codex');
+  for (const path of [workspaceRoot, active, shared, codex]) mkdirSync(path, { recursive: true });
+  const options = { stateDir, hostHome, workspaceRoot, mode: 'read-only' as const };
+  for (const activeAccountHome of [undefined, shared]) {
+    const masks = buildDelegatedBwrapMaskArgs({ ...options, activeAccountHome });
+    assert.ok(masks.includes(isolated));
+    if (activeAccountHome) assert.ok(!masks.includes(activeAccountHome));
+  }
+  const masks = buildDelegatedBwrapMaskArgs({ ...options, activeAccountHome: active, additionalWritableRoots: [active] });
+  assert.ok(masks.includes(codex) && masks.includes(shared));
+  assert.ok(!masks.includes(active) && !masks.includes(isolated));
+  assert.equal(isProtectedExternalReadPath(active, stateDir), true);
+  assert.equal(isProtectedExternalReadPath(stateDir, stateDir), true);
+  assert.throws(() => buildDelegatedBwrapMaskArgs({ ...options, workspaceRoot: codex }));
 });

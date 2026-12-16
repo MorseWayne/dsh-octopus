@@ -131,14 +131,15 @@ See the [OpenCode guide and troubleshooting table (中文)](docs/opencode.zh.md)
 
 **Inspect a dispatch.** The task shows the initial dispatch source, selection method and reasons for excluding candidates. Missing evidence on older records appears as unknown. Workbench statistics count each retained, recent, unarchived `runId` once across sessions. Resumes and handoffs are counted separately. Maintenance tasks are excluded.
 
-**Return to a task.** In **Sessions**, search by project, agent, title, model or ID. Select a title to open its history. Restore archived sessions before resuming. **Worktrees** shows pending changes and cleanup status. Deleting an Octopus record removes its local history and attachments, leaving native threads and Git files intact.
+**Return to a task.** In **Sessions**, search by project, agent, title, model or ID. Select a title to open its history. Restore archived sessions before resuming. **Worktrees** shows pending changes and cleanup status. Deleting a session removes its Octopus history and attachments. By default, Octopus also tries to archive the linked Codex thread or delete the linked OpenCode or AGY session. You can override this in the Sessions confirmation dialog. Review any worktree removal warnings before confirming.
 
 <details>
 <summary>Categories, benchmarks, and session retention</summary>
 
 - Octopus includes 13 task categories and supports custom ones. **Fill empty scenarios** preserves existing selections. **Preview replacements** shows changes before you apply them to the draft and save.
 - [FrontierCode](https://cognition.com/data/frontier-code-2.0/data.json) informs repository implementation tasks. [Terminal-Bench](https://github.com/harbor-framework/terminal-bench/tree/main/leaderboard/submissions) informs terminal tasks in development and debugging. Manual refresh updates a local cache. Only a clear lead among comparable combinations changes automatic ranking. Missing scores never count as zero. See the [source audit (中文)](docs/benchmark-source-audit.zh.md).
-- Codex task titles default to a 🐙 prefix, which you can change or clear in advanced settings. Title sync reads an existing native title or fills a blank one. Archiving in Codex can affect child threads; restoring affects only the selected thread. AGY and OpenCode renames and archives are local to Octopus.
+- In **Agents & accounts → Session Storage & Native Cleanup**, choose shared or isolated storage for new Codex CLI and OpenCode sessions. Existing sessions keep their original location. Isolated homes require a separate sign-in or an API key in the environment. Shared Codex threads are automatically archived by default after a successful turn with no queued follow-ups and restored on resume.
+- Codex task titles default to a 🐙 prefix, which you can change or clear in the same settings. Title sync reads an existing native title or fills a blank one. Archiving in Codex can affect child threads; restoring affects only the selected thread. AGY and OpenCode renames and archives are local to Octopus.
 - With persistent storage, bound, renamed, or archived sessions beyond the 40 recent runs load on demand. Each record retains up to 32 turn results and 240 transcript items. Octopus does not scan private conversations to recover purged history.
 
 </details>

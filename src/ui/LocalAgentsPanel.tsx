@@ -1,3 +1,5 @@
+import { NativeCleanupSelect } from './NativeCleanupSelect.tsx';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import { DEFAULT_TITLE_PREFIX } from '../core/agent-sessions.ts';
 import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
 import { nativeLoginModel } from '../core/opencode-login.ts';
@@ -832,7 +834,7 @@ export function LocalAgentsPanel({
                 closeAccounts();
               }
             }}>
-              {id === 'opencode' && <OpenCodeProviders zh={zh} disabled={disabled}
+              {id === 'opencode' && <OpenCodeProviders key={savedLocalCfg.opencodeSessionStorage ?? 'shared'} zh={zh} disabled={disabled}
                 savedEnabled={summary.savedEnabled && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange}
                 statusModels={status?.models}/>}
               {id === 'codex' ? <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
@@ -1003,6 +1005,52 @@ export function LocalAgentsPanel({
     })()}
 
     {hasAgentsView && <>
+    <section className="dtr-section dtr-session-storage" aria-labelledby={instance + '-storage'}>
+      <div className="dtr-section-head">
+        <h3 id={instance + '-storage'}>{t('sessionStorageHeading')}</h3>
+        <p>{t('sessionStorageHint')}</p>
+      </div>
+      <div className="dtr-card">
+        {(['codexSessionStorage', 'opencodeSessionStorage'] as const).map(key => {
+          const codex = key === 'codexSessionStorage';
+          const label = t(codex ? 'sessionCodexStorage' : 'sessionOpenCodeStorage');
+          const id = instance + '-' + key;
+          const isolated = localCfg[key] === 'isolated';
+          return <div className="dtr-storage-row" key={key}>
+            <label htmlFor={id}>{label}</label>
+            <OctopusSelect id={id} aria-label={label} aria-describedby={id + '-hint'} searchable={false}
+              disabled={disabled} value={localCfg[key] ?? 'shared'} onChange={mode => {
+                if (mode === 'shared' || mode === 'isolated') update({ [key]: mode });
+              }}
+              options={[
+                { value: 'shared', label: t('sessionStorageShared') },
+                { value: 'isolated', label: t('sessionStorageIsolated') },
+              ]}/>
+            <p id={id + '-hint'} aria-live="polite">{codex
+              ? t(isolated ? 'sessionCodexIsolatedHint' : 'sessionCodexSharedHint')
+              : t(isolated ? 'sessionOpenCodeIsolatedHint' : 'sessionOpenCodeSharedHint')}
+              {codex && <span>{t('sessionCodexManagedHint')}</span>}</p>
+          </div>;
+        })}
+        <div className="dtr-storage-row">
+          <label htmlFor={instance + '-auto-archive'}>{t('sessionAutoArchive')}</label>
+          <input id={instance + '-auto-archive'} type="checkbox" role="switch" className="dtr-switch" disabled={disabled}
+            aria-label={t('sessionAutoArchive')} aria-describedby={instance + '-auto-archive-hint'}
+            checked={localCfg.codexAutoArchive !== false}
+            onChange={event => update({ codexAutoArchive: event.currentTarget.checked })}/>
+          <p id={instance + '-auto-archive-hint'}>{t('sessionAutoArchiveHint')}</p>
+        </div>
+        <div className="dtr-storage-row">
+          <label htmlFor={instance + '-codex-prefix'}>{t('sessionPrefix')}</label>
+          <input id={instance + '-codex-prefix'} type="text" maxLength={32} disabled={disabled}
+            value={localCfg.codexTitlePrefix ?? DEFAULT_TITLE_PREFIX}
+            onChange={event => update({ codexTitlePrefix: event.currentTarget.value })}/>
+        </div>
+        <NativeCleanupSelect setting t={t} disabled={disabled} value={localCfg.nativeCleanupOnForget ?? 'archive'}
+          onChange={nativeCleanupOnForget => update({ nativeCleanupOnForget })}/>
+      </div>
+    </section>
+
     {/* 3b. Open-protocol Generic ACP Agents */}
     <section className="dtr-section dtr-card">
       <GenericAcpPanel
@@ -1042,12 +1090,6 @@ export function LocalAgentsPanel({
             }} />
         </label>
 
-        <label className="dtr-field">
-          {t('sessionPrefix')}
-          <input type="text" maxLength={32} disabled={disabled}
-            value={localCfg.codexTitlePrefix ?? DEFAULT_TITLE_PREFIX}
-            onChange={event => update({ codexTitlePrefix: event.currentTarget.value })}/>
-        </label>
         <label className="dtr-field">
           {t('wtDays')}
           <input type="number" min={MIN_WORKTREE_AUTO_CLEAN_DAYS} max={MAX_WORKTREE_AUTO_CLEAN_DAYS} step={1}

@@ -1,3 +1,38 @@
+// The storage controls also appear in the standalone settings editor.
+export const sessionStorageStyles = `
+.dtr-session-storage .dtr-section-head p, .dtr-storage-row p {
+  color: var(--dtr-muted);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.dtr-session-storage .dtr-section-head p { margin-block-start: 4px; }
+.dtr-storage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(245px, 33%);
+  gap: 4px 24px;
+  align-items: center;
+  padding: 14px 16px;
+}
+.dtr-storage-row + .dtr-storage-row { border-block-start: 1px solid var(--dtr-border-soft); }
+.dtr-storage-row label { font-weight: 600; }
+.dtr-storage-row p { grid-column: 1; }
+.dtr-storage-row p span { display: block; }
+.dtr-storage-row > :is(input, button) { grid-column: 2; grid-row: 1 / span 2; }
+.dtr-storage-row input.dtr-switch { margin: 0; appearance: none; cursor: pointer; justify-self: end; }
+.dtr-storage-row input.dtr-switch:checked { background: var(--dtr-brand); border-color: var(--dtr-brand); }
+.dtr-storage-row input.dtr-switch:checked::after { transform: translateX(18px); background: var(--dtr-on-brand); }
+.dtr-storage-row input.dtr-switch:checked:dir(rtl)::after { transform: translateX(-18px); }
+.dtr-storage-row[data-cleanup="delete"] p { color: var(--dtr-error); }
+.dtr-storage-row .oct-sel-label, .oct-sel-menu.oct-cleanup-options .oct-sel-option-label { white-space: normal; overflow-wrap: anywhere; }
+@container dtr-editor (max-width: 640px) {
+  .dtr-storage-row { grid-template-columns: minmax(0, 1fr) auto; padding: 12px; gap: 8px; }
+  .dtr-storage-row > :is(label, p, button, input[type=text]) { grid-column: 1 / -1; grid-row: auto; }
+  .dtr-storage-row:has(.dtr-switch) label { grid-column: 1; }
+  .dtr-storage-row input.dtr-switch { grid-row: 1; }
+}
+`;
+
 export const workbenchStyles = `
 /* 3-level quiet surface hierarchy (shell/rail vs primary canvas vs elevated surfaces) */
 .oct-workbench,
@@ -743,6 +778,32 @@ export const workbenchStyles = `
 .oct-sm-button svg { width: 14px; height: 14px; }
 .oct-sessions .oct-sm-button:hover:not(:disabled), .oct-sm-actions button:hover:not(:disabled),
 .oct-sm-actions a:hover { background: var(--oct-hover); }
+.oct-sm-modes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-block: -6px 16px;
+}
+.oct-sm-modes > span {
+  padding: 4px 10px;
+  color: var(--oct-muted);
+  background: var(--oct-rail-bg);
+  border: 1px solid var(--oct-line);
+  border-radius: 999px;
+}
+.oct-sm-modes strong { color: var(--oct-text); font-weight: 600; margin-inline-end: 3px; }
+.oct-sessions .oct-sm-modes button {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--oct-accent);
+  font-weight: 550;
+  padding: 6px;
+  border-radius: 6px;
+}
+.oct-sm-modes button:hover:not(:disabled) { background: var(--oct-soft); }
+.oct-sm-modes svg { width: 14px; height: 14px; }
 .oct-sm-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -847,6 +908,7 @@ export const workbenchStyles = `
 .oct-sm-tag { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 .oct-sm-tag svg { width: 12px; height: 12px; }
 .oct-sm-tag[data-tone="error"] { color: var(--oct-danger); }
+.oct-sm-tag[data-tone="isolated"] { color: var(--oct-accent); background: var(--oct-soft); }
 .oct-sm-tag[data-tone="worktree"] { color: var(--oct-info); }
 .oct-sm-group > header > span, .oct-sm-group time { white-space: nowrap; font-size: 12px; }
 .oct-sessions .oct-session-merge {
@@ -1109,6 +1171,18 @@ export const workbenchStyles = `
   color: var(--dsw-alias-label-secondary, GrayText);
   font-size: 13px;
 }
+.oct-sm-cleanup, .oct-modal .oct-native-delete-note {
+  border-block-start: 1px solid var(--oct-line);
+  padding-block-start: 14px;
+  margin-block: 14px;
+}
+.oct-sm-cleanup { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; }
+.oct-sm-cleanup label { font-weight: 600; }
+.oct-sm-cleanup button.oct-sel-trigger { font-size: 13px; min-height: 36px; }
+.oct-sm-cleanup .oct-sel-label, .oct-sel-menu.oct-cleanup-options .oct-sel-option-label { white-space: normal; overflow-wrap: anywhere; }
+.oct-sm-cleanup p { margin: 0; line-height: 1.5; }
+.oct-modal .oct-sm-cleanup[data-cleanup="delete"] p,
+.oct-modal .oct-native-delete-note[data-cleanup="delete"] { color: var(--oct-danger); font-weight: 550; }
 .oct-modal .oct-delete-title strong {
   color: var(--dsw-alias-label-primary, CanvasText);
 }

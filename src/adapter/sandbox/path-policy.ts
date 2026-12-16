@@ -90,10 +90,10 @@ export function resolveRealPath(targetPath: string, baseDir?: string): string | 
 }
 
 export function isCanonicalCodexAccountPath(real: string, stateDir?: string, includeParents = false): boolean {
-  if (/(?:^|\/)\.dsh\/storages\/octopus\/codex-accounts(?:\/|$)/i.test(real.split(path.sep).join('/'))) return true;
+  if (/(?:^|\/)\.dsh\/storages\/octopus\/(?:codex-accounts|isolated-homes)(?:\/|$)/i.test(real.split(path.sep).join('/'))) return true;
   return codexAccountRoots(stateDir).some(root => {
     const existing = canonicalIfExists(root);
-    const store = existing ?? path.join(canonicalOrLexical(path.dirname(root)), 'codex-accounts');
+    const store = existing ?? path.join(canonicalOrLexical(path.dirname(root)), path.basename(root));
     return isSubpathOf(real, store) || (includeParents && isSubpathOf(store, real) && codexStoreInUse(root));
   });
 }
@@ -229,6 +229,8 @@ export function isProtectedExternalReadPath(realPath: string, stateDir?: string)
       path.join(homeRaw, '.dsh', 'storages', 'octopus', 'agy-acp'),
       path.join(homeRaw, '.gemini'),
       path.join(homeRaw, '.codex'),
+      path.join(homeRaw, '.local', 'share', 'opencode'),
+      ...(process.env.XDG_DATA_HOME ? [path.join(process.env.XDG_DATA_HOME, 'opencode')] : []),
       path.join(homeRaw, '.config', 'gh'),
       path.join(homeRaw, '.docker'),
     ];

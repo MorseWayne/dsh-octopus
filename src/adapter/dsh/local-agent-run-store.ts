@@ -161,7 +161,9 @@ export class LocalAgentRunStore {
     const path = join(this.dir, this.files.get(runId)!);
     if (!lstatSync(path).isFile()) throw new Error('Invalid run detail file');
     const run: StoredRun = JSON.parse(readFileSync(path, 'utf8'));
-    if (run?.snapshot?.runId !== runId) throw new Error('Invalid saved session');
+    if (run?.snapshot?.runId !== runId ||
+        (run.snapshot.nativeStorage ?? 'shared') !== (this.saved.get(runId)?.nativeStorage ?? 'shared'))
+      throw new Error('Invalid saved session');
     return run;
   }
 

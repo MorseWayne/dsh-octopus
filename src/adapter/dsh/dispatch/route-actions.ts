@@ -13,6 +13,7 @@ import { loginModel } from '../../../core/opencode-login.ts';
 import type { RoutingConfig } from '../../../core/routing-policy.ts';
 import type { ManualMergeRequest, ManualMergeResult } from '../../../core/manual-merge.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
+import { cleanupForgotten, nativeDescriptor } from '../native-cleanup.ts';
 import { manageSession } from '../agent-sessions.ts';
 import { EDIT_ONLY_WORKTREE_ERROR as editOnly } from '../local-agent-inputs.ts';
 import type {
@@ -87,6 +88,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
           cancelAndWait: (id, turn) => cancelAndWait(host.tracker, id, turn),
           removeWorktree: (run, forgotten) => forceRemoveRunWorktree(host, run, forgotten),
         },
+        host.stateDir,
       );
       return 'targets' in input ? host.withSessionWrites(input.targets.map(target => target.runId), manage)
         : input.action === 'forget' ? host.withSessionWrites([input.runId], manage)
@@ -134,9 +136,14 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
             return { ok: false as const, status: 500, error: err instanceof Error ? err.message : String(err) };
           }
         }
+        const descriptor = nativeDescriptor(current);
         if (!host.tracker.delete(runId)) return { ok: false as const, status: 409, error: 'Run is in use' };
-        if (current.agent === 'opencode') host.adapterRegistry.get('opencode').nativeLogin?.forget(runId);
-        return { ok: true as const, runId };
+        if (!descriptor.agent) return { ok: true as const, runId };
+        try {
+          const nativeCleanup = await cleanupForgotten([descriptor], host.tracker, host.adapterRegistry,
+            effectiveLocalAgentsConfig(host.config().localAgents), host.lifetimeSignal, undefined, host.stateDir);
+          return { ok: true as const, runId, ...(nativeCleanup && { nativeCleanup }) };
+        } catch { return { ok: true as const, runId }; }
       });
     },
     fileDiff: async (runId, path, options) => {

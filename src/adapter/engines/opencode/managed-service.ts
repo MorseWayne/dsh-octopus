@@ -1,3 +1,4 @@
+import type { NativeStorage } from '../../../core/local-agents.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
@@ -45,8 +46,9 @@ function firstPort(child: ChildProcess, signal: AbortSignal) {
   });
 }
 
-async function dataDirectory(uid: number, signal: AbortSignal) {
-  const { directory, path, st } = await openNativeDirectory('data', homedir(), uid, signal);
+async function dataDirectory(uid: number, signal: AbortSignal, options: Options) {
+  if (options.nativeStorage === 'isolated') options.checkWorkspace?.();
+  const { directory, path, st } = await openNativeDirectory('data', homedir(), uid, signal, undefined, options);
   await directory.close();
   return { home: dirname(path), key: JSON.stringify([path, String(st.dev), String(st.ino)]) };
 }
@@ -86,6 +88,9 @@ function waitForStart(start: Promise<Service>, signal: AbortSignal) {
 }
 
 type Options = {
+  stateDir?: string | undefined;
+  nativeStorage?: NativeStorage;
+  checkWorkspace?: () => void;
   warn?: (event: ServiceWarning) => void;
   idleMs?: number;
   startupMs?: number;
@@ -160,12 +165,14 @@ export function createManagedService(command: () => string | undefined, options:
       const unpadded = token.replace(/=+$/, '');
       const encoded = Buffer.from(password).toString('base64').replace(/=+$/, '');
       stage = 'start';
-      const data = await dataDirectory(uid, signal);
+      const data = await dataDirectory(uid, signal, options);
       if (data.key !== slot.key) throw new OpenCodeFailure('opencode_data_directory');
       signal.throwIfAborted();
+      const env = { ...process.env };
+      if (options.nativeStorage === 'isolated') delete env.OPENCODE_DB;
       const child = slot.child = spawn(slot.command, ['serve', '--stdio', '--hostname', host, '--port', '0'], {
         cwd, stdio: ['pipe', 'pipe', 'ignore'],
-        env: { ...process.env, HOME: cwd, PWD: cwd, TMPDIR: cwd, XDG_CONFIG_HOME: cwd, XDG_CACHE_HOME: cwd, XDG_STATE_HOME: cwd,
+        env: { ...env, HOME: cwd, PWD: cwd, TMPDIR: cwd, XDG_CONFIG_HOME: cwd, XDG_CACHE_HOME: cwd, XDG_STATE_HOME: cwd,
           XDG_DATA_HOME: data.home, OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_AUTOUPDATE: '1',
           OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
           OPENCODE_SERVER_PASSWORD: password },
@@ -218,7 +225,7 @@ export function createManagedService(command: () => string | undefined, options:
       warn({ stage: 'verify', reason: 'binary_unverified' });
       throw failure('binary_unverified');
     }
-    const { key } = await dataDirectory(uid, caller);
+    const { key } = await dataDirectory(uid, caller, options);
     caller.throwIfAborted();
     if (before !== revision || resolveCommand() !== cli) throw failure('process_exited');
     if (active && active.key !== key) stop(active);

@@ -1,3 +1,5 @@
+import type { NativeStorage } from '../../../core/local-agents.ts';
+import { isolatedHome, StorageOverlap } from '../../sandbox/isolated-home.ts';
 import { mkdir, realpath, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { OpenCodeFailure } from '../../../core/opencode.ts';
@@ -22,12 +24,15 @@ export async function openNativeDirectory(
   _uid: number,
   signal: AbortSignal,
   workspace?: string,
+  storage?: { stateDir?: string | undefined; nativeStorage?: NativeStorage | undefined },
 ) {
   signal.throwIfAborted();
-  const target = nativeDirectoryPath(home);
   try {
-    await mkdir(target, { recursive: true, mode: 0o700 });
+    const isolated = storage?.nativeStorage === 'isolated';
+    const target = isolated ? isolatedHome(storage.stateDir, 'opencode', workspace) : nativeDirectoryPath(home);
+    if (!isolated) await mkdir(target, { recursive: true, mode: 0o700 });
     const canonical = await realpath(target);
+    if (isolated && canonical !== target) throw new OpenCodeFailure('opencode_data_directory');
     if (
       workspace &&
       (workspace === '/' ||
@@ -49,6 +54,7 @@ export async function openNativeDirectory(
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof OpenCodeFailure) throw error;
+    if (error instanceof StorageOverlap) throw new OpenCodeFailure('opencode_workspace');
     throw new OpenCodeFailure('opencode_data_directory');
   }
 }

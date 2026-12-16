@@ -1,3 +1,4 @@
+import type { NativeStorage } from '../../../core/local-agents.ts';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -117,9 +118,11 @@ export function buildOpenCodeConfig(options: {
   };
 }
 
-function buildOpenCodeEnv(dataDir: string, config: Record<string, unknown>): NodeJS.ProcessEnv {
+export function buildOpenCodeEnv(dataDir: string, config: Record<string, unknown>, mode?: NativeStorage): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  if (mode === 'isolated') delete env.OPENCODE_DB;
   return {
-    ...process.env,
+    ...env,
     XDG_DATA_HOME: dirname(dataDir),
     XDG_CACHE_HOME: '/tmp/opencode-cache',
     XDG_STATE_HOME: '/tmp/opencode-state',
@@ -182,6 +185,7 @@ export async function probeOpenCodeAcp(
   command: string,
   confinement: AgentConfinement,
   signal: AbortSignal,
+  storage?: Pick<OpenCodeDialectOptions, 'stateDir' | 'nativeStorage'>,
 ): Promise<OpenCodeProbeResult> {
   signal.throwIfAborted();
   const temp = await mkdtemp(join(tmpdir(), 'octo-oc-probe-'));
@@ -193,13 +197,16 @@ export async function probeOpenCodeAcp(
   try {
     await mkdir(probeWorkspace, { recursive: true });
     await mkdir(probeState, { recursive: true, mode: 0o700 });
+    const data = await openNativeDirectory('data', homedir(), process.getuid?.() ?? 0, signal, probeWorkspace, storage);
     const confined = await confinement.prepare(
       [command, 'acp'],
       {
         sessionId: 'opencode-probe',
         mode: 'read-only',
         workspaceRoot: probeWorkspace,
-        engineWritableRoots: [probeState],
+        engineWritableRoots: [probeState, data.path],
+        activeAccountHome: data.path,
+        stateDir: storage?.stateDir,
         executablePath: command,
       },
       signal,
@@ -211,19 +218,11 @@ export async function probeOpenCodeAcp(
       args,
       cwd: confined.cwd,
       env: {
-        ...process.env,
+        ...buildOpenCodeEnv(data.path, {}, storage?.nativeStorage),
         HOME: probeState,
-        XDG_DATA_HOME: probeState,
         XDG_CONFIG_HOME: probeState,
         XDG_CACHE_HOME: probeState,
         XDG_STATE_HOME: probeState,
-        TMPDIR: '/tmp',
-        OPENCODE_CLIENT: 'acp',
-        OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-        OPENCODE_DISABLE_AUTOUPDATE: '1',
-        OPENCODE_DISABLE_CLAUDE_CODE: '1',
-        OPENCODE_DISABLE_MODELS_FETCH: '1',
-        OPENCODE_DISABLE_LSP: '1',
       },
       defaultTimeoutMs: 15_000,
       clientInfo: { name: 'octopus', version: '3' },
@@ -255,6 +254,7 @@ export async function probeOpenCodeAcp(
 }
 
 export interface OpenCodeDialectOptions {
+  readonly nativeStorage?: NativeStorage | undefined;
   readonly command: string;
   readonly runId: string;
   readonly stateDir?: string | undefined;
@@ -269,7 +269,7 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
     clientInfo: { name: 'octopus', version: '3' },
     async buildLaunch(input: AcpDelegatedTurnInput) {
       const uid = process.getuid?.() ?? 0;
-      const storage = await openNativeDirectory('data', homedir(), uid, input.signal, input.cwd);
+      const storage = await openNativeDirectory('data', homedir(), uid, input.signal, input.cwd, options);
       const dataDir = storage.path;
       const config = buildOpenCodeConfig({
         mode: input.mode,
@@ -280,7 +280,7 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
       });
       return {
         command: [options.command, 'acp'],
-        env: buildOpenCodeEnv(dataDir, config),
+        env: buildOpenCodeEnv(dataDir, config, options.nativeStorage),
         confinement: {
           sessionId: options.runId,
           mode: input.mode,

@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const mode = fs.readFileSync('mode', 'utf8');
 if (process.argv[2] !== 'app-server') process.exit(17);
 fs.writeFileSync('pid', String(process.pid));
+fs.writeFileSync('home', process.env.CODEX_HOME ?? '');
 if (mode === 'ignore-term') process.on('SIGTERM', () => {});
 const send = frame => fs.writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
 const notify = (method, params) => send({ method, params: { threadId: 'thread', turnId: 'turn', ...params } });
@@ -64,6 +65,10 @@ require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 
       notify('thread/started', {thread:{id:'thread'}});
       ok({thread:{id:'thread'}}); break;
     case 'thread/unarchive': ok({}); break;
+    case 'thread/archive':
+      if (mode === 'silent') break;
+      if (mode === 'exit-archive') process.exit(1);
+      error('unsupported'); break;
     case 'mcpServerStatus/list':
       ok({data:[{name:'dsh_3',runtimeStatus:mode === 'bridge-fail' ? 'failed' : 'connected'}]}); break;
     case 'turn/start':
@@ -302,12 +307,14 @@ async function codexProbeScript(
   const bin = join(dir, 'codex');
   const script = `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
+import { createReadStream, writeSync, writeFileSync } from 'node:fs';
 if (process.argv[2] === '--version') { console.log('codex-cli 0.99.1'); process.exit(0); }
 if (process.argv[2] !== 'app-server') process.exit(2);
 const mode = ${JSON.stringify(accountBehavior)};
+writeFileSync(process.argv[1] + '.home', process.env.CODEX_HOME ?? '');
 const opts = ${JSON.stringify(options)};
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-const reply = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\\n');
+const rl = createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }), crlfDelay: Infinity });
+const reply = (id, payload) => writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\\n');
 const replyOptional = (id, behavior, result, secretTag) => {
   if (behavior === 'hang') return;
   const send = () => behavior === 'error'
@@ -321,6 +328,10 @@ rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') return reply(msg.id, { result: {} });
+  if (msg.method === 'thread/delete') {
+    writeFileSync(process.argv[1] + '.deleted', process.env.CODEX_HOME + '/' + msg.params.threadId);
+    return reply(msg.id, { error: { code: -32601, message: 'unavailable' } });
+  }
   if (msg.method === 'model/list') {
     const sendModels = () => {
       reply(msg.id, { result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] } });
@@ -519,5 +530,49 @@ test('Codex only titles new threads, including a missing-thread restart, without
     assert.ok(result.response);
     const titles = (await f.frames()).filter(row => row.method === 'thread/name/set');
     assert.deepEqual(titles.map(row => row.params), mode === 'archived' ? [] : [{ threadId: 'thread', name: '🐙 修复登录' }]);
+  }
+});
+
+test('silent archive follows naming and a valid response, ignores RPC failure and skips queued, failed or cancelled turns', async t => {
+  const ok = await fixture(t);
+  const result = await ok.run({ autoArchive: true, sessionTitle: 'Octopus' });
+  assert.ok(result.response);
+  assert.deepEqual((await ok.frames()).slice(-2).map(f => f.method), ['thread/name/set', 'thread/archive']);
+  const queued = await fixture(t);
+  await queued.run({ autoArchive: true, hasQueuedPrompts: () => true });
+  const failed = await fixture(t, 'failed');
+  await assert.rejects(failed.run({ autoArchive: true }));
+  const cancelled = await fixture(t, 'live');
+  await assert.rejects(cancelled.run({ autoArchive: true, onHandleReady: () => cancelled.controller.abort() }));
+  for (const item of [queued, failed, cancelled]) assert.ok(!(await item.frames()).some(f => f.method === 'thread/archive'));
+});
+
+test('isolated Codex retains ordinary CLI config, pins CODEX_HOME, and never imports interactive credentials', async t => {
+  const server = await fixture(t);
+  const stateDir = await mkdtemp(join(tmpdir(), 'codex-home-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const home = join(stateDir, 'isolated-homes', 'codex');
+  const result = await server.run({ nativeStorage: 'isolated', stateDir });
+  assert.equal(result.threadId, 'thread');
+  assert.equal(await readFile(join(server.cwd, 'home'), 'utf8'), home);
+  await assert.rejects(readFile(join(home, 'auth.json')), { code: 'ENOENT' });
+  const adapter = createCodexAdapter(stateDir);
+  const cli = await codexProbeScript(t, 'local-login');
+  const status = await adapter.probe({ enabled: true, command: cli }, { nativeStorage: 'isolated' });
+  assert.equal(status.signedIn, true);
+  assert.equal(await readFile(cli + '.home', 'utf8'), home);
+  const deletion = await adapter.manageSession!({ action: 'delete', threadId: 'thread', nativeStorage: 'isolated',
+    name: '', signal: server.controller.signal, command: cli });
+  assert.equal(deletion.status, 'unsupported');
+  assert.equal(await readFile(cli + '.deleted', 'utf8'), home + '/thread');
+});
+
+test('a silent or disconnected archive RPC never discards successful output', async t => {
+  for (const mode of ['silent', 'exit-archive']) {
+    const server = await fixture(t, mode);
+    const result = await server.run({ autoArchive: true, timeoutMs: 3500 });
+    assert.ok(result.response);
+    assert.equal((await server.frames()).at(-1)?.method, 'thread/archive');
+    await server.assertExited();
   }
 });
