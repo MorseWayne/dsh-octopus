@@ -1177,7 +1177,8 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
         (isOpenCodeModelId(endpoint.model) || account !== undefined) &&
         !status?.models.some(m => m.id === endpoint.model && m.openCode?.origin !== 'native'))
       throw new PreparationRefused(openCodeMessage('opencode_retired'));
-    const reject = (reason: Exclusion['reason'], detail: string) => excluded.push({agent, reason, detail});
+    const reject = (reason: Exclusion['reason'], refusal: string | Pick<Exclusion, 'detail' | 'missingOperations'>) =>
+      excluded.push({ agent, model: endpoint.model, reason, ...(typeof refusal === 'string' ? { detail: refusal } : refusal) });
     if (mode === 'scenario-primary' && rule?.fallback?.channel === 'local' && rule.fallback.agent === 'opencode' &&
         !requestedModel && status?.enabled && localAgentEnabled(config, agent, manifestFor(status)) &&
         (!status.available || !status.models.length) && !confirmedUnavailable(status))
@@ -1273,8 +1274,10 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     if (requestedEffort && explicit?.impliedEffort && requestedEffort !== explicit.impliedEffort)
       throw new PreparationRefused('Requested effort conflicts with model variant.');
     const override = requestedEffort ?? explicit?.impliedEffort;
+    const firstAccountExclusion = excluded.length;
     const choice = chooseAccount(status, model, manifest, account, override, excluded, constraints?.requiresImageAttachment,
       rule?.effort, request.implicitOnly, !!(constraints?.requiresImageAttachment || constraints?.requiresImage || request.scenario.image));
+    for (let i = firstAccountExclusion; i < excluded.length; i++) excluded[i]!.model = model.id;
     if (!choice) continue;
     if (native && choice.accountId !== undefined) {
       reject('account-mismatch', 'OpenCode writes cannot use an account binding.'); continue;

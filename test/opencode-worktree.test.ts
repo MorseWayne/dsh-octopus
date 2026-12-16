@@ -160,6 +160,12 @@ test('native approval → registered delegate → private Git worktree, actual d
   const { runId } = result;
   const run = local.tracker.get(runId)!;
   const wt = run.worktree!;
+  assert.equal(run.routeDecision?.source, 'standard');
+  assert.deepEqual(run.routeDecision?.requested, ['agent']);
+  assert.equal(run.routeDecision?.selectionMode, 'requested-once');
+  assert.equal(run.routeDecision?.writeBoundary, 'worktree');
+  assert.ok(run.routeDecision?.constraints.includes('requiresStrictReadOnly'));
+  assert.deepEqual(run.routeDecision?.chosen, { agent: 'opencode', model, accountPinned: false });
   assert.deepEqual(run.evidence?.changedFiles, [file]);
   assert.equal(run.evidence?.writeBoundary, 'worktree');
   assert.equal(run.canResume, false);

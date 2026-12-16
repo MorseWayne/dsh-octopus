@@ -1,6 +1,7 @@
 import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
 import { openCodeModelDetail } from './route-models.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
+import { RouteEvidence, routeEvidenceStyles } from './RouteEvidence.tsx';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 import * as React from 'react';
 import {
@@ -141,6 +142,8 @@ const TOOL_VIEW_STYLES = `
   color: var(--dsw-alias-label-secondary, inherit);
   border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18));
 }
+.dtr-tv-facts > span { min-width: 0; overflow-wrap: anywhere; }
+.dtr-tv-toggle .dtr-tv-meta { min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
 .dtr-tv-fact-k {
   color: var(--dsw-alias-label-tertiary, #888);
   margin-right: 4px;
@@ -213,7 +216,7 @@ const TOOL_VIEW_STYLES = `
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
 }
-`;
+` + routeEvidenceStyles;
 
 export interface ToolCallSlotProps {
   t: Translate;
@@ -350,13 +353,21 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     : (typeof args.resume_run_id === 'string' && args.resume_run_id.trim() ? args.resume_run_id.trim() : undefined);
   const blockCallId = block.callId ?? block.call?.callId ?? block.id ?? block.call?.id;
   const runningCall = phase === 'preparing' || phase === 'start';
-  const latestRun = findMatchingRun(runs, resultRunId, blockCallId, description, runningCall);
-  const effectiveRunId = resultRunId ?? latestRun?.runId;
+  const match = findMatchingRun(runs, resultRunId, blockCallId, description, runningCall);
+  const ownedRun = match?.sessionId === sessionId ? match : undefined;
+  const effectiveRunId = match && !ownedRun ? undefined : resultRunId ?? ownedRun?.runId;
 
   const status = typeof data?.status === 'string' ? data.status : undefined;
   const isBackground = status === 'background' || (!status && args.run_in_background !== false);
-  const turn = typeof data?.turn === 'number' ? data.turn : status === 'background' && data?.jobId ? 1 : undefined;
-  const supersededTurn = !runningCall && typeof latestRun?.turns === 'number' && latestRun.turns > (turn ?? 1);
+  const resumed = Boolean(args.resume_run_id) || data?.resumed === true;
+  const turn = typeof data?.turn === 'number' ? data.turn : !resumed && status === 'background' && data?.jobId ? 1 : undefined;
+  const supersededTurn = !runningCall && typeof ownedRun?.turns === 'number' && ownedRun.turns > (turn ?? 1);
+  // Only the immutable first decision can cross turns, and only by the result's run ID.
+  const firstDispatch = !resumed && Boolean(resultRunId) &&
+    (data?.turn === 1 || (data?.turn === undefined && !supersededTurn));
+  const firstDecision = firstDispatch && ownedRun?.runId === resultRunId ? ownedRun?.routeDecision : undefined;
+  const cardTurn = resumed ? (turn && turn > 1 ? turn : undefined) : turn ?? 1;
+  const latestRun = (ownedRun?.turns ?? 1) === cardTurn ? ownedRun : undefined;
   // The snapshot belongs to the latest turn. Never borrow its account, receipt,
   // actions or permissions for an older card when the same run was resumed.
   const liveRun = supersededTurn || latestRun?.sessionId !== sessionId ? undefined : latestRun;
@@ -377,10 +388,13 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const category = (typeof data?.category === 'string' ? data.category : undefined)
     ?? liveRun?.category
     ?? (typeof args.category === 'string' ? args.category : undefined);
-  const worktree = liveRun?.worktree ?? (data?.worktree as LocalAgentRunSnapshot['worktree']);
+  // A background receipt can precede a worktree downgrade. Use one boundary source,
+  // including the absence of a worktree, instead of combining two points in time.
+  const boundarySource = isBackground && resultRunId && liveRun?.runId === resultRunId ? liveRun : data;
+  const worktree = liveRun?.worktree ?? (boundarySource?.worktree as LocalAgentRunSnapshot['worktree']);
   const hasWorktree = Boolean(worktree);
-  const savedBoundary = (data?.evidence as { writeBoundary?: unknown } | undefined)?.writeBoundary;
-  const readOnly = typeof data?.readOnly === 'boolean' ? data.readOnly : liveRun?.readOnly ??
+  const savedBoundary = (boundarySource?.evidence as { writeBoundary?: unknown } | undefined)?.writeBoundary;
+  const readOnly = typeof boundarySource?.readOnly === 'boolean' ? boundarySource.readOnly : liveRun?.readOnly ??
     (savedBoundary === 'read-only' ? true : savedBoundary === 'workspace-write' || savedBoundary === 'worktree' ? false : undefined);
   const durationMs = typeof data?.durationMs === 'number'
     ? data.durationMs
@@ -479,8 +493,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
                 {model}{effort ? ` (${effort})` : ''}
               </span>
             )}
-            {[liveRun?.accountId ?? data?.accountId, liveRun?.evidence?.approvalPolicy ?? (data?.evidence as { approvalPolicy?: unknown })?.approvalPolicy,
-              liveRun?.routeSummary ?? data?.routeSummary].map((item, i) => typeof item === 'string' && <span key={i}>{item}</span>)}
+            {[liveRun?.accountId ?? data?.accountId, liveRun?.evidence?.approvalPolicy ?? (data?.evidence as { approvalPolicy?: unknown })?.approvalPolicy].map((item, i) => typeof item === 'string' && <span key={i}>{item}</span>)}
             {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
              {(hasWorktree || readOnly !== undefined || isBackground) && <span>
                <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
@@ -498,6 +511,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             {turn !== undefined && <span><span className="dtr-tv-fact-k">{t('localAgentsFactTurn')}</span>#{turn}</span>}
           </div>
 
+          {firstDispatch && <RouteEvidence decision={firstDecision} t={t} compact />}
           {isError || diagnostic ? (
             <div className="dtr-tv-error">{diagnostic ?? rawResult ?? t('localAgentsPhaseFailed')}</div>
           ) : responseText ? (

@@ -21,6 +21,7 @@ import { createWorktreeStorageView, previewWorkbenchRoute, startWorkbenchRun, Wo
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
 import { backToChat, openSharedToolsSettings, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
 import { leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
+import { DispatchStats } from './RouteEvidence.tsx';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { AgentSessions } from './AgentSessions.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
@@ -887,9 +888,10 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
                : currentSession ? { sessionId: currentSession } : {});
           }}>+ {t('octopusNew')}</button>
         </div>
-        <div className="oct-filters">{(['all', 'live', 'changes'] as const).map(key => <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>{t(filterLabels[key])} <span>{counts[key]}</span></button>)}</div>
+        <div className="oct-filters">{(['all', 'live', 'changes'] as const).map(key => <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>{t(filterLabels[key])} <span>{(list.loading || list.error) && !currentRuns.length ? '—' : counts[key]}</span></button>)}</div>
         {list.error && <p role="alert">{list.error}</p>}{adapters.error && <p role="alert">{adapters.error}</p>}
-        {!groups.length && query && <p className="oct-no-matches">{t('octopusNoMatches')}</p>}
+        <DispatchStats runs={currentRuns} loading={list.loading} error={list.error} t={t} />
+        {!list.loading && !list.error && !groups.length && query && <p className="oct-no-matches">{t('octopusNoMatches')}</p>}
         {groups.map(group => {
           const fullGroup = allGroups.find(item => item.key === group.key) ?? group;
           const expanded = query.trim() ? true : !(collapsed[group.key] ?? !(group.runs.some(run => run.runId === selected) || group.liveCount > 0 || recentGroups.has(group.key)));
@@ -967,7 +969,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
           onFullDiffFocusHandled={clearFullDiffFocus}
         />
       ) : (
-        <p className="oct-empty">{t('octopusEmpty')}</p>
+        <p className="oct-empty">{t(list.error ? 'dispatchError' : list.loading ? 'hostToolsLoading' : 'octopusEmpty')}</p>
       )}
     </div> : null}
     {activeTab === 'sessions' && <div className="oct-page"><div className="oct-page-inner">

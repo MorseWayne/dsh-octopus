@@ -45,6 +45,7 @@ test('workspace requirements filter the configured chain by effective boundary a
     const fileOnly = selectLocalAgentTarget(config, statuses, {...route, approvalPolicy:'file-only', constraints});
     assert.equal(fileOnly.agent, 'codex');
     assert.ok(fileOnly.explanation.excluded.some(e => e.agent === 'agy' && e.detail.includes(key)));
+    assert.deepEqual(fileOnly.explanation.excluded[0]?.missingOperations, [key]);
     assert.throws(() => selectLocalAgentTarget(config, statuses, {...route, agent:'agy', approvalPolicy:'file-only', constraints}), /Supply known workspace file paths/);
   }
   const unconfinedStatuses = statuses.map(s => s.id === 'agy' ? {...s, manifest:{...s.manifest, workspaceOperations:{readOnly:[], writable:[]}}} : s);

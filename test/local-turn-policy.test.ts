@@ -9,15 +9,18 @@ import { LocalAgentTurnDriver } from '../src/adapter/dsh/local-agent-turn-driver
 import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { readStoredRunSnapshot } from '../src/adapter/dsh/local-agent-run-store.ts';
 import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
-import { localAgentResumeRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
+import { localAgentResumeRoute, localAgentRunsRoute, localAgentStreamRoute, workbenchRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
+import { resolveActiveRegistry } from '../src/core/active-registry.ts';
+import { readRouteDecision } from '../src/core/route-decision.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { AccountModelUnsupportedError, BUILTIN_AGENT_MANIFESTS, createDefaultHostCapabilitiesConfig, createDefaultLocalAgentsConfig,
   type LocalAgentStatus } from '../src/core/local-agents.ts';
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard') {
   const dir = mkdtempSync(join(tmpdir(), 'turn-policy-'));
   const cwd = join(dir, 'project'), reference = join(dir, 'reference');
   mkdirSync(cwd);
@@ -30,7 +33,7 @@ function fixture(t: TestContext) {
   local.agents.opencode = { enabled: true };
   local.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled: false };
   const calls: LocalAgentExecutionRequest[] = [];
-  const state = { available: true, signedIn: true, account: 'original', model: 'model', owner, probe: () => {} };
+  const state = { mode, available: true, signedIn: true, account: 'original', model: 'model', owner, probe: () => {} };
   const adapters = Object.values(BUILTIN_AGENT_MANIFESTS).map((manifest): AgentAdapter => ({
     manifest, requiresExecutable: true,
     async probe(): Promise<LocalAgentStatus> {
@@ -57,7 +60,7 @@ function fixture(t: TestContext) {
     tools: { include: (reg: typeof registry) => { registry = reg; } },
     effect() {}, logger: { warn() {} },
   };
-  const tools = new LocalAgentTools(ctx as never, { config: () => routing, root: () => true }, { discovery, tracker });
+  const tools = new LocalAgentTools(ctx as never, { config: () => routing, root: () => true, mode: () => state.mode }, { discovery, tracker });
   tools.install();
   tools.stopMaintenanceTimers();
   tools.refresh(owner as never);
@@ -525,6 +528,7 @@ test('a third-party adapter can reject a fresh account before submission, never 
     async executeTurn(req) {
       calls.push(req);
       if (req.accountId === 'C' && !req.resumeThreadId) return { response: 'ok', durationMs: 1, threadId: 'bound' };
+      if (failure === 'changed') routing.scenarioRoutes = {};
       if (failure === 'accepted') req.onEvent?.({ kind: 'meta', summary: 'accepted', promptAccepted: true });
       if (failure === 'activity') req.onEvent?.({ kind: 'tool', summary: 'already running' });
       if (failure === 'ordinary') throw Object.assign(new Error('unsupported'), { beforePrompt: true, accountId: 'B', model });
@@ -539,6 +543,12 @@ test('a third-party adapter can reject a fresh account before submission, never 
   assert.deepEqual(calls.splice(0).map(r => [r.accountId, r.cliEffort]), [['B', 'high'], ['C', 'high']]);
   assert.equal(tracker.get(runId)?.evidence?.accountId, 'C');
   assert.match(tracker.get(runId)!.routeSummary!, /account C/);
+  const decision = tracker.get(runId)!.routeDecision!;
+  assert.equal(decision.source, 'standard');
+  assert.equal(decision.chosen.effort, 'high');
+  assert.equal(decision.excluded[0]?.reason, 'account-unsupported');
+  assert.notEqual(decision.chosen.accountRef, decision.excluded[0]?.accountRef);
+  assert.doesNotMatch(JSON.stringify(decision), /"B"|"C"/);
   await assert.rejects(delegate({ resume_run_id: runId }), /unsupported/);
   assert.deepEqual(calls.splice(0).map(r => r.accountId), ['C']);
   await assert.rejects(delegate({ model, account_id: 'B' }), /unsupported/);
@@ -547,6 +557,9 @@ test('a third-party adapter can reject a fresh account before submission, never 
     await assert.rejects(delegate({ model }), /unsupported/);
     assert.deepEqual(calls.splice(0).map(r => r.accountId), ['B'], failure);
   }
+  failure = 'changed';
+  await assert.rejects(delegate({ model }), /policy changed/);
+  assert.deepEqual(calls.splice(0).map(r => r.accountId), ['B']);
 });
 
 test('a vision extension can receive inline images on new and bound turns without acquiring a read-only bridge or read roots', async t => {
@@ -587,4 +600,212 @@ test('a vision extension can receive inline images on new and bound turns withou
   const opencode = await tools.startRunFromUi({ ...start, agent: 'opencode' });
   assert.ok(!opencode.ok && /image attachments/.test(opencode.error));
   assert.equal(calls.length, 2);
+});
+
+test('coordinator uses only the saved chain and preserves its private decision through resume, reload and run projections', async t => {
+  const { tracker, state, routing, delegate, calls, dir } = fixture(t, 'coordinator');
+  state.account = 'private-account';
+  const primary = { channel: 'local', agent: 'codex', model: 'absent' } as const;
+  const fallback = { ...primary, agent: 'agy', model: 'model', accountId: state.account };
+  routing.scenarioRoutes = { 'scout-quick': { primary, fallback }, '*': { effort: 'auto' } };
+  const digest = resolveActiveRegistry(routing).configDigest;
+  const { runId } = await delegate({ prompt: 'private-prompt user requests codex', difficulty: 'heavy',
+    constraints: { requiresResume: true, writeMode: 'read-only' } });
+  assert.deepEqual(calls.map(r => [r.agent, r.accountId]), [['agy', state.account]]);
+  const decision = tracker.get(runId)!.routeDecision!;
+  assert.deepEqual(decision, {
+    version: 1, source: 'coordinator', selectionMode: 'scenario-fallback', requested: [], configDigest: digest,
+    category: 'scout', workload: 'repository-code', depth: 'routine', difficulty: 'heavy', constraints: ['requiresResume'],
+    writeBoundary: 'read-only', scenario: { primary: { agent: 'codex', model: 'absent' },
+      fallback: { agent: 'agy', model: 'model', accountRef: 1 }, effort: 'auto' },
+    chosen: { agent: 'agy', model: 'model', accountRef: 1, accountPinned: true },
+    excluded: [{ agent: 'codex', model: 'absent', reason: 'model-mismatch' }], excludedOmitted: 0,
+  });
+  assert.doesNotMatch(JSON.stringify(decision), /private-|detail|command|cwd|label/);
+  assert.equal(readRouteDecision({ ...decision, version: 2 }), undefined);
+  assert.deepEqual(readRouteDecision({ ...decision, prompt: 'private', chosen: { ...decision.chosen, accountId: 'x' } }), decision);
+  tracker.list()[0]!.routeDecision!.scenario.primary!.model = 'tampered';
+  routing.scenarioRoutes = { scout: { primary: { ...primary, model: 'model' } } };
+  await assert.rejects(delegate({ resume_run_id: runId, agent: 'codex' }), /Unsupported coordinator/);
+  await delegate({ resume_run_id: runId });
+  assert.deepEqual([calls[1]?.agent, calls[1]?.accountId, calls[1]?.resumeThreadId], ['agy', state.account, 'thread']);
+  assert.deepEqual(tracker.get(runId)?.routeDecision, decision);
+  assert.match(tracker.get(runId)!.routeSummary!, /^scenario-fallback/);
+  const next = await delegate({});
+  assert.equal(tracker.get(next.runId)?.routeDecision?.selectionMode, 'scenario-primary');
+  assert.notEqual(tracker.get(next.runId)?.routeDecision?.configDigest, digest);
+  const legacy = tracker.start({ sessionId: 'owner', background: true, category: 'scout', description: 'legacy',
+    readOnly: true, routeSummary: 'scenario-primary: stale' });
+  tracker.finish(legacy, { phase: 'failed' });
+  tracker.flushToDisk();
+  const restored = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  assert.equal(restored.get(legacy)?.routeDecision, undefined);
+  const route = localAgentRunsRoute(restored);
+  const url = 'http://fixture/api/octopus/runs';
+  const list = await (await route.fetch(new Request(url))).json();
+  const detail = await (await route.fetch(new Request(url + '?runId=' + runId))).json();
+  assert.deepEqual(list.runs.find((run: { runId: string }) => run.runId === runId).routeDecision, decision);
+  assert.deepEqual(detail.run.routeDecision, decision);
+  const stop = new AbortController();
+  const stream = await localAgentStreamRoute(restored).fetch(new Request(url + '/stream?runId=' + runId + '&delta=1', { signal: stop.signal }));
+  try {
+    const reader = stream.body!.getReader();
+    const frame = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).split('data: ')[1]!);
+    assert.deepEqual((await frame()).run.routeDecision, decision);
+    restored.updateMeta(runId, { background: false });
+    assert.deepEqual((await frame()).base.routeDecision, decision);
+  } finally { stop.abort(); }
+});
+
+test('workbench pins are one-shot in a coordinator session and handoff creates its own decision', async t => {
+  const { tools, tracker, routing, state, calls, delegate, wait } = fixture(t, 'coordinator');
+  const primary = { channel: 'local', agent: 'codex', model: 'model' } as const;
+  routing.scenarioRoutes = { scout: { primary } };
+  const route = workbenchRoute('start', tools.routeActions());
+  assert.equal(route.auth, 'required');
+  const post = (extra: object) => route.fetch(new Request('http://fixture/api/octopus/runs/start', {
+    method: 'POST', body: JSON.stringify({ sessionId: 'owner', category: 'scout', prompt: 'read', ...extra }),
+  }));
+  assert.equal((await post({ source: 'workbench', userSpecified: true })).status, 400);
+  assert.equal((await post({ agent: 'agy', accountId: 'unknown' })).status, 409);
+  assert.equal(calls.length, 0);
+  const manual = await (await post({ agent: 'agy', model: state.model, account_id: state.account })).json();
+  assert.ok(manual.ok);
+  await wait(manual.runId, 1);
+  const decision = tracker.get(manual.runId)!.routeDecision!;
+  assert.equal(decision.source, 'workbench');
+  assert.deepEqual(decision.requested, ['agent', 'model', 'accountId']);
+  assert.equal(decision.selectionMode, 'requested-once');
+  assert.equal(decision.scenario.primary?.agent, 'codex');
+  assert.equal(decision.chosen.agent, 'agy');
+  assert.equal(decision.chosen.accountPinned, true);
+  assert.match(tracker.get(manual.runId)!.routeSummary!, /^requested-once/);
+  await delegate({ resume_run_id: manual.runId });
+  assert.deepEqual(tracker.get(manual.runId)?.routeDecision, decision);
+  const fresh = await delegate({});
+  assert.equal(tracker.get(fresh.runId)?.routeDecision?.chosen.agent, 'codex');
+  const handed = await tools.handoffRunFromUi(manual.runId, { targetAgent: 'codex' });
+  assert.ok(handed.ok);
+  await wait(handed.runId, 1);
+  const handoff = tracker.get(handed.runId)!.routeDecision!;
+  assert.equal(handoff.source, 'handoff');
+  assert.equal(handoff.selectionMode, 'requested-once');
+  assert.deepEqual(handoff.requested, ['agent']);
+  assert.equal(handoff.chosen.agent, 'codex');
+  assert.deepEqual(tracker.get(manual.runId)?.routeDecision, decision);
+  assert.deepEqual(calls.map(r => r.agent), ['agy', 'agy', 'codex', 'codex']);
+  const auto = await (await post({})).json();
+  assert.ok(auto.ok);
+  await wait(auto.runId, 1);
+  assert.equal(tracker.get(auto.runId)?.routeDecision?.source, 'workbench');
+  assert.equal(tracker.get(auto.runId)?.routeDecision?.selectionMode, 'scenario-primary');
+});
+
+test('coordinator refuses an exhausted chain and never redispatches a started primary', async t => {
+  const { tools, tracker, routing, calls, delegate } = fixture(t, 'coordinator');
+  const primary = { channel: 'local', agent: 'agy', model: 'unknown' } as const;
+  routing.scenarioRoutes = { scout: { primary, fallback: { ...primary, agent: 'codex' } } };
+  await assert.rejects(delegate({}), /does not advertise/);
+  assert.equal(tracker.list().length, 0);
+  routing.scenarioRoutes.scout = { primary: { ...primary, model: 'model' }, fallback: { ...primary, agent: 'codex', model: 'model' } };
+  t.mock.method(tools.adapterRegistry.get('agy'), 'executeTurn', async (req: LocalAgentExecutionRequest) => {
+    calls.push(req);
+    req.onEvent?.({ kind: 'meta', summary: 'accepted', promptAccepted: true });
+    throw new AccountModelUnsupportedError(req.accountId!, req.cliModel, 'already submitted', true);
+  });
+  await assert.rejects(delegate({}), /already submitted/);
+  assert.deepEqual(calls.map(r => r.agent), ['agy']);
+  assert.equal(tracker.list()[0]?.routeDecision?.selectionMode, 'scenario-primary');
+});
+
+test('a standard definition cannot carry a pin across a coordinator mode change during discovery', async t => {
+  const { delegate, state, tracker, calls } = fixture(t);
+  state.probe = () => { state.mode = 'coordinator'; };
+  await assert.rejects(delegate({ agent: 'codex' }), /mode changed/);
+  assert.equal(calls.length, 0);
+  assert.equal(tracker.list().length, 0);
+});
+
+test('pre-prompt account fallback cannot drop an image requirement without an attachment', async t => {
+  const { delegate, tools, calls, routing } = fixture(t, 'coordinator');
+  const adapter = tools.adapterRegistry.get('agy');
+  const probe = adapter.probe.bind(adapter);
+  adapter.probe = async (...args) => ({ ...await probe(...args), accounts: [true, false].map(imageInput => ({
+    accountId: imageInput ? 'vision' : 'text', signedIn: true, modelCapabilities: { model: { imageInput } },
+  })) });
+  adapter.executeTurn = async req => {
+    calls.push(req);
+    throw new AccountModelUnsupportedError(req.accountId!, req.cliModel, 'model refused', true);
+  };
+  routing.scenarioRoutes = { scout: { primary: { channel: 'local', agent: 'agy', model: 'model' } } };
+  await assert.rejects(delegate({ constraints: { requiresImage: true } }), /model refused/);
+  assert.deepEqual(calls.map(r => r.accountId), ['vision']);
+});
+
+test('workspace fallback persists the exact missing operations without free-form diagnostics', async t => {
+  const { tools, tracker, routing, delegate, dir } = fixture(t, 'coordinator');
+  const agent = tools.adapterRegistry.get('agy');
+  Object.defineProperty(agent, 'manifest', { value: { ...agent.manifest,
+    workspaceOperations: { readOnly: ['requiresDirectoryListing'], writable: [] } } });
+  routing.scenarioRoutes = { scout: { primary: { channel: 'local', agent: 'agy', model: 'model' },
+    fallback: { channel: 'local', agent: 'codex', model: 'model' } } };
+  const { runId } = await delegate({ constraints: { requiresShell: true, requiresDirectoryListing: true, requiresWorkspaceSearch: true } });
+  const original = tracker.get(runId)?.routeDecision;
+  assert.equal(original?.selectionMode, 'scenario-fallback');
+  assert.deepEqual(original.excluded, [{ agent: 'agy', model: 'model', reason: 'missing-capability',
+    missingOperations: ['requiresShell', 'requiresWorkspaceSearch'] }]);
+  await delegate({ resume_run_id: runId });
+  tracker.flushToDisk();
+  const restored = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  assert.deepEqual(restored.get(runId)?.routeDecision, original);
+  assert.doesNotMatch(JSON.stringify(restored.get(runId)), /has no verified path|Supply known workspace file paths/);
+});
+
+test('tool resumes recheck the initiating mode after discovery, while workbench resumes retain their own authority', async t => {
+  const { delegate, tools, tracker, state, calls, wait } = fixture(t);
+  const { runId } = await delegate({ agent: 'codex' });
+  const adapter = tools.adapterRegistry.get('codex');
+  const probe = adapter.probe.bind(adapter);
+  adapter.probe = async (...args) => ({ ...await probe(...args),
+    models: [{ id: 'next', label: 'next', efforts: ['high'] }] });
+  const overrides = { model: 'next', effort: 'high', fast: true };
+  state.probe = () => { state.mode = 'coordinator'; };
+  await assert.rejects(delegate({ ...overrides, resume_run_id: runId }), /mode changed/);
+  assert.equal(tracker.get(runId)?.turns, 1);
+  assert.equal(calls.length, 1);
+  state.mode = 'standard';
+  const resumed = await tools.resumeRunFromUi(runId, 'continue', overrides);
+  assert.ok(resumed.ok);
+  await wait(runId, 2);
+  assert.equal(state.mode, 'coordinator');
+  assert.deepEqual([calls[1]?.cliModel, calls[1]?.cliEffort, calls[1]?.fastMode], ['next', 'high', true]);
+});
+
+test('fresh fallback persists account and boundary evidence in the same update as the decision', async t => {
+  const { delegate, tools, tracker, local, dir } = fixture(t);
+  const adapter = tools.adapterRegistry.get('agy');
+  const probe = adapter.probe.bind(adapter);
+  adapter.probe = async (...args) => ({ ...await probe(...args), accounts: [
+    { accountId: 'A', signedIn: true }, { accountId: 'B', signedIn: true },
+  ] });
+  const execute = adapter.executeTurn.bind(adapter);
+  adapter.executeTurn = async req => {
+    if (req.accountId === 'A') throw new AccountModelUnsupportedError('A', req.cliModel, 'before prompt', true);
+    return execute(req);
+  };
+  local.writePolicy = 'worktree';
+  const update = tracker.updateMeta.bind(tracker);
+  const observed: unknown[] = [];
+  t.mock.method(tracker, 'updateMeta', (...args: Parameters<typeof update>) => {
+    update(...args);
+    if (!args[1].routeDecision) return;
+    const stored = readStoredRunSnapshot(join(dir, 'runs.json'), args[0]);
+    observed.push([stored?.accountId, stored?.routeDecision?.writeBoundary,
+      stored?.evidence?.accountId, stored?.evidence?.writeBoundary, stored?.routeDecision?.excluded[0]?.reason]);
+  });
+  await delegate({ agent: 'agy', category: 'deep' });
+  assert.deepEqual(observed, [
+    ['A', 'read-only', 'A', 'read-only', undefined],
+    ['B', 'read-only', 'B', 'read-only', 'account-unsupported'],
+  ]);
 });

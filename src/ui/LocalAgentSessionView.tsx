@@ -5,6 +5,7 @@ import { pendingPublication } from '../core/local-agent-runs.ts';
 import { getActiveWorktreeAction, sameReviewTree, isOpenCodeEditWorktree, releaseWorktreeAction,
   subscribeWorktreeAction, tryAcquireWorktreeAction } from './worktree-state.ts';
 import { BUILTINS, isBuiltinId } from '../core/categories.ts';
+import { RouteEvidence, routeEvidenceStyles } from './RouteEvidence.tsx';
 import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import type { DelegatedApprovalPolicy } from '../core/agent-adapter.ts';
@@ -73,6 +74,7 @@ import {
 import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeFileDiffState } from './WorktreeDiffReviewer.tsx';
 
 const SESSION_VIEW_STYLES = `
+${routeEvidenceStyles}
 .dtr-sv {
   position: relative;
   display: flex;
@@ -84,6 +86,7 @@ const SESSION_VIEW_STYLES = `
   font-size: var(--dsh-content-font-size-body, 14px);
 }
 .dtr-sv-header {
+  position: relative;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -109,6 +112,8 @@ const SESSION_VIEW_STYLES = `
   white-space: nowrap;
 }
 .dtr-sv-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -119,7 +124,11 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-top:has([data-manual-merge]) .dtr-sv-title { flex-basis: 8em; }
 .dtr-sv .oct-routing-details { position: relative; }
 .dtr-sv .oct-routing-details summary { cursor: pointer; white-space: nowrap; }
-.dtr-sv .oct-routing-tray { position: absolute; z-index: 5; right: 0; top: 100%; min-width: 220px; max-width: min(340px, 80vw); padding: 12px; border: 1px solid var(--dsw-alias-border-l2, #888); border-radius: 8px; background: var(--dsw-alias-bg-surface, Canvas); box-shadow: 0 6px 20px rgba(0,0,0,.15); }
+.dtr-sv-header:has(.oct-routing-details[open]) { z-index: 5; }
+.dtr-sv .oct-routing-details[open] { position: static; }
+.dtr-sv .oct-routing-tray { position: absolute; z-index: 5; right: 12px; top: calc(100% - 6px); box-sizing: border-box; width: min(390px, 100% - 24px);
+  max-height: min(50vh, 460px); overflow: auto; overflow-wrap: anywhere; line-height: 1.5; font-size: 12px;
+  color: var(--dsw-alias-label-secondary, color-mix(in srgb, CanvasText 74%, Canvas)); padding: 12px; border: 1px solid var(--dsw-alias-border-l2, #888); border-radius: 8px; background: var(--dsw-alias-bg-surface, Canvas); box-shadow: 0 6px 20px rgba(0,0,0,.15); }
 .dtr-sv .oct-routing-tray p { margin: 4px 0; }
 .dtr-sv-scroll-wrap { position: relative; display: flex; flex: 1 1 auto; min-height: 0; }
 .dtr-sv-scroll-wrap .dtr-sv-scroll-bottom { position: absolute; bottom: 12px; right: 24px; z-index: 2; border-radius: 50%; }
@@ -2262,7 +2271,7 @@ export function LocalAgentSessionInner({
               {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
               {run.accountId && <p>{t(openCode ? 'routeLegacyBinding' : 'octopusAccount')}: {displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'))}</p>}
               {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
-              {run.routeSummary && <p>{executionLabel(run.routeSummary, t)}</p>}
+              <RouteEvidence decision={run.routeDecision} t={t} />
               {run.background && <p>{t('localAgentsBackgroundTag')}</p>}
               {reviewVerdict && <p>✓ {reviewVerdict}{run.review?.reviewer ? ` (${run.review.reviewer})` : ''}</p>}
               {(worktreeDiff || run.evidence?.changedFiles) && <p>{t('octopusFileCount', { count: worktreeDiff?.files.length ?? run.evidence?.changedFiles?.length ?? 0 })}</p>}

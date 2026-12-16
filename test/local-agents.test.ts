@@ -568,6 +568,8 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
       model: string;
       readOnly: boolean;
       selectionMode: string;
+      runId: string;
+      routeSummary: string;
       review: { status: string; decision: { decision: string } };
       response: string;
     }>(root, 'local_agent_delegate', {
@@ -582,7 +584,13 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     assert.equal(result.status, 'completed');
     assert.equal(result.agent, 'codex');
     assert.equal(result.readOnly, true);
-    assert.equal(result.selectionMode, 'auto-ranked');
+    assert.equal(result.selectionMode, 'requested-once');
+    assert.match(result.routeSummary, /^requested-once:/);
+    const snapshot = router.localAgents.tracker.get(result.runId)!;
+    assert.equal(snapshot.routeDecision?.source, 'standard');
+    assert.equal(snapshot.routeDecision?.selectionMode, result.selectionMode);
+    assert.equal(snapshot.routeSummary, result.routeSummary);
+    assert.deepEqual(snapshot.routeDecision?.requested, ['agent']);
     assert.equal(result.review, undefined);
     assert.equal(h.adapter.requests.filter(r => r.purpose === 'octopus-review').length, 0);
     assert.match(executed[0]!.prompt, /READ-ONLY/);
@@ -1398,6 +1406,7 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
     assert.match(calls[3]!.prompt, /Execution policy: READ-ONLY/);
     const snapPlain = router.localAgents.tracker.get(String(resPlain.runId), true);
     assert.equal(snapPlain?.readOnly, true);
+    assert.equal(snapPlain?.routeDecision?.writeBoundary, 'read-only');
     assert.ok(snapPlain?.transcript?.some(item => item.id === 'worktree-fallback'));
   } finally {
     await h.close();

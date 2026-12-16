@@ -1,8 +1,10 @@
+import type { RouteDecision } from './route-decision.ts';
 import type { TurnInputRequirements, WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
 export type { LocalTurnReceipt, LocalTaskReport } from './local-turn-receipt.ts';
 import type { DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
 import type { LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
+export type { RouteDecision } from './route-decision.ts';
 export type { LocalAgentRunEvidence } from './agent-adapter.ts';
 
 /** Owner-only read/stream/control routes for live and recent local agent runs. */
@@ -583,6 +585,8 @@ export interface LocalAgentRunSnapshot {
   agent?: LocalAgentId;
   agentLabel?: string;
   accountId?: string;
+  /** Original dispatch, preserved across resumes. Missing means unknown, including legacy runs. */
+  routeDecision?: RouteDecision;
   routeSummary?: string;
   model?: string;
   effort?: string | null;

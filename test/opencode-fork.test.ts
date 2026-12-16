@@ -276,6 +276,13 @@ test('native one-time approval, WAL, isolated fork, repeated call, durable resul
   tracker.flushToDisk();
   const restored = new LocalAgentRunTracker({ storagePath: join(h.directory, 'local-agent-runs.json') });
   assert.deepEqual(restored.admittedCall(String(owner.id), 'same-call'), { runId: child.runId, turn: 1 });
+  const decision = restored.get(child.runId)?.routeDecision!;
+  assert.equal(decision.source, 'standard');
+  assert.equal(decision.selectionMode, 'requested-once');
+  assert.deepEqual(decision.requested, ['agent']);
+  assert.equal(decision.writeBoundary, 'read-only');
+  assert.deepEqual(decision.chosen, { agent: 'opencode', model: parent.model, accountPinned: false });
+  assert.equal(decision.difficulty, undefined);
   assert.equal(restored.turnResult(child.runId, 1)?.response, 'branch answer');
   assert.equal(restored.turnResult(parent.runId, 1)?.response, 'parent answer');
   assert.equal(restored.turnResult(child.runId, 2)?.evidence?.openCodeFork, undefined);

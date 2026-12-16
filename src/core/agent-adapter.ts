@@ -1,6 +1,6 @@
 import { openCodeMessage, openCodeReady, openCodeResumeMethod } from './opencode.ts';
 import { shellWorkspaceOperations, unsupportedTurnInputs, type TurnInputCapabilities, type TurnInputRequirements,
-  type WorkspaceOperations, type WorkspaceRequirements } from './local-task-capabilities.ts';
+  type WorkspaceOperations, type WorkspaceRequirement, type WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalAgentStatus, LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 import type { BenchmarkCoverage } from './combination-benchmarks.ts';
 
@@ -318,8 +318,10 @@ export interface RouteDecisionExplanation {
   chosen: { agent: AgentId; label: string; model: string; effort?: string; unavailableEffort?: string; accountId?: string; quotaState: AgentQuotaHealth };
   excluded: Array<{
     agent: AgentId;
+    model?: string;
     accountId?: string;
-    reason: 'disabled' | 'unavailable' | 'missing-capability' | 'account-mismatch' | 'account-exhausted' | 'quota-avoided' | 'model-mismatch';
+    missingOperations?: WorkspaceRequirement[];
+    reason: 'disabled' | 'unavailable' | 'missing-capability' | 'account-mismatch' | 'account-exhausted' | 'quota-avoided' | 'model-mismatch' | 'account-unsupported';
     detail: string;
   }>;
 }

@@ -80,7 +80,7 @@ const leak = /PRIVATE-SELECTION|iVBORw0KGgo|data:image|PRIVATE-PEER/;
 const args = { category: 'scout', description: 'Read colors', prompt: 'Read the eight RGB values from left to right.',
   agent: 'opencode', model, image_paths: [file], run_in_background: false };
 
-async function fixture(t: TestContext, installApproval = true) {
+async function fixture(t: TestContext, installApproval = true, routes?: ReturnType<typeof createDefaultRoutingConfig>['scenarioRoutes']) {
   const host = await NativeHarness.create({}, { mountRouter: false });
   const { ctx, directory } = host;
   let router: InstanceType<typeof TeamRouter> | undefined;
@@ -170,6 +170,7 @@ async function fixture(t: TestContext, installApproval = true) {
     finally { stdin.destroy(); stdout.destroy(); stderr.destroy(); }
   };
   const routing = createDefaultRoutingConfig();
+  if (routes) routing.scenarioRoutes = routes;
   const cfg = routing.localAgents = createDefaultLocalAgentsConfig();
   cfg.agents.opencode = { enabled: true, command: process.execPath };
   router = new TeamRouter(ctx, { routing: createVolatile(routing), stateDir } as never);
@@ -232,8 +233,9 @@ test('no production record, historical model, stale evidence, text catalog, Zen 
 });
 
 test('native delegate and one-shot approval deliver fresh RGB pixels via ACP without persistence or thread reuse', async t => {
-  const f = await fixture(t);
-  const first = await f.dispatch();
+  const primary = { agent: 'codex', model: 'saved-model' };
+  const f = await fixture(t, true, { 'scout-quick': { primary: { channel: 'local', ...primary }, effort: 'high' } });
+  const first = await f.dispatch({ difficulty: 'heavy', workload: 'visual' });
   assert.equal(first.response, f.expected);
   assert.equal((await f.dispatch({}, undefined, 'offline-image-1')).response, f.expected);
   const second = await f.replace();
@@ -243,6 +245,17 @@ test('native delegate and one-shot approval deliver fresh RGB pixels via ACP wit
   assert.equal(f.requests.length, 2);
   for (const reason of f.requests) assert.ok(reason.includes(model) && reason.includes('2.5.1') && reason.includes('charges may apply'));
   const run = f.tools.tracker.get(first.runId, true)!;
+  const decision = run.routeDecision!;
+  assert.equal(decision.source, 'standard');
+  assert.deepEqual(decision.scenario, { primary, effort: 'high' });
+  assert.match(decision.configDigest, /^[0-9a-f]{64}$/);
+  assert.equal(decision.selectionMode, 'requested-once');
+  assert.deepEqual(decision.requested, ['agent', 'model']);
+  assert.equal(decision.writeBoundary, 'read-only');
+  assert.deepEqual(decision.chosen, { agent: 'opencode', model, accountPinned: false });
+  assert.equal(decision.difficulty, 'heavy');
+  assert.equal(decision.workload, 'visual');
+  assert.ok(decision.constraints.includes('requiresImage'));
   assert.deepEqual(run.evidence?.openCodeGrant, { skillSent: false, imageSent: true });
   assert.equal(run.canResume, false);
   assert.equal(run.threadId, undefined);

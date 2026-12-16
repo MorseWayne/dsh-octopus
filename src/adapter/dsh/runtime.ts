@@ -206,7 +206,7 @@ export class OctopusRouter {
             ...(active.length < registry.entries.length ? ['Other enabled categories require an explicit local target until reconfigured.'] : []),
             ...(config.behavior.guidance && custom.length ? [CATEGORY_METADATA_BOUNDARY, ...custom.map(row =>
               JSON.stringify(row.id) + ' ' + promptString(row.purposeEn))] : []),
-            ...(config.behavior.guidance ? ['Configured agents: ' + enabled.join(', ') + '. Omit agent/model for automatic routing. Resume via resume_run_id. Do not poll.'] : []),
+            'Describe the task and difficulty accurately. Request only the minimum capabilities required. Never add constraints to steer executor, model, account or effort. The host selects the route. For a one-time explicit choice use the workbench. Resume via resume_run_id. Do not poll.',
           ].join('\n');
         },
       }), 'octopus.localAgentsPrompt');

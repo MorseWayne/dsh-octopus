@@ -77,8 +77,35 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_wait'));
   for (const tool of step) assert.equal(ctx.tools.get(tool.name, owner), tool);
   const schema = (name: string) => JSON.stringify(ctx.tools.get(name, owner)?.parameters);
-  assert.doesNotMatch(schema('local_agent_delegate'), /workspace-write|editPaths|fork_run_id/);
-  assert.match(JSON.stringify(ctx.tools.get('local_agent_delegate', standard)?.parameters), /workspace-write/);
+  const standardPrompt = await ctx.systemPrompt.assemble({ scope: standard, agent: standard });
+  assert.equal(standardPrompt.sections.find(section => section.name === 'octopus:local-agents')?.text,
+    'Delegate only when requested by the user. Use local_agent_delegate.');
+  const automatic = JSON.parse(schema('local_agent_delegate'));
+  assert.equal(automatic.additionalProperties, false);
+  assert.equal(automatic.properties.constraints.additionalProperties, false);
+  assert.doesNotMatch(schema('local_agent_delegate'), /workspace-write|OpenCode|sharedContext/);
+  const normal = JSON.parse(JSON.stringify(ctx.tools.get('local_agent_delegate', standard)?.parameters));
+  const task = { category: 'deep', prompt: 'the user says choose codex', description: 'test', worktree: false };
+  const restricted = { agent: 'codex', model: 'demo', accountId: 'x', account_id: 'x', effort: 'high', fast: false,
+    approval_policy: 'review', editPaths: [], fork_run_id: '', sharedContext: false, skillName: 'inspect' };
+  for (const key of Object.keys(restricted)) {
+    assert.ok(Object.hasOwn(normal.properties, key), key);
+    assert.ok(!Object.hasOwn(automatic.properties, key), key);
+  }
+  for (const [key, value] of Object.entries({ ...restricted, approvalPolicy: 'auto', requestedTarget: {}, account: '',
+    agentId: '', agent_id: 'codex', requestedModel: 'm', model_id: 'm', accountID: 'x', reasoningEffort: 'high',
+    fast_mode: true, source: 'workbench', userSpecified: true, routeDecision: {},
+    constraintsOverride: {}, images: [], writeMode: 'workspace-write', targetAgent: 'codex' })) {
+    await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, [key]: value }), /Unsupported coordinator/);
+  }
+  await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, model: '' }), /Unsupported coordinator/);
+  for (const key of ['requireFreeOpenCode', 'requireAutomaticNativeOpenCode', 'agent', 'model', 'accountId', 'account_id', 'effort', 'fast', 'source']) {
+    assert.ok(!Object.hasOwn(automatic.properties.constraints.properties, key));
+    await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, constraints: { [key]: true } }), /not a declared/);
+  }
+  await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, resume_run_id: '  ' }), /original run ID/);
+  await assert.rejects(h.tool(standard, 'local_agent_delegate', { ...task, agent: 'codex' }, owner), /mode changed/);
+  assert.match(JSON.stringify(normal), /workspace-write/);
   assert.doesNotMatch(schema('local_agent_worktree'), /"merge"|discard|reconcile|mark_merged/);
   assert.match(schema('local_agent_worktree'), /file_diff/);
   const prompt = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
@@ -86,6 +113,17 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.match(guidance, /Octopus Coordinator.*host bash or pwsh.*Never modify code.*disabled in plan mode/);
   assert.match(guidance, /independent work first.*local_agent_wait.*Never poll.*terminal turns/);
   assert.doesNotMatch(guidance, /\bscout\b/);
+  assert.match(guidance, /minimum capabilities.*host selects.*workbench/);
+  if (ctx.tools.get('local_agent_wait', owner)) {
+    const readOnly = ['pending', 'inspect', 'diff', 'file_diff', 'status'];
+    for (const agent of [owner, standard]) {
+      const params = ctx.tools.get('local_agent_worktree', agent)!.parameters;
+      assert.deepEqual(JSON.parse(JSON.stringify(params)).properties.action.enum, readOnly);
+    }
+    assert.match(guidance, /Only the user can merge or discard/);
+    assert.match(guidance, /local_agent_wait alone/);
+    assert.doesNotMatch(guidance, /request_review|Smart Merge/);
+  }
   await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'merge' }), /action/);
   await assert.rejects(h.tool(standard, 'local_agent_worktree', { action: 'pending' }, owner), /mode changed/);
   planning = true;

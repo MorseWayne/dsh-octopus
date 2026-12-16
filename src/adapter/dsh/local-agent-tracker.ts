@@ -1,3 +1,4 @@
+import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { sessionSummary } from '../../core/agent-sessions.ts';
 import { openCodeMessage } from '../../core/opencode.ts';
 import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
@@ -73,6 +74,8 @@ export interface StartTrackedRunInput {
   agentLabel?: string;
   accountId?: string;
   routeSummary?: string;
+  routeDecision?: RouteDecision;
+  evidence?: LocalAgentRunSnapshot['evidence'];
   model?: string;
   effort?: string | null;
   cliModel?: string;
@@ -546,6 +549,8 @@ export class LocalAgentRunTracker {
       ...(input.agent ? { agent: input.agent } : {}),
       ...(input.accountId ? { accountId: input.accountId } : {}),
       ...(input.routeSummary ? { routeSummary: input.routeSummary } : {}),
+      ...(input.routeDecision && { routeDecision: structuredClone(input.routeDecision), selectionMode: input.routeDecision.selectionMode }),
+      ...(input.evidence && { evidence: structuredClone(input.evidence) }),
       ...(input.agentLabel ? { agentLabel: input.agentLabel } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
@@ -766,7 +771,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'requireTaskReport' | 'evidence' | 'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'requireTaskReport' | 'evidence' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);
@@ -777,6 +782,7 @@ export class LocalAgentRunTracker {
     const identityChanged = (patch.threadId && patch.threadId !== rec.snapshot.threadId)
       || (patch.agent && patch.agent !== rec.snapshot.agent);
     Object.assign(rec.snapshot, patch);
+    if (patch.routeDecision) rec.snapshot.routeDecision = structuredClone(patch.routeDecision);
     if (patch.worktree) rec.snapshot.worktree = { ...patch.worktree };
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
     rec.snapshot.updatedAt = Date.now();
@@ -785,7 +791,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     });
-    this.schedulePersist(runId, Boolean(patch.worktree || identityChanged || accountChanged));
+    this.schedulePersist(runId, Boolean(patch.routeDecision || patch.worktree || identityChanged || accountChanged));
   }
 
   updateWorktree(runId: string, worktree: LocalAgentWorktreeInfo): LocalAgentRunSnapshot | undefined {
@@ -1411,9 +1417,11 @@ export class LocalAgentRunTracker {
 }
 
 function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgentRunSnapshot {
-  const { taskReport, ...snapshot } = rec.snapshot;
+  const { taskReport, routeDecision, ...snapshot } = rec.snapshot;
+  const decision = routeDecision && readRouteDecision(routeDecision);
   return {
     ...snapshot,
+    ...(decision && { routeDecision: decision }),
     ...(includeDetail && taskReport ? { taskReport: structuredClone(taskReport) } : {}),
     ...(snapshot.receipt ? { receipt: structuredClone(snapshot.receipt) } : {}),
     ...(snapshot.evidence ? { evidence: deepCloneJson(snapshot.evidence) } : {}),

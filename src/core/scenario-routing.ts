@@ -58,14 +58,18 @@ export const EFFORT_PRESETS = {
   fast: { light: 'low', standard: 'medium', heavy: 'high' },
 };
 const levels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export function scenarioDifficulty(category: string, depth: string, difficulty?: Difficulty): Difficulty {
+  return difficulty ?? (depth === 'complex' ? 'heavy'
+    : category === 'scout' || category === 'quick' ? 'light' : 'standard');
+}
+
 export function resolveScenarioEffort(efforts: readonly string[], category: string, depth: string,
   difficulty?: Difficulty, profile?: EffortProfile, lock?: string, explicit?: string): string | undefined {
   if (explicit) {
     if (!efforts.includes(explicit)) throw new Error('Unsupported requested effort: ' + explicit);
     return explicit;
   }
-  const tier = difficulty ?? (depth === 'complex' ? 'heavy'
-    : category === 'scout' || category === 'quick' ? 'light' : 'standard');
+  const tier = scenarioDifficulty(category, depth, difficulty);
   const fixed = lock && lock !== 'auto' ? lock : undefined;
   const target = fixed ?? (profile?.preset === 'custom' ? profile[tier] : EFFORT_PRESETS[profile?.preset ?? DEFAULT_EFFORT_PROFILE.preset][tier])
     ?? EFFORT_PRESETS[DEFAULT_EFFORT_PROFILE.preset][tier];
