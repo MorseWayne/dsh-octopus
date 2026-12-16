@@ -15,7 +15,8 @@ import {
   type OpenCodeAuthCooldown,
 } from '../engines/opencode/auth-cooldown.ts';
 import { createOpenCodeDialect, mapOpenCodeError, probeOpenCodeAcp } from '../engines/opencode/dialect.ts';
-import type { NativeLogin } from '../engines/opencode/native-login.ts';
+import { loginIntent, loginPreviewCurrent, loginTurn, type NativeLogin } from '../engines/opencode/native-login.ts';
+import { authorizeBridgeWorkspace } from '../engines/opencode/workspace.ts';
 import { createAgentConfinement } from '../sandbox/confinement.ts';
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { resolveLocalAgentCommand } from './cli.ts';
@@ -90,6 +91,10 @@ export function createOpenCodeAdapter(
         project: (base: LocalAgentStatus) => applyModelPreferences(login.project(base, observedDefaultModel)),
         load: login.load,
         forget: login.forget,
+        previewCurrent: loginPreviewCurrent,
+        authorizeWorkspace: authorizeBridgeWorkspace,
+        createIntent: loginIntent,
+        readTurn: request => loginTurn(request as Parameters<typeof loginTurn>[0]),
       },
     }),
 

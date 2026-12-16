@@ -1,7 +1,51 @@
-import type { AgentCapabilityManifest, LocalAgentEntryConfig, LocalAgentStatus } from '../../core/local-agents.ts';
+import type { AgentCapabilityManifest, LocalAgentEntryConfig, LocalAgentModelEntry, LocalAgentStatus } from '../../core/local-agents.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../dsh/local-agent-executor.ts';
 
 export type { LocalAgentExecutionRequest, LocalAgentExecutionResult };
+
+export interface NativeLoginWorkspace {
+  readonly path: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+export interface NativeLoginIntentOptions {
+  image?: boolean;
+  shell?: boolean;
+  projection?: boolean;
+  setup?: { sharedDirs?: readonly string[]; command?: string };
+  write?: boolean;
+  resume?: { run: string; owner: string; turn: number; thread: string };
+  skill?: boolean;
+  proposal?: string;
+  requireLoad?: boolean;
+}
+
+export interface NativeLoginTurnView {
+  readonly write: boolean;
+  readonly resume?: { readonly run: string; readonly owner: string; readonly turn: number; readonly thread: string } | undefined;
+}
+
+export interface NativeLoginIntent {
+  readonly [key: symbol]: unknown;
+}
+
+export interface NativeLoginLifecycle {
+  load(base: LocalAgentStatus, force: boolean, requested?: string): Promise<void>;
+  project(base: LocalAgentStatus): LocalAgentStatus;
+  forget(runId: string): void;
+  previewCurrent?(row: LocalAgentModelEntry): () => boolean;
+  authorizeWorkspace?(root: string, cwd: string): Promise<NativeLoginWorkspace>;
+  createIntent?(
+    row: LocalAgentModelEntry,
+    automatic: boolean,
+    workspace: NativeLoginWorkspace,
+    check: () => void,
+    options?: NativeLoginIntentOptions,
+  ): NativeLoginIntent;
+  readTurn?(request: NativeLoginIntent): NativeLoginTurnView | undefined;
+}
+
 export interface NativeSessionRequest {
   command: string;
   signal: AbortSignal;
@@ -14,7 +58,7 @@ export interface NativeSessionRequest {
 export interface AgentAdapter {
   manageSession?(request: NativeSessionRequest): Promise<{ name?: string }>;
   /** Only project the current native catalog for an owner. Keep it out of the shared CLI cache. */
-  readonly nativeLogin?: Pick<import('../engines/opencode/native-login.ts').NativeLogin, 'load' | 'project' | 'forget'>;
+  readonly nativeLogin?: NativeLoginLifecycle;
   /** CLI-backed adapters require a probed executable. In-process adapters can run without one. */
   readonly requiresExecutable?: boolean;
   /** Account-backed child sessions require a live DSH root. */

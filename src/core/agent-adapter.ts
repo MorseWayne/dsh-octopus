@@ -63,11 +63,28 @@ export function createAgyAttemptTimer(now = () => performance.now()) {
   };
 }
 
-export type LocalAgentRunEvidence = {
+/** JSON-serializable value for adapter-specific run evidence extensions. */
+export type AdapterEvidenceValue =
+  | string
+  | number
+  | boolean
+  | null
+  | AdapterEvidenceValue[]
+  | { [key: string]: AdapterEvidenceValue };
+
+/**
+ * Generic namespaced extension slot for adapter-specific run evidence so new
+ * executors (e.g. Generic ACP adapters) never need top-level fields on core types.
+ */
+export type AdapterEvidenceMap = { [adapterId: string]: { [key: string]: AdapterEvidenceValue } };
+
+/**
+ * Legacy built-in executor evidence fields retained for backward-compatible
+ * deserialization of persisted `.runs/` and `.turns/` receipts.
+ */
+export type LegacyBuiltinRunEvidence = {
   /** One entry per named AGY runner attempt in this turn, in account failover order. */
   agyAttemptTimings?: AgyAttemptTiming[];
-  writeBoundary: 'read-only' | 'worktree' | 'workspace-write';
-  approvalPolicy: DelegatedApprovalPolicy;
   /** Approved source for this attempt. Successful forks also report forked_thread. */
   openCodeFork?: { runId: string; turn: number };
   /** Authorization observed at prompt submission, never an assertion of tool use or a reusable grant. */
@@ -82,12 +99,19 @@ export type LocalAgentRunEvidence = {
   };
   /** New AGY read-only turns only. From this turn's ACP handshake and tool frames, never prompt text. */
   agyReadOnlyProbe?: { cliVersion?: string; observedTerminalRequest: boolean };
+};
+
+export type LocalAgentRunEvidence = LegacyBuiltinRunEvidence & {
+  writeBoundary: 'read-only' | 'worktree' | 'workspace-write';
+  approvalPolicy: DelegatedApprovalPolicy;
   accountId?: string;
   threadId?: string;
   continuationMode?: LocalAgentContinuationMode;
   resumedVia?: 'resume' | 'load';
   changedFiles?: string[];
   changedFilesTruncated?: boolean;
+  /** Open extension bag keyed by executor ID for non-core adapter evidence. */
+  adapterEvidence?: AdapterEvidenceMap;
 };
 
 export type AgentId = string;
@@ -158,10 +182,14 @@ export function builtinManifest(id: string): AgentCapabilityManifest | undefined
 
 export type AgentQuotaHealth = 'ok' | 'warning' | 'exhausted' | 'unknown';
 
-export interface AgentAccountStatus {
+/** Legacy OpenCode-specific account fields retained for persisted compatibility. */
+export interface LegacyOpenCodeAccountFields {
   /** OpenCode projections contain no local source paths or credential material. */
   origin?: 'zen' | 'local';
   zenPaidUntil?: Readonly<Record<string, number>>;
+}
+
+export interface AgentAccountStatus extends LegacyOpenCodeAccountFields {
   /** Peer handshake for this account. No observation is distinct from a negative one. */
   supportsImageAttachments?: boolean;
   /** Positively observed on this account. Absence is conclusive only for a complete inventory. */
@@ -186,17 +214,23 @@ export interface AgentAccountStatus {
   quota?: LocalAgentQuotaInfo;
   quotaState?: AgentQuotaHealth;
   modelGroupQuotas?: Readonly<Record<string, AgentQuotaHealth>>;
+  /** Open extension bag for adapter-specific account metadata. */
+  adapterMeta?: Readonly<Record<string, unknown>>;
 }
 
 export function inferModelQuotaGroup(modelId: string): string | undefined {
   return /^(gemini|claude)(?:[-\s]|$)/i.exec(modelId)?.[1]?.toLowerCase();
 }
 
-export interface TaskConstraints extends WorkspaceRequirements, TurnInputRequirements {
+/** Legacy OpenCode-specific constraint flags retained for V3/tool schema compatibility. */
+export interface LegacyOpenCodeConstraints {
   /** Preserve the automatic dispatch restrictions when smart routing submits an exact tuple. */
   requireFreeOpenCode?: boolean;
   /** Keep the signed-in model and recheck autoParticipate after Smart narrows the route. */
   requireAutomaticNativeOpenCode?: boolean;
+}
+
+export interface TaskConstraints extends WorkspaceRequirements, TurnInputRequirements, LegacyOpenCodeConstraints {
   writeMode?: LocalAgentWritePolicy;
   requiresWorktree?: boolean;
   requiresResume?: boolean;

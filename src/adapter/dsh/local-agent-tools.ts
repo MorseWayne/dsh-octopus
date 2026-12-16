@@ -95,8 +95,7 @@ import {
   verifyManagedWorktree,
 } from './local-agent-worktree.ts';
 import { manualMerge } from './manual-merge.ts';
-import { authorizeBridgeWorkspace } from '../engines/opencode/workspace.ts';
-import { loginIntent, loginPreviewCurrent, loginTurn } from '../engines/opencode/native-login.ts';
+import type { NativeLoginIntent, NativeLoginIntentOptions } from '../agents/types.ts';
 import { sameOriginLoginWorkbench } from './opencode-account-route.ts';
 import { LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_HANDOFF_PATH } from '../../core/local-agent-runs.ts';
 import { loginModel, loginRouteGuard, mayUseNativeLogin, nativeLoginModel } from '../../core/opencode-login.ts';
@@ -131,6 +130,18 @@ import {
   presentLocalAgentStatusResult,
 } from './local-agent-presenters.ts';
 import { LocalAgentWorktreeMaintenance } from './local-agent-worktree-maintenance.ts';
+import { buildLocalAgentRouteActions } from './dispatch/route-actions.ts';
+import { runHandoffFromUi, runQueueActionFromUi } from './dispatch/handoff-queue.ts';
+import {
+  installLocalAgentTools,
+  LOCAL_AGENT_CANCEL_TOOL,
+  LOCAL_AGENT_DELEGATE_TOOL,
+  LOCAL_AGENT_RESULT_TOOL,
+  LOCAL_AGENT_STATUS_TOOL,
+  LOCAL_AGENT_WAIT_TOOL,
+  LOCAL_AGENT_WORKTREE_TOOL,
+  LocalToolRegistry,
+} from './dispatch/tool-registration.ts';
 
 export {
   loadImagePathsAsAttachments,
@@ -138,14 +149,13 @@ export {
   presentLocalAgentDelegateResult,
   presentLocalAgentStatusCall,
   presentLocalAgentStatusResult,
+  LOCAL_AGENT_DELEGATE_TOOL,
+  LOCAL_AGENT_STATUS_TOOL,
+  LOCAL_AGENT_RESULT_TOOL,
+  LOCAL_AGENT_WAIT_TOOL,
+  LOCAL_AGENT_CANCEL_TOOL,
+  LOCAL_AGENT_WORKTREE_TOOL,
 };
-
-export const LOCAL_AGENT_DELEGATE_TOOL = 'local_agent_delegate';
-export const LOCAL_AGENT_STATUS_TOOL = 'local_agent_status';
-export const LOCAL_AGENT_RESULT_TOOL = 'local_agent_result';
-export const LOCAL_AGENT_WAIT_TOOL = 'local_agent_wait';
-export const LOCAL_AGENT_CANCEL_TOOL = 'local_agent_cancel';
-export const LOCAL_AGENT_WORKTREE_TOOL = 'local_agent_worktree';
 
 export type LocalAgentRunner = (request: LocalAgentExecutionRequest) => Promise<LocalAgentExecutionResult>;
 
@@ -156,22 +166,6 @@ interface LocalAgentAccess {
   root(agent: Agent): boolean;
   mode?(agent: Agent): ReturnType<typeof sessionMode>;
   waitBinding?(owner: Agent, callId: string): { signal: AbortSignal; hasPendingSibling(): boolean } | undefined;
-}
-
-// Preserve definition identity for step capture, MCP authorization and replay.
-// Do not resolve the host ToolsService recursively from an included registry.
-class LocalToolRegistry extends AgentToolRegistry {
-  readonly coordinators = new WeakSet<object>();
-  readonly variants = new Map<string, ToolDefinition>();
-
-  override get(name: string, scope?: object) {
-    const def = super.get(name, scope);
-    return def && scope && this.coordinators.has(scope) ? this.variants.get(name) ?? def : def;
-  }
-  override getAll(scope?: object) {
-    const tools = super.getAll(scope);
-    return scope && this.coordinators.has(scope) ? tools.map(t => this.variants.get(t.name) ?? t) : tools;
-  }
 }
 
 export class LocalAgentTools {
@@ -531,7 +525,7 @@ export class LocalAgentTools {
             run.cliModel !== request.cliModel || run.cliEffort !== request.cliEffort || run.accountId !== request.accountId ||
             (request.resumeThreadId && run.threadId !== request.resumeThreadId))
           throw new OpenCodeFailure('opencode_session_mismatch');
-        const logged = loginTurn(request);
+        const logged = this.adapterRegistry.get(request.agent)?.nativeLogin?.readTurn?.(request);
         if (logged && (logged.write !== !!(native || request.openCodeDirect) || run.readOnly === logged.write ||
             run.threadId !== request.resumeThreadId || run.model !== request.cliModel || run.evidence?.writeBoundary !== evidence.writeBoundary))
           throw new OpenCodeFailure('opencode_denied');
@@ -624,7 +618,7 @@ export class LocalAgentTools {
       const execution = inherited ? await withNativeWorkspace(worktree, this.stateDir!, request.signal, checkInherited, execute)
         : await execute(request.cwd);
       if (request.agent === 'opencode') {
-        const login = loginTurn(request);
+        const login = this.adapterRegistry.get(request.agent)?.nativeLogin?.readTurn?.(request);
         if (login && (!evidence.openCodeGrant?.nativeLogin || (!login.write && execution.changedFiles) ||
             (!!login.resume ? (execution.resumedVia !== 'load' && execution.resumedVia !== 'resume') : !!execution.resumedVia)))
           throw new OpenCodeFailure('opencode_denied');
@@ -1245,420 +1239,89 @@ export class LocalAgentTools {
     return started.ok ? { ok: true, runId, turn: started.turn } : started;
   }
 
+  private handoffQueueHost() {
+    return {
+      ctx: this.ctx,
+      tracker: this.tracker,
+      adapterRegistry: this.adapterRegistry,
+      discovery: this.discovery,
+      driver: this.driver,
+      maintenance: this.maintenance,
+      lifetimeSignal: this.lifetime.signal,
+      stateDir: this.stateDir,
+      liveControls: this.liveControls,
+      steeringRuns: this.steeringRuns,
+      pendingSteers: this.pendingSteers,
+      config: () => this.access.config(),
+      root: (agent: Agent) => this.access.root(agent),
+      withWorktreeWrite: <T>(runId: string, fn: () => Promise<T>) => this.withWorktreeWrite(runId, fn),
+      resumeRunFromUi: (runId: string, prompt: string, options?: LocalAgentResumeOptions, queuedItemId?: string) =>
+        this.resumeRunFromUi(runId, prompt, options, queuedItemId),
+      prepareContinuation: (
+        run: LocalAgentRunSnapshot,
+        owner: Agent | undefined,
+        options: LocalAgentResumeOptions,
+        signal: AbortSignal,
+        delivery?: undefined,
+        requirePrompt?: boolean,
+        forceProbe?: boolean,
+      ) => this.prepareContinuation(run, owner, options, signal, delivery, requirePrompt, forceProbe),
+      checkParent: (owner: Agent | undefined, boundary: LocalAgentWritePolicy, workspace: string) =>
+        this.checkParent(owner, boundary, workspace),
+      checkNativeParent: (owner: Agent | undefined, config: LocalAgentsConfig, cwd: string) =>
+        this.checkNativeParent(owner, config, cwd),
+      checkExecutor: (agent: string, cfg: LocalAgentsConfig, status: LocalAgentStatus | undefined, boundary: LocalAgentWritePolicy) =>
+        this.checkExecutor(agent, cfg, status, boundary),
+      prepareLogin: (
+        owner: Agent,
+        cwd: string,
+        status: LocalAgentStatus,
+        model: string,
+        automatic: boolean,
+        policy: () => void,
+        options: NativeLoginIntentOptions | undefined,
+        category?: string,
+      ) => this.prepareLogin(owner, cwd, status, model, automatic, policy, options, category),
+      resolveCodexFastOptions: (agent: LocalAgentId, localCfg: LocalAgentsConfig, status: LocalAgentStatus, model: string, accountId?: string) =>
+        this.resolveCodexFastOptions(agent, localCfg, status, model, accountId),
+      agyTerminalOptions: (agent: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig, inWorktree: boolean) =>
+        this.agyTerminalOptions(agent, owner, localCfg, inWorktree),
+      launchManagedTurn: (owner: Agent | undefined, runId: string, turn: number, notify: boolean, execute: (signal: AbortSignal) => Promise<CompletedLocalTurn>) =>
+        this.launchManagedTurn(owner, runId, turn, notify, execute),
+      withTurnCapabilityBridge: <T>(
+        executor: LocalAgentId,
+        owner: Agent | undefined,
+        localCfg: LocalAgentsConfig,
+        cwd: string,
+        readOnly: boolean,
+        originatingStep: undefined,
+        task: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
+        approvalPolicy?: DelegatedApprovalPolicy,
+      ) => this.withTurnCapabilityBridge(executor, owner, localCfg, cwd, readOnly, originatingStep, task, approvalPolicy),
+      runFreshTurn: (
+        runId: string,
+        worktree: LocalAgentWorktreeInfo | undefined,
+        status: LocalAgentStatus,
+        selection: ReturnType<typeof selectLocalAgentTarget>,
+        guard: { check(): void; decision(): RouteDecision },
+        route: { routeSummary: string; accountId?: string },
+        request: TurnRequest,
+      ) => this.runFreshTurn(runId, worktree, status, selection, guard, route, request),
+    };
+  }
+
   async queueActionFromUi(
     runId: string,
     req: LocalAgentQueueRequest,
   ): Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }> {
-    const existing = this.tracker.get(runId, false);
-    if (!existing) return { ok: false, status: 404, error: 'Run not found' };
-
-    if (existing.worktree && (pendingPublication(existing.worktree) || this.maintenance.hasManualLock(existing.worktree.repoRoot)))
-      return { ok: false, status: 409, error: 'worktree_busy' };
-    if (existing.worktree?.openCodeEdit || 'editPaths' in req) return editOnly;
-    if (existing.agent === 'opencode' && req.action === 'steer') {
-      // Never fall through to cancel-and-resubmit: a second paid prompt could
-      // repeat an already delivered instruction.
-      const turn = existing.turns ?? 1;
-      const control = this.liveControls.get(runId);
-      const text = req.prompt?.trim();
-      if (!text || req.itemId || req.images?.length || req.model || req.effort)
-        return { ok: false, status: 400, error: 'OpenCode live steering accepts only a new text instruction.' };
-      if (req.expectedTurn !== turn || existing.phase !== 'running' || !existing.evidence?.openCodeGrant?.liveSteer ||
-          !control || this.steeringRuns.has(runId))
-        return { ok: false, status: 409, error: 'This OpenCode turn cannot accept a live instruction.' };
-      this.steeringRuns.add(runId);
-      try {
-        if (!await control.steer(text))
-          return { ok: false, status: 409, error: 'OpenCode did not receive the instruction. Use a follow-up turn.' };
-        const at = Date.now();
-        this.tracker.upsertTranscript(runId, { id: 'steer-' + at, kind: 'user', at, text, turn });
-        this.tracker.appendEvent(runId, 'phase', 'OpenCode received a live instruction');
-        return { ok: true, runId, steered: true, turn };
-      } catch {
-        return { ok: false, status: 409, error: 'OpenCode delivery unconfirmed. Check this turn before retrying.' };
-      } finally { this.steeringRuns.delete(runId); }
-    }
-    if (existing.agent && req.images?.length) {
-      const refusal = executorInputRefusal(existing.agent, this.adapterRegistry.manifest(existing.agent), turnInputRequirements(req.images));
-      if (refusal) return { ok: false, status: 400, error: refusal };
-    }
-    if (req.action === 'remove') {
-      if (!req.itemId) return { ok: false, status: 400, error: 'Missing queued item ID' };
-      const removed = this.tracker.removeQueuedPrompt(runId, req.itemId);
-      if (!removed) return { ok: false, status: 404, error: 'Queued prompt not found' };
-      const latest = this.tracker.get(runId, false);
-      return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
-    }
-
-    if (req.action === 'clear') {
-      this.tracker.clearQueuedPrompts(runId);
-      return { ok: true, runId, queued: 0 };
-    }
-
-    if (existing.worktree && isWorktreeClosedForResume(existing.worktree))
-      return { ok: false, status: 400, error: 'The worktree is closed.' };
-
-    if (req.action === 'resume-queue') {
-      if (isLocalAgentRunLive(existing.phase)) {
-        this.tracker.setQueuePaused(runId, false);
-        return { ok: true, runId, queued: existing.queuedPrompts?.length ?? 0 };
-      }
-      const next = existing.queuedPrompts?.[0];
-      if (!next) return { ok: true, runId, queued: 0 };
-      const started = await this.resumeRunFromUi(runId, next.prompt, {
-        ...(next.images?.length ? { images: next.images } : {}),
-        ...(next.model ? { model: next.model } : {}),
-        ...(next.effort ? { effort: next.effort } : {}),
-      }, next.id);
-      if (!started.ok) {
-        const latest = this.tracker.get(runId, false);
-        if (latest?.queuedPrompts?.some(item => item.id === next.id)) this.tracker.setQueuePaused(runId, true);
-        return started;
-      }
-      return { ok: true, runId, turn: started.turn };
-    }
-
-    const queued = req.itemId ? existing.queuedPrompts?.find(item => item.id === req.itemId) : undefined;
-    if (req.itemId && !queued) return { ok: false, status: 404, error: 'Queued prompt not found' };
-    if (queued?.images?.length && req.images?.length)
-      return { ok: false, status: 400, error: 'Cannot replace images on a queued prompt.' };
-    const promptText = req.prompt?.trim() ?? queued?.prompt ?? '';
-    let images: LocalAgentImageAttachment[];
-    try {
-      images = queued?.images?.length ? this.tracker.resolveImages(runId, queued.images) : validateLocalAgentImages(req.images ?? []);
-    } catch { return { ok: false, status: 400, error: 'Invalid images' }; }
-    if (!promptText && !images.length) return { ok: false, status: 400, error: 'Prompt is required' };
-    let imageOpt: { images?: LocalAgentImageAttachment[] } = images.length ? { images } : {};
-    const model = req.model ?? queued?.model;
-    const effort = req.effort ?? queued?.effort;
-    const modelOpt = model ? { model } : {};
-    const effortOpt = effort ? { effort } : {};
-
-    if (req.action === 'enqueue') {
-      if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) {
-        const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt });
-        if (!started.ok) return started;
-        return { ok: true, runId, turn: started.turn };
-      }
-      const added = this.tracker.enqueuePrompt(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt });
-      if (!added) return { ok: false, status: 409, error: 'Follow-up queue is full' };
-      const latest = this.tracker.get(runId, false);
-      return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
-    }
-
-    // action === 'steer'
-    if (!isLocalAgentRunLive(existing.phase)) {
-      const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId);
-      if (!started.ok) return started;
-      return { ok: true, runId, steered: true, turn: started.turn };
-    }
-    if (this.pendingSteers.has(runId) || this.steeringRuns.has(runId)) return { ok: false, status: 409, error: 'A steer is already pending' };
-    this.steeringRuns.add(runId);
-    const pins: Array<() => void> = [];
-    if (images.some(image => image.id)) pins.push(this.tracker.pinImages(runId, images));
-    let transferred = false;
-    try {
-      const observedTurn = existing.turns;
-      const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
-      const reuseLiveCache = !model && !effort && this.liveControls.has(runId);
-      const plan = await this.prepareContinuation(existing, owner, { ...modelOpt, ...effortOpt, ...imageOpt }, this.lifetime.signal, undefined, false, !reuseLiveCache);
-      if (existing.worktree) await verifyManagedWorktree(existing.worktree);
-      plan.recheck();
-      if (req.itemId && !this.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === req.itemId))
-        return { ok: false, status: 409, error: 'Queued prompt changed' };
-      if (!model && !effort) {
-        const liveControl = this.liveControls.get(runId);
-        const refs = images.length ? this.tracker.storeImages(runId, images) : [];
-        if (refs.length) pins.push(this.tracker.pinImages(runId, refs));
-        if (refs.length) imageOpt = { images: refs };
-        const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, existing.agent !== 'codex') : [];
-        if (liveControl && await liveControl.steer(promptText, executionImages)) {
-          const now = Date.now();
-          this.tracker.upsertTranscript(runId, {
-            id: `steer-${now}`,
-            kind: 'user',
-            at: now,
-            text: promptText,
-            ...(refs.length ? { images: refs } : {}),
-            ...(observedTurn ? { turn: observedTurn } : {}),
-          });
-          if (req.itemId) this.tracker.removeQueuedPrompt(runId, req.itemId);
-          this.tracker.appendEvent(runId, 'phase', 'Steered active session in-place', truncateRunText(promptText, 140));
-          return { ok: true, runId, steered: true, ...(observedTurn ? { turn: observedTurn } : {}) };
-        }
-        const afterSteer = this.tracker.get(runId, false);
-        if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
-        if (!isLocalAgentRunLive(afterSteer.phase)) {
-          const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId);
-          if (!started.ok) return started;
-          return { ok: true, runId, steered: true, turn: started.turn };
-        }
-      }
-      const releaseImages = () => { for (const release of pins) release(); };
-      this.pendingSteers.set(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(req.itemId ? { itemId: req.itemId } : {}), releaseImages });
-      transferred = true;
-      if (this.tracker.cancel(runId, 'Steered by user', observedTurn) !== 'requested') {
-        this.pendingSteers.delete(runId);
-        transferred = false;
-        return { ok: false, status: 409, error: 'Could not stop the active turn' };
-      }
-      return { ok: true, runId, steered: true };
-    } catch (error) {
-      return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
-    } finally { if (!transferred) for (const release of pins) release(); this.steeringRuns.delete(runId); }
+    return runQueueActionFromUi(this.handoffQueueHost(), runId, req);
   }
 
   async handoffRunFromUi(
     sourceRunId: string,
     req: LocalAgentHandoffRequest, request?: Request,
   ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
-    const source = this.tracker.get(sourceRunId, true);
-    if (!source) return { ok: false, status: 404, error: 'Source run not found' };
-    if (source.worktree?.openCodeEdit || 'editPaths' in req) return editOnly;
-    if (req.shareWorktree !== undefined && typeof req.shareWorktree !== 'boolean')
-      return { ok: false, status: 400, error: 'Invalid shareWorktree flag' };
-    if (isLocalAgentRunLive(source.phase)) {
-      return { ok: false, status: 409, error: 'Wait for the current run to finish or stop it before handing off' };
-    }
-    const owner = source.sessionId ? this.ctx.agents?.get?.(SessionId(source.sessionId)) : undefined;
-    if (!this.adapterRegistry.manifest(req.targetAgent)) return { ok: false, status: 409, error: 'Unknown handoff target' };
-    if (owner ? !this.access.root(owner) || owner.id !== source.sessionId : !!source.sessionId || this.adapterRegistry.get(req.targetAgent).requiresParent) {
-      return { ok: false, status: 409, error: 'Open the owning session before handing off this run' };
-    }
-    const routing = this.access.config();
-    const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
-    if (req.approvalPolicy !== undefined && req.targetAgent !== 'agy')
-      return { ok: false, status: 400, error: 'This approval policy requires AGY.' };
-    if (!localAgentEnabled(localCfg, req.targetAgent, this.adapterRegistry.manifest(req.targetAgent))) {
-      return { ok: false, status: 409, error: `${formatLocalAgentLabel(req.targetAgent)} is disabled in settings` };
-    }
-    if (source.agent === 'opencode' && !source.evidence?.openCodeGrant?.nativeLogin &&
-        this.adapterRegistry.get('opencode').nativeLogin)
-      return {ok:false,status:409,error:openCodeMessage('opencode_retired')};
-    const signed = req.targetAgent === 'opencode' && !!this.adapterRegistry.get('opencode').nativeLogin;
-    if (signed && (!owner || !sameOriginLoginWorkbench(request, LOCAL_AGENT_HANDOFF_PATH) || req.accountId ||
-        !loginModel(req.model))) return {ok:false,status:409,error:'Select a signed-in model from the owning workbench.'};
-    const fingerprint = routingConfigFingerprint(routing);
-    try {
-      const statuses = await this.discovery.probeAll(localCfg, { includeNativeLogin:signed, route: { agent: req.targetAgent }, signal: this.lifetime.signal,
-        boundAgent: req.targetAgent, forceRefresh: true });
-      const root = source.worktree?.repoRoot ?? source.cwd ?? resolveWorkingDirectory(this.ctx,owner);
-      const checkHandoff = () => {
-        if (routingConfigFingerprint(this.access.config()) !== fingerprint)
-          throw new PreparationRefused('Routing policy changed during handoff.');
-        if (req.shareWorktree) this.checkNativeParent(owner,localCfg,root);
-      };
-      const login = signed && owner ? await this.prepareLogin(owner, root, statuses.find(s=>s.id==='opencode')!,
-        req.model!, false, checkHandoff, { write:!!req.shareWorktree }) : undefined;
-      return await this.withWorktreeWrite(sourceRunId, async () => {
-        const current = this.tracker.get(sourceRunId, false);
-        if (req.shareWorktree && current?.worktree?.status === 'active') await verifyManagedWorktree(current.worktree);
-        return this.commitHandoff(source, owner, req, statuses, fingerprint, login);
-      });
-    } catch (error) {
-      return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
-    }
-  }
-
-  private commitHandoff(observed: LocalAgentRunSnapshot, owner: Agent | undefined, req: LocalAgentHandoffRequest,
-    statuses: LocalAgentStatus[], fingerprint: string, login?: ReturnType<typeof loginIntent>):
-    { ok: true; runId: string; turn: number } | { ok: false; status: number; error: string } {
-    const sourceRunId = observed.runId;
-    const source = this.tracker.get(sourceRunId, true);
-    if (!source) return { ok: false, status: 404, error: 'Source run not found' };
-    if (source.sessionId !== observed.sessionId || (owner && !this.access.root(owner)))
-      return { ok: false, status: 409, error: 'The owning session changed' };
-    if (isLocalAgentRunLive(source.phase) || !sameRunBinding(source, observed))
-      return { ok: false, status: 409, error: 'Source turn changed during handoff' };
-    checkDirectWorkspace(source);
-    const worktree = source.worktree;
-    // A separate request is not evidence that its instructions reached the successor.
-    if (worktree && pendingPublication(worktree)) return { ok: false, status: 409, error: 'publication_pending' };
-    if (req.shareWorktree && worktree?.status === 'handed_off')
-      return { ok: false, status: 409, error: 'The worktree has already been handed off. This request was not sent.' };
-    if (req.shareWorktree && (worktree?.status !== 'active' || observed.worktree?.status !== 'active' ||
-        observed.worktree.path !== worktree.path || observed.worktree.branch !== worktree.branch ||
-        observed.worktree.directoryIdentity !== worktree.directoryIdentity ||
-        this.tracker.list().some(run => run.runId !== sourceRunId && run.worktree?.status === 'active' &&
-          (run.worktree.path === worktree.path || (worktree.directoryIdentity && run.worktree.directoryIdentity === worktree.directoryIdentity) ||
-            (run.worktree.repoRoot === worktree.repoRoot && run.worktree.branch === worktree.branch)))))
-      return { ok: false, status: 409, error: 'Source no longer owns the requested active worktree' };
-    const routing = this.access.config();
-    if (routingConfigFingerprint(routing) !== fingerprint)
-      return { ok: false, status: 409, error: 'Routing policy changed during handoff' };
-    const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
-    this.driver.checkAdmission(owner);
-    const targetStatus = statuses.find(s => s.id === req.targetAgent);
-    if (!targetStatus?.available || (this.adapterRegistry.get(targetStatus.id).requiresExecutable && !targetStatus.command) || targetStatus.models.length === 0) {
-      return { ok: false, status: 409, error: targetStatus?.error || `${formatLocalAgentLabel(req.targetAgent)} is currently unavailable` };
-    }
-
-    const transferredWorktree = req.shareWorktree && worktree ? { ...worktree } : undefined;
-    if (transferredWorktree) delete transferredWorktree.agentMerge;
-    const effectiveCwd = transferredWorktree?.path ?? worktree?.repoRoot ?? source.cwd ?? resolveWorkingDirectory(this.ctx, owner);
-    const effectiveAllowWrite = !!transferredWorktree;
-    const writeBoundary = transferredWorktree ? 'worktree' : 'read-only';
-    if (transferredWorktree) resumeBoundary(source);
-    this.checkParent(owner, writeBoundary, worktree?.repoRoot ?? effectiveCwd);
-    if (transferredWorktree && transferredWorktree.openCodeNative) {
-      if (!owner || !this.stateDir)
-        throw new PreparationRefused('Legacy OpenCode worktree handoff requires the owning session.');
-      this.checkNativeParent(owner, localCfg, transferredWorktree.repoRoot);
-    }
-    this.checkExecutor(req.targetAgent, localCfg, targetStatus, writeBoundary);
-    const approvalPolicy = turnApproval(req.targetAgent, localCfg, req.approvalPolicy,
-      source.agent === 'agy' ? source.evidence?.approvalPolicy : undefined);
-    const scenario = { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 } as const;
-    let selection;
-    try {
-      selection = selectLocalAgentTarget(localCfg, statuses, {
-        ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
-        agent: req.targetAgent, category: source.category, approvalPolicy, writeBoundary,
-        ...(req.accountId !== undefined ? { accountId: req.accountId } : {}),
-        scenario,
-        ...(req.model ? { requestedModel: req.model } : {}), ...(req.effort ? { requestedEffort: req.effort } : {}),
-      });
-    } catch (error) {
-      return { ok: false, status: 400, error: error instanceof Error ? error.message : String(error) };
-    }
-    if (!!selection.nativeLogin !== !!login) throw new PreparationRefused(openCodeMessage('opencode_denied'));
-    markRequested(selection);
-    const { model: chosenModel, effort: chosenEffort, cliModel, cliEffort, selectionMode } = selection;
-    const rule = scenarioRule(routing.scenarioRoutes, source.category);
-    const configDigest = resolveActiveRegistry(routing).configDigest;
-    const decision = () => captureRouteDecision({ source: 'handoff', configDigest, category: source.category,
-      rule, scenario, writeBoundary, request: { ...req, agent: req.targetAgent }, selection });
-    const billing = billingTarget(targetStatus, selection, req, rule,
-      () => routingConfigFingerprint(this.access.config()) === fingerprint);
-    const route = { routeSummary: selection.explanation.summary, ...(selection.accountId ? { accountId: selection.accountId } : {}) };
-
-    const original = source.transcript?.find(item => item.kind === 'user' && item.id === 'user-turn-1');
-    const originalPrompt = source.prompt || (original?.kind === 'user' ? original.text : undefined);
-    const latestCorrection = this.tracker.handoffCorrection(sourceRunId);
-    const sourceResponse = source.response || source.responsePreview;
-    const handoffPrompt = buildHandoffPrompt({
-      sourceAgentLabel: source.agentLabel ?? (source.agent ? formatLocalAgentLabel(source.agent) : 'Local Agent'),
-      ...(source.model ? { sourceModel: source.model } : {}),
-      category: source.category,
-      description: source.description,
-      ...(originalPrompt ? { originalPrompt } : {}),
-      ...(latestCorrection ? { latestCorrection } : {}),
-      ...(sourceResponse ? { sourceResponse } : {}),
-      ...(transferredWorktree ? { worktreeBranch: transferredWorktree.branch } : {}),
-      ...(req.prompt ? { extraInstructions: req.prompt } : {}),
-    });
-
-    const newRunId = this.tracker.start({
-      ...(source.sessionId ? { sessionId: source.sessionId } : {}),
-      background: true,
-      category: source.category,
-      description: `[Handoff] ${source.description}`,
-      prompt: handoffPrompt,
-      readOnly: !effectiveAllowWrite,
-      cwd: effectiveCwd,
-      cwdIdentity: directWorkspaceIdentity(transferredWorktree?.repoRoot ?? effectiveCwd),
-      ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
-      handoffFromRunId: sourceRunId,
-      routeDecision: decision(),
-      evidence: { approvalPolicy, writeBoundary, ...(selection.accountId && { accountId: selection.accountId }) },
-      requireTaskReport: req.requireTaskReport === true || (req.targetAgent === 'agy' && effectiveAllowWrite),
-      agent: req.targetAgent,
-      ...route,
-      agentLabel: targetStatus.label,
-      model: chosenModel,
-      effort: chosenEffort ?? null,
-      cliModel,
-      ...(cliEffort ? { cliEffort } : {}),
-    });
-
-    if (transferredWorktree) {
-      this.tracker.upsertTranscript(sourceRunId, {
-        id: `worktree-handed-off-${Date.now()}`,
-        kind: 'status',
-        at: Date.now(),
-        title: `Handed off worktree (${transferredWorktree.branch}) to ${formatLocalAgentLabel(req.targetAgent)}`,
-        detail: `run: ${newRunId}`,
-        tone: 'info',
-      });
-    }
-
-    const boundaryLine = transferredWorktree
-      ? WORKTREE_BOUNDARY
-      : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
-    const fullPrompt = boundaryLine ? `${boundaryLine}\n\n${handoffPrompt}` : handoffPrompt;
-    const fastOpts = this.resolveCodexFastOptions(req.targetAgent, localCfg, targetStatus, chosenModel, selection.accountId);
-
-    const targetCommand = targetStatus.command ?? '';
-    void this.launchManagedTurn(owner, newRunId, 1, false, async (runSignal) => {
-      this.tracker.setPhase(
-        newRunId,
-        'running',
-        `${formatLocalAgentLabel(req.targetAgent)} · ${chosenModel}${chosenEffort ? ` (${chosenEffort})` : ''} running…`,
-      );
-      runSignal.throwIfAborted();
-      const execution = await this.withTurnCapabilityBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, undefined, async (bridge, supplement, additionalReadRoots) => {
-        const check = () => {
-          if (routingConfigFingerprint(this.access.config()) !== fingerprint)
-            throw new PreparationRefused('Routing policy changed during handoff.');
-          this.checkParent(owner, writeBoundary, worktree?.repoRoot ?? effectiveCwd);
-          this.checkExecutor(req.targetAgent, localCfg, targetStatus, writeBoundary);
-        };
-        const sysParts = [supplement].filter((s): s is string => Boolean(s));
-        return await this.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection, { check, decision }, route, {
-          ...billing, ...login,
-          ...(login && transferredWorktree && {checkOpenCodeTurn: () => this.checkNativeParent(owner,localCfg,transferredWorktree.repoRoot)}),
-          ...(req.requireTaskReport ? { requireTaskReport: true } : {}),
-          agent: req.targetAgent,
-          approvalPolicy,
-          ...route,
-          command: targetCommand,
-          ...this.agyTerminalOptions(req.targetAgent, owner, localCfg, !!transferredWorktree),
-          cliModel,
-          ...(cliEffort ? { cliEffort } : {}),
-          prompt: fullPrompt,
-          ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
-          cwd: effectiveCwd,
-          allowWrite: effectiveAllowWrite,
-          ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
-          timeoutMs: localCfg.timeoutSeconds * 1000,
-          signal: runSignal,
-          turnIndex: 1,
-          ...fastOpts,
-          ...(bridge ? { capabilityBridge: bridge } : {}),
-        });
-      }, approvalPolicy);
-      if (execution.continuationMode || execution.fastApplied !== undefined) {
-        this.tracker.updateMeta(newRunId, {
-          ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
-          ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
-        });
-      }
-      return {
-        turn: 1,
-        status: 'completed',
-        runId: newRunId,
-        continuationMode: execution.continuationMode ?? 'new_thread',
-        ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
-        agent: req.targetAgent,
-        ...route,
-        agentLabel: targetStatus.label,
-        model: chosenModel,
-        effort: chosenEffort ?? null,
-        cliModel,
-        selectionMode,
-        category: source.category,
-        readOnly: !effectiveAllowWrite,
-        ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
-        durationMs: execution.durationMs,
-        ...(execution.threadId ? { threadId: execution.threadId } : {}),
-        ...(execution.usage ? { usage: execution.usage } : {}),
-        ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
-        evidence: execution.evidence,
-        response: execution.response,
-      };
-    });
-
-    return { ok: true, runId: newRunId, turn: 1 };
+    return runHandoffFromUi(this.handoffQueueHost(), sourceRunId, req, request);
   }
 
   private selectionManifests(statuses: readonly LocalAgentStatus[]) {
@@ -1871,7 +1534,7 @@ export class LocalAgentTools {
         writeBoundary: route.writeBoundary, approvalPolicy: selection.agent === 'agy' ? route.approvalPolicy : 'auto' };
       // Only in-process previews can check that the original login binding is still live.
       const loginRow = owner && selection.nativeLogin && chosenStatus.models.find(m => m.id === selection.model);
-      const activeLogin = loginRow && loginPreviewCurrent(loginRow);
+      const activeLogin = loginRow && this.adapterRegistry.get(selection.agent)?.nativeLogin?.previewCurrent?.(loginRow);
       return { ok: true as const, selection: result, ...(activeLogin && { loginCurrent: () => {
         try {
           route.assertPolicy();
@@ -1923,13 +1586,15 @@ export class LocalAgentTools {
   }
 
   private async prepareLogin(owner: Agent, cwd: string, status: LocalAgentStatus, model: string, automatic: boolean,
-    policy: () => void, options: Parameters<typeof loginIntent>[4], category?: string) {
+    policy: () => void, options: NativeLoginIntentOptions | undefined, category?: string): Promise<NativeLoginIntent> {
     const root = this.ctx.get('workingDirectory')?.get(owner.session);
     const row = status.models.find(m => m.id === model);
-    if (!root || !row || !nativeLoginModel(row)) throw new PreparationRefused(openCodeMessage('opencode_denied'));
+    const nativeLogin = this.adapterRegistry.get(status.id)?.nativeLogin;
+    if (!root || !row || !nativeLoginModel(row) || !nativeLogin?.authorizeWorkspace || !nativeLogin?.createIntent)
+      throw new PreparationRefused(openCodeMessage('opencode_denied'));
     try {
       const canonical = realpathSync.native(root);
-      const workspace = await authorizeBridgeWorkspace(root, cwd);
+      const workspace = await nativeLogin.authorizeWorkspace(root, cwd);
       if (isProtectedExternalReadPath(canonical, this.stateDir) || isProtectedExternalReadPath(workspace.path, this.stateDir))
         throw new Error();
       const local = effectiveLocalAgentsConfig(this.access.config().localAgents);
@@ -1937,7 +1602,7 @@ export class LocalAgentTools {
         ...(local.worktreeSharedDirs !== undefined && {sharedDirs:local.worktreeSharedDirs}),
         ...(!options.resume && local.worktreeSetupCommand && {command:local.worktreeSetupCommand}),
       } : undefined;
-      return loginIntent(row, automatic, workspace, () => {
+      return nativeLogin.createIntent(row, automatic, workspace, () => {
         policy();
         if (this.lifetime.signal.aborted || (category && !resolveActiveRegistry(this.access.config()).byId.has(category)))
           throw new OpenCodeFailure('opencode_workspace_guard');
@@ -1995,7 +1660,7 @@ export class LocalAgentTools {
       request: args, selection });
     const native = finalAgent === 'opencode' && writeBoundary === 'worktree';
     const direct = finalAgent === 'opencode' && writeBoundary === 'workspace-write';
-    let login: ReturnType<typeof loginIntent> | undefined;
+    let login: NativeLoginIntent | undefined;
     if (selection.nativeLogin) {
       if (!caller || (!callId && !secureWorkbench) || args.sourceRunId || explicitFast !== undefined || args.accountId !== undefined ||
           (args.model !== undefined && args.model !== finalModel) ||
@@ -2297,119 +1962,27 @@ export class LocalAgentTools {
   }
 
   routeActions(): LocalAgentRouteActions {
-    return {
-      sessions: async (input, signal) => {
-        if (input.action === 'list') return { sessions: this.tracker.sessions() };
-        return this.withWorktreeWrite(input.runId, () => manageSession(input, this.tracker, this.adapterRegistry,
-          effectiveLocalAgentsConfig(this.access.config().localAgents), AbortSignal.any([signal, this.lifetime.signal])));
-      },
-      allowFollowUp: (runId, request, path) => {
-        const run = this.tracker.get(runId, false);
-        // A queued follow-up can arrive before the first prompt has supplied
-        // evidence, or while a later turn has replaced that evidence.
-        if (run?.agent !== 'opencode' || run.accountId !== undefined) return true;
-        const native = loginModel(run.cliModel ?? run.model) || run.evidence?.openCodeGrant?.nativeLogin ||
-          this.tracker.turnResult(runId, 1)?.evidence?.openCodeGrant?.nativeLogin;
-        return !native || sameOriginLoginWorkbench(request, path);
-      },
-      start: (req, request) => this.startRunFromUi(req, request),
-      preview: (req, request) => this.previewRoute(req, this.lifetime.signal, undefined, request),
-      resume: (runId, prompt, options) => this.resumeRunFromUi(runId, prompt, options),
-      queue: (runId, req) => this.queueActionFromUi(runId, req),
-      handoff: (runId, req, request) => this.handoffRunFromUi(runId, req, request),
-      delete: async (runId, options) => {
-        let run = this.tracker.get(runId, false);
-        if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
-        if (options?.onlySettled && (isLocalAgentRunLive(run.phase) || run.worktree?.status === 'active'))
-          return { ok: false as const, status: 409, error: 'Run is active or has an unmerged worktree' };
-        if (isLocalAgentRunLive(run.phase)) {
-          // Cancellation signals the producer; wait for its terminal snapshot before
-          // removing its worktree or the record that makes it visible to the user.
-          const stopped = await new Promise<boolean>(resolve => {
-            let done = false;
-            const finish = (value: boolean) => { if (done) return; done = true; clearTimeout(timer); unsubscribe(); resolve(value); };
-            const check = () => { const current = this.tracker.get(runId, false); if (!current || !isLocalAgentRunLive(current.phase)) finish(true); };
-            const unsubscribe = this.tracker.subscribe(change => { if (change.runId === runId) check(); });
-            const timer = setTimeout(() => finish(false), 10_000);
-            const outcome = this.tracker.cancel(runId, 'Deleted from UI');
-            check();
-            if (outcome !== 'requested' && !done) finish(false);
-          });
-          if (!stopped) return { ok: false as const, status: 409, error: 'Could not stop the running agent; the task was preserved' };
-          run = this.tracker.get(runId, false);
-          if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
-          if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'The task resumed; deletion was cancelled' };
-        }
-        const expectedTurn = run.turns;
-        return this.withWorktreeWrite(runId, async () => {
-          const current = this.tracker.get(runId, false);
-          if (!current || current.turns !== expectedTurn || isLocalAgentRunLive(current.phase) ||
-              (options?.onlySettled && current.worktree?.status === 'active'))
-            return { ok: false as const, status: 409, error: 'The task changed before deletion' };
-          if (current.worktree && pendingPublication(current.worktree)) return { ok: false as const, status: 409, error: 'publication_pending' };
-          if (current.worktree?.openCodeEdit && current.worktree.status === 'active') return editOnly;
-          if (options?.discardWorktree === true && current.worktree?.status === 'active') {
-            try {
-              await verifyManagedWorktree(current.worktree);
-              await discardLocalAgentWorktree(current.worktree);
-            } catch (err) {
-              return { ok: false as const, status: 500, error: err instanceof Error ? err.message : String(err) };
-            }
-          }
-          if (!this.tracker.delete(runId)) return { ok: false as const, status: 409, error: 'Run is in use' };
-          if (current.agent === 'opencode') this.adapterRegistry.get('opencode').nativeLogin?.forget(runId);
-          return { ok: true as const, runId };
-        });
-      },
-      fileDiff: async (runId, path, options) => {
-        const run = this.tracker.get(runId, false);
-        if (!run) return { ok: false, status: 404, error: 'Run not found' };
-        if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
-        try {
-          if (run.worktree.openCodeEdit) {
-            if (!this.stateDir || path !== run.worktree.openCodeEdit.file || run.phase !== 'completed') return editOnly;
-            const result = reviewEdit(this.stateDir, runId, run.worktree);
-            return { ok: true, diff: { runId, ...result.files[0]!, binary: false, truncated: false, diff: result.diff } };
-          }
-          return { ok: true, diff: await getLocalAgentWorktreeFileDiff(runId, run.worktree, path, options) };
-        } catch (err) {
-          return { ok: false, status: err instanceof InvalidDiffPath ? 400 : 500, error: err instanceof Error ? err.message : String(err) };
-        }
-      },
-      diff: async (runId, options) => {
-        const run = this.tracker.get(runId, false);
-        if (!run) return { ok: false, status: 404, error: 'Run not found' };
-        if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
-        try {
-          if (run.worktree.openCodeEdit) {
-            if (!this.stateDir || run.phase !== 'completed') return editOnly;
-            return { ok: true, diff: reviewEdit(this.stateDir, runId, run.worktree, options?.mode) };
-          }
-          const diff = await getLocalAgentWorktreeDiff(runId, run.worktree, options);
-          return { ok: true, diff };
-        } catch (err) {
-          return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
-        }
-      },
-      manualMerge: (input, signal) => this.worktreeBaseDir ? manualMerge(this.manualHost(this.worktreeBaseDir, signal), input)
-        : Promise.resolve({ ok: false, error: 'storage_unavailable' }),
-      discard: runId => this.withWorktreeWrite(runId, () => this.discardWorktreeForRun(runId)),
-      worktrees: async () => {
-        try {
-          return { ok: true, snapshot: await this.inspectWorktrees() };
-        } catch (err) {
-          return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
-        }
-      },
-      reconcileWorktrees: async options => {
-        // Explicit Refresh is a bounded opportunity to finish a witnessed sync.
-        // A GET, periodic sweep or model action must never retry a publication.
-        if (!options?.autoClean) await this.recoverCheckouts(options?.runId);
-        return this.reconcileWorktrees(options);
-      },
-      cleanupWorktrees: options => this.cleanupWorktreesAction(options),
-      smartCleanup: (signal, language) => this.reviewStorageForCleanup(signal, language),
-    };
+    return buildLocalAgentRouteActions({
+      tracker: this.tracker,
+      adapterRegistry: this.adapterRegistry,
+      lifetimeSignal: this.lifetime.signal,
+      stateDir: this.stateDir,
+      worktreeBaseDir: this.worktreeBaseDir,
+      config: () => this.access.config(),
+      withWorktreeWrite: (runId, fn) => this.withWorktreeWrite(runId, fn),
+      startRunFromUi: (req, workbench) => this.startRunFromUi(req, workbench),
+      previewRoute: (req, signal, owner, workbench) => this.previewRoute(req, signal, owner, workbench),
+      resumeRunFromUi: (runId, prompt, options) => this.resumeRunFromUi(runId, prompt, options),
+      queueActionFromUi: (runId, req) => this.queueActionFromUi(runId, req),
+      handoffRunFromUi: (runId, req, request) => this.handoffRunFromUi(runId, req, request),
+      manualHost: (baseDir, signal) => this.manualHost(baseDir, signal),
+      discardWorktreeForRun: runId => this.discardWorktreeForRun(runId),
+      inspectWorktrees: () => this.inspectWorktrees(),
+      recoverCheckouts: runId => this.recoverCheckouts(runId),
+      reconcileWorktrees: options => this.reconcileWorktrees(options),
+      cleanupWorktreesAction: options => this.cleanupWorktreesAction(options),
+      reviewStorageForCleanup: (signal, language) => this.reviewStorageForCleanup(signal, language),
+    });
   }
 
   private scheduleRunWorktreeReconcile(runId: string): void {
@@ -2523,453 +2096,31 @@ export class LocalAgentTools {
   }
 
   install(): void {
-    this.stopMaintenanceTimers();
-    // DSH logs the whole model response before dispatch, even with a serial
-    // scheduler. A tool body alone cannot see its not-yet-started siblings.
-    const soloWait = new WeakMap<Agent['session'], string>();
-    this.ctx.on?.('session/event', (session, event) => {
-      if (event.type === 'assistant/message') {
-        const calls = event.data.message.content.filter(block => block.type === 'tool-call');
-        if (calls.length === 1 && calls[0]!.name === LOCAL_AGENT_WAIT_TOOL) soloWait.set(session, calls[0]!.id);
-        else soloWait.delete(session);
-      } else if (event.type === 'step/end' || event.type === 'turn/end') soloWait.delete(session);
+    installLocalAgentTools({
+      ctx: this.ctx,
+      registry: this.registry,
+      adapterRegistry: this.adapterRegistry,
+      discovery: this.discovery,
+      tracker: this.tracker,
+      driver: this.driver,
+      maintenance: this.maintenance,
+      coverage: this.coverage,
+      stateDir: this.stateDir,
+      lifetime: this.lifetime,
+      waitOwners: this.waitOwners,
+      uiRootHandles: this.uiRootHandles,
+      config: () => this.access.config(),
+      root: agent => this.access.root(agent),
+      coordinator: owner => this.coordinator(owner),
+      ...(this.access.waitBinding ? { waitBinding: (owner, callId) => this.access.waitBinding!(owner, callId) } : {}),
+      stopMaintenanceTimers: () => this.stopMaintenanceTimers(),
+      refreshVisibility: reason => this.refreshVisibility(reason),
+      matchesAccount: (run, requested) => this.matchesAccount(run, requested),
+      reviewWorktrees: (owner, action, members, options) => this.reviewWorktrees(owner, action, members, options),
+      startResumedTurn: (runId, owner, prompt, options, delivery) =>
+        this.startResumedTurn(runId, owner, prompt, options, delivery),
+      startPreparedTurn: (source, args, caller, callId, runInBackground, signal, originatingStep, skill) =>
+        this.startPreparedTurn(source, args as Parameters<LocalAgentTools['startPreparedTurn']>[1], caller, callId, runInBackground, signal, originatingStep, skill),
     });
-    this.maintenance.startMaintenanceTimers();
-
-    this.ctx.effect(() => async () => {
-      this.stopMaintenanceTimers();
-      this.lifetime.abort();
-      this.discovery.invalidate();
-      await this.driver.dispose();
-      await this.maintenance.awaitAllWorktreeWrites();
-      await Promise.all([...this.uiRootHandles].map(handle => handle.dispose()));
-      this.uiRootHandles.clear();
-    }, 'octopus.localAgentsLifetime');
-    const jsonOutput = {
-      schema: { type: 'json' } as const,
-      render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
-    };
-
-    const turnKey = {
-      run_id: { type: 'string', required: true, description: 'Local run ID from the delegation receipt.' },
-      turn: { type: 'integer', required: true, description: 'Exact positive turn number from that receipt.' },
-    } as const;
-    const ownedTurn = (agent: Agent | undefined, id: string, turn: number) => {
-      if (!agent || !this.access.root(agent)) throw new PreparationRefused('A live root assistant is required');
-      if (!Number.isSafeInteger(turn) || turn < 1) throw new PreparationRefused('Expected a positive turn number');
-      const run = this.tracker.get(id, false);
-      if (!run || run.sessionId !== String(agent.id)) throw new PreparationRefused('Local agent run not found in this session');
-      return run;
-    };
-    this.registry.register(defineTool({
-      name: LOCAL_AGENT_RESULT_TOOL,
-      description: 'Read one retained local agent turn or its current status. Reading does not consume it.',
-      parameters: { ...turnKey, offset: { type: 'integer', description: 'Pass nextOffset from the previous page for a long answer.' } },
-      output: jsonOutput, isConcurrencySafe: () => true,
-      execute: async ({ run_id, turn, offset }, exec) => {
-        const run = ownedTurn(exec.agent, run_id, turn);
-        const result = this.tracker.turnResult(run_id, turn);
-        if (result) return this.coordinator(exec.agent) || result.agentMerge
-          ? coordinatorResultPage(result, offset ?? 0) : resultPage(result, offset ?? 0);
-        if (run.turns === turn && isLocalAgentRunLive(run.phase)) return { runId: run_id, turn, status: run.phase, ...(run.evidence ? { evidence: run.evidence } : {}) };
-        throw new PreparationRefused('No retained result for that turn (unknown, legacy, or expired)');
-      },
-    }));
-    this.registry.register(defineTool({
-      name: LOCAL_AGENT_WAIT_TOOL,
-      description: `Call alone in a step after independent work is exhausted. Wait up to ${LOCAL_WAIT_MS / 1000}s for any selected background turn. User input or notices interrupt. Use notifications or local_agent_result for evidence. Timeout is inconclusive. Never poll or wait for user confirmation.`,
-      parameters: {
-        turns: { type: 'array', required: true, description: `1–${MAX_WAIT_TURNS} distinct current background turns from this session's receipts.`,
-          items: { type: 'object', additionalProperties: false, properties: turnKey } },
-      },
-      output: jsonOutput, isConcurrencySafe: () => true,
-      execute: async ({ turns }, exec) => {
-        const owner = exec.agent;
-        if (!owner || !this.access.root(owner) || !this.coordinator(owner) || owner.session.id !== owner.id)
-          throw new PreparationRefused('A live Octopus coordinator is required.');
-        const separate = { status: 'not_waiting', message: 'Finish other calls first. Use one local_agent_wait alone in a model step with all selected turns.' };
-        if (exec.callId !== undefined && soloWait.get(owner.session) !== exec.callId) return separate;
-        const controller = this.waitOwners.get(owner) ?? new AbortController();
-        this.waitOwners.set(owner, controller);
-        const signal = AbortSignal.any([exec.signal, this.lifetime.signal, controller.signal]);
-        const bridge = exec.callId ? this.access.waitBinding?.(owner, exec.callId) : undefined;
-        const result = await waitForLocalTurns(owner, this.tracker, turns, signal, bridge?.signal);
-        signal.throwIfAborted();
-        if (!this.access.root(owner) || !this.coordinator(owner)) throw new PreparationRefused('Coordinator is no longer available.');
-        if (result.status === 'interrupted') return { ...separate, message: 'Wait interrupted. No task was stopped. ' + separate.message };
-        if ('queued' in result && result.queued) {
-          // Ending the turn retires the recording. Let normal continuation
-          // deliver outstanding MCP calls before DSH claims the queued input.
-          if (bridge?.hasPendingSibling()) return { ...result, message: 'Input queued. Finish pending calls, then yield.' };
-          exec.concludeTurn?.();
-        }
-        return result;
-      },
-    }));
-    this.registry.register(defineTool({
-      name: LOCAL_AGENT_CANCEL_TOOL,
-      description: 'Stop a specific local agent turn in this session without affecting a later follow-up.',
-      parameters: turnKey, output: jsonOutput, isConcurrencySafe: () => true,
-      execute: async ({ run_id, turn }, exec) => {
-        const run = ownedTurn(exec.agent, run_id, turn);
-        if (run.turns !== turn) throw new PreparationRefused('Not the current turn; no turn was stopped');
-        return { runId: run_id, turn, status: this.tracker.cancel(run_id, 'Stopped by the owning agent', turn) };
-      },
-    }));
-    const worktreeTool = (coordinator: boolean) => defineTool({
-      name: LOCAL_AGENT_WORKTREE_TOOL,
-      description: 'Read-only review. Use inspect with one {runId,turn} member, then pass its snapshot for paged diff and file_diff. The user merges in the workbench.',
-      parameters: {
-        members: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
-          runId: { type: 'string', required: true }, turn: { type: 'integer', required: true }, snapshot: { type: 'string' },
-        } } },
-        action: { type: 'string', required: true, enum: [...coordinatorWorktreeActions] },
-        path: { type: 'string', description: 'Literal changed path for file_diff.' },
-        offset: { type: 'integer', description: 'Use nextOffset for subsequent pages.' },
-      },
-      output: jsonOutput,
-      isConcurrencySafe: () => true,
-      execute: async ({ action, members, path, offset }, exec) => {
-        if (!exec.agent || coordinator !== this.coordinator(exec.agent)) throw new PreparationRefused('Session mode changed.');
-        const result = await this.reviewWorktrees(exec.agent, action, members ?? [],
-          { ...(path !== undefined && { path }), ...(offset !== undefined && { offset }) });
-        return JSON.parse(JSON.stringify({ ok: true, action, ...result }));
-      },
-    });
-    this.registry.register(worktreeTool(false));
-    this.registry.variants.set(LOCAL_AGENT_WORKTREE_TOOL, worktreeTool(true));
-
-    const statusTool = (coordinator = false) => defineTool({
-      name: LOCAL_AGENT_STATUS_TOOL,
-      description: 'Inspect local CLI agents, routing preferences, models, write policy and accounts.',
-      parameters: {
-        refresh: { type: 'boolean', description: 'Bypass cache and re-probe.' },
-        ...(coordinator && { offset: { type: 'integer' as const, description: 'Continue the model catalog using nextOffset.' } }),
-      },
-      output: jsonOutput,
-      isConcurrencySafe: () => true,
-      presentCall: presentLocalAgentStatusCall,
-      presentResult: presentLocalAgentStatusResult,
-      execute: async (args, exec) => {
-        const agent = exec.agent;
-        if (!agent || !this.access.root(agent)) {
-          throw new PreparationRefused('Local agent status requires the live root assistant');
-        }
-        const routing = this.access.config();
-        const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
-        const signal = AbortSignal.any([exec.signal, this.lifetime.signal]);
-        const agents = await this.discovery.probeAll(localCfg, {
-          includeNativeLogin: true,
-          forceRefresh: args.refresh === true,
-          signal,
-        });
-        const { writePolicy } = localCfg;
-        if (this.coordinator(agent)) {
-          const catalog = agents.flatMap(a => a.models.map(m => ({ agent: a.id, model: m.id, efforts: m.efforts })));
-          return JSON.parse(JSON.stringify({ mode: 'coordinator', allowWrite: false,
-            writePolicy: coordinatorPlanning(this.ctx, agent) || writePolicy === 'read-only' ? 'read-only' : 'worktree',
-            agents: agents.map(({ id, enabled, available, code }) => ({ id, enabled, available, code })),
-            ...pageItems(catalog, args.offset ?? 0) }));
-        }
-        return JSON.parse(JSON.stringify({
-          writePolicy,
-          allowWrite: writePolicy === 'workspace-write',
-          timeoutSeconds: localCfg.timeoutSeconds,
-          effortProfile: routing.effortProfile ?? DEFAULT_EFFORT_PROFILE,
-          exceptions: localCfg.exceptions,
-          agents: agents.map(s => ({
-            id: s.id,
-            label: s.label,
-            enabled: s.enabled,
-            available: s.available,
-            ...(s.version ? { version: s.version } : {}),
-            ...(s.signedIn !== undefined ? { signedIn: s.signedIn } : {}),
-            ...(s.defaultServiceTier ? { defaultServiceTier: s.defaultServiceTier } : {}),
-            ...(localCfg.agents[s.id]?.fastMode !== undefined ? { fastMode: localCfg.agents[s.id]!.fastMode } : {}),
-            ...(s.autoParticipate !== undefined && { autoParticipate: s.autoParticipate }),
-            ...(s.unavailableReason && { unavailableReason: s.unavailableReason }),
-            ...(s.code && { code: s.code }),
-            ...(s.declared && { declared: s.declared }),
-            ...(s.verifiedMcpBridge && { verifiedMcpBridge: s.verifiedMcpBridge }),
-            manifest: s.manifest ?? this.adapterRegistry.get(s.id).manifest,
-            ...(s.accounts ? { accounts: s.accounts.map(({ modelCapabilities: _mc, modelEfforts: _me, ...a }) => ({ ...a,
-              quotaState: s.manifest?.quotaGranularity === 'none' ? 'unknown' : a.quotaState ?? a.quota?.status ?? 'unknown' })) } : {}),
-            quotaState: s.manifest?.quotaGranularity === 'none' ? 'unknown' : s.quota?.status ?? 'unknown',
-            ...(s.manifest?.quotaGranularity !== 'none' && s.quota ? { quota: s.quota } : {}),
-            ...(s.coInstallConflict ? { coInstallConflict: s.coInstallConflict } : {}),
-            ...(s.error ? { error: s.error } : {}),
-            models: s.models.map(m => ({
-              id: m.id,
-              label: m.label,
-              efforts: m.efforts,
-              ...(m.openCode && { openCode: m.openCode }),
-              ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
-              ...(s.id === 'opencode' && m.imageInput !== undefined && { imageInput: m.imageInput }),
-              ...(m.serviceTiers ? { serviceTiers: m.serviceTiers } : {}),
-              ...(m.quotaGroup ? { quotaGroup: m.quotaGroup } : {}),
-            })),
-          })),
-        }));
-      },
-    });
-    this.registry.register(statusTool());
-    this.registry.variants.set(LOCAL_AGENT_STATUS_TOOL, statusTool(true));
-
-    const delegateTool = (coordinator = false) => defineTool({
-      name: LOCAL_AGENT_DELEGATE_TOOL,
-      description: 'Delegate an independent task to a local CLI agent (supports parallel calls in one turn with isolated worktrees) or continue via resume_run_id. Omit unused options; runs in background by default.',
-      parameters: {
-        category: { type: 'string', required: true, description: 'Active task category ID.' },
-        prompt: { type: 'string', required: true, description: 'Goal, scope, checks (or follow-up on resume).' },
-        description: { type: 'string', required: true, description: 'Short UI title in user language (<=200 chars).' },
-        workload: { type: 'string', enum: [...workloads] },
-        difficulty: { type: 'string', enum: ['light','standard','heavy'] },
-        depth: { type: 'string', enum: ['routine', 'complex'] },
-        constraints: { type: 'object', additionalProperties: false,
-          description: coordinator
-            ? 'Only capabilities essential to this task. Request shell only for actual commands.'
-            : 'Required capabilities. For read-only OpenCode request directory listing or literal search here; require shell only for actual commands.',
-          properties: {
-            writeMode: { type: 'string', enum: coordinator ? ['read-only', 'worktree'] as const : ['read-only', 'worktree', 'workspace-write'] as const },
-            ...(!coordinator && {
-              requireFreeOpenCode: { type: 'boolean' },
-              requireAutomaticNativeOpenCode: { type: 'boolean' },
-            } as const),
-            requiresWorktree: { type: 'boolean' }, requiresResume: { type: 'boolean' }, requiresStrictReadOnly: { type: 'boolean' },
-            ...operationParameters,
-            requiresImage: { type: 'boolean' }, requiresMcpBridge: { type: 'boolean' },
-          },
-        },
-        ...(!coordinator && {
-          approval_policy: { type: 'string', enum: [...DELEGATED_APPROVAL_POLICIES], description: 'AGY approval policy.' },
-          account_id: { type: 'string' },
-          accountId: { type: 'string', description: 'Pin advertised account.' },
-          // The Host checks enums before execute. The empty sentinel never enters the adapter registry.
-          agent: { type: 'string', enum: [...this.adapterRegistry.ids(), ''], description: 'Pin executor; omit for auto routing.' },
-          model: { type: 'string', description: 'One-time model override.' },
-          sharedContext: { type: 'boolean', description: 'Approved OpenCode read-only DSH context & MCP.' },
-          skillName: { type: 'string', description: 'Named DSH skill for OpenCode.' },
-          effort: { type: 'string', description: 'Effort override.' },
-          fast: { type: 'boolean', description: 'Codex Fast Mode.' },
-          editPaths: { type: 'array', items: { type: 'string' }, description: 'OpenCode proposal file paths.' },
-          fork_run_id: { type: 'string' },
-        } as const),
-        cwd: { type: 'string', description: 'Working directory override.' },
-        read_paths: { type: 'array', items: { type: 'string' }, description: 'Extra read-only paths.' },
-        image_paths: { type: 'array', items: { type: 'string' }, description: 'Local image paths (max 5).' },
-        worktree: { type: 'boolean', description: 'Force isolated worktree (true) or read-only (false).' },
-        require_task_report: { type: 'boolean', description: 'Require task report.' },
-        resume_run_id: { type: 'string', description: 'RunId to continue.' },
-        run_in_background: { type: 'boolean', description: coordinator ? 'Background by default.' : 'Background by default (false for sharedContext).' },
-      },
-      output: jsonOutput,
-      isConcurrencySafe: () => true,
-      presentCall: presentLocalAgentDelegateCall,
-      presentResult: presentLocalAgentDelegateResult,
-      execute: async (raw, exec) => {
-        const caller = exec.agent;
-        if (!caller || !this.access.root(caller)) {
-          throw new PreparationRefused('Local agent delegation requires the live root assistant');
-        }
-        if (coordinator !== this.coordinator(caller)) throw new PreparationRefused('Session mode changed. Refresh the available tools.');
-        if (coordinator && raw.resume_run_id !== undefined && !raw.resume_run_id.trim())
-          throw new PreparationRefused('Provide the original run ID to resume.');
-        exec.signal.throwIfAborted();
-        this.lifetime.signal.throwIfAborted();
-
-        if (['taskId', 'requestedTarget', 'minContextTokens', 'readPaths', 'imagePaths', 'requireTaskReport'].some(key => Object.hasOwn(raw, key)))
-          throw new PreparationRefused('Unsupported delegation fields. Use the local_agent_delegate schema.');
-        const args = delegationInput(raw);
-        const routing = this.access.config();
-        const registry = resolveActiveRegistry(routing);
-        const categoryId = typeof args.category === 'string' ? args.category.trim() : '';
-        const prompt = typeof args.prompt === 'string' ? args.prompt : '';
-        const description = typeof args.description === 'string' ? args.description : '';
-        validateDelegateArgs({ category: categoryId, prompt, description });
-
-        const cat = registry.byId.get(categoryId);
-        if (!cat) {
-          const activeIds = registry.entries.map(e => e.id).join(', ');
-          throw new PreparationRefused(`Inactive or unknown task category "${categoryId}". Active categories: ${activeIds}.`);
-        }
-
-        if (args.agent !== undefined && (!isLocalAgentId(args.agent) || !this.adapterRegistry.ids().includes(args.agent))) {
-          throw new PreparationRefused(`Unknown local agent "${String(args.agent)}". Expected: ${this.adapterRegistry.ids().join(', ')}.`);
-        }
-        if (args.accountId !== undefined && args.account_id !== undefined && args.accountId !== args.account_id)
-          throw new PreparationRefused('Conflicting account IDs. Use either accountId or account_id.');
-        const accountId = args.accountId ?? args.account_id;
-        const camelApproval = (args as Record<string, unknown>).approvalPolicy;
-        if (camelApproval !== undefined && args.approval_policy !== undefined && camelApproval !== args.approval_policy)
-          throw new PreparationRefused('Conflicting approval policies.');
-        const requestedApproval = args.approval_policy === undefined ? camelApproval : args.approval_policy;
-        if (requestedApproval !== undefined && !isDelegatedApprovalPolicy(requestedApproval))
-          throw new PreparationRefused('Invalid delegated approval policy.');
-        if (requestedApproval && args.agent && args.agent !== 'agy')
-          throw new PreparationRefused('approval_policy requires the AGY executor. Omit approval_policy for other agents.');
-        const requestedAgent = args.agent;
-        const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
-        const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
-        const explicitFast = typeof args.fast === 'boolean' ? args.fast : undefined;
-        const resumeRunId = typeof args.resume_run_id === 'string' && args.resume_run_id.trim()
-          ? args.resume_run_id.trim()
-          : undefined;
-        if (requestedAgent === 'opencode' && args.resume_run_id !== undefined && !resumeRunId)
-          throw new PreparationRefused(openCodeMessage('opencode_session_missing'));
-        // A named OpenCode call can use the same MCP requirement as other
-        // executors. The scoped context still needs the original step and consent.
-        if (args.sharedContext !== undefined)
-          throw new PreparationRefused('[opencode_denied] sharedContext is retired; use constraints.requiresMcpBridge instead.');
-        const runInBackground = args.run_in_background ?? true;
-        const originatingStep = (args.constraints?.requiresMcpBridge || args.skillName !== undefined) && exec.toolStep?.agent === caller && typeof exec.token === 'symbol' &&
-          exec.definition && exec.definition === this.registry.get(LOCAL_AGENT_DELEGATE_TOOL, caller) &&
-          exec.toolStep.declares(exec.definition) ? exec.toolStep : undefined;
-        const rawReadPaths = args.read_paths;
-        const rawImagePaths = args.image_paths;
-        const boundAgent = requestedAgent ?? (resumeRunId && this.tracker.get(resumeRunId, false)?.agent);
-        const imageInput = rawImagePaths !== undefined && (!Array.isArray(rawImagePaths) || rawImagePaths.length > 0);
-        if (boundAgent === 'opencode' && ('imagePaths' in args || 'images' in args || 'openCodeImage' in args))
-          throw new PreparationRefused(openCodeMessage('opencode_image_scope'));
-        if (args.skillName !== undefined && (boundAgent !== 'opencode' || !originatingStep))
-          throw new PreparationRefused('skillName requires explicit OpenCode or a bound OpenCode resume from the original tool step.');
-        if (boundAgent && (rawReadPaths?.length || rawImagePaths?.length)) {
-          const refusal = executorInputRefusal(boundAgent, this.adapterRegistry.manifest(boundAgent), turnInputRequirements(rawImagePaths, rawReadPaths));
-          if (refusal) throw new PreparationRefused(refusal);
-        }
-
-        const callId = exec.callId ? String(exec.callId) : randomUUID();
-        const admitted = this.tracker.admittedCall(String(caller.id), callId);
-        if (admitted) {
-          const prior = this.tracker.turnResult(admitted.runId, admitted.turn);
-          const current = this.tracker.get(admitted.runId, false);
-          if (prior && !runInBackground) {
-            if (prior.status !== 'completed') throw new Error(JSON.stringify(prior));
-            return coordinator || prior.agentMerge
-              ? coordinatorResultPage(prior, 0) : resultPage(prior, 0);
-          }
-          const status = prior?.status ?? (current?.turns === admitted.turn && isLocalAgentRunLive(current.phase)
-            ? current.phase : 'result_unavailable');
-          return { ...admitted, status, replayed: true,
-            ...(prior?.receipt ? { receipt: prior.receipt } : {}), readWith: { tool: LOCAL_AGENT_RESULT_TOOL, run_id: admitted.runId, turn: admitted.turn } };
-        }
-
-        if (args.editPaths !== undefined) {
-          throw new PreparationRefused('Single-file editPaths proposals are retired. Use worktree: true for OpenCode edits.');
-        }
-
-        const captureSkill = () => {
-          if (args.skillName === undefined) return;
-          const saved = effectiveHostCapabilitiesConfig(effectiveLocalAgentsConfig(routing.localAgents).hostCapabilities);
-          if (!saved.enabled || !saved.skills)
-            throw new PreparationRefused('[opencode_skill] DSH skill unavailable: sharing is off. In Shared tools, check global sharing and DSH skills, then save. No skill sent.');
-          const fingerprint = routingConfigFingerprint(routing);
-          return captureTurnSkill(this.ctx, this.coverage, exec, args.skillName, this.lifetime.signal, () => {
-            const current = this.access.config();
-            const local = effectiveLocalAgentsConfig(current.localAgents);
-            const policy = effectiveHostCapabilitiesConfig(local.hostCapabilities);
-            return this.access.root(caller) && localAgentEnabled(local, 'opencode') && policy.enabled === true &&
-              policy.skills === true && routingConfigFingerprint(current) === fingerprint;
-          });
-        };
-        // Fast path: continue an existing local agent session via resume_run_id.
-        if (resumeRunId) {
-          const existing = this.tracker.get(resumeRunId, false);
-          if (!existing || existing.sessionId !== String(caller.id)) {
-            throw new PreparationRefused(requestedAgent === 'opencode' ? openCodeMessage('opencode_session_missing')
-              : `Cannot resume local agent run "${resumeRunId}": run not found.`);
-          }
-          if (!this.matchesAccount(existing, accountId))
-            throw new PreparationRefused(existing.agent === 'opencode' ? openCodeMessage('opencode_session_mismatch')
-              : 'Cannot switch account on an in-place resume; use handoff instead');
-          if (requestedAgent && requestedAgent !== existing.agent) {
-            throw new PreparationRefused('Resume must use the original agent and account.');
-          }
-          if (args.worktree !== undefined && args.worktree !== !!existing.worktree)
-            throw new PreparationRefused('Cannot change the original worktree binding.');
-          if (args.cwd !== undefined) {
-            const cwd = resolve(resolveWorkingDirectory(this.ctx, caller), args.cwd);
-            if (cwd !== existing.cwd && cwd !== existing.worktree?.repoRoot)
-              throw new PreparationRefused(existing.agent === 'opencode' ? openCodeMessage('opencode_workspace') : 'Resume requires the original workspace.');
-          }
-          const resumeBaseCwd = existing.cwd ?? resolveWorkingDirectory(this.ctx, caller);
-          const resumeReadPaths = parseExplicitReadPaths(rawReadPaths, resumeBaseCwd, this.stateDir);
-          const resumeImages = loadImagePathsAsAttachments(rawImagePaths, resumeBaseCwd, 0, this.stateDir);
-          const resumeOpts: LocalAgentResumeOptions = {
-            ...(resumeImages.length ? { images: resumeImages } : {}),
-            ...(resumeReadPaths.length ? { readPaths: resumeReadPaths } : {}),
-            ...(args.require_task_report ? { requireTaskReport: true } : {}),
-            ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
-            ...(accountId ? { accountId } : {}),
-            ...(args.constraints ? { constraints: args.constraints } : {}),
-            ...(requestedModel ? { model: requestedModel } : {}),
-            ...(requestedEffort ? { effort: requestedEffort } : {}),
-            ...(explicitFast !== undefined ? { fast: explicitFast } : {}),
-          };
-          const skill = captureSkill();
-          const pending = this.startResumedTurn(resumeRunId, caller, prompt, resumeOpts, {
-            ...(skill && { skill }),
-            ...(originatingStep && { originatingStep }), callId, notify: runInBackground, ...(runInBackground ? {} : { foreground: exec.signal }),
-          });
-          const started = await (skill ? pending.catch(error => { skill.dispose(); throw error; }) : pending);
-          if (!started.ok) {
-            skill?.dispose();
-            throw new PreparationRefused(existing.agent === 'opencode' ? started.error : `Cannot resume local agent run "${resumeRunId}": ${started.error}`);
-          }
-          const { turn: resumeTurn, snapshot, done } = started;
-          const bgReceipt = (detached = false) => JSON.parse(JSON.stringify({
-            status: 'background', ...(detached ? { detached: true } : {}), resumed: true, turn: resumeTurn, runId: resumeRunId, evidence: started.evidence,
-            category: existing.category, description, readOnly: snapshot.readOnly,
-            ...(snapshot.worktree ? { worktree: { path: snapshot.worktree.path, branch: snapshot.worktree.branch, status: snapshot.worktree.status } } : {}),
-            ...(existing.accountId ? { accountId: existing.accountId } : {}),
-            ...(existing.routeSummary ? { routeSummary: existing.routeSummary } : {}),
-            ...(existing.agent ? { agent: existing.agent, agentLabel: formatLocalAgentLabel(existing.agent, existing.agentLabel) } : {}),
-          }));
-          if (!runInBackground) return await this.driver.waitOrDetach(resumeRunId, done, () => bgReceipt(true));
-          return bgReceipt();
-        }
-
-        const freshBaseCwd = resolve(resolveWorkingDirectory(this.ctx, caller), typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : '.');
-        const freshReadPaths = parseExplicitReadPaths(rawReadPaths, freshBaseCwd, this.stateDir);
-        const freshImages = loadImagePathsAsAttachments(rawImagePaths, freshBaseCwd, 0, this.stateDir);
-
-        const skill = captureSkill();
-        const pending = this.startPreparedTurn(coordinator ? 'coordinator' : 'standard', {
-          ...(args.require_task_report ? { requireTaskReport: true } : {}),
-          ...args, category: cat.id, prompt, description,
-          ...(freshReadPaths.length ? { readPaths: freshReadPaths } : {}),
-          ...(freshImages.length ? { images: freshImages } : {}),
-          ...(requestedAgent ? { agent: requestedAgent } : {}),
-          ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
-          ...(accountId ? { accountId } : {}),
-        }, caller, callId, runInBackground, skill?.signal ?? exec.signal, originatingStep, skill);
-        // Keep the ordinary receipt ahead of the completion notice even for an immediately resolved adapter.
-        return skill ? pending.catch(error => { skill.dispose(); throw error; }) : pending;
-      },
-    });
-    const registerDelegate = () => {
-      const tool = delegateTool(true);
-      // defineTool validates nested constraints, but its implicit top-level object is open.
-      // Reject unknown keys before normalization (including empty pins and claims of user intent).
-      const allowed = new Set(Object.keys(tool.parameters.properties as object));
-      this.registry.variants.set(LOCAL_AGENT_DELEGATE_TOOL, { ...tool, parameters: { ...tool.parameters, additionalProperties: false },
-        execute: async (args, exec) => {
-          if (!args || typeof args !== 'object' || Object.keys(args).some(key => !allowed.has(key)))
-            throw new PreparationRefused('Unsupported coordinator delegation fields. Use task requirements only.');
-          const reply = await tool.execute(args, exec) as { runId: string; turn: number; status: string };
-          if (reply.status !== 'completed' || Buffer.byteLength(JSON.stringify(reply)) <= 5100) return reply;
-          const saved = this.tracker.turnResult(reply.runId, reply.turn);
-          return saved ? coordinatorResultPage(saved, 0) : { runId: reply.runId, turn: reply.turn, status: 'result_unavailable' };
-        },
-      });
-      return this.registry.register(delegateTool());
-    };
-    let removeDelegate = registerDelegate();
-    this.ctx.effect(() => this.adapterRegistry.onRegister(() => {
-      removeDelegate();
-      removeDelegate = registerDelegate();
-      this.refreshVisibility('registration');
-    }), 'octopus.adapterRegistrations');
-
-    this.ctx.tools.include(this.registry);
   }
 }

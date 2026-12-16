@@ -12,7 +12,7 @@ import type {
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
 import type { OpenCodeExecutionTarget } from '../../core/opencode.ts';
-import type { LoginIntent } from '../engines/opencode/native-login.ts';
+import type { NativeLoginIntent } from '../agents/types.ts';
 import type { AgyAcpMcpServerSpec } from './agy-transcript.ts';
 import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 
@@ -34,7 +34,7 @@ export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 /** Single-use delivery at the user-message write boundary. Never serialize a body into a run. */
 export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: string) => Promise<T>) => Promise<T>;
 
-export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, LoginIntent {
+export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, NativeLoginIntent {
   sessionTitle?: string;
   runId?: string;
   ownerSessionId?: string;

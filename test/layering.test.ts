@@ -112,3 +112,37 @@ test('shared adapter/sandbox and adapter/acp never depend on engines, agents, ds
     }
   }
 });
+
+test('DSH dispatch layer and agent SPI never import concrete engines directly (except composition root and provider route)', () => {
+  const enginesRoot = join(src, 'adapter/engines');
+  const allowedImporters = new Set([
+    join(src, 'adapter/dsh/runtime.ts'),
+    join(src, 'adapter/dsh/opencode-account-route.ts'),
+  ]);
+  const targets = [...files(join(src, 'adapter/dsh')), join(src, 'adapter/agents/types.ts')];
+  for (const file of targets) {
+    if (allowedImporters.has(file)) continue;
+    for (const spec of imports(file)) {
+      if (!spec.startsWith('.')) continue;
+      const target = resolve(dirname(file), spec);
+      assert.ok(!target.startsWith(enginesRoot + '/'),
+        `${relative(src, file)} must depend on AgentAdapter SPI instead of engine ${relative(src, target)}`);
+    }
+  }
+});
+
+test('adapter/dsh/worktree submodules form an acyclic DAG', () => {
+  const root = join(src, 'adapter/dsh/worktree');
+  const done = new Set<string>();
+  function visit(file: string, stack: string[]) {
+    assert.ok(!stack.includes(file), [...stack, file].map(p => relative(root, p)).join(' -> '));
+    if (done.has(file)) return;
+    for (const spec of imports(file).filter(s => s.startsWith('.'))) {
+      const target = resolve(dirname(file), spec);
+      if (!target.startsWith(root + '/')) continue;
+      visit(target, [...stack, file]);
+    }
+    done.add(file);
+  }
+  files(root).forEach(file => visit(file, []));
+});
