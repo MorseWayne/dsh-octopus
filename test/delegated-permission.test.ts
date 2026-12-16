@@ -4,9 +4,21 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { hasTerminalOverrides, terminalAction } from '../src/core/agy-terminal-action.ts';
-import { delegatedPermission, describeDelegatedDenial, type DelegatedPermissions } from '../src/adapter/engines/agy/runtime/delegated-permission.ts';
+import { decideDelegatedPermission } from '../src/adapter/acp/delegated-policy.ts';
+import type { DelegatedPermissions } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { extractEditTargets, formatApprovalReason, isProtectedExternalReadPath, sanitizeAdditionalReadRoots, validateExplicitReadPaths, type SessionPolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
 import type { RequestPermissionParams } from '../src/adapter/engines/agy/acp/protocol.ts';
+
+function delegatedPermission(req: RequestPermissionParams, policy: SessionPolicy, permissions: DelegatedPermissions = {}) {
+  if (policy.mode !== 'read-only' && policy.mode !== 'workspace-write') return { outcome: { outcome: 'cancelled' as const } };
+  return decideDelegatedPermission(req, { mode: policy.mode, workspaceRoot: policy.workspaceRoot, ...permissions }).result;
+}
+
+function describeDelegatedDenial(req: RequestPermissionParams, policy: SessionPolicy, permissions: DelegatedPermissions = {}) {
+  if (policy.mode !== 'read-only' && policy.mode !== 'workspace-write') return { tool: req.toolCall?.name ?? 'tool', reason: 'permission policy' };
+  return decideDelegatedPermission(req, { mode: policy.mode, workspaceRoot: policy.workspaceRoot, ...permissions }).denied
+    ?? { tool: req.toolCall?.name ?? 'tool', reason: 'permission policy' };
+}
 
 function setupWorkspace(t: TestContext) {
   const base = mkdtempSync(join(tmpdir(), 'delegated-perm-'));
@@ -325,6 +337,11 @@ test('delegated worktree auto enforces semantic high-risk, env, and metadata red
     { rawInput: { CommandLine: 'npm test', Cwd: worktree, sandbox_permissions: 'require_escalated' } },
     { rawInput: { CommandLine: 'npm test', Cwd: worktree, additionalWritableRoots: [outside] } },
     { rawInput: { CommandLine: 'npm test', Cwd: worktree, env: { LD_PRELOAD: '/tmp/evil.so' } } },
+    { rawInput: { CommandLine: 'npm test', Cwd: worktree, environment: { LD_PRELOAD: '/tmp/evil.so' } } },
+    { rawInput: { CommandLine: 'npm test', Cwd: worktree, Environment: { PROMPT_COMMAND: 'id' } } },
+    { rawInput: { command: 'git', argv: ['push', '--force', 'origin', 'main'], Cwd: worktree } },
+    { rawInput: { CommandLine: 'rm', args: ['-rf', '..'], Cwd: worktree } },
+    { rawInput: { CommandLine: 'git', Args: ['reset', '--hard', 'HEAD~1'], Cwd: worktree } },
     { rawInput: { CommandLine: 'npm test', Cwd: outside } },
     { rawInput: { CommandLine: 'npm test', Cwd: '../outside' } },
     { rawInput: { CommandLine: 'npm test', Cwd: join(worktree, '.git') } },

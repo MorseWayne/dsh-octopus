@@ -85,7 +85,7 @@ const hooks = registerHooks({
 const { NativeHarness } = await import('./helpers.ts');
 const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
 const { installLocalAgentRunRoutes } = await import('../src/adapter/dsh/local-agent-run-routes.ts');
-const { installOpenCodeAccounts, installOpenCodeProviders } = await import('../src/adapter/dsh/opencode-account-route.ts');
+const { installOpenCodeProviders } = await import('../src/adapter/dsh/opencode-account-route.ts');
 hooks.deregister();
 Reflect.deleteProperty(globalThis, slot);
 
@@ -191,10 +191,9 @@ test('installed Connection authorizes only an owner and unregisters the exact ro
     const ctx = new Context();
     t.after(() => ctx.fiber.dispose());
     await ctx.plugin(ConnectionAuthentication);
-    let connection: any, count = 0;
+    let connection: any;
     await ctx.plugin({ inject: ['connection.authentication'], apply(scope: any) { connection = new HostConnectionService(scope, []); } });
     const plugin = await ctx.plugin({ apply(scope: any) {
-      installOpenCodeAccounts(scope, { async manage() { count++; return []; }, busy: () => false, changed() {} });
       installOpenCodeProviders(scope, new AbortController().signal);
     } });
     const fetch = connection.createSharedFetchHandler('/api').fetch;
@@ -209,14 +208,8 @@ test('installed Connection authorizes only an owner and unregisters the exact ro
     assert.equal(nativeReads, reads);
     assert.equal((await fetch(post(readProviders, providersPath, lan), connection.browserPeer)).status, 200);
     assert.equal(nativeReads, reads + 1);
-    assert.equal((await fetch(post(list), guest)).status, 403);
-    assert.equal((await fetch(post(add), connection.browserPeer)).status, 400);
-    assert.equal(count, 0);
-    assert.equal((await fetch(post(list), connection.browserPeer)).status, 200);
-    assert.equal(count, 1);
     await plugin.dispose();
     assert.equal((await fetch(post(readProviders, providersPath), connection.browserPeer)).status, 404);
-    assert.equal((await fetch(post(list), connection.browserPeer)).status, 404);
   });
 
 test('unqualified account IDs cannot choose between executors by order, model or saved priority', async t => {

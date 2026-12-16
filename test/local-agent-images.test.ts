@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import { dataUrlForImage, validateLocalAgentImages, MAX_LOCAL_AGENT_IMAGE_BYTES } from '../src/core/local-agent-runs.ts';
 import { codexUserInput } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
 import { agyPromptInput } from '../src/adapter/engines/agy/acp/protocol.ts';
-import { buildCodexExecArgs } from '../src/adapter/dsh/local-agent-executor.ts';
 import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import {
   localAgentResumeRoute,
@@ -235,14 +234,6 @@ test('image-only requests reach start, resume and queue actions and reject inval
   assert.equal(seen.length, 3);
   assert.deepEqual((seen[2] as any).images, [image]);
   assert.equal((await localAgentQueueRoute(actions).fetch(post({ runId: 'run', action: 'enqueue', images: [{ ...image, mimeType: 'image/svg+xml' }] }))).status, 400);
-});
-
-test('Codex CLI includes image arguments for new and resumed turns', () => {
-  const request = { cliModel: 'model', cwd: '/work', allowWrite: false };
-  for (const input of [request, { ...request, resumeThreadId: 'thread' }]) {
-    const args = buildCodexExecArgs(input, ['/tmp/one.png', '/tmp/two.png']);
-    assert.deepEqual(args.filter((_, i) => args[i - 1] === '--image'), ['/tmp/one.png', '/tmp/two.png']);
-  }
 });
 
 test('image routes report request and action errors separately', async () => {

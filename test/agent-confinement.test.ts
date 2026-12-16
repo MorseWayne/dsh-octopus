@@ -3,7 +3,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { buildSafeWorktreeGitBindArgs, createAgentConfinement, resolveLinkedWorktreeGit } from '../src/adapter/sandbox/index.ts';
+import { buildSafeWorktreeGitBindArgs, createAgentConfinement, resolveLinkedWorktreeGit, resolveSafeWorktreeGitWritableDirs } from '../src/adapter/sandbox/index.ts';
+import { isCompatibleDshVersion } from '../src/adapter/dsh/reviewed-coverage.ts';
 
 const bwrapUsable =
   process.platform === 'linux' &&
@@ -190,4 +191,38 @@ test('buildSafeWorktreeGitBindArgs only binds worktree admin, objects, and octop
   assert.ok(featArgs.includes(featLayout.adminDir));
   assert.ok(featArgs.includes(join(featLayout.commonDir, 'objects')));
   assert.ok(!featArgs.includes(join(featLayout.commonDir, 'refs', 'heads')));
+
+  // Shared writable dirs helper (reused by Codex workspaceWrite writableRoots) stays strictly Option A.
+  const codexDirs = resolveSafeWorktreeGitWritableDirs(octopusWt);
+  assert.ok(codexDirs.includes(octoLayout.adminDir));
+  assert.ok(codexDirs.includes(join(octoLayout.commonDir, 'objects')));
+  assert.ok(codexDirs.includes(join(octoLayout.commonDir, 'refs', 'heads', 'octopus')));
+  assert.ok(!codexDirs.includes(octoLayout.commonDir));
+  assert.ok(!codexDirs.includes(join(octoLayout.commonDir, 'hooks')));
+  assert.ok(!codexDirs.includes(join(octoLayout.commonDir, 'config')));
+});
+
+test('Linux read-only confinement refuses non-bwrap backends and DSH version guard accepts 0.3.x upgrades', async () => {
+  if (process.platform === 'linux') {
+    const confinement = createAgentConfinement({
+      hostSandbox: {
+        confine: async (argv) => ({ argv: ['/usr/bin/dsh-landlock', '--', ...argv], enforcement: 'full' }),
+      },
+    });
+    await assert.rejects(
+      confinement.prepare(['/usr/bin/true'], {
+        sessionId: 's-ro',
+        mode: 'read-only',
+        workspaceRoot: process.cwd(),
+      }),
+      /requires Linux bwrap for credential masking/,
+    );
+  }
+  assert.equal(isCompatibleDshVersion('0.3.0-rc.2'), true);
+  assert.equal(isCompatibleDshVersion('0.3.0-rc.3'), true);
+  assert.equal(isCompatibleDshVersion('0.3.0'), true);
+  assert.equal(isCompatibleDshVersion('0.3.4'), true);
+  assert.equal(isCompatibleDshVersion('0.3.0-rc.1'), false);
+  assert.equal(isCompatibleDshVersion('0.4.0'), false);
+  assert.equal(isCompatibleDshVersion('0.2.9'), false);
 });

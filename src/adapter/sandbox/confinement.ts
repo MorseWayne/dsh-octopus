@@ -177,11 +177,24 @@ export function augmentLinuxBwrapArgv(argv: string[], spec: ConfinementSpec): st
       ? buildSafeWorktreeGitBindArgs(spec.workspaceRoot)
       : [];
 
+  const existingBinds = new Set<string>();
+  for (let i = 1; i + 2 < separator; i++) {
+    if (baseArgv[i] === '--bind' && baseArgv[i + 1] && baseArgv[i + 1] === baseArgv[i + 2]) {
+      existingBinds.add(baseArgv[i + 1]!);
+    }
+  }
   if (spec.mode === 'read-only' && spec.engineWritableRoots?.length) {
     const realWs = canonicalIfExists(spec.workspaceRoot) ?? resolve(spec.workspaceRoot);
     for (const extra of spec.engineWritableRoots) {
       const realExtra = canonicalIfExists(extra);
-      if (realExtra && realExtra !== realWs && !isSubpath(realExtra, realWs) && !isSubpath(realWs, realExtra)) {
+      if (
+        realExtra &&
+        !existingBinds.has(realExtra) &&
+        realExtra !== realWs &&
+        !isSubpath(realExtra, realWs) &&
+        !isSubpath(realWs, realExtra)
+      ) {
+        existingBinds.add(realExtra);
         extraPrefixArgs.push('--bind', realExtra, realExtra);
       }
     }
@@ -245,7 +258,6 @@ export function createAgentConfinement(deps: AgentConfinementDeps = {}): AgentCo
           throw new Error(`Cannot enforce ${effectiveSpec.mode} confinement; refusing unconfined startup`);
         }
         argv = [...confined.argv];
-        enforcement = confined.enforcement === 'full' ? 'full' : 'partial';
       } else if (process.platform === 'linux') {
         argv = buildStandaloneBwrapArgv(command, effectiveSpec);
       } else {
@@ -254,12 +266,10 @@ export function createAgentConfinement(deps: AgentConfinementDeps = {}): AgentCo
 
       const backend = detectBackend(argv);
       if (process.platform === 'linux') {
-        if (effectiveSpec.mode === 'workspace-write' && backend !== 'bwrap') {
-          throw new Error('Delegated workspace-write requires Linux bwrap confinement with a private /tmp');
+        if (backend !== 'bwrap') {
+          throw new Error(`Delegated ${effectiveSpec.mode} confinement requires Linux bwrap for credential masking`);
         }
-        if (backend === 'bwrap') {
-          argv = augmentLinuxBwrapArgv(argv, effectiveSpec);
-        }
+        argv = augmentLinuxBwrapArgv(argv, effectiveSpec);
       }
 
       return {

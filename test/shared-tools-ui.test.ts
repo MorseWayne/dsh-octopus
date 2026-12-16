@@ -308,7 +308,7 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   assert.equal(genericRo.verifiableReadOnlySubset, false);
   assert.equal(formatAgentSharedToolsBadge(genericRo, tZh), '派单时继承');
 
-  // 5. OpenCode: no HTTP probe is not a permanent unsupported verdict; a successful probe is not a grant.
+  // 5. OpenCode: confined manifest uses the shared HTTP MCP bridge once verified by HTTP probe.
   const openCodeOff = deriveAgentSharedToolsStatus({
     id: 'opencode',
     enabled: true,
@@ -317,58 +317,27 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   });
   assert.equal(openCodeOff.state, 'unknown');
   assert.match(formatAgentSharedToolsDetail(openCodeOff, tZh), /尚未确认 HTTP/);
-  assert.match(formatAgentSharedToolsDetail(openCodeOff, tZh), /共享工具仅限只读任务.*不自动共享工具/);
-  assert.doesNotMatch(formatAgentSharedToolsDetail(openCodeOff, tZh), /可按权限查阅/);
-  assert.match(formatAgentSharedToolsDetail(openCodeOff, tEn), /Shared tools are limited to read-only tasks.*do not share tools automatically/);
-  assert.doesNotMatch(formatAgentSharedToolsDetail(openCodeOff, tEn), /approve shared context/);
 
   const verified = {
     id: 'opencode',
     enabled: true,
     status: makeStatus({ id: 'opencode', manifest: BUILTIN_AGENT_MANIFESTS.opencode, verifiedMcpBridge: 'http', version: '2.5.1',
-      declared: { loadSession: true, resume: false, httpMcp: true, image: false, fork: false },
-      models: [{ id: 'opencode/big-pickle', label: 'Big Pickle', efforts: [] }] }),
+      declared: { loadSession: true, resume: false, httpMcp: true, image: true, fork: false },
+      models: [{ id: 'studio/alpha', label: 'Alpha', efforts: [],
+        openCode: { origin: 'native', anonymous: false, price: 'unknown', workspaceTool: true } }] }),
     statusesLoaded: true,
   } as const;
-  const signed = deriveAgentSharedToolsStatus({ ...verified, status: makeStatus({
-    id: 'opencode', manifest: BUILTIN_AGENT_MANIFESTS.opencode, version: '2.5.0', declared: verified.status.declared!,
-    models: [{ id: 'studio/alpha', label: 'Alpha', efforts: [],
-      openCode: { origin: 'native', anonymous: false, price: 'unknown', workspaceTool: true } }],
-  }) });
-  assert.equal(signed.state, 'inherits');
-  assert.deepEqual(signed.transports, []);
-  assert.match(formatAgentSharedToolsDetail(signed, tZh), /逐轮核验 HTTP.*白名单 MCP/);
   const selected = { ...createDefaultHostCapabilitiesConfig(), allowedTools: ['team_task_get'] };
-  assert.equal(deriveAgentSharedToolsStatus(verified).state, 'inherits');
-  assert.match(formatAgentSharedToolsBadge(deriveAgentSharedToolsStatus(verified), tZh), /按需只读子集/);
-  const sharedZh = /确认本轮共享后.*按权限查阅代码、仓库文档、纯文本技能、Mnemon 项目文档和长期记忆.*不自动共享工具/;
-  const sharedEn = /approve shared context.*code, docs, text skills, Mnemon project documents and memories as permitted.*do not share tools automatically/;
-  assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tZh), sharedZh);
-  assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tEn), sharedEn);
-  assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tZh), /技能无需 MCP.*主会话.*逐次确认.*所选 OpenCode 模型.*历史/);
-  assert.match(formatAgentSharedToolsDetail(openCodeOff, tEn), /do not require MCP.*main chat.*selected OpenCode model.*History/);
+  const verifiedStatus = deriveAgentSharedToolsStatus(verified);
+  assert.equal(verifiedStatus.state, 'inherits');
+  assert.deepEqual(verifiedStatus.transports, ['http']);
   const sharingOff = deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } });
   assert.equal(sharingOff.state, 'sharing-off');
-  assert.doesNotMatch(formatAgentSharedToolsDetail(sharingOff, tZh), /可按权限查阅/);
-  assert.doesNotMatch(formatAgentSharedToolsDetail(sharingOff, tEn), /approve shared context/);
-  const off = { ...createDefaultHostCapabilitiesConfig(), skills: false };
-  const draft = deriveAgentSharedToolsStatus({ ...verified, draftHostCapabilities: off });
-  assert.match(formatAgentSharedToolsDetail(draft, tZh), /逐次确认.*保存后将关闭技能共享/);
-  const disabled = deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: off, draftHostCapabilities: selected });
-  assert.match(formatAgentSharedToolsDetail(disabled, tZh), /技能共享已关闭.*保存后可申请发送技能/);
-  assert.doesNotMatch(formatAgentSharedToolsBadge(disabled, tEn), /Skills by approval/);
-  const disabledAgent = deriveAgentSharedToolsStatus({ ...verified, enabled: false });
-  assert.doesNotMatch(formatAgentSharedToolsDetail(disabledAgent, tZh), /逐次确认/);
-  assert.doesNotMatch(formatAgentSharedToolsDetail(disabledAgent, tZh), /可按权限查阅/);
-  assert.equal(deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: { ...selected, allowWhitelistInReadOnly: false } }).state, 'inherits');
   const openCodeOptIn = deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: selected });
   assert.equal(openCodeOptIn.state, 'inherits');
-  assert.equal(openCodeOptIn.optInMcpBridgeOnly, true);
-  assert.equal(formatAgentSharedToolsBadge(openCodeOptIn, tZh), '按需只读子集');
-  assert.equal(formatAgentSharedToolsBadge(openCodeOptIn, tEn), 'Opt-in read-only subset');
-  for (const t of [tEn, tZh]) assert.doesNotMatch(formatAgentSharedToolsDetail(openCodeOptIn,t), /team_task_|Team|requiresMcpBridge/);
-  assert.match(formatAgentSharedToolsDetail(openCodeOptIn, tZh), sharedZh);
-  assert.match(formatAgentSharedToolsDetail(openCodeOptIn, tEn), sharedEn);
+  assert.equal(openCodeOptIn.optInMcpBridgeOnly, false);
+  assert.equal(formatAgentSharedToolsBadge(openCodeOptIn, tZh), '派单时继承');
+  assert.equal(formatAgentSharedToolsBadge(openCodeOptIn, tEn), 'Inherits on dispatch');
 });
 
 test('shared-tools derives fourth-adapter defaults and HTTP probe state without assuming Team access', () => {

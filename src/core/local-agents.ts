@@ -1202,11 +1202,22 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       reject('model-mismatch', 'Native OpenCode automatic selection changed.'); continue;
     }
     let nativeLogin: LocalAgentSelectionResult['nativeLogin'];
+    const manifest = manifestFor(status);
+    const confinedOpenCode = agent === 'opencode' && manifest?.executionBoundary === 'confined';
     if (login) {
       const named = request.agent === agent && requestedModel === model.id;
       const configured = mode === 'scenario-primary' || mode === 'scenario-fallback';
       nativeLogin = constraints?.requireAutomaticNativeOpenCode || (!named && !configured) ? 'automatic' : 'explicit';
-      if (account !== undefined || constraints?.requireFreeOpenCode ||
+      if (confinedOpenCode) {
+        if (account !== undefined || constraints?.requireFreeOpenCode ||
+            (nativeLogin === 'automatic' && !automaticParticipation('opencode', config)) ||
+            (requestedEffort && !model.efforts.includes(requestedEffort)) ||
+            (constraints?.requiresResume && !status.declared?.loadSession) ||
+            ((constraints?.requiresImage || constraints?.requiresImageAttachment || request.scenario.image) && !model.imageInput) ||
+            (constraints?.requiresWorktree && boundary !== 'worktree')) {
+          reject('missing-capability', openCodeMessage('opencode_denied')); continue;
+        }
+      } else if (account !== undefined || constraints?.requireFreeOpenCode ||
           (nativeLogin === 'automatic' && !automaticParticipation('opencode', config)) ||
           (boundary !== 'read-only' && (!openCodeWriteAllowed(config, boundary) || !model.openCode?.workspaceTool ||
             !status.declared?.httpMcp || (request.openCodeUse && request.openCodeUse !== 'resume'))) ||
@@ -1248,10 +1259,9 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     const advertised = request.manifests?.[agent] ?? status.manifest;
     // A read-only projection belongs to the authenticated workspace-capable
     // model, not to every model sharing a CLI or a text/image-only grant.
-    const canQuery = agent !== 'opencode' || (login && status.declared?.httpMcp && model.openCode?.workspaceTool &&
+    const canQuery = agent !== 'opencode' || confinedOpenCode || (login && status.declared?.httpMcp && model.openCode?.workspaceTool &&
       request.openCodeUse !== 'image' && request.openCodeUse !== 'edit');
-    const manifest = manifestFor(status);
-    const native = agent === 'opencode' && openCodeWriteAllowed(config, boundary);
+    const native = agent === 'opencode' && !confinedOpenCode && openCodeWriteAllowed(config, boundary);
     if (native && !login && (!automaticOpenCodeModel(model) || !model.openCode?.nativeChat)) {
       reject('missing-capability', 'OpenCode edits require a signed-in model with tools.'); continue;
     }
@@ -1260,10 +1270,12 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       reject('missing-capability', 'OpenCode native writes require a text turn without external tools.'); continue;
     }
     const routeManifest = native ? openCodeNativeManifest(manifest) : manifest;
-    const operations = native ? routeManifest?.workspaceOperations : !canQuery ? undefined
+    const operations = confinedOpenCode
+      ? (routeManifest?.workspaceOperations ?? advertised?.workspaceOperations)
+      : native ? routeManifest?.workspaceOperations : !canQuery ? undefined
       : agent !== 'opencode' ? advertised?.workspaceOperations
       : openCodeReadOperations(advertised, status);
-    if (agent === 'opencode' && boundary === 'read-only' && constraints?.requiresShell &&
+    if (agent === 'opencode' && !confinedOpenCode && boundary === 'read-only' && constraints?.requiresShell &&
         request.openCodeUse && request.openCodeUse !== 'resume') {
       reject('missing-capability', 'OpenCode requiresShell needs a standalone read-only workspace turn.'); continue;
     }

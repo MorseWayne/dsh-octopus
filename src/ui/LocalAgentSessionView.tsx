@@ -56,7 +56,7 @@ import { nativeLoginModel } from '../core/opencode-login.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
 import { openCodeAccess, openCodeModelDetail, suggestedHandoffTarget, useZenGrantExpiry } from './route-models.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
-import { useMergedLocalStatuses, useNativeContinuation } from './opencode-login-client.ts';
+import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import { useRunDraft } from './run-drafts.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
@@ -1912,7 +1912,7 @@ export function LocalAgentSessionInner({
     node.style.height = 'auto';
     if (draft) node.style.height = `${node.scrollHeight}px`;
   }, [draft]);
-  const { images, imageError, readingImages, addImages, onPaste, onDrop, clear: clearImages, remove: removeImage } = useImageAttachments(openCode || sending || steering);
+  const { images, imageError, readingImages, addImages, onPaste, onDrop, clear: clearImages, remove: removeImage } = useImageAttachments(sending || steering);
   const [showScrollBottom, setShowScrollBottom] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [resumeError, setResumeError] = React.useState<string | null>(null);
@@ -1951,12 +1951,9 @@ export function LocalAgentSessionInner({
     (run?.evidence?.writeBoundary === 'workspace-write' || (!run?.evidence?.writeBoundary && run?.readOnly === false));
   const nativeOpenCodeRun = openCode && run?.evidence?.openCodeGrant?.nativeLogin === true;
   const nativeAllowed = sameOrigin && !!run?.model && !!loginState.status?.models.includes(run.model);
-  const canSteer = !openCode || (nativeOpenCodeRun && nativeAllowed && run?.phase === 'running' &&
-    run.evidence?.openCodeGrant?.liveSteer === true);
-  const nativeBound = useNativeContinuation(nativeOpenCodeRun && nativeAllowed && run?.canResume && !live
-    ? loginState.status : undefined, runId, run?.turns);
+  const canSteer = !openCode;
   const effectiveCanResume = Boolean(run?.canResume) && !reviewOnlyWorktree && !directOpenCode &&
-    (!nativeOpenCodeRun || (nativeBound && run?.phase === 'completed' && !!run.threadId && run.threadId === run.evidence?.threadId));
+    (!nativeOpenCodeRun || (nativeAllowed && run?.phase === 'completed' && !!run.threadId && run.threadId === run.evidence?.threadId));
   const canViewWorktreeDiff = !reviewOnlyWorktree || run?.phase === 'completed';
 
   const sendReviewFollowUp = React.useCallback(async (promptText: string): Promise<{ ok: true } | { ok: false; error: string }> => {
@@ -2090,11 +2087,10 @@ export function LocalAgentSessionInner({
       : overrideOptions();
     const steer = () => queueAction({
       action: 'steer',
-      ...(openCode && { expectedTurn: run?.turns ?? 1 }),
       prompt: text,
       ...(activeImages.length && !itemId ? { images: activeImages } : {}),
       ...(itemId ? { itemId } : {}),
-      ...(!openCode && opts),
+      ...opts,
     });
     if (overridePrompt === undefined) {
       const res = await sendDraft('steer', steer);
@@ -2392,7 +2388,7 @@ export function LocalAgentSessionInner({
                 aria-label={t('octopusApproval')} value={handoffApproval}
                 onChange={next => setHandoffApproval(next as DelegatedApprovalPolicy | '')}
                 options={[{ value: '', label: t('octopusDefault') },
-                  ...(['auto', 'review', 'file-only'] as const).map(p => ({ value: p, label: executionLabel(p, t), detail: p }))]}
+                  ...(['auto', 'file-only'] as const).map(p => ({ value: p, label: executionLabel(p, t), detail: p }))]}
               />
             </label>
           )}
@@ -2594,7 +2590,7 @@ export function LocalAgentSessionInner({
             />
               <div className="dtr-sv-composer-controls">
                 <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={e => { void addImages(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ''; }} />
-                <button type="button" className="dtr-sv-btn" aria-label={t('localAgentsImageAdd')} title={t('localAgentsImageAdd')} disabled={openCode || readingImages || sending || steering} onClick={() => fileInputRef.current?.click()}>＋</button>
+                <button type="button" className="dtr-sv-btn" aria-label={t('localAgentsImageAdd')} title={t('localAgentsImageAdd')} disabled={readingImages || sending || steering} onClick={() => fileInputRef.current?.click()}>＋</button>
                 {currentAgentModels.length > 0 && <>
                 <OctopusSelect
                   variant="compact"

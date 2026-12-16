@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { delimiter, isAbsolute } from 'node:path';
 import { dataUrlForImage, safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import { envForLocalAgent } from '../agents/cli.ts';
+import { resolveSafeWorktreeGitWritableDirs } from '../sandbox/worktree-git.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from './local-agent-executor.ts';
 
@@ -469,10 +470,11 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     }
 
     startingTurn = true;
+    const worktreeGitRoots = req.allowWrite ? resolveSafeWorktreeGitWritableDirs(req.cwd) : [];
     const result = await rpc.call('turn/start', { threadId, input: input(prompt, req.images), model: req.cliModel,
       ...(req.cliEffort ? { effort: req.cliEffort } : {}), approvalPolicy: 'never',
       sandboxPolicy: req.allowWrite
-        ? { type: 'workspaceWrite', writableRoots: [req.cwd], ...(configuredNetworkAccess ? { networkAccess: true } : {}) }
+        ? { type: 'workspaceWrite', writableRoots: [req.cwd, ...worktreeGitRoots], ...(configuredNetworkAccess ? { networkAccess: true } : {}) }
         : { type: 'readOnly' },
       ...priority, ...(req.fastMode === false ? { serviceTierForTurn: 'default' } : {}),
     });

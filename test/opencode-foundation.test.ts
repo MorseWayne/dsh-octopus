@@ -349,8 +349,12 @@ test('confined OpenCode shares MCP bridge, images, and additionalReadRoots witho
     }),
     undefined,
   );
-  // Static legacy read-only manifest keeps backwards-compatible opencode-context classification.
-  assert.equal(hostMcpBridgeKind('opencode', BUILTIN_AGENT_MANIFESTS.opencode), 'opencode-context');
+  assert.equal(hostMcpBridgeKind('opencode', BUILTIN_AGENT_MANIFESTS.opencode), 'shared');
+  // Legacy read-only manifest keeps backwards-compatible opencode-context classification.
+  assert.equal(
+    hostMcpBridgeKind('opencode', { ...BUILTIN_AGENT_MANIFESTS.opencode, executionBoundary: 'read-only', supportsMcpBridge: [] }),
+    'opencode-context',
+  );
 });
 
 test('OpenCode auth cooldown, API_KEY_INVALID classification, and default model prioritization work together', async t => {

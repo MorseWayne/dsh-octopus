@@ -348,12 +348,13 @@ export function isWithinAdditionalReadRoots(
   target: string,
   workspaceRoot: string,
   additionalReadRoots?: readonly string[],
+  stateDir?: string,
 ): boolean {
   if (!additionalReadRoots?.length) return false;
   const realTarget = resolveRealPath(target, workspaceRoot);
-  if (!realTarget || isProtectedExternalReadPath(realTarget)) return false;
+  if (!realTarget || isProtectedExternalReadPath(realTarget, stateDir)) return false;
   for (const rawRoot of additionalReadRoots) {
-    const realRoot = resolveAdditionalReadRoot(rawRoot, workspaceRoot);
+    const realRoot = resolveAdditionalReadRoot(rawRoot, workspaceRoot, stateDir);
     if (!realRoot) continue;
     try {
       const rootStat = statSync(realRoot);
@@ -374,6 +375,7 @@ export function isSafeReadTarget(
   workspaceRoot: string,
   additionalWritableRoots?: readonly string[],
   additionalReadRoots?: readonly string[],
+  stateDir?: string,
 ): boolean {
   if (
     isWithinRoots([target], workspaceRoot, additionalWritableRoots) &&
@@ -381,5 +383,5 @@ export function isSafeReadTarget(
   ) {
     return true;
   }
-  return isWithinAdditionalReadRoots(target, workspaceRoot, additionalReadRoots);
+  return isWithinAdditionalReadRoots(target, workspaceRoot, additionalReadRoots, stateDir);
 }

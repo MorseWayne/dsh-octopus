@@ -27,17 +27,6 @@ import { createDefaultRoutingConfig, parseRoutingConfig, routingConfigFingerprin
 import { scenarioSchema } from '../src/core/reviewed-routing.ts';
 import { LocalAgentDiscovery, localAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
 import {
-  buildAgyPrintArgs,
-  buildAgyReadOnlySettings,
-  buildAgyStreamInput,
-  buildCodexExecArgs,
-  createAgyStreamParserState,
-  parseAgyJsonOutput,
-  parseAgyStreamLine,
-  parseCodexExecJsonl,
-  parseCodexStreamLine,
-} from '../src/adapter/dsh/local-agent-executor.ts';
-import {
   presentLocalAgentDelegateCall,
   presentLocalAgentDelegateResult,
   presentLocalAgentStatusCall,
@@ -411,77 +400,6 @@ test('4-tier local agent selection honors priority: one-time > category exceptio
   assert.equal(fallback.effort, 'high');
 });
 
-test('CLI arg builders enforce read-only vs write modes and parsers extract structured outputs', () => {
-  const codexRo = buildCodexExecArgs({ cliModel: 'gpt-6.2-astra', cliEffort: 'high', allowWrite: false, cwd: '/repo' });
-  assert.ok(codexRo.includes('--sandbox'));
-  assert.equal(codexRo[codexRo.indexOf('--sandbox') + 1], 'read-only');
-  assert.ok(codexRo.includes('model_reasoning_effort="high"'));
-
-  const codexRw = buildCodexExecArgs({ cliModel: 'gpt-6.2-astra', allowWrite: true, cwd: '/repo' });
-  assert.equal(codexRw[codexRw.indexOf('--sandbox') + 1], 'workspace-write');
-
-  const agyRo = buildAgyPrintArgs({ cliModel: 'gemini-4-neon-high', allowWrite: false, prompt: 'Inspect files' });
-  assert.ok(!agyRo.includes('--mode'), 'read-only AGY must not pass --mode plan');
-  assert.ok(agyRo.includes('--print='));
-  assert.equal(agyRo[agyRo.indexOf('--input-format') + 1], 'stream-json');
-  assert.equal(agyRo[agyRo.indexOf('--output-format') + 1], 'stream-json');
-  assert.ok(agyRo.includes('--sandbox'));
-  assert.ok(agyRo.includes('--disable-slash-commands'));
-  assert.ok(!agyRo.includes('--dangerously-skip-permissions'));
-  assert.ok(!agyRo.some(arg => arg.includes('Inspect files')), 'AGY prompt must travel via stdin, not argv');
-  const roSettingsRaw = agyRo[agyRo.indexOf('--settings') + 1];
-  assert.ok(roSettingsRaw);
-  const roSettings = JSON.parse(roSettingsRaw) as {
-    agentMode?: unknown;
-    toolPermission?: unknown;
-    enableTerminalSandbox?: unknown;
-    allowNonWorkspaceAccess?: unknown;
-    disableSlashCommands?: unknown;
-    permissions?: { deny?: string[] };
-  };
-  assert.deepEqual(roSettings, buildAgyReadOnlySettings());
-  assert.equal(roSettings.agentMode, '');
-  assert.equal(roSettings.toolPermission, 'proceed-in-sandbox');
-  assert.equal(roSettings.enableTerminalSandbox, true);
-  assert.equal(roSettings.allowNonWorkspaceAccess, false);
-  assert.equal(roSettings.disableSlashCommands, true);
-  assert.ok(roSettings.permissions?.deny?.includes('write_file(*)'));
-  assert.ok(roSettings.permissions?.deny?.includes('unsandboxed(*)'));
-  assert.ok(roSettings.permissions?.deny?.includes('mcp(*)'));
-  assert.ok(roSettings.permissions?.deny?.includes('command(rm)'));
-  assert.ok(!roSettings.permissions?.deny?.includes('command(*)'));
-
-  const agyStdin = JSON.parse(buildAgyStreamInput('Inspect files').trim()) as {
-    event?: string;
-    message?: { role?: string; content?: Array<{ type?: string; text?: string }> };
-  };
-  assert.equal(agyStdin.event, 'user');
-  assert.equal(agyStdin.message?.role, 'user');
-  assert.equal(agyStdin.message?.content?.[0]?.text, 'Inspect files');
-
-  const agyRw = buildAgyPrintArgs({ cliModel: 'gemini-4-neon-high', allowWrite: true, prompt: 'Edit files' });
-  assert.equal(agyRw[agyRw.indexOf('--mode') + 1], 'accept-edits');
-  assert.ok(agyRw.includes('--dangerously-skip-permissions'));
-  assert.ok(agyRw.includes('--disable-slash-commands'));
-  assert.ok(agyRw.includes('--print='));
-  assert.ok(!agyRw.includes('--settings'));
-
-  const codexParsed = parseCodexExecJsonl([
-    '{"type":"thread.started","thread_id":"thr-1"}',
-    '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Draft note"}}',
-    '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Final answer"}}',
-    '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}',
-  ].join('\n'));
-  assert.equal(codexParsed.threadId, 'thr-1');
-  assert.equal(codexParsed.response, 'Final answer');
-  assert.deepEqual(codexParsed.usage, { input_tokens: 100, output_tokens: 20 });
-
-  const agyParsed = parseAgyJsonOutput('some banner\n{"conversation_id":"c-1","status":"SUCCESS","response":"Done\\n","usage":{"total_tokens":50}}');
-  assert.equal(agyParsed.threadId, 'c-1');
-  assert.equal(agyParsed.response, 'Done');
-  assert.deepEqual(agyParsed.usage, { total_tokens: 50 });
-});
-
 test('discovery caches probes, supports forced refresh, and exposes no-store JSON status route', async () => {
   let probeCalls = 0;
   const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],
@@ -651,72 +569,6 @@ test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingE
   assert.deepEqual(savedValue.routing.localAgents?.hostCapabilities?.allowedTools, ['saved.unloaded']);
   assert.equal(savedValue.routing.localAgents?.exceptions.length, 1);
   editor.dispose();
-});
-
-test('streaming parsers handle Codex JSONL and AGY stream-json events incrementally', () => {
-  const agyArgs = buildAgyPrintArgs({ cliModel: 'gemini-4-neon-high', allowWrite: false, prompt: 'Check repo' });
-  assert.equal(agyArgs[agyArgs.indexOf('--output-format') + 1], 'stream-json');
-
-  assert.equal(parseCodexStreamLine('{"type":"thread.started","thread_id":"t-9"}')?.threadId, 't-9');
-  const cmdEvt = parseCodexStreamLine('{"type":"item.completed","item":{"id":"cmd-1","type":"command_execution","command":"git status","exit_code":0,"aggregated_output":"clean"}}');
-  assert.equal(cmdEvt?.kind, 'tool');
-  assert.match(cmdEvt?.summary ?? '', /git status.*exit 0/);
-  assert.equal(cmdEvt?.detail, 'clean');
-  assert.equal(cmdEvt?.transcript?.kind, 'tool');
-  if (cmdEvt?.transcript?.kind === 'tool') {
-    assert.equal(cmdEvt.transcript.command, 'git status');
-    assert.equal(cmdEvt.transcript.exitCode, 0);
-    assert.equal(cmdEvt.transcript.output, 'clean');
-    assert.equal(cmdEvt.transcript.status, 'completed');
-  }
-
-  const thinkEvt = parseCodexStreamLine('{"type":"item.completed","item":{"id":"r-1","type":"reasoning","text":"Checking imports"}}');
-  assert.equal(thinkEvt?.kind, 'thinking');
-  assert.match(thinkEvt?.summary ?? '', /Checking imports/);
-  assert.equal(thinkEvt?.transcript?.kind, 'thinking');
-
-  const agyState = createAgyStreamParserState();
-  const agyLines = [
-    '{"event":"init","conversation_id":"conv-42","init":{"model":"gemini-4-neon"}}',
-    '{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}',
-    '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"system_message"}}',
-    '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/repo/package.json"}}}}',
-    '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.4,"tool_info":{"name":"read_file","parameters":{"Path":"/repo/package.json"},"output":"89 lines"}}}',
-    '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"All checks pass\\n","usage":{"total_tokens":320}}}',
-    '{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"All checks pass\\n","usage":{"total_tokens":320}}}',
-  ];
-  const parsedEvents = agyLines.map(line => parseAgyStreamLine(line, agyState)).filter(Boolean);
-  assert.equal(parsedEvents.length, 5);
-  assert.equal(parsedEvents[0]?.threadId, 'conv-42');
-  assert.equal(parsedEvents[1]?.kind, 'tool');
-  assert.equal(parsedEvents[2]?.kind, 'tool');
-  if (parsedEvents[2]?.transcript?.kind === 'tool') {
-    assert.equal(parsedEvents[2].transcript.id, 'agy-step-2');
-    assert.equal(parsedEvents[2].transcript.toolName, 'read_file');
-    assert.equal(parsedEvents[2].transcript.summary, '/repo/package.json');
-    assert.equal(parsedEvents[2].transcript.output, '89 lines');
-    assert.equal(parsedEvents[2].transcript.status, 'completed');
-  }
-  assert.equal(parsedEvents[3]?.kind, 'message');
-  assert.equal(parsedEvents[4]?.kind, 'phase');
-
-  const toolErrEvt = parseAgyStreamLine(
-    '{"event":"step_update","step_update":{"step_index":4,"state":"ERROR","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/repo/a.ts"},"error":{"type":"TOOL_ERROR","message":"Permission denied for write_file"}}}}',
-    agyState,
-  );
-  assert.equal(toolErrEvt?.kind, 'tool');
-  if (toolErrEvt?.transcript?.kind === 'tool') {
-    assert.equal(toolErrEvt.transcript.status, 'failed');
-    assert.match(toolErrEvt.transcript.output ?? '', /Permission denied for write_file/);
-  }
-  const topErrEvt = parseAgyStreamLine('{"event":"error","error":{"message":"Quota exhausted"}}', agyState);
-  assert.equal(topErrEvt?.kind, 'error');
-  assert.match(topErrEvt?.summary ?? '', /Quota exhausted/);
-
-  const agyFinal = parseAgyJsonOutput(agyLines.join('\n'));
-  assert.equal(agyFinal.threadId, 'conv-42');
-  assert.equal(agyFinal.response, 'All checks pass');
-  assert.deepEqual(agyFinal.usage, { total_tokens: 320 });
 });
 
 test('LocalAgentRunTracker tracks live steps, filters by sessionId, and exposes HTTP list/cancel routes', async () => {
@@ -1047,37 +899,7 @@ test('P0: tracker persists runs across restart and reconciles interrupted live r
   }
 });
 
-test('P0: CLI resume args, prepareResume turns, cancel dedup, and surrogate-safe slicing', async () => {
-  // Initial Codex exec must NOT pass --ephemeral so codex exec resume can reload the session.
-  const initialCodex = buildCodexExecArgs({
-    cliModel: 'gpt-6.2-astra',
-    cliEffort: 'medium',
-    allowWrite: false,
-    cwd: '/tmp/repo',
-  });
-  assert.ok(!initialCodex.includes('--ephemeral'));
-
-  const resumedCodex = buildCodexExecArgs({
-    cliModel: 'gpt-6.2-astra',
-    cliEffort: 'high',
-    allowWrite: true,
-    cwd: '/tmp/repo',
-    resumeThreadId: 'thr-abc-123',
-  });
-  assert.equal(resumedCodex[0], 'exec');
-  assert.equal(resumedCodex[1], 'resume');
-  assert.ok(resumedCodex.includes('thr-abc-123'));
-  assert.ok(resumedCodex.includes('sandbox_mode="workspace-write"'));
-
-  const resumedAgy = buildAgyPrintArgs({
-    cliModel: 'gemini-4-neon-high',
-    allowWrite: false,
-    prompt: 'Follow up question',
-    resumeThreadId: 'conv-xyz-999',
-  });
-  assert.equal(resumedAgy[0], '--resume');
-  assert.equal(resumedAgy[1], 'conv-xyz-999');
-
+test('P0: prepareResume turns, cancel dedup, and surrogate-safe slicing', async () => {
   // Surrogate pair safety: 'a🚀b' has length 4 (🚀 is surrogate pair at indices 1..2).
   assert.equal(safeSlice('a🚀b', 2), 'a');
   assert.equal(safeSlice('a🚀b', 3), 'a🚀');

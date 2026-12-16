@@ -1,18 +1,16 @@
-import { lstatSync, realpathSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { DelegatedApprovalPolicy } from '../../core/agent-adapter.ts';
 import { hasTerminalOverrides, terminalAction, terminalFrame } from '../../core/agy-terminal-action.ts';
 import { isUnshareableHostTool } from '../../core/host-tool-policy.ts';
 import type { RequestPermissionParams, RequestPermissionResult } from '../engines/agy/acp/protocol.ts';
+import { canonicalIfExists } from '../sandbox/paths.ts';
 import {
-  canonicalIfExists,
-  codexAccountRoots,
-  codexStoreInUse,
-  isSensitivePathSegment,
-  isSubpath,
-  isWithinDirectory,
-} from '../sandbox/paths.ts';
+  hasSensitiveTargetInRoots,
+  isProtectedExternalReadPath,
+  isWithinAdditionalReadRoots,
+  isWithinRoots,
+  resolveRealPath,
+} from '../sandbox/path-policy.ts';
 import type { ConfinementMode } from '../sandbox/types.ts';
 
 export type DelegatedApprovalMode = 'auto' | 'file-only';
@@ -43,7 +41,7 @@ export interface DelegatedDecision {
 const MAX_COMMAND_BYTES = 16_384;
 
 const DANGEROUS_ENV_RE =
-  /(?:^|[\s;|&(])(?:export\s+|declare\s+(?:-[a-zA-Z]+\s+)*|typeset\s+(?:-[a-zA-Z]+\s+)*|env\s+(?:-[a-zA-Z]+\s+)*)?(?:LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|NODE_OPTIONS|PYTHONPATH|PYTHONSTARTUP|RUBYOPT|PERL5OPT|BASH_ENV|ENV|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_ASKPASS)\s*=/i;
+  /(?:^|[\s;|&(])(?:export\s+|declare\s+(?:-[a-zA-Z]+\s+)*|typeset\s+(?:-[a-zA-Z]+\s+)*|env\s+(?:-[a-zA-Z]+\s+)*)?(?:LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|NODE_OPTIONS|PYTHONPATH|PYTHONSTARTUP|RUBYOPT|PERL5OPT|BASH_ENV|ENV|PROMPT_COMMAND|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_ASKPASS)\s*=/i;
 
 const GIT_GLOBAL_FLAGS = String.raw`(?:\s+(?:(?:-[Cc]|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)(?:=\S+|\s+\S+)|--[a-z][a-z0-9-]*(?:=\S+)?))*`;
 
@@ -132,70 +130,31 @@ function isInteractionQuestion(req: RequestPermissionParams): boolean {
   return typeof req.toolCall?.toolCallId === 'string' && req.toolCall.toolCallId.startsWith('interaction_');
 }
 
-/** Canonicalizes an existing path or the deepest existing ancestor for new-file containment checks. */
-function canonicalForContainment(targetPath: string, baseDir: string): string | undefined {
-  const trimmed = targetPath.trim();
-  if (!trimmed || trimmed.includes('\0')) return undefined;
-  let candidate = path.isAbsolute(trimmed) ? trimmed : path.resolve(baseDir, trimmed);
-  const missingSuffix: string[] = [];
-  for (;;) {
-    try {
-      return path.resolve(realpathSync.native(candidate), ...missingSuffix);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+function extractValidatedArgvSuffix(req: RequestPermissionParams): { ok: true; suffix: string } | { ok: false } {
+  let seen: string | undefined;
+  for (const raw of [req.toolCall.rawInput, req.toolCall.args]) {
+    const rec = asRecord(raw);
+    if (!rec) continue;
+    const rawArgs = rec.args ?? rec.argv ?? rec.Args;
+    if (rawArgs === undefined) continue;
+    let formatted: string;
+    if (Array.isArray(rawArgs)) {
+      const parts: string[] = [];
+      for (const item of rawArgs) {
+        if (typeof item !== 'string' || item.includes('\0')) return { ok: false };
+        parts.push(item);
+      }
+      formatted = parts.join(' ');
+    } else if (typeof rawArgs === 'string') {
+      if (rawArgs.includes('\0')) return { ok: false };
+      formatted = rawArgs;
+    } else {
+      return { ok: false };
     }
-    try {
-      lstatSync(candidate);
-      return undefined; // e.g. dangling symlink
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
-    }
-    const parent = path.dirname(candidate);
-    if (parent === candidate) return undefined;
-    missingSuffix.unshift(path.basename(candidate));
-    candidate = parent;
+    if (seen !== undefined && seen !== formatted) return { ok: false };
+    seen = formatted;
   }
-}
-
-function isWithinAnyRoot(canonicalTarget: string, canonicalRoots: readonly string[]): boolean {
-  return canonicalRoots.some(root => isWithinDirectory(canonicalTarget, root));
-}
-
-function hitsSensitiveSegmentRelativeTo(canonicalTarget: string, canonicalRoots: readonly string[]): boolean {
-  for (const root of canonicalRoots) {
-    if (!isWithinDirectory(canonicalTarget, root)) continue;
-    const rel = path.relative(root, canonicalTarget);
-    if (!rel) return false;
-    if (rel.split(path.sep).some(isSensitivePathSegment)) return true;
-  }
-  return false;
-}
-
-const PROTECTED_SYSTEM_ROOTS = ['/etc', '/private/etc', '/proc', '/sys', '/dev', '/root'] as const;
-
-function hitsProtectedHostPath(canonicalTarget: string, stateDir?: string): boolean {
-  if (PROTECTED_SYSTEM_ROOTS.some(root => canonicalTarget === root || isSubpath(canonicalTarget, root))) {
-    return true;
-  }
-  const segments = canonicalTarget.split(path.sep).filter(Boolean);
-  if (segments.some(seg => seg !== '.git' && isSensitivePathSegment(seg))) return true;
-  const normalized = canonicalTarget.split(path.sep).join('/');
-  if (/(?:^|\/)(?:\.gemini|\.dsh\/agy-acp|\.dsh\/storages\/octopus\/agy-acp)(?:\/|$)/i.test(normalized)) {
-    return true;
-  }
-  const hostHome = canonicalIfExists(os.homedir());
-  if (hostHome) {
-    for (const rel of ['.ssh', '.aws', '.gnupg', '.kube', '.docker', path.join('.config', 'gh')]) {
-      const blocked = path.join(hostHome, rel);
-      if (canonicalTarget === blocked || isSubpath(canonicalTarget, blocked)) return true;
-    }
-  }
-  for (const root of codexAccountRoots(stateDir)) {
-    const store = canonicalIfExists(root) ?? path.resolve(root);
-    if (canonicalTarget === store || isSubpath(canonicalTarget, store)) return true;
-    if (isSubpath(store, canonicalTarget) && codexStoreInUse(root)) return true;
-  }
-  return false;
+  return { ok: true, suffix: seen ?? '' };
 }
 
 const STRUCTURED_EDIT_ARRAYS = ['Edits', 'edits', 'ReplacementChunks', 'chunks'] as const;
@@ -317,43 +276,54 @@ function checkCommandRedlines(
   if (!action) {
     return { ok: false, reason: 'unverified command or disallowed terminal metadata' };
   }
-  if (Buffer.byteLength(action.command, 'utf8') > MAX_COMMAND_BYTES) {
+  const argvPart = extractValidatedArgvSuffix(req);
+  if (!argvPart.ok) {
+    return { ok: false, reason: 'unverified command arguments' };
+  }
+  const fullCommand = argvPart.suffix ? `${action.command} ${argvPart.suffix}` : action.command;
+  if (Buffer.byteLength(fullCommand, 'utf8') > MAX_COMMAND_BYTES) {
     return { ok: false, reason: 'command exceeds maximum allowed size' };
   }
-  if (action.command.includes('\0')) {
+  if (fullCommand.includes('\0')) {
     return { ok: false, reason: 'invalid null byte in command' };
   }
-  const scanList = commandsToScan(action.command);
+  const scanList = commandsToScan(fullCommand);
   if (scanList.some(cmd => DANGEROUS_ENV_RE.test(cmd))) {
     return { ok: false, reason: 'dangerous environment variable override blocked' };
   }
-  // Check explicit env maps passed alongside CommandLine/argv.
+  // Check explicit env/environment maps passed alongside CommandLine/argv.
   for (const container of [asRecord(req.toolCall.rawInput), asRecord(req.toolCall.args)]) {
-    const envObj = asRecord(container?.env ?? container?.Env);
-    if (envObj && Object.keys(envObj).some(k => DANGEROUS_ENV_RE.test(`${k}=1`))) {
-      return { ok: false, reason: 'dangerous environment variable override blocked' };
+    if (!container) continue;
+    for (const [key, value] of Object.entries(container)) {
+      if (!/^(?:env|environment)$/i.test(key) || value === undefined) continue;
+      const envObj = asRecord(value);
+      if (!envObj) {
+        return { ok: false, reason: 'dangerous environment variable override blocked' };
+      }
+      for (const [envKey, envVal] of Object.entries(envObj)) {
+        if (typeof envVal !== 'string' || envVal.includes('\0') || DANGEROUS_ENV_RE.test(`${envKey}=1`)) {
+          return { ok: false, reason: 'dangerous environment variable override blocked' };
+        }
+      }
     }
   }
-  const dirCanonical = canonicalForContainment(action.directory, canonicalWorkspace);
   if (
     action.directory.split(/[\\/]/).includes('..') ||
-    !dirCanonical ||
-    !isWithinDirectory(dirCanonical, canonicalWorkspace)
+    !isWithinRoots([action.directory], canonicalWorkspace)
   ) {
     return { ok: false, reason: 'command cwd or location outside workspace' };
   }
-  if (hitsSensitiveSegmentRelativeTo(dirCanonical, [canonicalWorkspace])) {
+  if (hasSensitiveTargetInRoots([action.directory], canonicalWorkspace)) {
     return { ok: false, reason: 'command cwd or location targets sensitive path' };
   }
   for (const loc of req.toolCall.locations ?? []) {
     if (typeof loc?.path !== 'string' || !loc.path.trim()) {
       return { ok: false, reason: 'unverified command location' };
     }
-    const locCanonical = canonicalForContainment(loc.path, canonicalWorkspace);
-    if (!locCanonical || !isWithinDirectory(locCanonical, canonicalWorkspace)) {
+    if (!isWithinRoots([loc.path], canonicalWorkspace)) {
       return { ok: false, reason: 'command cwd or location outside workspace' };
     }
-    if (hitsSensitiveSegmentRelativeTo(locCanonical, [canonicalWorkspace])) {
+    if (hasSensitiveTargetInRoots([loc.path], canonicalWorkspace)) {
       return { ok: false, reason: 'command cwd or location targets sensitive path' };
     }
   }
@@ -420,10 +390,6 @@ export function decideDelegatedPermission(
   }
 
   const canonicalWorkspace = canonicalIfExists(ctx.workspaceRoot) ?? path.resolve(ctx.workspaceRoot);
-  const readRoots = [
-    canonicalWorkspace,
-    ...(ctx.additionalReadRoots ?? []).map(r => canonicalIfExists(r) ?? path.resolve(r)),
-  ];
 
   // 1. Terminal execution
   if (call.kind === 'execute' || terminal) {
@@ -445,11 +411,10 @@ export function decideDelegatedPermission(
       return deny(toolName, 'unverified edit target');
     }
     for (const raw of targets) {
-      const resolved = canonicalForContainment(raw, canonicalWorkspace);
-      if (!resolved || !isWithinDirectory(resolved, canonicalWorkspace)) {
+      if (!isWithinRoots([raw], canonicalWorkspace)) {
         return deny(toolName, 'edit target outside workspace');
       }
-      if (hitsSensitiveSegmentRelativeTo(resolved, [canonicalWorkspace])) {
+      if (hasSensitiveTargetInRoots([raw], canonicalWorkspace)) {
         return deny(toolName, 'sensitive or protected path blocked');
       }
     }
@@ -464,21 +429,24 @@ export function decideDelegatedPermission(
     const targets = extractTargets(req, true);
     if (targets === null) return deny(toolName, 'unverified read target');
     for (const raw of targets) {
-      const resolved = canonicalForContainment(raw, canonicalWorkspace);
+      const resolved = resolveRealPath(raw, canonicalWorkspace);
       if (!resolved) return deny(toolName, 'unverified read target');
-      if (hitsProtectedHostPath(resolved, ctx.stateDir)) {
+      if (isWithinRoots([raw], canonicalWorkspace)) {
+        if (hasSensitiveTargetInRoots([raw], canonicalWorkspace)) {
+          return deny(toolName, 'sensitive or protected path blocked');
+        }
+        continue;
+      }
+      if (isProtectedExternalReadPath(resolved, ctx.stateDir)) {
         return deny(toolName, 'sensitive or protected path blocked');
       }
-      if (!isWithinAnyRoot(resolved, readRoots)) {
+      if (!isWithinAdditionalReadRoots(raw, canonicalWorkspace, ctx.additionalReadRoots, ctx.stateDir)) {
         return deny(
           toolName,
           ctx.additionalReadRoots?.length
             ? 'path outside workspace and permitted read_paths (pass external docs in read_paths or screenshots in image_paths)'
             : 'path outside permitted workspace (pass external docs in read_paths or screenshots in image_paths)',
         );
-      }
-      if (hitsSensitiveSegmentRelativeTo(resolved, readRoots)) {
-        return deny(toolName, 'sensitive or protected path blocked');
       }
     }
     return allow();

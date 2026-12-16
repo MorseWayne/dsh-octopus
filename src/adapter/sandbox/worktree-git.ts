@@ -85,13 +85,14 @@ export function resolveLinkedWorktreeGit(workspaceRoot: string): LinkedWorktreeG
 const SAFE_BRANCH_PREFIX = 'octopus/';
 
 /**
- * Builds Linux `bwrap` bind arguments enabling safe local `git add` / `git commit` inside a
- * linked worktree while keeping `<worktree>/.git`, `<common>/config`, `<common>/hooks`,
- * `<common>/HEAD`, `<common>/index`, `<common>/packed-refs`, and `refs/heads/main` strictly read-only.
+ * Returns the minimal set of Git directories inside `<commonDir>` that must be writable to allow
+ * safe local `git add` / `git commit` inside a linked `octopus/*` worktree, while keeping
+ * `<worktree>/.git`, `<common>/config`, `<common>/hooks`, `<common>/HEAD`, `<common>/index`,
+ * `<common>/packed-refs`, and `refs/heads/main` strictly read-only.
  *
- * Only grants ref writes under the dedicated `refs/heads/octopus/` namespace (never top-level `refs/heads/`).
+ * Shared by both Linux `bwrap` confinement (AGY / OpenCode) and Codex `workspaceWrite` `writableRoots`.
  */
-export function buildSafeWorktreeGitBindArgs(
+export function resolveSafeWorktreeGitWritableDirs(
   workspaceRoot: string,
   allowedBranchPrefix = SAFE_BRANCH_PREFIX,
 ): string[] {
@@ -122,7 +123,21 @@ export function buildSafeWorktreeGitBindArgs(
       } catch { /* reflog directory is optional */ }
     }
   }
+  return writableDirs;
+}
 
+/**
+ * Builds Linux `bwrap` bind arguments enabling safe local `git add` / `git commit` inside a
+ * linked worktree while keeping `<worktree>/.git`, `<common>/config`, `<common>/hooks`,
+ * `<common>/HEAD`, `<common>/index`, `<common>/packed-refs`, and `refs/heads/main` strictly read-only.
+ */
+export function buildSafeWorktreeGitBindArgs(
+  workspaceRoot: string,
+  allowedBranchPrefix = SAFE_BRANCH_PREFIX,
+): string[] {
+  const layout = resolveLinkedWorktreeGit(workspaceRoot);
+  if (!layout) return [];
+  const writableDirs = resolveSafeWorktreeGitWritableDirs(workspaceRoot, allowedBranchPrefix);
   // Mount `<commonDir>` read-only first so linked worktrees under private `/tmp` can still
   // read `config`/`HEAD`/`packed-refs`, then selectively open only safe writable subtrees.
   const args: string[] = ['--ro-bind', layout.commonDir, layout.commonDir];

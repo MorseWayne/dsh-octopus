@@ -79,7 +79,7 @@ function select(host: Host, member: ManualMember, mode: 'merge' | 'cleanup' | 'r
         !isDeepStrictEqual(host.tracker.turnResult(runId, turn)?.evidence, run.evidence) ||
         (run.agent === 'opencode' && (!run.threadId || run.threadId !== run.evidence.threadId)))
       throw new Error('native_unauthorized');
-  } else if (run.agent === 'opencode' || hasNativeGuard(wt.path)) throw new Error('native_unauthorized');
+  } else if (hasNativeGuard(wt.path)) throw new Error('native_unauthorized');
   if (host.tracker.hasOtherWorktreeOwner(runId, wt))
     throw new Error('checkout_has_another_owner');
   host.tracker.assertRunPersisted(runId);

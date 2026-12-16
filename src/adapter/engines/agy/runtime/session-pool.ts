@@ -5,7 +5,7 @@ import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
 import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
 import { agyPromptInput } from '../acp/protocol.ts'
-import { cancelled, codexAccountRoots, codexStoreInUse, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
+import { cancelled, codexStoreInUse, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -63,7 +63,14 @@ import {
   type UsageTotals,
 } from '../../../../core/agy-types.ts'
 
-import { delegatedPermission, describeDelegatedDenial, type DelegatedPermissions } from './delegated-permission.ts'
+import { decideDelegatedPermission, type DelegatedDecision } from '../../../acp/delegated-policy.ts'
+import type { DelegatedApprovalPolicy } from '../../../../core/agent-adapter.ts'
+export interface DelegatedPermissions {
+  approvalPolicy?: DelegatedApprovalPolicy
+  bridgeServerName?: string
+  bridgeTools?: readonly string[] | undefined
+  additionalReadRoots?: readonly string[] | undefined
+}
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { inspectAccountAuthStatus } from './account-store.ts'
 import { UsageStore } from './usage-store.ts'
@@ -1727,30 +1734,39 @@ export class AcpSessionPool extends EventEmitter {
 
       stage = 'restricted process startup'
       const safeReadOnlyModes = new Set(['default', 'plan'])
-      const permission = async (req: RequestPermissionParams) => {
+      const evaluatePermission = (req: RequestPermissionParams): DelegatedDecision => {
         try {
           const current = validate()
-          if (!sessionId || req.sessionId !== sessionId) return cancelled()
+          if (!sessionId || req.sessionId !== sessionId) return { result: cancelled() }
           if (stage === 'prompt execution') {
             options.onPhase?.('activity')
             options.observeToolRequest?.(req.toolCall)
           }
-          return delegatedPermission(req, current, options)
+          if (current.mode !== 'read-only' && current.mode !== 'workspace-write') {
+            return { result: cancelled() }
+          }
+          return decideDelegatedPermission(req, {
+            mode: current.mode,
+            approvalPolicy: options.approvalPolicy,
+            workspaceRoot: current.workspaceRoot,
+            additionalReadRoots: options.additionalReadRoots,
+            bridgeServerName: options.bridgeServerName,
+            bridgeTools: options.bridgeTools,
+            stateDir: this.deps.stateDir,
+          })
         } catch {
           local.abort()
-          return cancelled()
+          return { result: cancelled() }
         }
       }
       const observePermission = async (req: RequestPermissionParams) => {
-        const decision = await permission(req)
+        const evaluated = evaluatePermission(req)
+        const decision = evaluated.result
         if (stage === 'prompt execution' && req.sessionId === sessionId && !signal.aborted &&
             permissionWasDenied(decision.outcome, req.options ?? [])) {
           policyDenials++
           denialOffset = text.length
-          let detail = { tool: 'tool', reason: 'permission policy' }
-          try {
-            detail = describeDelegatedDenial(req, authority(), options)
-          } catch { /* keep generic fallback if authority already expired */ }
+          const detail = evaluated.denied ?? { tool: req.toolCall?.name ?? req.toolCall?.kind ?? 'tool', reason: 'permission policy' }
           const formatted = `#${policyDenials} (${detail.tool}): ${detail.reason}`
           recentDenials.push(formatted)
           if (recentDenials.length > 4) recentDenials.shift()

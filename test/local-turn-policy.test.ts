@@ -151,25 +151,23 @@ test('approval cannot pick an executor, relax review or switch the original acco
   assert.equal(tracker.get(first.runId)?.turns, 3);
 });
 
-test('a legacy Team whitelist cannot enable a generic OpenCode bridge', async t => {
+test('confined OpenCode honors host MCP whitelist and read-only opt-in rules like AGY', async t => {
   const { tools, routing, local, tracker, delegate, calls } = fixture(t);
   routing.scenarioRoutes = { scout: { primary: { channel: 'local', agent: 'opencode', model: 'opencode/big-pickle' } } };
   const bridge = local.hostCapabilities!;
+  bridge.enabled = false;
+  bridge.allowWhitelistInReadOnly = false;
+  bridge.allowedTools = ['team_task_get'];
+  const args = { category: 'scout', requiresMcpBridge: true };
+  // With host capabilities disabled, a turn requiring the MCP bridge is rejected.
+  assert.equal((await tools.previewRoute(args)).ok, false);
   bridge.enabled = true;
   bridge.allowWhitelistInReadOnly = true;
-  bridge.allowedTools = ['mnemon_recall'];
-  const args = { category: 'scout', requiresMcpBridge: true };
   const preview = await tools.previewRoute(args);
-  assert.ok(!preview.ok && /opencode_denied/.test(preview.error));
-  const dispatch = () => delegate({ constraints: { requiresMcpBridge: true }, run_in_background: true });
-  await assert.rejects(dispatch(), /opencode_denied/);
-  bridge.allowedTools = ['team_task_get'];
-  bridge.allowWhitelistInReadOnly = false;
-  assert.equal((await tools.previewRoute(args)).ok, false);
-  bridge.allowWhitelistInReadOnly = true;
-  assert.equal((await tools.previewRoute(args)).ok, false);
-  await assert.rejects(dispatch(), /opencode_denied/);
-  assert.equal((await tools.startRunFromUi({ ...args, prompt: 'query' })).ok, false);
+  assert.ok(preview.ok && preview.selection.agent === 'opencode');
+  // Without host tools available in the mock ctx, starting a turn with requiresMcpBridge fails closed cleanly.
+  const start = await tools.startRunFromUi({ ...args, prompt: 'query' });
+  assert.equal(start.ok, false);
   assert.equal(tracker.list().length, 0);
   assert.equal(calls.length, 0);
 });
@@ -270,15 +268,15 @@ test('handoff drops direct writes and external read paths, and looser policy can
 
 test('direct dispatch and preview check the actual payload before choosing a configured executor', async t => {
   const { tools, routing, delegate, calls, tracker, reference, wait } = fixture(t);
-  const primary = { channel: 'local', agent: 'opencode', model: 'opencode/big-pickle' } as const;
+  const primary = { channel: 'local', agent: 'codex', model: 'model' } as const;
   const fallback = { ...primary, agent: 'agy', model: 'model' };
   routing.scenarioRoutes = { scout: { primary, fallback } };
   const request = { category: 'scout' };
   const preview = await tools.previewRoute({ ...request, requiresAdditionalReadRoots: true });
   assert.ok(preview.ok && preview.selection.agent === 'agy');
-  const explicit = await tools.previewRoute({ ...request, agent: 'opencode', requiresAdditionalReadRoots: true });
+  const explicit = await tools.previewRoute({ ...request, agent: 'codex', requiresAdditionalReadRoots: true });
   assert.ok(!explicit.ok && /additional read paths/.test(explicit.error));
-  await assert.rejects(delegate({ agent: 'opencode', read_paths: [reference] }), /additional read paths/);
+  await assert.rejects(delegate({ agent: 'codex', read_paths: [reference] }), /additional read paths/);
   await assert.rejects(delegate({ read_paths: [join(reference, 'secret-filename')] }),
     err => err instanceof Error && /does not exist/.test(err.message) && !err.message.includes('secret-filename'));
   assert.equal(tracker.list().length, 0);
@@ -287,12 +285,25 @@ test('direct dispatch and preview check the actual payload before choosing a con
   assert.deepEqual(calls[0]?.additionalReadRoots, [reference]);
   assert.equal(calls[0]?.allowWrite, false);
 
-  // The fixture advertises a vision model even on the text-only endpoint.
-  routing.scenarioRoutes.scout = { primary, fallback: { ...primary, agent: 'codex', model: 'model' } };
+  // Register a text-only custom endpoint to verify inline image attachment fallback.
+  tools.adapterRegistry.register({
+    manifest: { ...BUILTIN_AGENT_MANIFESTS.agy, id: 'text-primary', label: 'Text Primary', multiAccount: false,
+      supportsImageAttachments: false, supportsAdditionalReadRoots: false },
+    async probe() {
+      return { id: 'text-primary', label: 'Text Primary', enabled: true, available: true, probedAt: 1,
+        models: [{ id: 'model', label: 'Model', efforts: [], imageInput: true }] };
+    },
+    async executeTurn(req) {
+      calls.push(req);
+      return { durationMs: 1, response: 'reply', threadId: req.resumeThreadId ?? 'thread' };
+    },
+  });
+  const textPrimary = { channel: 'local', agent: 'text-primary', model: 'model' } as const;
+  routing.scenarioRoutes.scout = { primary: textPrimary, fallback: { ...primary, agent: 'codex', model: 'model' } };
   await delegate({ constraints: { requiresImage: true }, image_paths: [], read_paths: [] });
-  assert.equal(calls[1]?.agent, 'opencode');
+  assert.equal(calls[1]?.agent, 'text-primary');
   const images = [{ mimeType: 'image/png', dataBase64: 'YWJj' }];
-  const refused = await tools.startRunFromUi({ ...request, agent: 'opencode', prompt: 'Inspect', images });
+  const refused = await tools.startRunFromUi({ ...request, agent: 'text-primary', prompt: 'Inspect', images });
   assert.ok(!refused.ok && /image attachments/.test(refused.error));
   const accepted = await tools.startRunFromUi({ ...request, prompt: 'Inspect', images });
   assert.ok(accepted.ok);
@@ -481,8 +492,17 @@ test('a shared handoff needs a confined, authorized target and restores ownershi
   const id = tracker.start({ cwd: wt.path, worktree: wt, sessionId: 'owner', agent: 'codex',
     readOnly: false, readPaths: [reference], model: 'model', category: 'deep', description: 'source', background: true });
   tracker.finish(id, { phase: 'completed', response: 'ready', threadId: 'source-thread' });
+  tools.adapterRegistry.register({
+    manifest: { ...BUILTIN_AGENT_MANIFESTS.agy, id: 'readonly-ext', label: 'RO Ext', multiAccount: false,
+      executionBoundary: 'read-only', supportsWorktreeConfinement: false },
+    async probe() {
+      return { id: 'readonly-ext', label: 'RO Ext', enabled: true, available: true, probedAt: 1,
+        models: [{ id: 'model', label: 'Model', efforts: [] }] };
+    },
+    async executeTurn() { return { response: 'ok', durationMs: 1 }; },
+  });
   const handoff = (targetAgent = 'agy') => tools.handoffRunFromUi(id, { targetAgent, shareWorktree: true });
-  assert.equal((await handoff('opencode')).ok, false);
+  assert.equal((await handoff('readonly-ext')).ok, false);
   state.available = false;
   assert.equal((await handoff()).ok, false);
   state.available = true;
@@ -597,8 +617,17 @@ test('a vision extension can receive inline images on new and bound turns withou
   assert.ok(!roots.ok && /additional read paths/.test(roots.error) && !/image attachments/.test(roots.error));
   const bridge = await tools.startRunFromUi({ ...start, requiresMcpBridge: true });
   assert.ok(!bridge.ok && /compatible host tool bridge/.test(bridge.error));
-  const opencode = await tools.startRunFromUi({ ...start, agent: 'opencode' });
-  assert.ok(!opencode.ok && /image attachments/.test(opencode.error));
+  tools.adapterRegistry.register({
+    manifest: { ...BUILTIN_AGENT_MANIFESTS.agy, id: 'text-only-ext', label: 'Text Ext', multiAccount: false,
+      supportsImageAttachments: false, supportsAdditionalReadRoots: false },
+    async probe() {
+      return { id: 'text-only-ext', label: 'Text Ext', enabled: true, available: true, probedAt: 1,
+        models: [{ id: 'text', label: 'text', efforts: [] }] };
+    },
+    async executeTurn() { return { response: 'ok', durationMs: 1 }; },
+  });
+  const textOnly = await tools.startRunFromUi({ ...start, agent: 'text-only-ext' });
+  assert.ok(!textOnly.ok && /image attachments/.test(textOnly.error));
   assert.equal(calls.length, 2);
 });
 

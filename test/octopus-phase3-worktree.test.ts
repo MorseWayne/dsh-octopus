@@ -14,7 +14,7 @@ import { createAgyAttemptTimer, createDefaultLocalAgentsConfig } from '../src/co
 import type { LocalAgentRunSnapshot } from '../src/core/local-agent-runs.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
-import { delegatedPermission } from '../src/adapter/engines/agy/runtime/delegated-permission.ts';
+import { decideDelegatedPermission } from '../src/adapter/acp/delegated-policy.ts';
 import { delegatedStateRoots } from '../src/adapter/engines/agy/runtime/session-cleanup.ts';
 import { NativeHarness, OfflineAdapter } from './helpers.ts';
 
@@ -336,21 +336,17 @@ test('read-only bridge grants bind both server and tool, and reviews run after b
     options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }] } as const;
   const options = { ...frame, options: [...frame.options] };
   const bridge = { bridgeServerName: 'fixture', bridgeTools: ['read_image'] };
-  assert.equal(delegatedPermission(options, policy, bridge).outcome.outcome, 'selected');
+  assert.equal(decideDelegatedPermission(options, { mode: policy.mode, workspaceRoot: cwd, ...bridge }).result.outcome.outcome, 'selected');
   for (const denied of [{}, { ...bridge, bridgeServerName: 'other' }, { ...bridge, bridgeTools: [] }]) {
-    assert.equal(delegatedPermission(options, policy, denied).outcome.outcome, 'cancelled');
+    assert.equal(decideDelegatedPermission(options, { mode: policy.mode, workspaceRoot: cwd, ...denied }).result.outcome.outcome, 'cancelled');
   }
   for (const command of ['pwd', 'npm test', 'git push origin main']) {
-    const reviewPerm = delegatedPermission({ ...options, toolCall: { ...frame.toolCall, name: 'run_command',
-      rawInput: { CommandLine: command, Cwd: cwd } } }, { ...policy, mode: 'workspace-write' }, {
-      approvalPolicy: 'review',
-    });
+    const reviewPerm = decideDelegatedPermission({ ...options, toolCall: { ...frame.toolCall, name: 'run_command',
+      rawInput: { CommandLine: command, Cwd: cwd } } }, { mode: 'workspace-write', workspaceRoot: cwd, approvalPolicy: 'review' }).result;
     // Legacy `review` conservatively maps to `file-only`, blocking shell commands.
     assert.equal(reviewPerm.outcome.outcome, 'cancelled');
-    const autoPerm = delegatedPermission({ ...options, toolCall: { ...frame.toolCall, name: 'run_command',
-      rawInput: { CommandLine: command, Cwd: cwd } } }, { ...policy, mode: 'workspace-write' }, {
-      approvalPolicy: 'auto',
-    });
+    const autoPerm = decideDelegatedPermission({ ...options, toolCall: { ...frame.toolCall, name: 'run_command',
+      rawInput: { CommandLine: command, Cwd: cwd } } }, { mode: 'workspace-write', workspaceRoot: cwd, approvalPolicy: 'auto' }).result;
     assert.equal(autoPerm.outcome.outcome, command === 'git push origin main' ? 'cancelled' : 'selected');
   }
 });

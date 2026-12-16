@@ -253,8 +253,7 @@ export function TaskForm({
   const modelValue = model ? JSON.stringify({ channel: 'local', agent, model }) : '';
   const ocModel = agent === 'opencode' ? ocStatus?.models.find(m => m.id === model && openCodeAccess(ocStatus, m)) : undefined;
   const isNativeModel = !!ocModel && nativeLoginModel(ocModel);
-  const imageTurn = agent === 'opencode' && attachments.images.length > 0;
-  const nativeReadOnly = imageTurn || (isNativeModel && !ocModel?.openCode?.workspaceTool);
+  const nativeReadOnly = isNativeModel && !ocModel?.openCode?.workspaceTool;
   const modelIssue = agent === 'opencode' && (openCodeIssue(ocStatus, t) || (model && !ocModel && t('routeStaleModel')));
   const unavailable = !!pin && (!selected || agent !== pin.agent || !accountsReady);
   const accountLabel = t(agent === 'opencode' ? 'routeLegacyBinding' : 'octopusAccount');
@@ -325,13 +324,11 @@ export function TaskForm({
     if (attachments.readingImages) return;
     if (attachments.images.length) args.requiresImage = true;
     if (args.requiresImage && agent === 'opencode') {
-      if (!isNativeModel || !ocModel?.imageInput || args.requiresResume) {
-        setError(zh ? '请选择支持图片的已登录模型，使用全新只读任务并关闭续聊。'
-          : 'Choose a signed-in image model and a new read-only task without resume.');
+      if (!isNativeModel || !ocModel?.imageInput) {
+        setError(zh ? '请选择支持图片的已登录 OpenCode 模型。'
+          : 'Choose a signed-in OpenCode model that supports image input.');
         return;
       }
-      args.writeMode = 'read-only';
-      delete args.effort;
     }
     setBusy(true);
     setError('');
@@ -590,7 +587,7 @@ export function TaskForm({
             {pins}
             <label>
               {t('octopusEffort')}
-              {imageTurn || (isNativeModel && !ocModel?.efforts.length)
+              {isNativeModel && !ocModel?.efforts.length
                 ? <input key={`effort-native:${resetEpoch}`} disabled value="" placeholder={t('routeDefaultEffort')} />
                 : <input key={`effort-default:${resetEpoch}`} name="effort" placeholder={t('octopusAuto')} />}
             </label>
@@ -606,7 +603,7 @@ export function TaskForm({
                 onChange={clearFeedback}
                 options={[
                   { value: '', label: t('octopusDefault') },
-                  ...['auto', 'review', 'file-only'].map((p) => ({
+                  ...['auto', 'file-only'].map((p) => ({
                     value: p,
                     label: executionLabel(p, t),
                   })),

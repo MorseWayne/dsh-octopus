@@ -1,6 +1,29 @@
-import { parseVariants } from './catalog.ts';
+import { sortEfforts } from '../../../core/local-agents.ts';
+import { isOpenCodeEffortId } from '../../../core/opencode.ts';
 import { loginModel, type LoginCapabilities } from '../../../core/opencode-login.ts';
 import { catalogId, catalogModel, connectionLimit, modelLimit, providerLimit, type ProviderSnapshot } from '../../../core/opencode-providers.ts';
+
+const maxVariants = 64;
+
+function parseVariants(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw) || raw.length > maxVariants) return [];
+  const seen = new Set<string>();
+  const valid = new Set<string>();
+  for (const variant of raw) {
+    if (!record(variant) || !isOpenCodeEffortId(variant.id)) continue;
+    const id = variant.id;
+    if (seen.has(id)) { valid.delete(id); continue; }
+    seen.add(id);
+    const settings = variant.settings;
+    if ((variant.disabled !== undefined && variant.disabled !== false) ||
+        (variant.enabled !== undefined && variant.enabled !== true) ||
+        (settings !== undefined && (!record(settings) ||
+          (settings.disabled !== undefined && settings.disabled !== false) ||
+          (settings.reasoningEffort !== undefined && settings.reasoningEffort !== id)))) continue;
+    valid.add(id);
+  }
+  return sortEfforts(valid);
+}
 
 type Row = Record<string, unknown>;
 type Source = ProviderSnapshot['sources'][number];

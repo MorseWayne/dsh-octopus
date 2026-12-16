@@ -48,25 +48,12 @@ export function signedInOpenCodeAdapter(
 
 export function createOpenCodeAdapter(
   stateDir: string,
-  optionsOrUnused?: OpenCodeAdapterOptions | unknown,
-  _unusedIdentities?: unknown,
-  _unusedRoutingAccounts?: unknown,
-  legacyLogin?: NativeLogin,
+  adapterOptions: OpenCodeAdapterOptions = {},
 ): AgentAdapter {
-  const opts: OpenCodeAdapterOptions =
-    optionsOrUnused &&
-    typeof optionsOrUnused === 'object' &&
-    ('confinement' in optionsOrUnused ||
-      'login' in optionsOrUnused ||
-      'authCooldown' in optionsOrUnused ||
-      'defaultModel' in optionsOrUnused)
-      ? (optionsOrUnused as OpenCodeAdapterOptions)
-      : { ...(legacyLogin ? { login: legacyLogin } : {}) };
-
-  const confinement = opts.confinement ?? createAgentConfinement({ stateDir });
-  const login = opts.login;
-  const authCooldown = opts.authCooldown ?? createOpenCodeAuthCooldown();
-  let observedDefaultModel = opts.defaultModel ?? readConfiguredOpenCodeDefaultModel();
+  const confinement = adapterOptions.confinement ?? createAgentConfinement({ stateDir });
+  const login = adapterOptions.login;
+  const authCooldown = adapterOptions.authCooldown ?? createOpenCodeAuthCooldown();
+  let observedDefaultModel = adapterOptions.defaultModel ?? readConfiguredOpenCodeDefaultModel();
 
   const applyModelPreferences = (status: LocalAgentStatus): LocalAgentStatus => {
     if (!status.models.length) return status;
@@ -108,7 +95,7 @@ export function createOpenCodeAdapter(
 
     async probe(entry, options): Promise<LocalAgentStatus> {
       authCooldown.clear();
-      observedDefaultModel = opts.defaultModel ?? readConfiguredOpenCodeDefaultModel() ?? observedDefaultModel;
+      observedDefaultModel = adapterOptions.defaultModel ?? readConfiguredOpenCodeDefaultModel() ?? observedDefaultModel;
       const manifest = buildManifest();
       const base = {
         manifest,
@@ -184,16 +171,10 @@ export function createOpenCodeAdapter(
       });
 
       const bridge = run.capabilityBridge;
-      const openCodeContext = bridge?.openCode;
-      const bridgeServerName = openCodeContext?.serverName ?? bridge?.serverName;
-      const bridgeTools = openCodeContext?.toolNames ?? bridge?.toolNames;
+      const bridgeServerName = bridge?.serverName;
+      const bridgeTools = bridge?.toolNames;
       const mcpServers = bridge
-        ? (http: boolean) => {
-            if (openCodeContext?.openLogin) {
-              return [openCodeContext.openLogin() as ReturnType<typeof bridge.toAcpMcpServer>];
-            }
-            return [bridge.toAcpMcpServer({ preferHttp: http })];
-          }
+        ? (http: boolean) => [bridge.toAcpMcpServer({ preferHttp: http })]
         : undefined;
 
       const executeWithPrompt = async (promptText: string) => {

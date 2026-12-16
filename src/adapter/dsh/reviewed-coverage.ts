@@ -8,8 +8,20 @@ import { LazyToolRegistry } from './lazy-tool-registry.ts';
 import { CoordinatorRegistry } from './coordinator-preset.ts';
 import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
 
-// The probes below use non-public host details. Only accept the tested implementation.
+// The probes below use non-public host details. Accept the baseline 0.3.x release line
+// (0.3.0-rc.2 and newer 0.3.x builds) alongside runtime prototype identity verification.
 export const VERIFIED_DSH = '0.3.0-rc.2';
+
+export function isCompatibleDshVersion(version: unknown): boolean {
+  if (typeof version !== 'string') return false;
+  if (version === VERIFIED_DSH) return true;
+  const match = /^0\.3\.(\d+)(?:-rc\.(\d+))?$/.exec(version.trim());
+  if (!match) return false;
+  const patch = Number(match[1]);
+  const rc = match[2] === undefined ? undefined : Number(match[2]);
+  if (patch > 0) return true;
+  return rc === undefined || rc >= 2;
+}
 
 export interface VerifiedPtcRoot {
   bindings(scope?: Agent, toolStep?: ToolStep): readonly ToolDefinition[];
@@ -38,7 +50,7 @@ export function hostPackageSources(ctx: Context) {
 export function verifiedToolsModule(ctx: Context) {
   for (const source of hostPackageSources(ctx)) try {
     const host = createRequire(source.resolve('@deepseek-ai/dsh-tools'));
-    if (host('@deepseek-ai/dsh-tools/package.json').version === VERIFIED_DSH &&
+    if (isCompatibleDshVersion(host('@deepseek-ai/dsh-tools/package.json').version) &&
         host('@deepseek-ai/dsh-tools').ToolsService.prototype === Object.getPrototypeOf(ctx.tools)) return host;
   } catch { /* optional install anchor */ }
   return undefined;
@@ -79,10 +91,10 @@ export function ownsNativeSkill(ctx: Context, agent: Agent, definition: ToolDefi
   if (!layers || scopeOf(agent.ctx) !== agent) return false;
   const pkg = '@deepseek-ai/dsh-tool-skill';
   for (const req of hostPackageSources(ctx)) try {
-    if (req(pkg + '/package.json').version !== VERIFIED_DSH) continue;
+    if (!isCompatibleDshVersion(req(pkg + '/package.json').version)) continue;
     const tool = createRequire(req.resolve(pkg));
     const registry = createRequire(tool.resolve('@deepseek-ai/dsh-skill'));
-    if (registry('@deepseek-ai/dsh-skill/package.json').version !== VERIFIED_DSH ||
+    if (!isCompatibleDshVersion(registry('@deepseek-ai/dsh-skill/package.json').version) ||
         Object.getPrototypeOf(ctx.get('skills')) !== registry('@deepseek-ai/dsh-skill').SkillRegistry.prototype ||
         registry('@deepseek-ai/dsh-scope').scopeOf(agent.ctx) !== agent) continue;
     for (const fiber of ctx.registry.get(req(pkg))?.fibers ?? []) {
@@ -106,7 +118,7 @@ export function hostToolCoverage(ctx: Context): HostToolCoverage {
   function prototypes(pkg: string, key: string): Set<object> {
     const result = new Set<object>();
     for (const req of sources) try {
-      if (req(`${pkg}/package.json`).version !== VERIFIED_DSH) continue;
+      if (!isCompatibleDshVersion(req(`${pkg}/package.json`).version)) continue;
       const proto = req(pkg)[key]?.prototype;
       if (proto) result.add(proto);
     } catch { /* optional host package, incompatible version, or distinct module graph */ }

@@ -72,26 +72,7 @@ test('only pre-existing OpenCode bindings retain revocation and account-scoped Z
   await ready('Removed. Review pinned scenarios.');
   props.status=await inventory();
   assert.ok(!props.status.models.some((m:{id:string})=>m.id==='studio/org/model:variant'));
-  click('Paid models',1);
-  assert.equal(button('Authorize for 24 hours').disabled,true);
-  const paid='opencode/review-pro';
-  const picker = render().controls.find(c=>c.tag==='picker' && c.props['aria-label']==='Choose a paid model')!;
-  assert.equal(picker.props.value, '');
-  assert.ok(picker.props.options.some((o:{value:string})=>o.value===paid));
-  picker.props.onChange(paid);
-  assert.equal(button('Authorize for 24 hours').disabled,true);
-  input('checkbox').onChange({currentTarget:{checked:true}});
-  click('Authorize for 24 hours');
-  await ready('Authorized for 24 hours.');
-  props.status=await inventory();
-  const holders=()=>props.status.accounts.filter((a:{models:string[]})=>a.models.includes(paid)).map((a:{label:string})=>a.label);
-  assert.deepEqual(holders(),['Research']);
-  click('Paid models (1)');
-  click('Revoke '+paid);
-  await ready('Authorization revoked.');
-  props.status=await inventory();
-  assert.deepEqual(holders(),[]);
-  assert.deepEqual(mock.state.actions,['hasBindings','list','remove','grantPaid','revokePaid'].map(a=>'opencode/'+a));
+  assert.deepEqual(mock.state.actions,['hasBindings','list','remove'].map(a=>'opencode/'+a));
   assert.equal(mock.state.invalid,false);
 });
 

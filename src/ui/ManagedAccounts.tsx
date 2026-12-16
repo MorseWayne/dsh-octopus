@@ -6,7 +6,6 @@ import type { AgentAccountStatus, LocalAgentStatus } from '../core/local-agents.
 import { AccountRequestError, canGrantZenBilling, codexLoginHint, hasOpenCodeBindings, manageAccounts,
   type ManagedExecutor, type ManagementList } from './account-client.ts';
 import { CodexAccounts } from './CodexAccounts.tsx';
-import { OpenCodePaidModels } from './OpenCodePaidModels.tsx';
 
 interface Props {
   agent: ManagedExecutor;
@@ -231,12 +230,7 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
         if (e.key === 'Escape' && !busy) { e.stopPropagation(); e.preventDefault(); done(''); }
         if (e.key === 'Enter' && e.target instanceof HTMLInputElement) { e.preventDefault(); confirm(); }
       }}>
-      {edit.action === 'paid' ? <OpenCodePaidModels key={status?.probedAt} row={edit.row} zh={zh} busy={busy}
-        status={canGrantPaid() ? status : undefined} expiresAt={expiresAt} disabled={disabled} onCancel={() => done('')}
-        onChange={action => void run(action, action.action === 'grantPaid'
-          ? text('已授权 24 小时，正在刷新模型列表。', 'Authorized for 24 hours. Refreshing models.')
-          : text('已撤销授权，正在刷新模型列表。', 'Authorization revoked. Refreshing models.'))} />
-        : showCodexLogin ? <CodexAccounts zh={zh} disabled={disabled || !canAddCodex} onFinish={(result, reason) => {
+      {showCodexLogin ? <CodexAccounts zh={zh} disabled={disabled || !canAddCodex} onFinish={(result, reason) => {
         done(result === 'succeeded' ? text('登录成功，已启用。', 'Signed in and enabled.') : result === 'cancelled' ? text('已取消登录。', 'Sign-in cancelled.') : '');
         if (reason) setError(codexLoginHint(reason, zh));
         else if (result === 'succeeded') {

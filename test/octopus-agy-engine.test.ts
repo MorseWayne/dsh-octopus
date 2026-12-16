@@ -14,8 +14,7 @@ import Commands from '@deepseek-ai/dsh-commands';
 import * as router from '../src/index.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
-import { delegatedPermission } from '../src/adapter/engines/agy/runtime/delegated-permission.ts';
-import { isDelegatedFileRead } from '../src/adapter/engines/agy/runtime/delegation-read.ts';
+import { decideDelegatedPermission } from '../src/adapter/acp/delegated-policy.ts';
 import { resolveDefaultBridgeScriptPath } from '../src/adapter/engines/agy/mcp/server.ts';
 import { NativeHarness, OfflineAdapter } from './helpers.ts';
 
@@ -106,28 +105,10 @@ describe('AGY co-install conflicts', { concurrency: 2 }, () => {
   });
 });
 
-test('strict child read gate limits native tools to regular files inside its workspace', async t => {
+test('read-only decideDelegatedPermission permits workspace inspection, rejects out-of-scope reads and honors file-only approval', async t => {
   const h = await NativeHarness.create();
   t.after(() => h.close());
-  const cwd = join(h.directory, 'child');
-  mkdirSync(cwd);
-  const file = join(cwd, 'file'), outside = join(h.directory, 'outside'), link = join(cwd, 'link');
-  writeFileSync(file, 'fixture'); writeFileSync(outside, 'private'); symlinkSync(outside, link);
-  const check = (path: string, name = 'view_file', kind = 'read') => isDelegatedFileRead({
-    sessionId: 'child', options: [{ kind: 'allow_once', optionId: 'yes', name: 'Allow' }],
-    toolCall: { toolCallId: 'r1', name, kind, rawInput: { AbsolutePath: path }, sessionUpdate: 'tool_call' },
-  }, cwd);
-  assert.equal(check(file), true);
-  assert.equal(check(outside), false);
-  assert.equal(check(link), false);
-  assert.equal(check(file, 'run_command', 'execute'), false);
-  assert.equal(check(file, 'write_file', 'edit'), false);
   assert.ok(existsSync(resolveDefaultBridgeScriptPath()));
-});
-
-test('read-only delegatedPermission permits workspace inspection, rejects out-of-scope reads and honors file-only approval', async t => {
-  const h = await NativeHarness.create();
-  t.after(() => h.close());
   const cwd = join(h.directory, 'child');
   mkdirSync(join(cwd, 'src'), { recursive: true });
   const srcFile = join(cwd, 'src', 'app.ts');
@@ -138,16 +119,15 @@ test('read-only delegatedPermission permits workspace inspection, rejects out-of
   writeFileSync(envFile, 'SECRET=1\n');
   writeFileSync(outside, 'private\n');
   symlinkSync(outside, escapeLink);
-  const policy = { sessionId: 'child', mode: 'read-only' as const, workspaceRoot: cwd, approval: 'never' as const, preset: 'custom' as const };
   const evaluate = (name: string, kind: 'read' | 'search' | 'edit' | 'execute', rawInput: Record<string, unknown>, approvalPolicy: 'auto' | 'file-only' = 'auto') =>
-    delegatedPermission({
+    decideDelegatedPermission({
       sessionId: 'child',
       options: [
         { kind: 'allow_once', optionId: 'allow', name: 'Allow' },
         { kind: 'reject_once', optionId: 'deny', name: 'Deny' },
       ],
       toolCall: { toolCallId: 't1', name, kind, rawInput, sessionUpdate: 'tool_call' },
-    }, policy, { approvalPolicy });
+    }, { mode: 'read-only', workspaceRoot: cwd, approvalPolicy }).result;
 
   assert.deepEqual(evaluate('read_file', 'read', { Path: srcFile, StartLine: 1, EndLine: 20 }).outcome, { outcome: 'selected', optionId: 'allow' });
   assert.deepEqual(evaluate('grep_search', 'search', { SearchPath: join(cwd, 'src'), Query: 'ok' }).outcome, { outcome: 'selected', optionId: 'allow' });

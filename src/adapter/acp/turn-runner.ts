@@ -36,6 +36,19 @@ function normalizeUsage(usage: AcpUsage | undefined): Record<string, number> | u
  * Shared ACP delegated turn runner built on top of Layer 1 (`AgentConfinement`),
  * `AcpClient`, `decideDelegatedPermission`, and `createAcpTranscript`.
  */
+function mergeUsage(
+  first: Record<string, number> | undefined,
+  second: Record<string, number> | undefined,
+): Record<string, number> | undefined {
+  if (!first) return second;
+  if (!second) return first;
+  const merged: Record<string, number> = { ...first };
+  for (const [k, v] of Object.entries(second)) {
+    merged[k] = (merged[k] ?? 0) + v;
+  }
+  return merged;
+}
+
 export async function runAcpDelegatedTurn(
   dialect: AcpDialect,
   confinement: AgentConfinement,
@@ -193,6 +206,8 @@ export async function runAcpDelegatedTurn(
     promptActive = false;
     transcript.finishText();
 
+    let usage = normalizeUsage(promptResult.usage);
+
     // Some ACP peers (e.g. OpenCode 2.5.1) end the current prompt with `stopReason: 'cancelled'`
     // after a host `reject_once` decision. Run one bounded recovery prompt so the agent can report
     // completed work and the policy denial instead of aborting the entire turn.
@@ -220,6 +235,7 @@ export async function runAcpDelegatedTurn(
       );
       promptActive = false;
       transcript.finishText();
+      usage = mergeUsage(usage, normalizeUsage(promptResult.usage));
     }
 
     if (promptResult.stopReason === 'cancelled') {
@@ -230,7 +246,6 @@ export async function runAcpDelegatedTurn(
       throw new Error(`${dialect.id} completed without a final text answer (stopReason=${promptResult.stopReason})`);
     }
 
-    const usage = normalizeUsage(promptResult.usage);
     return {
       response: trimmed,
       threadId,

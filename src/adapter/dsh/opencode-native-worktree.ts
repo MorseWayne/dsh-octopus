@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { LocalAgentsConfig } from '../../core/local-agents.ts';
-import { sessionDirectory } from '../engines/opencode/session-state.ts';
+const sessionDirectory = (root: string, owner: string, run: string) =>
+  join(root, createHash('sha256').update(JSON.stringify([owner, run])).digest('hex'));
 import { readStoredRunSnapshot } from './local-agent-run-store.ts';
 import { runNativeGit } from './local-agent-worktree.ts';
 import type { BigIntStats } from 'node:fs';

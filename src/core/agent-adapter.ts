@@ -144,11 +144,11 @@ export const BUILTIN_AGENT_MANIFESTS = {
   },
   opencode: {
     id: 'opencode', label: 'OpenCode', atlasProvider: 'opencode', multiAccount: false, quotaGranularity: 'none',
-    anonymousWithExplicitKeys: true,
-    executionBoundary: 'read-only', supportsImageAttachments: false, supportsAdditionalReadRoots: false,
-    defaultEnabled: false, routingParticipation: 'explicit', mcpBridgeVerification: 'http-handshake', mcpBridgeScope: 'read-only',
-    supportsStrictReadOnly: true, supportsWorktreeConfinement: false, supportsNativeResume: true,
-    supportsLiveSteer: false, supportsMcpBridge: [],
+    executionBoundary: 'confined', supportsImageAttachments: true, supportsAdditionalReadRoots: true,
+    workspaceOperations: { readOnly: shellWorkspaceOperations, writable: shellWorkspaceOperations },
+    defaultEnabled: false, routingParticipation: 'explicit', mcpBridgeVerification: 'http-handshake', mcpBridgeScope: 'full',
+    supportsStrictReadOnly: true, supportsWorktreeConfinement: true, supportsNativeResume: true,
+    supportsLiveSteer: false, supportsMcpBridge: ['http'],
   },
 } as const satisfies Record<string, AgentCapabilityManifest>;
 

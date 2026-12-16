@@ -223,7 +223,8 @@ test('a fresh user selects and saves the full keyless ID without an account or a
 test('read-only shell routing requires native tools, a verified sandbox and the registered projection', () => {
   const entry = { id:'studio/chat', label:'studio/chat', efforts:[],
     openCode:{ anonymous:false, price:'unknown', origin:'native', workspaceTool:true } } as const;
-  const manifest = { ...BUILTIN_AGENT_MANIFESTS.opencode, workspaceOperations:{
+  const legacyRo = { ...BUILTIN_AGENT_MANIFESTS.opencode, executionBoundary: 'read-only' as const, supportsWorktreeConfinement: false, supportsMcpBridge: [] as const };
+  const manifest = { ...legacyRo, workspaceOperations:{
     readOnly:['requiresDirectoryListing','requiresWorkspaceSearch'], writable:[],
   }} as const;
   const base: LocalAgentStatus = { ...status(), manifest, models:[free,{...entry,efforts:[]}],
@@ -235,7 +236,7 @@ test('read-only shell routing requires native tools, a verified sandbox and the 
   assert.equal(choose(verified).model,entry.id);
   assert.throws(() => choose(base), /requiresShell/);
   assert.throws(() => choose(verified, {agent:'opencode',requestedModel:free.id}), /requiresShell/);
-  assert.throws(() => choose(verified, {manifests:BUILTIN_AGENT_MANIFESTS}), /requiresShell/);
+  assert.throws(() => choose(verified, {manifests:{...BUILTIN_AGENT_MANIFESTS, opencode: { ...legacyRo, workspaceOperations: undefined }}}), /requiresShell/);
   assert.throws(() => choose({...verified,signedIn:false}));
   assert.throws(() => choose({...verified,declared:{...base.declared!,httpMcp:false}}), /requiresShell/);
   for (const openCodeUse of ['image','edit','context','skill'])
@@ -265,7 +266,9 @@ test('automatic OpenCode can choose signed-in models alongside a keyless default
   assert.equal(choose(off, { scenarioRoutes: routes }).model, first.id);
   assert.throws(() => choose(off, { agent: 'opencode', requestedModel: 'same' }));
   assert.throws(() => choose(auto, { agent: 'opencode', requestedModel: second.id, accountId }));
-  assert.throws(() => choose(auto, { agent: 'opencode', requestedModel: first.id, constraints: { requiresMcpBridge: true } }));
+  assert.throws(() => choose(auto, { agent: 'opencode', requestedModel: first.id, constraints: { requiresMcpBridge: true } }), /opencode_mcp_handshake/);
+  const verifiedMixed = { ...mixed, verifiedMcpBridge: 'http' as const, declared: { httpMcp: true, loadSession: true, resume: false, fork: false, image: false } };
+  assert.equal(selectLocalAgentTarget(auto, [verifiedMixed], { ...request, agent: 'opencode', requestedModel: first.id, constraints: { requiresMcpBridge: true } }).model, first.id);
   assert.equal(selectLocalAgentTarget(auto, [{ ...mixed, models: [second] }], request).model, second.id);
 });
 
@@ -309,7 +312,7 @@ test('automatic selection, previews and fill require opt-in and positive anonymo
   }
   cfg.writePolicy='worktree';
   const fill=recommendScenarioRoutes([s],undefined,cfg);
-  assert.deepEqual(fill.engineering,{});
+  assert.equal(fill.engineering?.primary?.model,free.id);
   assert.equal(fill['code-review']!.primary?.model,free.id);
 });
 
@@ -324,9 +327,10 @@ test('manual selection never guesses a provider, identity, CLI alias, or a billa
   assert.equal(pick({agent,requestedModel:free.id}).accountId,undefined);
   for (const extra of [{agent,requestedModel:paid.id},{agent,requestedModel:keyed.id},{requestedModel:unknown.id},
     {agent,requestedModel:paid.id,accountId:personal}, {agent,requestedModel:'alpha'}, {agent,requestedModel:'Same name'},
-    {agent,requestedModel:free.id,accountId},{agent,writeBoundary:'workspace-write' as const},
+    {agent,requestedModel:free.id,accountId},
     {agent,requestedModel:witness.id,constraints:{requireFreeOpenCode:true}},
   ]) assert.throws(()=>pick(extra));
+  assert.equal(pick({agent,writeBoundary:'workspace-write' as const}).model,free.id);
   const paidOnly={...s,models:[paid,witness,unknown]};
   assert.throws(()=>pick({agent},paidOnly));
   assert.throws(()=>pick({agent,accountId},paidOnly));

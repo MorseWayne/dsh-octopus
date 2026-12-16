@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { isSensitivePathSegment } from '../../../sandbox/paths.ts'
-export { codexAccountRoots, codexStoreInUse, isSensitivePathSegment } from '../../../sandbox/paths.ts'
+export { codexStoreInUse } from '../../../sandbox/paths.ts'
 import {
   hasSensitiveTargetInRoots,
   isCanonicalCodexAccountPath,
@@ -9,14 +9,9 @@ import {
   isWithinRoots,
 } from '../../../sandbox/path-policy.ts'
 export {
-  MAX_EXPLICIT_READ_PATHS,
   hasSensitiveTargetInRoots,
-  isCodexAccountPath,
   isProtectedExternalReadPath,
-  isSafeReadTarget,
-  isWithinAdditionalReadRoots,
   isWithinRoots,
-  resolveAdditionalReadRoot,
   sanitizeAdditionalReadRoots,
   validateExplicitReadPaths,
 } from '../../../sandbox/path-policy.ts'
@@ -32,14 +27,10 @@ import {
   isInteractionQuestion,
 } from './command-risk.ts'
 export {
-  DANGEROUS_ENV_KEYS,
   assessCommandRisk,
   extractExecuteCommand,
   extractSecurityWarning,
   formatApprovalReason,
-  isInteractionQuestion,
-  type ExtractedExecuteCommand,
-  type HighRiskCommandMatch,
 } from './command-risk.ts'
 import { terminalFrame } from '../../../../core/agy-terminal-action.ts'
 import { isCoordinatorTool } from '../../../../core/coordinator.ts'
