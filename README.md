@@ -64,7 +64,7 @@ Open **Dispatch Center → Work style → Default mode for new sessions**:
 - **Use it for new sessions:** Select **Octopus Coordinator**. DSH saves this choice immediately, without saving unrelated drafts or changing existing sessions.
 - **Already sent a message?** The mode is locked. Select the default you want, then choose **Start a new session in …**. If another DSH preset is the default, Octopus displays it without replacing it.
 
-**Session mode determines when to delegate. Scenario routing determines who takes the task. File write policy determines where changes can go.** Enabling automatic routing does not make a Standard session delegate proactively. To choose the agent yourself, use **Workbench → New task** and specify the agent and model.
+**Octopus Coordinator** routes new `local_agent_delegate` calls by task category, difficulty, minimum required capabilities and saved rules. The model cannot pin an agent, account, model or reasoning effort. To choose the executor yourself, use **Workbench → New task** or explicitly request delegation in **Standard** mode. Enabling automatic routing alone does not trigger delegation in Standard mode.
 
 ## Parallel edits
 
@@ -105,9 +105,10 @@ Open **Dispatch Center → Agents & accounts**. “Local” means the machine ru
 
 ### OpenCode: project search versus shared DSH tools
 
-- **Explore project code.** Ask the assistant to list relevant files and search for a phrase. No shared context grant is needed. Signed-in models with workspace tools can list paths, search for literal text, and read files in a filtered copy. It covers `src`, `test`, `tests`, `docs`, and selected root files, not the entire repository.
-- **Run commands.** Read-only OpenCode has no general shell. Tell the assistant if you need tests run so it can choose a capable agent. Edits require a model that supports them. Workspace commands run in a separate offline copy without access to OpenCode's login directory.
-- **Use DSH resources.** A read-only task can request `sharedContext: true` for approved skills, Mnemon resources, and allowlisted MCP tools. External MCP calls need separate confirmation. Use `skillName` to request a single text skill. For image tasks, paste or drop an image into a new Workbench task, or approve a project PNG in the main chat.
+- **Explore code.** Use `requiresDirectoryListing` to list files or `requiresWorkspaceSearch` to find literal text. Neither requires a shell or shared DSH tools.
+- **Run read-only commands.** Request `requiresShell: true` for this turn. The signed-in model must support workspace tools, the CLI must support HTTP MCP, and the host must pass a live isolation probe. With turn authorization, OpenCode provides `/bin/sh` with `cat`, `ls`, `find`, `grep`, `sed`, `head`, `tail`, `wc` and `sort`. Commands see only a filtered read-only project snapshot and private scratch space, with no network, Git metadata or installed dependencies. They never fall back to the host shell.
+- **Share DSH resources.** In a **Standard** main session, name OpenCode and its model to request `sharedContext: true` for approved skills, Mnemon resources and allowlisted MCP tools or `skillName` for one text skill. An eligible read-only task already bound to OpenCode can also request sharing on resume via `constraints.requiresMcpBridge`, including in Coordinator mode. Each turn needs approval. Request the read-only shell in a separate turn. External MCP calls require separate confirmation.
+- **Images and proposals.** You can paste images into **Workbench → New task**. The coordinator can pass generic `image_paths`. To send an approved project PNG specifically to OpenCode or request a single-file proposal with `editPaths`, name OpenCode in a **Standard** main session.
 
 See the [OpenCode guide and troubleshooting table (中文)](docs/opencode.zh.md). A real task may send prompts, source excerpts, images, or tool results to the selected provider and consume quota or incur charges. An offline command sandbox does not mean the model runs offline.
 
@@ -118,15 +119,19 @@ See the [OpenCode guide and troubleshooting table (中文)](docs/opencode.zh.md)
 - **As a worker:** Configure DSH tools for Codex and AGY under **Agents & accounts → Shared tools**. Grants are scoped to the turn. Saving a narrower policy blocks revoked calls and withholds outstanding results.
 - **Wrong account or catalog?** Sign in again on the intended account card and verify the Google email on the authorization page. To refresh models, expand **Bridge configuration** and use the refresh button in the model and reasoning section. Refreshing does not switch identities.
 
+<a name="固定规则智能选模与旧版强制复核"></a>
+
 ## Scenario routing and sessions
 
-**Set a route.** In **Scenario routing**, choose a primary, fallback, and reasoning effort for a task category. For example, set a signed-in OpenCode model as the primary for `scout` and Codex as its fallback. OpenCode can search the read-only copy. If the task requires a shell, the router checks whether the fallback can take it.
+**Set a route.** In **Scenario routing**, choose a primary, fallback and reasoning effort for a category. For example, set a signed-in OpenCode model as the primary for `scout` and Codex as its fallback. If a required shell probe fails or the task needs extra `read_paths`, the router checks whether the fallback qualifies.
 
-**Choose participants.** Codex and AGY participate in automatic routing by default; OpenCode is opt-in. An unchecked agent can still be named, selected in the Workbench, or targeted by a saved rule. Click **Save changes** for agent switches, write policy, sharing, and routes. Account actions take effect immediately. AGY engine settings save separately.
+**Choose participants.** Codex and AGY participate in automatic routing by default. OpenCode is opt-in. An unchecked agent can still be selected in Standard mode, the Workbench or a saved rule. Click **Save changes** for agent switches, write policy, sharing and routes. Account actions take effect immediately. AGY engine settings save separately.
 
-**Preview the choice.** Use **Scenario routing → Preview local execution** or `/octo preview debugging`. The preview uses saved settings without running inference. Capabilities, account availability, quotas, and effort levels can all affect selection. Check the original task receipt after a failure. A fallback rule does not replay a submitted request.
+**Preview a route.** Use **Scenario routing → Preview local execution** or `/octo preview debugging` to check saved settings without running inference. Capabilities, available accounts, quotas and effort levels can affect selection. After a failure, check the original receipt. A fallback rule never replays a submitted request.
 
-**Return to a task.** In **Sessions**, search by project, agent, title, model, or ID. Select a title to open its history. Restore archived sessions before continuing; the original account, workspace, and permissions still apply. **Worktrees** shows pending changes and cleanup status. Deleting an Octopus record removes its local history and attachments, not native threads or Git files.
+**Inspect a dispatch.** The task shows the initial dispatch source, selection method and reasons for excluding candidates. Missing evidence on older records appears as unknown. Workbench statistics count each retained, recent, unarchived `runId` once across sessions. Resumes and handoffs are counted separately. Maintenance tasks are excluded.
+
+**Return to a task.** In **Sessions**, search by project, agent, title, model or ID. Select a title to open its history. Restore archived sessions before resuming. **Worktrees** shows pending changes and cleanup status. Deleting an Octopus record removes its local history and attachments, leaving native threads and Git files intact.
 
 <details>
 <summary>Categories, benchmarks, and session retention</summary>
@@ -147,7 +152,9 @@ No parameters are needed in ordinary chat. The assistant specifies requirements 
 {"constraints":{"writeMode":"read-only","requiresDirectoryListing":true,"requiresWorkspaceSearch":true}}
 ```
 
-Add `requiresShell: true` only when commands are necessary. Inspect capabilities with `local_agent_status`, retrieve a receipt by `runId` and `turn` with `local_agent_result`, or stop the task with `local_agent_cancel`. Continue with `resume_run_id` and request extra `read_paths` again. The assistant uses `local_agent_worktree` to inspect worktrees and review snapshots. After an interruption, check the original run before submitting another request.
+Add `requiresShell: true` only for commands. If you need Git history or installed dependencies to run tests, specify those needs and check the executor’s environment. Mentioning `git log` or tests in the prompt does not grant those capabilities.
+
+Use `local_agent_status` to inspect capabilities, `local_agent_result` with `runId` and `turn` to check a receipt, and `local_agent_cancel` to stop a task. After an interruption, check the original run first. Use `resume_run_id` to keep the bound agent, account and workspace. Permissions are checked each turn. Request shell access, sharing and extra `read_paths` again as needed. Use `local_agent_worktree` to inspect worktrees and review snapshots.
 
 **Octopus Coordinator** does independent work first. When only background turns remain, it can call `local_agent_wait({"turns":[{"run_id":"<runId>","turn":1}]})` with up to 16 exact, current turns from this session. Send one wait as the only tool call in a step. Mixed batches return immediately from the wait. The call waits up to 90 seconds for any turn to finish, fail or be cancelled. User input takes priority and notices also interrupt the wait. Results still arrive through the usual notifications. A timeout or unknown outcome leaves the task unconfirmed. Reassess before waiting again, avoid polling and stop waiting on terminal turns. For confirmation, ask the user normally and yield.
 

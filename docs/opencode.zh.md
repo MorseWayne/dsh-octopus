@@ -1,5 +1,7 @@
 # 在 Octopus 中使用 OpenCode
 
+<a name="已有本机-openai-兼容绑定"></a>
+
 Octopus 只派单给本机 OpenCode 中已登录、已启用且支持文本和工具调用的模型。免费免密目录、旧账号绑定和旧线程分叉已停用。旧目标不会迁移到其他模型。指定仅限免费的请求会被拒绝。
 
 **已保存的自动调度设置继续生效。** 如已启用 OpenCode 自动调度，符合条件的已登录模型可以接收任务，包括写入策略允许的开发任务。任务可能消耗订阅额度、产生费用或触发供应商重试。OpenCode 和供应商可能留存提示、项目片段、检查输出和历史。
@@ -8,32 +10,41 @@ Octopus 只派单给本机 OpenCode 中已登录、已启用且支持文本和�
 
 1. 安装官方 Linux x64 OpenCode 2.5.0 或 2.5.1，以运行 DSH 的系统用户在 OpenCode 登录、续期和切换供应商。DSH 使用已保存的 `agents.opencode.command`，默认依次从 `PATH` 和 `~/.opencode/bin/opencode` 查找。派单需要 Linux 用户命名空间、Bubblewrap 及系统工具。
 2. 在 **调度中心 → 代理与账号** 启用 OpenCode，保存并刷新。以 DSH 所有者身份从同源设置页查看供应商。刷新不会发起推理。仅列出供应商不代表账号已登录、模型可用或额度充足。
-3. 在 **场景路由** 重新选择完整的 `provider/model`，或在聊天、工作台中点名。无需在 Octopus 中绑定账号。可在「参与自动调度的代理」中关闭自动选择，保留手动派单。
-4. 用 `/octo preview code-review` 或工作台预演验证选模。预演不执行任务。使用 `local_agent_status` 查看模型时，原生登录对应 `openCode.origin` 为 `native`，支持工作区工具时 `openCode.workspaceTool` 为真。需要指定推理强度时，请选择当前模型列出的档位。提交前会再次检查真实登录与 ACP 选模结果。
+3. 在 **场景路由** 选择完整的 `provider/model`。无需在 Octopus 中绑定账号。关闭「参与自动调度的代理」后，仍可在已保存的规则、**任务工作台 → 新建任务** 或 **标准模式** 主会话中指定 OpenCode。
+4. 用 `/octo preview code-review` 或场景路由中的预演验证选模。预演不执行任务。使用 `local_agent_status` 查看模型时，原生登录对应 `openCode.origin` 为 `native`，支持工作区工具时 `openCode.workspaceTool` 为真。需要指定推理强度时，请选择当前模型列出的档位。提交前会再次检查真实登录与 ACP 选模结果。
 
 ## 怎样让 OpenCode 接任务
 
+**Octopus 总控**通过 `local_agent_delegate` 新派任务时，根据任务类别、难度、最少必要能力（`constraints`）和已保存规则自动选路。模型不能点名代理、账号、模型或推理档位。要自己选执行者，请用工作台或标准模式。
+
 | 任务 | 操作 |
 | --- | --- |
-| 审查代码 | 从项目主会话指定完整 ID，请求 `code-review` 或 `scout`。这两类任务默认只读。 |
-| 修改代码 | 从可写主会话选择支持写入的模型，使用开发类任务。 |
-| 使用 DSH 资料 | 从主会话指定模型和 `sharedContext: true`，确认本轮共享范围。 |
-| 分析图片 | 从主会话指定支持图片的完整模型 ID，提供项目内 PNG 相对路径并审批，或在工作台新建任务时粘贴、拖放或选择图片。 |
+| 审查代码 | 选择 `code-review` 或 `scout`，两者默认只读。可预先把已登录的 OpenCode 模型设为场景首选。 |
+| 修改代码 | 在可写主会话中使用开发类任务，模型须支持写入。总控写任务使用隔离工作树，由用户审阅后手动合入。 |
+| 使用 DSH 资料 | 在标准模式下点名申请[本轮共享](#让-opencode-自己找相关资料)。已绑定的只读任务续跑时也可申请。 |
+| 分析图片 | 在工作台新建任务时粘贴图片，或在标准模式下点名发送[项目内 PNG](#独立任务和修改建议)。 |
 | 发送纯文本 | 查看供应商中的「单次文本」，只提交手写文本，独立确认费用。 |
+
+<a name="原生登录的任务边界"></a>
 
 ## 用已登录的供应商读代码
 
-普通只读任务只挂载筛选过的项目副本。根目录包括 README、LICENSE、package.json 和 tsconfig.json。递归目录为 src、test、tests 和 docs，跳过隐藏项、配置、链接、特殊文件、依赖目录和超过 1 MiB 的文件。快照总量上限为 32 MiB。未跟踪的源文件也可能进入副本。只读任务没有本地 Shell。
+只读任务可见的是筛选后的项目快照，包括根目录的 README、LICENSE、package.json、tsconfig.json，以及 `src`、`test`、`tests`、`docs` 下符合条件的文件。未跟踪的源文件也可能进入快照。隐藏项、依赖目录、链接、特殊文件、疑似敏感内容和超过 1 MiB 的文件会被跳过。快照总量上限为 32 MiB。
 
-需要查找代码时，在 `local_agent_delegate` 的 `constraints` 中按需声明 `requiresDirectoryListing` 或 `requiresWorkspaceSearch`。已登录模型须支持工作区工具，CLI 须支持 HTTP MCP。适配器只在本轮提供 `octopus_workspace_list` 和 `octopus_workspace_search`，从上述副本的内存索引分页返回文件路径或字面匹配的行号与摘录；疑似敏感内容不进入索引。这不需要 `sharedContext`，也不授予 DSH 工具或外部目录访问权。需要运行命令时仍应声明 `requiresShell`，此时只读 OpenCode 不参与选路。
+已登录模型须支持工作区工具，CLI 须支持 HTTP MCP。按本轮需要在 `local_agent_delegate` 的 `constraints` 中声明能力。
+
+- **列文件**用 `requiresDirectoryListing`，**查字面文本**用 `requiresWorkspaceSearch`。`octopus_workspace_list` 和 `octopus_workspace_search` 从快照索引分页返回路径或匹配行号与摘录。无需 Shell 或 `sharedContext`，也不会开放 DSH 工具或外部目录。
+- **运行命令**须在本轮设置 `requiresShell: true`。宿主环境符合要求、真实隔离探测成功且本轮获准后，才提供受限的 `/bin/sh` 和 `cat`、`ls`、`find`、`grep`、`sed`、`head`、`tail`、`wc`、`sort`。命令只能访问只读快照和独立临时区，不能联网，看不到 Git 元数据或已安装的依赖。隔离失败时不会回退到宿主 Shell。
+
+要查 Git 历史或用已安装的依赖运行测试，请选用具备相应环境的执行者。仅在提示中写出 `git log` 或测试命令不会自动增加能力。
 
 ## 让 OpenCode 改代码
 
 在 **工作方式** 选择全局策略。工作区工具只获得一次性副本，在独立的断网环境中运行 Bash 和可用的本地程序。命令不能读取 OpenCode 登录目录。登录进程不直接挂载可写的项目。模型可能看到命令输出。没有匹配的登录、模型或主会话权限时任务停止。
 
 - **安全隔离改代码** 从 Git HEAD 开始。选择复制未提交改动时，符合条件的改动会成为工作树基线。共享目录必须被 Git 忽略，每轮生成新的只读快照。默认共享根目录的 `node_modules`，将 `worktreeSharedDirs` 设为 `[]` 可关闭。初始化命令在首轮隔离副本内执行。完成后查看差异、续聊、丢弃或手动合入。详见[隔离工作树](architecture/opencode-native-worktree.md)。
-- **直接修改当前目录** 初次只投影合规的干净文件。续聊可带回本任务上轮写出的文件。若内容、模式或仓库状态变化，系统阻止覆盖。详见[直接写入](architecture/opencode-direct-workspace.md)。
-- **单文件建议** 从原主会话发起 `worktree: true` 并指定一个 `editPaths` 路径，仍须逐次审批，生成的建议只供审阅或丢弃。
+- **直接修改当前目录** 仅适用于允许直接写入的标准模式会话。初次只投影合规的干净文件。续聊可带回本任务上轮写出的文件。若内容、模式或仓库状态变化，系统阻止覆盖。详见[直接写入](architecture/opencode-direct-workspace.md)。
+- **单文件建议** 需在标准模式原主会话点名 OpenCode，设置 `worktree: true` 并用 `editPaths` 指定一个路径。每次均须审批，建议只供审阅或丢弃。
 
 两种写入方式均要求物理 Git 主检出区、工作区身份核验和主会话写权限。暂不支持含不安全链接、额外挂载、特殊文件或不受支持的 Git 配置的目录。显式只读仍保持只读。
 
@@ -73,7 +84,9 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 
 ## 派单、取结果和续跑
 
-任务默认在后台运行。使用 `local_agent_result` 查看结果，`local_agent_cancel` 取消任务。使用 `resume_run_id` 在原项目、原主会话和原模型上继续。登录模型的工作树、直接写入和只读任务都需在 ACP 能加载原线程且历史校验通过时才能续聊。
+任务默认在后台运行。使用 `local_agent_result` 查看结果，`local_agent_cancel` 取消任务。任务记录显示首派来源、选路方式和候选被排除的原因。缺少证据的旧记录显示为未知。工作台按 `runId` 去重统计跨会话近期保留的未归档任务，续跑和交接单列，排除维护任务。
+
+用 `resume_run_id` 在原项目和原主会话续跑，沿用绑定的代理、登录身份、模型线程和工作区。权限逐轮核验，受限 Shell 和共享授权均须按需重新申请。登录模型的工作树、直接写入和只读任务都需在 ACP 能加载原线程且历史校验通过时才能续聊。
 
 宿主在私有文件 `opencode-threads.json` 中保存最近 512 条线程绑定及历史摘要，不缓存提示正文、工具输出或供应商密钥。重启后重新检查模型、工作区身份、线程归属、历史和 ACP 回放。停用、换程序或删除任务会清理相应绑定。历史不完整、回放变化、达到 200 条消息或超过 8 MiB 时，请新建任务。
 
@@ -116,20 +129,22 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 
 ### 让 OpenCode 自己找相关资料
 
-在主会话点名 `agent: "opencode"` 和已登录的完整模型 ID，使用 `sharedContext: true` 或 `constraints: { requiresMcpBridge: true }`。确认后，本轮可按权限查询项目代码、纯文本技能、Mnemon 项目文档和长期记忆。每次续聊须重新确认。普通派单不会自动共享。
+在 **标准模式** 主会话点名 `agent: "opencode"` 和已登录的完整模型 ID，用 `sharedContext: true` 或 `constraints: { requiresMcpBridge: true }` 申请只读共享。确认后，本轮可按权限查询项目代码、纯文本技能、Mnemon 项目文档和长期记忆。
+
+总控不能直接设置 `sharedContext`。若 `resume_run_id` 已绑定合规的 OpenCode 只读线程，总控也可用 `constraints.requiresMcpBridge` 申请本轮共享。仍须通过原主会话的工具步骤校验和审批，不能同时申请 `requiresShell`。新派时声明通用 MCP 需求不会自动授权 OpenCode。
 
 在 **共享工具** 中保存 MCP 工具白名单，并允许只读任务使用白名单。主会话原始工具步骤也必须能看到这些工具。模型用 `dsh_discover_tools` 查找说明和参数，用 `dsh_call_tool` 申请调用。每次调用前都要核对工具名和参数并单次确认。外部服务可能修改数据。宿主只返回通过检查的文本结果。工具、身份或共享设置变化会撤销本轮授权。每轮最多 10 分钟、24 次调用，结果合计最多 64 KiB。
 
 ### 本轮发送一项 DSH 技能
 
-打开共享总开关和 DSH 技能库。使用 `skillName` 指定一项独立纯文本技能并批准外发。每次最多 16 KiB，不发送技能目录。只读共享不能与写入、图片或额外目录组合。
+打开共享总开关和 DSH 技能库。在 **标准模式** 主会话点名 OpenCode，用 `skillName` 指定一项独立纯文本技能并批准外发。每次最多 16 KiB，不发送技能目录。续跑时须重新申请。只读共享不能与写入、图片或额外目录组合。
 
 ## 独立任务和修改建议
 
-图片需要已登录模型和 ACP 同时声明图片能力。图片任务只分析本次附件，不开放项目、工具或续聊，OpenCode 和供应商可能留存图片。
+总控可用通用 `image_paths` 传递图片，由路由器选择支持附件的执行者。总控不能点名使用 OpenCode 专属的项目 PNG 流程。以下两种方式可指定 OpenCode，均要求已登录模型和 ACP 声明图片能力。图片任务只分析本次附件，不开放项目、工具或续聊。OpenCode 和供应商可能留存图片。
 
 - 工作台新建任务时，在高级选项中选择 OpenCode 及支持图片的具体模型。可粘贴、拖放或选择最多 5 张 PNG、JPEG、WebP 或 GIF，每张最大 10 MiB。提交会发送原始图片，工作台保留任务附件。
-- 主会话用 `image_paths` 指定最多 5 个不同的项目内 PNG 相对路径。每张最大 1 MiB、1024 × 1024，限无额外元数据的 RGB/RGBA。确认全部路径后一次发送，任一文件发生变化即终止。
+- 在 **标准模式** 主会话指定 OpenCode 和支持图片的模型完整 ID，用 `image_paths` 指定最多 5 个不同的项目内 PNG 相对路径。每张最大 1 MiB、1024 × 1024，限无额外元数据的 RGB/RGBA。确认全部路径后一次发送，任一文件发生变化即终止。
 
 ## 数据和执行边界
 
@@ -145,5 +160,5 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 npm run build
 # 2.5.0 验收时将 OPENCODE_SMOKE_VERSION 设为 2.5.0，并指定相应的二进制路径。
 umask 022
-OCTOPUS_NATIVE_REAL_OFFLINE=1 OPENCODE_SMOKE_BIN="$HOME/.opencode/bin/opencode" node --experimental-strip-types --test test/opencode-login.test.ts test/opencode-signed-workspace.test.ts test/opencode-catalog.test.ts
+OCTOPUS_NATIVE_REAL_OFFLINE=1 OPENCODE_SMOKE_BIN="$HOME/.opencode/bin/opencode" node --experimental-strip-types --test test/opencode-login.test.ts test/opencode-read-only-shell.test.ts test/opencode-signed-workspace.test.ts test/opencode-catalog.test.ts
 ```
