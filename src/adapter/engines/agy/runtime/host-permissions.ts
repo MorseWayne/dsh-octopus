@@ -31,6 +31,12 @@ export type HostNativeAutoReviewer = (
   signal: AbortSignal,
 ) => Promise<NativeAutoReviewResult>
 
+export function normalizeFilePolicy(file: FilePolicy): FilePolicy {
+  if (file.mode !== 'read-only' || !('additionalWritableRoots' in file)) return file
+  const { additionalWritableRoots: _omitted, ...readOnly } = file
+  return readOnly
+}
+
 export function hostPermissions(
   host: PermissionHost,
   questions?: () => QuestionService | undefined,
@@ -60,7 +66,7 @@ export function hostPermissions(
   return { agent, readPolicy,
     async prepareArgv(argv: string[], file: FilePolicy, signal?: AbortSignal) {
       if (file.mode === 'danger-full-access') return argv
-      const confined = await host.sandbox?.confine(argv, file, signal)
+      const confined = await host.sandbox?.confine(argv, normalizeFilePolicy(file), signal)
       if (!confined?.argv.length || confined.enforcement !== 'full') throw new Error(`Cannot enforce DSH ${file.mode} for Antigravity; refusing unconfined startup`)
       return confined.argv
     },

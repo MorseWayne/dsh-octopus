@@ -42,12 +42,13 @@ import {
   removeSafeStorageItem,
   rootReviewDiff,
   scanWorktreeStorage,
+  withRootReviewBatch,
   type WorktreeReconcileOutcome,
 } from './local-agent-worktree.ts';
 import { cleanupStoredManual, recoverPublished, recoveryFailure } from './manual-merge.ts';
 import { mergeScope } from './manual-merge-policy.ts';
 import { discardEdit } from './opencode-worktree.ts';
-import { coordinatorInspection, reviewPage, reviewStatus } from './root-review-pages.ts';
+import { coordinatorInspection, reviewBatchPage, reviewPage, reviewStatus } from './root-review-pages.ts';
 import { parseSmartCleanupVerdicts } from './worktree-smart-cleanup.ts';
 
 type Agent = NonNullable<ToolExecution['agent']>;
@@ -857,9 +858,10 @@ export class LocalAgentWorktreeMaintenance {
             await inspectRootMerge(wt, page.includeDiff !== undefined ? { includeDiff: page.includeDiff } : undefined),
             budgetBytes,
           )
-        : reviewPage(runId, turn, await rootReviewDiff(
-            wt, snapshot ?? '', diffTarget, Array.isArray(diffTarget) ? { offset } : undefined,
-          ), offset, budgetBytes);
+        : Array.isArray(diffTarget)
+          ? await withRootReviewBatch(wt, snapshot ?? '', diffTarget,
+              batch => reviewBatchPage(runId, turn, batch, offset, budgetBytes))
+          : reviewPage(runId, turn, await rootReviewDiff(wt, snapshot ?? '', diffTarget), offset, budgetBytes);
     // Single consistent snapshot was computed from immutable Git tree objects inside
     // `integrationSource`; re-verify run/session/worktree ownership without duplicating Git I/O.
     checkReview();

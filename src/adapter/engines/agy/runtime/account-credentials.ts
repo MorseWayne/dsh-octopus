@@ -3,12 +3,46 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import path from 'node:path'
 import { AGY_CLI_STORE } from './account-installation-id.ts'
 
-export const OAUTH_STORES = [AGY_CLI_STORE, 'antigravity-acp'] as const
+export { AGY_CLI_STORE }
+
+const AGY_ACP_STORE = 'antigravity-acp'
+export const OAUTH_STORES = [AGY_CLI_STORE, AGY_ACP_STORE] as const
 export const LEGACY_TOKEN = 'antigravity-oauth-token'
 export const UNIFIED_TOKEN = 'antigravity-oauth-token-unified'
 export const UNIFIED_SESSION = 'antigravity-oauth-token-unified-session'
 export const OAUTH_TOKENS = [LEGACY_TOKEN, UNIFIED_TOKEN] as const
 export const SIGN_IN_FILES = [...OAUTH_TOKENS, UNIFIED_SESSION, 'acp_token.json'] as const
+export const CREDENTIAL_STORE_ENV_KEYS = [
+  'GEMINI_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_APP_DATA_DIR',
+] as const
+
+/** Account ownership checks include the default location of each unset store. */
+export function credentialStoreRoots(env: NodeJS.ProcessEnv, home: string): string[] {
+  const gemini = path.join(home, '.gemini')
+  return CREDENTIAL_STORE_ENV_KEYS.map(key =>
+    env[key] || (key === 'ANTIGRAVITY_APP_DATA_DIR' ? path.join(gemini, AGY_CLI_STORE) : gemini))
+}
+
+export function signInStorePaths(gemini: string, appData?: string): string[] {
+  return [path.join(gemini, AGY_ACP_STORE), appData || path.join(gemini, AGY_CLI_STORE)]
+}
+
+/** Protect explicit overrides and both token stores below each Gemini root. */
+export function credentialStoreOverrides(env: NodeJS.ProcessEnv): Set<string> {
+  const stores = new Set<string>()
+  for (const key of CREDENTIAL_STORE_ENV_KEYS) {
+    const dir = env[key]?.trim()
+    if (!dir) continue
+    // The child resolves relative paths from the workspace, which can contain symlinks.
+    if (!path.isAbsolute(dir)) throw new Error('Credential store path must be absolute')
+    stores.add(dir)
+    if (key !== 'ANTIGRAVITY_APP_DATA_DIR') {
+      for (const store of signInStorePaths(dir)) stores.add(store)
+    }
+  }
+  return stores
+}
+
 type Store = typeof OAUTH_STORES[number]
 type Entry = { store: Store; name: typeof SIGN_IN_FILES[number]; info: Stats }
 

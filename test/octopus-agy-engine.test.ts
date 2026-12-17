@@ -6,6 +6,9 @@ import type { ExactRouteSpec } from '../src/adapter/engines/agy/transport/sse.ts
 import type { LocalAgentStatusResponse } from '../src/core/local-agents.ts';
 import { createEmbeddedAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
 import { modelCatalog } from '../src/adapter/engines/agy/runtime/model-catalog.ts';
+import { hostPermissions, type PermissionHost } from '../src/adapter/engines/agy/runtime/host-permissions.ts';
+import { AcpSessionPool } from '../src/adapter/engines/agy/runtime/session-pool.ts';
+import { createAgentConfinement } from '../src/adapter/sandbox/confinement.ts';
 import type { FilePolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
 import type { AgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
 import { join } from 'node:path';
@@ -144,6 +147,25 @@ test('read-only decideDelegatedPermission permits workspace inspection, rejects 
   assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'git push origin main', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'deny' });
 });
 
+test('host permissions omit read-only writable roots without mutating the source policy', async () => {
+  const policies: FilePolicy[] = [];
+  const host = hostPermissions({ sandbox: {
+    async confine(argv: readonly string[], policy: FilePolicy) {
+      policies.push(policy);
+      return { argv: [...argv], enforcement: 'full' };
+    },
+  } } as PermissionHost);
+  const file = { sessionId: 's', workspaceRoot: '/work', additionalWritableRoots: ['/extra'] };
+  const readOnly = Object.freeze({ ...file, mode: 'read-only' as const });
+  await host.prepareArgv([peer], readOnly);
+  await host.prepareArgv([peer], { ...file, mode: 'workspace-write' });
+  await host.prepareArgv([peer], { ...file, mode: 'danger-full-access' });
+  assert.deepEqual(policies, [
+    { sessionId: 's', workspaceRoot: '/work', mode: 'read-only' },
+    { ...file, mode: 'workspace-write' },
+  ]);
+});
+
 async function readOnlyHarness(t: TestContext, storeEnv?: (home: string) => Record<string, string>) {
   const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
@@ -159,6 +181,10 @@ async function readOnlyHarness(t: TestContext, storeEnv?: (home: string) => Reco
     spawnSync('/usr/bin/bwrap', ['--ro-bind', '/', '/', '--', '/usr/bin/true'], { stdio: 'ignore' }).status === 0;
   let bwrapBin = '/usr/bin/bwrap';
   if (process.platform === 'linux' && !useRealBwrap) {
+    // The offline launcher must never see real host account stores.
+    const original = process.env;
+    process.env = { ...original, HOME: stateDir, DSH_HOME: join(stateDir, '.dsh') };
+    t.after(() => { process.env = original; });
     bwrapBin = join(h.directory, 'bwrap');
     writeFileSync(bwrapBin, `#!/bin/sh
 while [ "$#" -gt 0 ]; do
@@ -174,15 +200,18 @@ exec "$@"
 `, { mode: 0o700 });
   }
   const prepared: { argv: string[]; policy: FilePolicy }[] = [];
-  h.ctx.provide('sandbox', { confine: async (argv: string[], policy: FilePolicy) => {
+  const sandbox = { confine: async (argv: string[], policy: FilePolicy) => {
     prepared.push({ argv, policy });
     return {
       argv: process.platform === 'linux' && argv.includes('--settings')
-        ? [bwrapBin, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--', ...argv]
+        ? [bwrapBin, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+            ...(policy.mode === 'workspace-write' ? [policy.workspaceRoot, ...(policy.additionalWritableRoots ?? [])]
+              .flatMap(path => ['--bind', path, path]) : []), '--', ...argv]
         : argv,
       enforcement: 'full',
     };
-  } });
+  } };
+  h.ctx.provide('sandbox', sandbox);
   h.ctx.provide('sandboxPolicy', { resolve: ({ session }: { session: { id: string } }) => ({
     sessionId: session.id, workspaceRoot: cwd, mode: 'read-only', additionalWritableRoots: ['/configured'],
   }) });
@@ -199,8 +228,67 @@ exec "$@"
     credentialSlotDir: join(stateDir, 'slots'), agyBin: peer, geoFenceMode: 'off',
   } });
   const root = await h.lead();
-  return { h, cwd, root, homeA, storage, bwrapBin, prepared, engine: runtime.agyEngine };
+  return { h, cwd, root, homeA, storage, bwrapBin, prepared, sandbox, stateDir, engine: runtime.agyEngine };
 }
+
+test('injected and fallback AGY confinement enforce the same delegated launch policies', async t => {
+  const { cwd, homeA, engine, prepared, sandbox, stateDir } = await readOnlyHarness(t);
+  assert.ok(engine.active && engine.canConfine());
+  const confinement = createAgentConfinement({ hostSandbox: sandbox, stateDir });
+  const prepare = t.mock.method(confinement, 'prepare');
+  const additionalReadRoots = [join(stateDir, 'docs')];
+  mkdirSync(additionalReadRoots[0]!);
+  for (const injected of [true, false]) {
+    const prepareArgv = t.mock.fn(async (argv: string[], policy: FilePolicy) => (await sandbox.confine(argv, policy)).argv);
+    const pool = new AcpSessionPool({
+      stateDir, accountProvider: engine.accounts, getConfig: engine.getConfig, resolveBin: engine.resolveBin,
+      readPolicy: () => assert.fail('unexpected policy lookup'), prepareArgv,
+      ...(injected && { confinement }),
+    });
+    t.after(() => pool.dispose());
+    for (const mode of ['read-only', 'workspace-write'] as const) {
+      const authority = () => ({ sessionId: 'child', workspaceRoot: cwd, mode, approval: 'never' as const,
+        preset: 'custom', ...(mode === 'read-only' && { additionalWritableRoots: ['/configured'] }) });
+      prepared.length = 0;
+      const result = await pool.runDelegatedPrompt('acct-a', 'claude-opus', 'Report identity', authority, authority,
+        new AbortController().signal, { additionalReadRoots });
+      assert.equal(result.text, 'acct-a/claude-opus/child');
+      const calls = prepared.filter(c => c.policy.sessionId === 'child');
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0]!.argv[1], '--version');
+      assert.equal(calls[0]!.policy.mode, 'read-only');
+      assert.ok(!('additionalWritableRoots' in calls[0]!.policy));
+      const launch = calls[1]!;
+      assert.equal(launch.argv[1], '--settings');
+      assert.equal(launch.policy.mode, mode);
+      if (mode === 'read-only') assert.ok(!('additionalWritableRoots' in launch.policy));
+      else assert.equal(launch.policy.additionalWritableRoots?.length, 9);
+      assert.equal(prepareArgv.mock.callCount(), injected ? 1 : 2);
+      assert.equal(prepare.mock.callCount(), injected ? 1 : 0);
+      if (injected) {
+        const [command, spec, signal] = prepare.mock.calls[0]!.arguments;
+        assert.deepEqual(command, launch.argv);
+        assert.ok(signal instanceof AbortSignal);
+        assert.equal(spec.mode, mode);
+        assert.equal(spec.activeAccountHome, homeA);
+        assert.equal(spec.engineWritableRoots?.length, 9);
+        assert.deepEqual(spec.additionalReadRoots, additionalReadRoots);
+        assert.equal(spec.gitWritePolicy, 'safe-commit');
+      }
+      prepare.mock.resetCalls();
+      prepareArgv.mock.resetCalls();
+    }
+    if (!injected && process.platform === 'linux') {
+      const authority = () => ({ sessionId: 'child', workspaceRoot: cwd, mode: 'workspace-write' as const,
+        approval: 'never' as const, preset: 'custom' });
+      for (const [wrapper, error] of [['landlock', /requires Linux bwrap/], ['bwrap', /private \/tmp/]] as const) {
+        prepareArgv.mock.mockImplementation(async argv => argv.includes('--settings') ? [wrapper, '--', ...argv] : argv);
+        await assert.rejects(pool.runDelegatedPrompt('acct-a', 'claude-opus', 'Report identity', authority, authority,
+          new AbortController().signal), error);
+      }
+    }
+  }
+});
 
 test('confined read-only AGY delegation accepts default mode, downgrades auto mode, and surfaces sanitized failure details', async t => {
   const { h, cwd, root } = await readOnlyHarness(t);

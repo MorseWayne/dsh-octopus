@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { inspectRootMerge, rootReviewDiff } from '../src/adapter/dsh/local-agent-worktree.ts';
-import { reviewPage } from '../src/adapter/dsh/root-review-pages.ts';
+import { reviewBatchPage, reviewPage } from '../src/adapter/dsh/root-review-pages.ts';
 import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../src/core/local-agent-delivery.ts';
 import { fixture } from './fixtures/agent-merge.ts';
 
@@ -172,54 +172,66 @@ test('inspect includes numstat files and auto-inlines small diffs, while file_di
   await assert.rejects(f.review('file_diff', { runId: id, snapshot: inspected.snapshot }, { paths: ['one.txt', '../secret'] }), /invalid_diff_path/);
 });
 
-test('batch file_diff validates the full list and reads patches only from the requested offset', async t => {
+test('batch file_diff validates all paths but reads only the page and its first overflow', async t => {
   const f = setup(t);
   const { id, wt } = await f.start();
-  const paths = ['fixture.txt', 'two.txt', 'three.txt'];
-  for (const file of paths.slice(1)) writeFileSync(join(wt.path, file), file.repeat(200) + '\n');
+  const paths = ['fixture.txt', 'two.txt', 'three.txt', 'four.txt', 'five.txt', 'six.txt'];
+  for (const file of paths) writeFileSync(join(wt.path, file), 'x'.repeat(700) + '\n');
   f.finish(id);
   const pin = await f.inspect(id);
   const full = await rootReviewDiff(wt, pin.snapshot, paths);
-  assert.ok(full.fileDiffs);
-  const legacy = { pin: full.pin, fileDiffs: full.fileDiffs };
-  const budgetBytes = 2500;
-  const expected = reviewPage(id, pin.turn, legacy, 1, budgetBytes);
-  assert.ok('fileDiffs' in expected);
-  assert.equal(expected.totalFiles, 3);
-  assert.equal(expected.offset, 1);
-  assert.equal(expected.remainingFiles, 1);
-  assert.equal(expected.hasMore, true);
-  assert.equal(expected.nextOffset, 2);
-  const suffix = await rootReviewDiff(wt, pin.snapshot, paths, { offset: 1 });
-  assert.equal(suffix.totalFiles, 3);
-  assert.equal(suffix.fileDiffsOffset, 1);
-  assert.deepEqual(suffix.fileDiffs, full.fileDiffs.slice(1));
-  assert.throws(() => reviewPage(id, pin.turn, suffix, 0), /invalid_offset/);
-  assert.throws(() => reviewPage(id, pin.turn, suffix, 4), /invalid_offset/);
-  assert.deepEqual(reviewPage(id, pin.turn, suffix, 2), reviewPage(id, pin.turn, legacy, 2));
+  assert.ok('fileDiffs' in full && full.fileDiffs);
+  assert.deepEqual(Object.keys(full).sort(), ['fileDiffs', 'pin']);
 
   const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
   const patchPaths = () => spawn.mock.calls.flatMap(call => {
     const args = call.arguments[0].args as string[];
     return args.includes('diff') && args.includes('--full-index') ? args.filter(arg => arg.startsWith(':(top,literal)')) : [];
   });
-  assert.deepEqual(await f.review('file_diff', pin, { paths, offset: 1, budgetBytes }), expected);
-  assert.deepEqual(patchPaths(), [':(top,literal)two.txt', ':(top,literal)three.txt']);
+  for (const offset of [0, 2]) {
+    const budgetBytes = 2500;
+    const page = await f.review('file_diff', pin, { paths, offset, budgetBytes });
+    assert.deepEqual(page, reviewPage(id, pin.turn, full, offset, budgetBytes));
+    assert.ok('fileDiffs' in page);
+    assert.equal(page.totalFiles, paths.length);
+    assert.equal(page.nextOffset, offset + 2);
+    assert.equal(page.remainingFiles, paths.length - offset - 2);
+    assert.deepEqual(patchPaths(), paths.slice(offset, offset + 3).map(path => ':(top,literal)' + path));
+    spawn.mock.resetCalls();
+  }
+  const compact = await f.review('file_diff', pin, { paths, budgetBytes: 800 });
+  assert.deepEqual(compact, reviewPage(id, pin.turn, full, 0, 800));
+  assert.ok('fileDiffs' in compact);
+  assert.equal(compact.nextOffset, 1);
+  assert.equal((compact.fileDiffs[0] as { tooLargeForBatch: boolean }).tooLargeForBatch, true);
+  assert.deepEqual(patchPaths(), [':(top,literal)fixture.txt']);
   spawn.mock.resetCalls();
+
   const end = await f.review('file_diff', pin, { paths, offset: paths.length });
-  assert.deepEqual(end, reviewPage(id, pin.turn, legacy, paths.length));
+  assert.deepEqual(end, reviewPage(id, pin.turn, full, paths.length));
   assert.ok('fileDiffs' in end);
   assert.deepEqual(end.fileDiffs, []);
   assert.equal(end.hasMore, false);
   assert.equal(end.remainingFiles, 0);
   assert.ok(!('nextOffset' in end));
-  for (const invalid of [['../secret', 'two.txt'], ['missing.txt', 'two.txt'], ['two.txt', 'two.txt']]) {
-    await assert.rejects(f.review('file_diff', pin, { paths: invalid, offset: 1 }), /invalid_diff_path/);
+  const terminalBytes = Buffer.byteLength(JSON.stringify(end));
+  assert.deepEqual(await f.review('file_diff', pin, { paths, offset: paths.length, budgetBytes: terminalBytes }), end);
+  await assert.rejects(f.review('file_diff', pin, { paths, offset: paths.length, budgetBytes: terminalBytes - 1 }),
+    /review_path_too_long/);
+  assert.throws(() => reviewPage(id, pin.turn, full, paths.length, 1), /review_path_too_long/);
+  assert.deepEqual(patchPaths(), []);
+  for (const invalid of [[], ['../secret', 'two.txt'], ['missing.txt', 'two.txt'], ['two.txt', 'two.txt'],
+      [...paths, 'missing.txt'], [...paths, 'seven', 'eight', 'nine']]) {
+    await assert.rejects(f.review('file_diff', pin, { paths: invalid, offset: 1, budgetBytes: 800 }), /invalid_diff_path/);
   }
-  await assert.rejects(f.review('file_diff', pin, { paths, offset: 4 }), /invalid_offset/);
-  for (const offset of [-1, 0.5, 4]) {
-    await assert.rejects(rootReviewDiff(wt, pin.snapshot, paths, { offset }), /invalid_offset/);
+  const readFile = t.mock.fn(async () => full.fileDiffs[0]!);
+  for (const offset of [-1, 0.5, paths.length + 1]) {
+    await assert.rejects(f.review('file_diff', pin, { paths, offset }), /invalid_offset/);
+    await assert.rejects(reviewBatchPage(id, pin.turn, { pin: full.pin, paths, readFile }, offset), /invalid_offset/);
   }
+  assert.equal(readFile.mock.callCount(), 0);
+  writeFileSync(join(wt.path, 'six.txt'), 'changed after inspection');
+  await assert.rejects(f.review('file_diff', pin, { paths, budgetBytes: 800 }), /snapshot_changed/);
   assert.deepEqual(patchPaths(), []);
 });
 

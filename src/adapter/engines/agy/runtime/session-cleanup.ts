@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { AGY_CLI_STORE, credentialStoreOverrides } from './account-credentials.ts'
 import { hasPrivateTmpMount } from '../../../sandbox/bwrap-masks.ts'
 
 export {
@@ -31,20 +32,8 @@ export function detectLinuxCaBundle(baseEnv: NodeJS.ProcessEnv): string | undefi
 }
 
 function credentialStorePaths(env: NodeJS.ProcessEnv): string[] {
-  const stores = new Set<string>()
-  for (const key of ['GEMINI_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_APP_DATA_DIR']) {
-    const dir = env[key]?.trim()
-    if (!dir) continue
-    // The child resolves relative paths from the workspace, which can contain symlinks.
-    if (!path.isAbsolute(dir)) throw new Error('Credential store path must be absolute')
-    stores.add(dir)
-    if (key === 'ANTIGRAVITY_APP_DATA_DIR') continue
-    stores.add(path.join(dir, 'antigravity-acp'))
-    stores.add(path.join(dir, 'antigravity-cli'))
-  }
-
   // A store may not exist yet. Resolve symlinks in its existing prefix before comparing paths.
-  return Array.from(stores, dir => {
+  return Array.from(credentialStoreOverrides(env), dir => {
     const resolved = path.resolve(dir)
     let ancestor = resolved
     while (ancestor !== path.dirname(ancestor) && !lstatSync(ancestor, { throwIfNoEntry: false })) {
@@ -77,7 +66,7 @@ export function delegatedStateRoots(home: string, workspace: string, env?: NodeJ
   const geminiDir = path.join(realHome, '.gemini')
   const geminiStat = lstatSync(geminiDir, { throwIfNoEntry: false })
   if (geminiStat && (!geminiStat.isDirectory() || geminiStat.isSymbolicLink())) return []
-  const cliDir = path.join(geminiDir, 'antigravity-cli')
+  const cliDir = path.join(geminiDir, AGY_CLI_STORE)
   const cliStat = lstatSync(cliDir, { throwIfNoEntry: false })
   const cliOk = !cliStat || (cliStat.isDirectory() && !cliStat.isSymbolicLink())
   const roots: string[] = []

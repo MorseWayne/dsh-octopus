@@ -9,7 +9,7 @@ import { cancelled, codexStoreInUse, canFinishConfinedTurn, policyKey, SessionPo
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { addAbortListener, EventEmitter } from 'node:events'
 import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../../../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
@@ -113,7 +113,9 @@ import {
   requireFileCredentialMode,
 } from './account-quota.ts'
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
-import { augmentLinuxBwrapArgv } from '../../../sandbox/confinement.ts'
+import { normalizeFilePolicy } from './host-permissions.ts'
+import type { AgentConfinement } from '../../../sandbox/types.ts'
+import { createAgentConfinement } from '../../../sandbox/confinement.ts'
 import { maskCodexAccounts, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
 import { syncAgyHostConfig } from './host-config.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
@@ -523,7 +525,7 @@ export class AcpSessionPool extends EventEmitter {
       }
       const policy: FilePolicy = { sessionId: '__quota__', mode: 'read-only', workspaceRoot: cwd }
       if (lease.requiresFileCredentialMode) {
-        const versionArgv = await this.deps.prepareArgv([bin, '--version'], policy, signal)
+        const versionArgv = await this.prepareArgv([bin, '--version'], policy, signal)
         await requireFileCredentialMode(versionArgv, lease.env, cwd, signal)
       }
       const profile = this.accountProvider.getProfile?.(id)
@@ -534,7 +536,7 @@ export class AcpSessionPool extends EventEmitter {
       if (!groups?.length) {
         signal.throwIfAborted()
         source = 'cli'
-        const argv = await this.deps.prepareArgv([bin, '-p', '/usage', '--output-format', 'stream-json'], policy, signal)
+        const argv = await this.prepareArgv([bin, '-p', '/usage', '--output-format', 'stream-json'], policy, signal)
         groups = await readAccountQuota(argv, lease.env, cwd, signal, lease.directQuotaHome, profile)
       }
       signal.throwIfAborted()
@@ -998,6 +1000,23 @@ export class AcpSessionPool extends EventEmitter {
     return true
   }
 
+  private prepareArgv(argv: string[], policy: FilePolicy, signal?: AbortSignal) {
+    return this.deps.prepareArgv(argv, normalizeFilePolicy(policy), signal)
+  }
+
+  private fallbackConfinement?: AgentConfinement
+  private get confinement(): AgentConfinement {
+    return this.deps.confinement ?? (this.fallbackConfinement ??= createAgentConfinement({
+      stateDir: this.deps.stateDir,
+      hostSandbox: {
+        confine: async (command, policy, signal) => ({
+          argv: await this.prepareArgv([...command], policy, signal),
+          enforcement: 'full',
+        }),
+      },
+    }))
+  }
+
   private async newClient(
     account: string | { pendingEnterpriseBin: string }, // a pending login has no scheduler identity
     policy: FilePolicy & { coordinator?: boolean },
@@ -1014,9 +1033,8 @@ export class AcpSessionPool extends EventEmitter {
     const coordinator = !delegation && policy.coordinator === true ? coordinatorCommand(bin) : undefined
     if (coordinator) policy = { sessionId: policy.sessionId, workspaceRoot: policy.workspaceRoot, mode: 'read-only' }
     const inheritHost = this.deps.inheritHostConfig?.() ?? true
-    const accountHomeDir = typeof account === 'string'
-      ? (this.accountProvider.getProfile?.(account)?.homeDir ?? env?.HOME)
-      : env?.HOME
+    const home = typeof account === 'string' ? this.accountProvider.getProfile?.(account)?.homeDir : undefined
+    const accountHomeDir = home ?? env?.HOME
     if (accountHomeDir) {
       try { syncAgyHostConfig(accountHomeDir, inheritHost) } catch { /* best-effort host config inheritance */ }
     }
@@ -1026,52 +1044,32 @@ export class AcpSessionPool extends EventEmitter {
       ? [bin, '--settings', JSON.stringify({ toolPermission: 'strict', ...(policy.mode === 'read-only' ? { agentMode: 'plan' } : {}) }),
         'acp', ...(inheritHost ? [] : ['--include-default-customizations=false'])]
       : coordinator?.command ?? [bin, 'acp']
-    const home = typeof account === 'string' && delegation && policy.mode !== 'danger-full-access'
-      ? this.accountProvider.getProfile?.(account)?.homeDir : undefined
-    const engineWritableRoots = home && env?.HOME === resolve(home)
-      ? delegatedStateRoots(env.HOME, policy.workspaceRoot, env) : undefined
-    // Read-only sessions persist trajectories through bwrap's scoped account mounts only.
-    let filePolicy = policy
-    if (delegation && policy.mode === 'read-only') {
-      const { additionalWritableRoots: _omitted, ...readOnlyPolicy } = policy
-      filePolicy = readOnlyPolicy
-    } else if (policy.mode === 'workspace-write' && engineWritableRoots) {
-      filePolicy = { ...policy, additionalWritableRoots: engineWritableRoots }
-    }
-    let argv = await this.deps.prepareArgv(coordinator ? [...command] : command, filePolicy, signal)
-    // DSH's Linux Landlock fallback grants the host /tmp. Delegated writes require bwrap's private tmpfs,
-    // and all delegated Linux bwrap launches receive mount-namespace masks for host credentials, sibling
-    // AGY accounts, workspace sensitive files (e.g. `.env*`), and read-only `.git` protection on writes.
-    const isBwrap = process.platform === 'linux' && basename(argv[0] ?? '') === 'bwrap'
-    const separator = isBwrap ? argv.indexOf('--') : -1
-    const hasTmp = isBwrap && hasPrivateTmpMount(argv, '/tmp')
-    // Single-account host profiles share `~` (no isolated `homeDir`). Keep only `~/.gemini` visible
-    // so HOST_MASKED_DIRS still masks `~/.ssh`, `~/.aws`, `~/.codex`, etc. without self-masking AGY auth.
-    const activeAccountHome = home ?? env?.HOME ?? (typeof account === 'string' ? join(homedir(), '.gemini') : undefined)
-    const mounts = {
-      stateDir: this.deps.stateDir, workspaceRoot: policy.workspaceRoot, mode: policy.mode,
-      activeAccountHome, executablePath: bin,
-      additionalWritableRoots: engineWritableRoots, additionalReadRoots: delegation?.additionalReadRoots,
-    }
-    if (!delegation || separator < 0) {
-      argv = maskCodexAccounts(argv, command, { ...mounts, ...(hasTmp && { privateTmpRoot: '/tmp' }) }, !!delegation)
-    }
-    if (process.platform === 'linux' && delegation && policy.mode !== 'danger-full-access') {
-      if (separator < 0)
-        throw new Error(`Delegated ${policy.mode} confinement requires Linux bwrap for credential masking`)
-      if (policy.mode === 'workspace-write' && !hasTmp)
-        throw new Error('Delegated workspace-write requires Linux bwrap confinement with a private /tmp')
-      argv = augmentLinuxBwrapArgv(argv, {
+    // Host profiles share HOME. Only keep the AGY store visible through credential masks.
+    const activeAccountHome = env?.HOME ?? (typeof account === 'string' ? join(homedir(), '.gemini') : undefined)
+    let argv: string[]
+    if (delegation && policy.mode !== 'danger-full-access') {
+      const engineWritableRoots = home && env?.HOME === resolve(home)
+        ? delegatedStateRoots(env.HOME, policy.workspaceRoot, env) : undefined
+      const launch = await this.confinement.prepare(command, {
         sessionId: policy.sessionId,
         mode: policy.mode,
         workspaceRoot: policy.workspaceRoot,
         stateDir: this.deps.stateDir,
-        activeAccountHome,
+        activeAccountHome: home ?? activeAccountHome,
         executablePath: bin,
         engineWritableRoots,
         additionalReadRoots: delegation.additionalReadRoots,
         gitWritePolicy: 'safe-commit',
-      })
+      }, signal)
+      if (launch.enforcement !== 'full') throw new Error(`Cannot enforce ${policy.mode} confinement; refusing unconfined startup`)
+      argv = launch.argv
+    } else {
+      argv = await this.prepareArgv(coordinator ? [...command] : command, policy, signal)
+      argv = maskCodexAccounts(argv, command, {
+        stateDir: this.deps.stateDir, workspaceRoot: policy.workspaceRoot, mode: policy.mode,
+        activeAccountHome, executablePath: bin, additionalReadRoots: delegation?.additionalReadRoots,
+        ...(process.platform === 'linux' && hasPrivateTmpMount(argv, '/tmp') && { privateTmpRoot: '/tmp' }),
+      }, !!delegation)
     }
     delegation?.validate()
     signal.throwIfAborted()
@@ -1589,7 +1587,7 @@ export class AcpSessionPool extends EventEmitter {
       lifetimeSignal: this.lifetime.signal,
       getConfig: () => this.deps.getConfig(),
       resolveBin: () => this.deps.resolveBin(),
-      prepareArgv: (argv, policy, signal) => this.deps.prepareArgv(argv, policy, signal),
+      prepareArgv: (argv, policy, signal) => this.prepareArgv(argv, policy, signal),
       ...(this.deps.log ? { log: this.deps.log } : {}),
       getAccountGenerationSignal: id => this.generation(id).controller.signal,
       getQuotaSample: id => this.quotaSamples.get(id),

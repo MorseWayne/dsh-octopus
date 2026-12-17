@@ -57,6 +57,7 @@ import { hostPermissions, type PermissionHost, type QuestionService, type Sessio
 import { createNativeAutoReviewer } from './runtime/native-auto-review.ts'
 import { SessionIndex } from './runtime/session-index.ts'
 import { AcpSessionPool } from './runtime/session-pool.ts'
+import type { AgentConfinement } from '../../sandbox/types.ts'
 import { registerDelegation } from './runtime/delegation.ts'
 import { UsageStore } from './runtime/usage-store.ts'
 import { ENTERPRISE_WEB_LOGIN_DISABLED, registerAcpRoutes, type WebServerLike } from './transport/sse.ts'
@@ -82,15 +83,18 @@ function existingOwner(ctx: Context): AgyOwnershipConflict | undefined {
   }
 }
 
+interface AgyEngineOptions {
+  confinement?: AgentConfinement
+  prepareDefaultStorageDir?: (targetStorageDir: string) => void
+  isCoordinator?: (agent: SessionAgent) => boolean
+  inheritHostConfig?: () => boolean
+}
+
 export function createAgyAcpEngine(
   ctx: Context,
   entryConfig: Record<string, unknown> = {},
   stateDir?: string,
-  options?: {
-    prepareDefaultStorageDir?: (targetStorageDir: string) => void
-    isCoordinator?: (agent: SessionAgent) => boolean
-    inheritHostConfig?: () => boolean
-  },
+  options?: AgyEngineOptions,
 ) {
   const conflict = existingOwner(ctx)
   if (conflict) {
@@ -104,7 +108,7 @@ export function createAgyAcpEngine(
   if (!hasExplicitStorageDir && storageDir) {
     options?.prepareDefaultStorageDir?.(storageDir)
   }
-  return { active: true as const, getCoInstallConflict: () => undefined, ...startEngine(ctx, entryConfig, storageDir, stateDir, options?.isCoordinator, options?.inheritHostConfig) }
+  return { active: true as const, getCoInstallConflict: () => undefined, ...startEngine(ctx, entryConfig, storageDir, stateDir, options) }
 }
 
 export type AgyAcpEngine = ReturnType<typeof createAgyAcpEngine>
@@ -142,7 +146,7 @@ function pendingLoginEnv(pendingId: string, homeDir: string, proxyUrl?: string):
 }
 
 function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storageDir?: string, stateDir?: string,
-  isCoordinator?: (agent: SessionAgent) => boolean, inheritHostConfig?: () => boolean) {
+  { isCoordinator, inheritHostConfig, confinement }: AgyEngineOptions = {}) {
   const storeOptions = (file: string) => ({ log, ...(storageDir ? { filePath: join(storageDir, file) } : {}) })
   const baseCfg = resolveConfig(entryConfig)
   const log = (msg: string): void => {
@@ -427,7 +431,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   const usageStore = new UsageStore(storeOptions('usage.json'))
   usageStore.load()
   const pool: AcpSessionPool = new AcpSessionPool({
-    stateDir, usageStore, inheritHostConfig,
+    stateDir, usageStore, inheritHostConfig, confinement,
     getConfig: () => cfg,
     resolveBin: () => resolveAgyBin(cfg.agyBin),
     accountProvider: multiAccountPool,
@@ -935,6 +939,8 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   })
   return { pool, accounts: multiAccountPool, usageStore, accountStore, delegation,
     getConfig: () => cfg, resolveBin: () => resolveAgyBin(cfg.agyBin),
-    canConfine: () => Boolean(ctx.get('sandbox') && ctx.get('sandboxPolicy') && ctx.get('workingDirectory')),
+    // File-credential preflight still needs the host sandbox even with injected confinement.
+    canConfine: () => Boolean(delegation && ctx.get('sandbox') && ctx.get('sandboxPolicy') &&
+      ctx.get('workingDirectory') && (confinement?.canConfine() ?? true)),
   }
 }

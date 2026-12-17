@@ -25,7 +25,7 @@ import type {
   QuotaBucketState,
 } from '../../../../core/agy-types.ts'
 import { BUSINESS_QUOTA_UNAVAILABLE } from './account-quota.ts'
-import { SIGN_IN_FILES } from './account-credentials.ts'
+import { CREDENTIAL_STORE_ENV_KEYS, credentialStoreRoots, SIGN_IN_FILES, signInStorePaths } from './account-credentials.ts'
 import { readAccountAuthFromHome } from './account-store.ts'
 import { buildIsolatedAgentEnv, ensureLoopbackNoProxy } from '../../../sandbox/isolated-env.ts'
 import { detectLinuxCaBundle } from './session-cleanup.ts'
@@ -197,10 +197,7 @@ const STRIPPED_ISOLATED_ENV_KEYS = new Set([
   'GCE_METADATA_IP','GOOGLE_API_USE_MTLS_ENDPOINT', 'ANTIGRAVITY_API_URL', 'AGY_GATEWAY_URL',
   'AGY_ACP_CCPA_PROJECT',
   'AGY_ACP_ENABLE_OAUTH',
-  'GEMINI_HOME',
-  'GEMINI_CLI_HOME',
-  'ANTIGRAVITY_GEMINI_DIR',
-  'ANTIGRAVITY_APP_DATA_DIR',
+  ...CREDENTIAL_STORE_ENV_KEYS,
   'CLOUDSDK_CONFIG',
   'CLOUDSDK_AUTH_ACCESS_TOKEN',
   'GOOGLE_OAUTH_ACCESS_TOKEN',
@@ -310,15 +307,7 @@ function quotaUnavailable(profile: AccountProfileConfig, profiles: AccountProfil
   if (profiles.length === 1 && !profile.homeDir) return undefined // a single explicitly configured host profile
 
   const effectiveHome = (e: NodeJS.ProcessEnv) => (process.platform === 'win32' ? e.USERPROFILE : e.HOME)
-  const storePaths = (e: NodeJS.ProcessEnv) => {
-    const gemini = path.join(effectiveHome(e) || '.', '.gemini')
-    return [
-      e.GEMINI_HOME || gemini,
-      e.GEMINI_CLI_HOME || gemini,
-      e.ANTIGRAVITY_GEMINI_DIR || gemini,
-      e.ANTIGRAVITY_APP_DATA_DIR || path.join(gemini, 'antigravity-cli'),
-    ].map(canonicalPath)
-  }
+  const storePaths = (e: NodeJS.ProcessEnv) => credentialStoreRoots(e, effectiveHome(e) || '.').map(canonicalPath)
   const overlaps = (a: string, b: string) => a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep)
 
   const checkIsolated = (candidate: AccountProfileConfig): string | undefined => {
@@ -334,7 +323,7 @@ function quotaUnavailable(profile: AccountProfileConfig, profiles: AccountProfil
     // Check the actual file-backed stores as well as their parents. A symlink/hardlinked
     // token is not grounds for running the CLI under someone else's sign-in either.
     const gemini = env.GEMINI_HOME || path.join(home, '.gemini')
-    for (const dir of new Set([path.join(gemini, 'antigravity-acp'), env.ANTIGRAVITY_APP_DATA_DIR || path.join(gemini, 'antigravity-cli')])) {
+    for (const dir of new Set(signInStorePaths(gemini, env.ANTIGRAVITY_APP_DATA_DIR))) {
       for (const entry of [dir, ...SIGN_IN_FILES.map(name => path.join(dir, name))]) {
         try {
           const stat = lstatSync(entry)

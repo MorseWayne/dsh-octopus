@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { basename, resolve } from 'node:path';
 import {
   buildDelegatedBwrapMaskArgs,
+  codexAccountMasks,
   hasPrivateTmpMount,
   isSystemBwrapCommand,
   trustedBwrap,
@@ -27,11 +28,8 @@ function detectBackend(argv: readonly string[]): ConfinementBackend {
 let cachedBwrapUsable: boolean | undefined;
 
 function probeStandaloneBwrap(): boolean {
+  if (process.platform !== 'linux') return false;
   if (cachedBwrapUsable !== undefined) return cachedBwrapUsable;
-  if (process.platform !== 'linux') {
-    cachedBwrapUsable = false;
-    return false;
-  }
   try {
     const bwrap = trustedBwrap();
     const res = spawnSync(
@@ -99,6 +97,19 @@ export function buildStandaloneBwrapArgv(command: readonly string[], spec: Confi
   }
   args.push('--', ...command);
   return args;
+}
+
+function accountMaskOptions(spec: ConfinementSpec) {
+  return {
+    workspaceRoot: spec.workspaceRoot,
+    mode: spec.mode,
+    stateDir: spec.stateDir,
+    hostHome: spec.hostHome,
+    activeAccountHome: spec.activeAccountHome,
+    executablePath: spec.executablePath,
+    additionalWritableRoots: spec.engineWritableRoots,
+    additionalReadRoots: spec.additionalReadRoots,
+  };
 }
 
 /**
@@ -190,14 +201,7 @@ export function augmentLinuxBwrapArgv(argv: string[], spec: ConfinementSpec): st
   }
 
   const masks = buildDelegatedBwrapMaskArgs({
-    workspaceRoot: spec.workspaceRoot,
-    mode: spec.mode,
-    stateDir: spec.stateDir,
-    hostHome: spec.hostHome,
-    activeAccountHome: spec.activeAccountHome,
-    executablePath: spec.executablePath,
-    additionalWritableRoots: spec.engineWritableRoots,
-    additionalReadRoots: spec.additionalReadRoots,
+    ...accountMaskOptions(spec),
     ...(privateTmp ? { privateTmpRoot: '/tmp' } : {}),
   });
 
@@ -241,7 +245,7 @@ export function augmentLinuxBwrapArgv(argv: string[], spec: ConfinementSpec): st
 }
 
 export interface AgentConfinementDeps {
-  readonly hostSandbox?: HostSandboxConfine | undefined;
+  readonly hostSandbox?: HostSandboxConfine | (() => HostSandboxConfine | undefined) | undefined;
   readonly stateDir?: string | undefined;
 }
 
@@ -251,10 +255,10 @@ export interface AgentConfinementDeps {
  * and falls back to standalone Linux `bwrap` (`--ro-bind / /`) when invoked outside a full host.
  */
 export function createAgentConfinement(deps: AgentConfinementDeps = {}): AgentConfinement {
+  const resolveHostSandbox = () => typeof deps.hostSandbox === 'function' ? deps.hostSandbox() : deps.hostSandbox;
   return {
     canConfine(): boolean {
-      if (deps.hostSandbox) return true;
-      return probeStandaloneBwrap();
+      return Boolean(resolveHostSandbox()) || probeStandaloneBwrap();
     },
     async prepare(
       command: readonly string[],
@@ -268,8 +272,9 @@ export function createAgentConfinement(deps: AgentConfinementDeps = {}): AgentCo
       let argv: string[];
       let enforcement: 'full' | 'partial' = 'full';
 
-      if (deps.hostSandbox) {
-        const confined = await deps.hostSandbox.confine(
+      const hostSandbox = resolveHostSandbox();
+      if (hostSandbox) {
+        const confined = await hostSandbox.confine(
           command,
           {
             sessionId: effectiveSpec.sessionId,
@@ -297,6 +302,9 @@ export function createAgentConfinement(deps: AgentConfinementDeps = {}): AgentCo
           throw new Error(`Delegated ${effectiveSpec.mode} confinement requires Linux bwrap for credential masking`);
         }
         argv = augmentLinuxBwrapArgv(argv, effectiveSpec);
+      } else {
+        // Other backends still need the protected-storage overlap checks, without bwrap mounts.
+        codexAccountMasks(accountMaskOptions(effectiveSpec));
       }
 
       return {

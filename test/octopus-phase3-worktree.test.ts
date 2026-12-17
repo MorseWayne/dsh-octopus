@@ -15,6 +15,8 @@ import type { LocalAgentRunSnapshot } from '../src/core/local-agent-runs.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
 import { decideDelegatedPermission } from '../src/adapter/acp/delegated-policy.ts';
+import { CREDENTIAL_STORE_ENV_KEYS } from '../src/adapter/engines/agy/runtime/account-credentials.ts';
+import { buildAccountEnv } from '../src/adapter/engines/agy/runtime/account-pool.ts';
 import { delegatedStateRoots } from '../src/adapter/engines/agy/runtime/session-cleanup.ts';
 import { NativeHarness, OfflineAdapter } from './helpers.ts';
 
@@ -362,6 +364,26 @@ test('read-only bridge grants bind both server and tool, and reviews run after b
   }
 });
 
+test('isolated accounts strip ambient credential stores and retain only explicit overrides', () => {
+  assert.deepEqual(CREDENTIAL_STORE_ENV_KEYS, [
+    'GEMINI_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_APP_DATA_DIR',
+  ]);
+  const original = process.env;
+  const homeDir = join(process.cwd(), 'acct-a');
+  const env = Object.fromEntries(CREDENTIAL_STORE_ENV_KEYS.map(key => [key, join(homeDir, key)]));
+  try {
+    process.env = { ...original, ...env };
+    const isolated = buildAccountEnv({ id: 'acct-a', homeDir })!;
+    const explicit = buildAccountEnv({ id: 'acct-a', homeDir, env })!;
+    for (const key of CREDENTIAL_STORE_ENV_KEYS) {
+      assert.equal(isolated[key], key === 'GEMINI_HOME' ? join(homeDir, '.gemini') : undefined);
+      assert.equal(explicit[key], env[key]);
+    }
+  } finally {
+    process.env = original;
+  }
+});
+
 test('runtime state mounts refuse relative credential overrides before creating state directories', t => {
   const dir = mkdtempSync(join(process.cwd(), '.phase3-mounts-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -369,7 +391,7 @@ test('runtime state mounts refuse relative credential overrides before creating 
   mkdirSync(home);
   mkdirSync(workspace);
   symlinkSync(home, join(workspace, 'alias'));
-  for (const key of ['ANTIGRAVITY_APP_DATA_DIR', 'GEMINI_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_GEMINI_DIR']) {
+  for (const key of CREDENTIAL_STORE_ENV_KEYS) {
     const relative = join('alias', '.gemini', 'antigravity-cli', 'cache');
     assert.deepEqual(delegatedStateRoots(home, workspace, { [key]: relative }), [], key);
     assert.deepEqual(delegatedStateRoots(home, workspace, { [key]: '  ./store  ' }), [], key);

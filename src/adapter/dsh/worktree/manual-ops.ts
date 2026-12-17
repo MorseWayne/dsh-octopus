@@ -315,44 +315,67 @@ export function inspectRootMerge(info: LocalAgentWorktreeInfo, options?: { inclu
   });
 }
 
-/** Read both sides from the very trees used to compute the pin, including
- * unstaged and untracked files that only exist in the private object store. */
-export function rootReviewDiff(
+function reviewPin(source: Awaited<ReturnType<typeof integrationSource>>, expected: string) {
+  const { snapshot, targetBranch, targetRef, main, base, head } = source;
+  if (snapshot !== expected) throw new Error('snapshot_changed');
+  return { snapshot, ...(targetRef ? { targetBranch, targetRef, targetCommit: main } : { baselineOnly: true }),
+    base, workerHead: head };
+}
+
+export interface RootReviewBatch {
+  pin: ReturnType<typeof reviewPin>;
+  paths: readonly string[];
+  readFile(path: string): Promise<{ path: string; target: RootReviewPatch; worker: RootReviewPatch }>;
+}
+
+/** Keep the private Git objects alive for the visitor, validating even paths it skips. */
+export function withRootReviewBatch<T>(
+  info: LocalAgentWorktreeInfo,
+  expected: string,
+  paths: readonly string[],
+  visit: (batch: RootReviewBatch) => Promise<T>,
+) {
+  return withMergeWorkspace(info.repoRoot, false, async opts => {
+    const source = await integrationSource(info, opts, 'inspect');
+    const pin = reviewPin(source, expected);
+    const { changedPaths, base, main, tree } = source;
+    if (!paths.length || paths.length > MAX_WORKTREE_FILE_DIFF_BATCH) throw new InvalidDiffPath('invalid_diff_path');
+    const allowed = new Set(paths);
+    if (allowed.size !== paths.length) throw new InvalidDiffPath('invalid_diff_path');
+    for (const filePath of paths) validateDiffPath(filePath, changedPaths);
+    return visit({
+      pin, paths,
+      async readFile(filePath) {
+        if (!allowed.has(filePath)) throw new InvalidDiffPath('invalid_diff_path');
+        const target = await readReviewPatch(info.path, opts.env, base, main, filePath);
+        const worker = await readReviewPatch(info.path, opts.env, base, tree, filePath);
+        return { path: filePath, target, worker };
+      },
+    });
+  });
+}
+
+export async function rootReviewDiff(
   info: LocalAgentWorktreeInfo,
   expected: string,
   pathOrPaths?: string | readonly string[],
-  options?: { offset?: number },
 ) {
-  return withMergeWorkspace(info.repoRoot, false, async opts => {
-    const { snapshot, targetBranch, targetRef, main, base, head, tree, changedPaths, git } = await integrationSource(info, opts, 'inspect');
-    if (snapshot !== expected) throw new Error('snapshot_changed');
-    const pin = { snapshot, ...(targetRef ? { targetBranch, targetRef, targetCommit: main } : { baselineOnly: true }),
-      base, workerHead: head };
-    if (pathOrPaths === undefined) {
-      const files = trackedChanges(await git(info.path, [...REVIEW_DIFF_FLAGS, '--name-status', '-z', base, tree]));
-      applyNumstat(files, await git(info.path, [...REVIEW_DIFF_FLAGS, '--numstat', '-z', base, tree]));
-      return { pin, files: [...files.values()] };
-    }
-    if (typeof pathOrPaths !== 'string') {
-      const list = pathOrPaths;
-      if (!list.length || list.length > MAX_WORKTREE_FILE_DIFF_BATCH || new Set(list).size !== list.length) {
-        throw new InvalidDiffPath('invalid_diff_path');
-      }
-      for (const filePath of list) validateDiffPath(filePath, changedPaths);
-      const startOffset = options?.offset ?? 0;
-      if (!Number.isInteger(startOffset) || startOffset < 0 || startOffset > list.length) throw new Error('invalid_offset');
+  if (pathOrPaths !== undefined) {
+    const paths = typeof pathOrPaths === 'string' ? [pathOrPaths] : pathOrPaths;
+    return withRootReviewBatch(info, expected, paths, async ({ pin, readFile }) => {
+      if (typeof pathOrPaths === 'string') return { pin, ...await readFile(pathOrPaths) };
       const fileDiffs = [];
-      for (const filePath of list.slice(startOffset)) {
-        const target = await readReviewPatch(info.path, opts.env, base, main, filePath);
-        const worker = await readReviewPatch(info.path, opts.env, base, tree, filePath);
-        fileDiffs.push({ path: filePath, target, worker });
-      }
-      return { pin, fileDiffs, totalFiles: list.length, fileDiffsOffset: startOffset };
-    }
-    validateDiffPath(pathOrPaths, changedPaths);
-    const target = await readReviewPatch(info.path, opts.env, base, main, pathOrPaths);
-    const worker = await readReviewPatch(info.path, opts.env, base, tree, pathOrPaths);
-    return { pin, path: pathOrPaths, target, worker };
+      for (const path of paths) fileDiffs.push(await readFile(path));
+      return { pin, fileDiffs };
+    });
+  }
+  return withMergeWorkspace(info.repoRoot, false, async opts => {
+    const source = await integrationSource(info, opts, 'inspect');
+    const pin = reviewPin(source, expected);
+    const { git, base, tree } = source;
+    const files = trackedChanges(await git(info.path, [...REVIEW_DIFF_FLAGS, '--name-status', '-z', base, tree]));
+    applyNumstat(files, await git(info.path, [...REVIEW_DIFF_FLAGS, '--numstat', '-z', base, tree]));
+    return { pin, files: [...files.values()] };
   });
 }
 

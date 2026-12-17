@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildSafeWorktreeGitBindArgs, createAgentConfinement, resolveLinkedWorktreeGit, resolveSafeWorktreeGitWritableDirs } from '../src/adapter/sandbox/index.ts';
+import type { HostSandboxConfine } from '../src/adapter/sandbox/types.ts';
 import { isCompatibleDshVersion } from '../src/adapter/dsh/reviewed-coverage.ts';
 
 const bwrapUsable =
@@ -226,6 +227,44 @@ test('Linux read-only confinement refuses non-bwrap backends and DSH version gua
   assert.equal(isCompatibleDshVersion('0.3.0-rc.1'), false);
   assert.equal(isCompatibleDshVersion('0.4.0'), false);
   assert.equal(isCompatibleDshVersion('0.2.9'), false);
+});
+
+test('Seatbelt confinement rejects workspaces inside protected account storage', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const stateDir = mkdtempSync(join(process.cwd(), '.seatbelt-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const workspaceRoot = join(stateDir, 'isolated-homes', 'codex');
+  mkdirSync(workspaceRoot, { recursive: true });
+  const confinement = createAgentConfinement({
+    stateDir,
+    hostSandbox: {
+      confine: async argv => ({ argv: ['/usr/bin/sandbox-exec', ...argv], enforcement: 'full' }),
+    },
+  });
+  for (const mode of ['read-only', 'workspace-write'] as const) {
+    await assert.rejects(confinement.prepare(['agent'], { sessionId: 'child', mode, workspaceRoot }),
+      /overlaps protected Codex account storage/);
+  }
+});
+
+test('confinement resolves the live sandbox on registration, replacement and removal', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  let sandbox: HostSandboxConfine | undefined;
+  const confinement = createAgentConfinement({ hostSandbox: () => sandbox });
+  const spec = { sessionId: 'child', mode: 'read-only' as const, workspaceRoot: process.cwd() };
+  assert.equal(confinement.canConfine(), false);
+  for (const profile of ['first', 'replacement']) {
+    sandbox = {
+      confine: async argv => ({ argv: ['/usr/bin/sandbox-exec', '-p', profile, ...argv], enforcement: 'full' }),
+    };
+    assert.equal(confinement.canConfine(), true);
+    const launch = await confinement.prepare(['agent'], spec);
+    assert.equal(launch.backend, 'seatbelt');
+    assert.deepEqual(launch.argv, ['/usr/bin/sandbox-exec', '-p', profile, 'agent']);
+  }
+  sandbox = undefined;
+  assert.equal(confinement.canConfine(), false);
+  await assert.rejects(confinement.prepare(['agent'], spec), /OS confinement unavailable/);
 });
 
 test('delegated masks hide inactive isolated homes and the host OpenCode database', async t => {

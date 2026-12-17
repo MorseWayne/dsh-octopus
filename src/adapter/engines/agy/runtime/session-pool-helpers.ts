@@ -1,3 +1,4 @@
+import type { AgentConfinement } from '../../../sandbox/types.ts'
 import { AccountModelUnsupportedError, type AgyTimingPhase, type DelegatedApprovalPolicy } from '../../../../core/agent-adapter.ts'
 import { classifyAccountVerificationError, formatAccountVerificationReason, isAccountVerificationError } from '../../../../core/agy-account-verification.ts'
 import { isGeoUnsupportedError } from '../../../../core/agy-geo.ts'
@@ -139,6 +140,7 @@ export interface CallModelCapabilities {
 }
 
 export interface SessionPoolDeps {
+  confinement?: AgentConfinement | undefined
   stateDir?: string | undefined
   inheritHostConfig?: (() => boolean) | undefined
   getConfig: () => PluginConfig

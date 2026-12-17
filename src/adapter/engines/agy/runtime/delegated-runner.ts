@@ -125,8 +125,7 @@ export async function runAgyDelegatedPrompt(
     if (lease.accountId !== accountId) throw new Error('Account lease mismatch')
     await host.assertEgressAllowed(lease.accountId, lease.env, signal)
     if (lease.requiresFileCredentialMode) {
-      const { additionalWritableRoots: _ignored, ...versionPolicy } = validate()
-      const versionArgv = await host.prepareArgv([bin, '--version'], { ...versionPolicy, mode: 'read-only' }, signal)
+      const versionArgv = await host.prepareArgv([bin, '--version'], { ...validate(), mode: 'read-only' }, signal)
       await requireFileCredentialMode(versionArgv, lease.env, validate().workspaceRoot, signal)
     }
 

@@ -80,7 +80,12 @@ export class OctopusRouter {
     }
     const inheritHostConfig = (agent: 'codex' | 'agy' | 'opencode') =>
       () => inheritHostConfigFor(readRoutingConfig(configuration).localAgents, agent);
+    const confinement = createAgentConfinement({
+      hostSandbox: () => ctx.get('sandbox') as HostSandboxConfine | undefined,
+      stateDir,
+    });
     this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, stateDir, {
+      confinement,
       inheritHostConfig: inheritHostConfig('agy'),
       isCoordinator: owner => {
         const agent = owner as Agent;
@@ -95,10 +100,6 @@ export class OctopusRouter {
         : {}),
     });
     const effectiveCoverage = dependencies?.coverage ?? hostToolCoverage(ctx);
-    const confinement = createAgentConfinement({
-      hostSandbox: ctx.get('sandbox') as HostSandboxConfine | undefined,
-      stateDir,
-    });
     const checkIsolated = () => this.checkCodexLogin(join(stateDir, 'isolated-homes'));
     this.codexAccounts = new CodexAccounts(stateDir, () => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.codex;

@@ -1,6 +1,6 @@
 import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../../core/local-agent-delivery.ts';
 import { isMergeOid, syncInProgress, safeMergeReason, currentMergeProgress, safeChecks, type WorktreeAgentMerge, safeSlice, type FinalCheck, type LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
-import type { inspectRootMerge, rootReviewDiff } from './local-agent-worktree.ts';
+import type { inspectRootMerge, RootReviewBatch, rootReviewDiff } from './local-agent-worktree.ts';
 
 // Leave space for the tool envelope. Measure escaped JSON, including cursors.
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -16,17 +16,69 @@ function fit(max: number, fits: (end: number) => boolean) {
 }
 
 type ReviewDiff = Awaited<ReturnType<typeof rootReviewDiff>>;
-type BatchDiff = Extract<ReviewDiff, { fileDiffs: unknown[] }>;
+type FileDiff = Awaited<ReturnType<RootReviewBatch['readFile']>>;
+
+function batchPageBuilder(runId: string, turn: number, pin: RootReviewBatch['pin'], totalFiles: number,
+  offset: number, budgetBytes: number) {
+  if (!Number.isInteger(offset) || offset < 0 || offset > totalFiles) throw new Error('invalid_offset');
+  const entries: unknown[] = [];
+  function page(fileDiffs = entries) {
+    const next = offset + fileDiffs.length;
+    const hasMore = next < totalFiles;
+    const envelope = {
+      runId, turn, ...pin, offset, totalFiles,
+      remainingFiles: totalFiles - next,
+      hasMore, fileDiffs,
+      ...(hasMore && { nextOffset: next }),
+    };
+    // Non-empty pages are measured by append. A terminal page has no append.
+    if (!fileDiffs.length && size(envelope) > budgetBytes) throw new Error('review_path_too_long');
+    return envelope;
+  }
+
+  // Only the first entry may fall back to a compact hint. Never skip an overflow.
+  function append({ path, target, worker }: FileDiff) {
+    const flags = { path, targetBinary: target.binary, workerBinary: worker.binary,
+      targetTooLarge: target.tooLarge, workerTooLarge: worker.tooLarge };
+    const full = { ...flags, targetDiff: target.bytes.toString('utf8'), workerDiff: worker.bytes.toString('utf8') };
+    if (size(page([...entries, full])) <= budgetBytes) {
+      entries.push(full);
+      return true;
+    }
+    if (!entries.length) {
+      const compact = { ...flags, tooLargeForBatch: true, targetBytes: target.bytes.length, workerBytes: worker.bytes.length,
+        hint: 'Use file_diff with path to paginate this file.' };
+      if (size(page([compact])) > budgetBytes) throw new Error('review_path_too_long');
+      entries.push(compact);
+    }
+    return false;
+  }
+  return { append, page };
+}
+
+export async function reviewBatchPage(
+  runId: string,
+  turn: number,
+  batch: RootReviewBatch,
+  offset: number,
+  budgetBytes = COORDINATOR_WORKTREE_PAGE_BYTES,
+) {
+  const builder = batchPageBuilder(runId, turn, batch.pin, batch.paths.length, offset, budgetBytes);
+  for (const path of batch.paths.slice(offset)) {
+    if (!builder.append(await batch.readFile(path))) break;
+  }
+  return builder.page();
+}
 
 export function reviewPage(
   runId: string,
   turn: number,
-  diff: ReviewDiff | (Pick<BatchDiff, 'pin' | 'fileDiffs'> & { totalFiles?: number; fileDiffsOffset?: number }),
+  diff: ReviewDiff,
   offset: number,
   budgetBytes = COORDINATOR_WORKTREE_PAGE_BYTES,
 ) {
   const header = { runId, turn, ...diff.pin, offset };
-  if ('files' in diff && diff.files) {
+  if ('files' in diff) {
     const { files } = diff;
     const totalFiles = files.length;
     if (offset > totalFiles) throw new Error('invalid_offset');
@@ -47,60 +99,13 @@ export function reviewPage(
     return page(count);
   }
 
-  if ('fileDiffs' in diff && diff.fileDiffs) {
+  if (diff.fileDiffs) {
     const { fileDiffs } = diff;
-    const startOffset = diff.fileDiffsOffset ?? 0;
-    const totalFiles = diff.totalFiles ?? (startOffset + fileDiffs.length);
-    if (offset < startOffset || offset > totalFiles) throw new Error('invalid_offset');
-    const renderEntry = (entry: (typeof fileDiffs)[number], compact: boolean) => compact
-      ? {
-          path: entry.path,
-          targetBinary: entry.target.binary,
-          workerBinary: entry.worker.binary,
-          targetTooLarge: entry.target.tooLarge,
-          workerTooLarge: entry.worker.tooLarge,
-          tooLargeForBatch: true,
-          targetBytes: entry.target.bytes.length,
-          workerBytes: entry.worker.bytes.length,
-          hint: 'Use file_diff with path to paginate this file.',
-        }
-      : {
-          path: entry.path,
-          targetBinary: entry.target.binary,
-          workerBinary: entry.worker.binary,
-          targetTooLarge: entry.target.tooLarge,
-          workerTooLarge: entry.worker.tooLarge,
-          targetDiff: entry.target.bytes.toString('utf8'),
-          workerDiff: entry.worker.bytes.toString('utf8'),
-        };
-    const batch: unknown[] = [];
-    const makeBatch = (entries: unknown[]) => {
-      const next = offset + entries.length;
-      const hasMore = next < totalFiles;
-      return {
-        ...header,
-        totalFiles,
-        remainingFiles: totalFiles - next,
-        hasMore,
-        fileDiffs: entries,
-        ...(hasMore && { nextOffset: next }),
-      };
-    };
-    for (const entry of fileDiffs.slice(offset - startOffset)) {
-      const full = renderEntry(entry, false);
-      if (size(makeBatch([...batch, full])) <= budgetBytes) {
-        batch.push(full);
-        continue;
-      }
-      if (batch.length > 0) break;
-      const compact = renderEntry(entry, true);
-      if (size(makeBatch([compact])) <= budgetBytes) {
-        batch.push(compact);
-        break;
-      }
-      throw new Error('review_path_too_long');
+    const builder = batchPageBuilder(runId, turn, diff.pin, fileDiffs.length, offset, budgetBytes);
+    for (const entry of fileDiffs.slice(offset)) {
+      if (!builder.append(entry)) break;
     }
-    return makeBatch(batch);
+    return builder.page();
   }
 
   // One byte cursor covers target first, then worker. Each field can be
