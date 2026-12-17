@@ -67,6 +67,11 @@ export function isolatedHomesRoots(stateDir?: string, hostHome = os.homedir()): 
   return octopusStateDirs(stateDir, hostHome).map(dir => path.resolve(dir, 'isolated-homes'));
 }
 
+/** Session-scoped shared brief and run projection roots (`<stateDir>/session-context`). */
+export function sessionContextRoots(stateDir?: string, hostHome = os.homedir()): string[] {
+  return octopusStateDirs(stateDir, hostHome).map(dir => path.resolve(dir, 'session-context'));
+}
+
 /** Protected AGY account storage roots across default DSH home, custom DSH_HOME, stateDir, and env overrides. */
 export function agyAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
   const customDsh = process.env.DSH_HOME?.trim();

@@ -36,6 +36,7 @@ import {
 import { isDelegatedApprovalPolicy, isLocalAgentId, type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
 import { MANUAL_MERGE_PATH, MAX_MANUAL_MEMBERS, type ManualMergeRequest, type ManualMergeResult } from '../../core/manual-merge.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
+import type { ContextRunRef } from '../../core/delegation-context.ts';
 import type { LocalAgentRunTracker, LocalAgentTrackerChange } from './local-agent-tracker.ts';
 
 type RunRouteTracker = Pick<LocalAgentRunTracker, 'get' | 'list' | 'subscribe' | 'cancel' | 'readImage' | 'flushToDisk'>
@@ -244,6 +245,10 @@ export interface LocalAgentResumeOptions {
   model?: string;
   effort?: string;
   fast?: boolean;
+  context?: string;
+  focusFiles?: string[];
+  briefs?: string[];
+  contextFromRuns?: ContextRunRef[];
 }
 
 export interface LocalAgentQueueRequest {

@@ -10,8 +10,8 @@ export const COORDINATOR_ASYNC_GUIDANCE =
   'Prioritize user input and handle notices. For confirmation use the normal question flow and yield.';
 
 const allowed = new Set([
-  'local_agent_delegate', 'local_agent_result', 'local_agent_status', 'local_agent_cancel', 'local_agent_worktree',
-  'bash', 'pwsh', 'read', 'read_image', 'skill', 'ask_user_question', 'todo_write', 'exit_plan_mode', 'present',
+  'local_agent_delegate', 'local_agent_result', 'local_agent_status', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief',
+  'bash', 'pwsh', 'read', 'read_image', 'glob', 'grep', 'skill', 'ask_user_question', 'todo_write', 'exit_plan_mode', 'present',
   'web_search', 'web_fetch', 'create_goal', 'get_goal', 'update_goal',
   'timeline_tree', 'timeline_tasks', 'timeline_read', 'timeline_reply', 'timeline_pull',
   'mnemon_recall', 'mnemon_document_search', 'mnemon_document_manage', 'mnemon_document_create',

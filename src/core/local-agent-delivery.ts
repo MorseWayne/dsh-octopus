@@ -49,4 +49,5 @@ export const LOCAL_AGENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   'local_agent_worktree',
   'local_agent_status',
   'local_agent_cancel',
+  'local_agent_brief',
 ]);

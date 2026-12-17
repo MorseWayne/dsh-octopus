@@ -1,3 +1,5 @@
+import type { DelegatedContextSummary } from './delegation-context.ts';
+export type { DelegatedContextSummary } from './delegation-context.ts';
 import { sha256 } from './sha256.ts';
 import type { LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
 export type { LocalAgentTokens, LocalAgentTurnTelemetry, LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
@@ -620,6 +622,7 @@ export interface LocalAgentRunSnapshot {
   sessionArchived?: boolean;
   nativeStorage?: NativeStorage;
   prompt?: string;
+  delegatedContext?: DelegatedContextSummary;
   agent?: LocalAgentId;
   agentLabel?: string;
   accountId?: string;

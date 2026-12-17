@@ -7,6 +7,7 @@ import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from
 import { randomUUID } from 'node:crypto';
 import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
+import type { DelegatedContextSummary } from '../../core/delegation-context.ts';
 import {
   finalWorktreeReceipt,
   canResumeLocalAgentRun,
@@ -82,6 +83,7 @@ export interface StartTrackedRunInput {
   category: string;
   description: string;
   prompt?: string;
+  delegatedContext?: DelegatedContextSummary;
   images?: LocalAgentImageAttachment[];
   readOnly: boolean;
   readPaths?: string[];
@@ -621,6 +623,7 @@ export class LocalAgentRunTracker {
       ...(input.cwdIdentity ? { cwdIdentity: input.cwdIdentity } : {}),
       ...(input.worktree ? { worktree: deepCloneJson(input.worktree) } : {}),
       ...(input.handoffFromRunId ? { handoffFromRunId: input.handoffFromRunId } : {}),
+      ...(input.delegatedContext ? { delegatedContext: deepCloneJson(input.delegatedContext) } : {}),
       phase: 'selecting',
       phaseDetail: 'Probing local CLI agents…',
       startedAt: now,
@@ -836,7 +839,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'requireTaskReport' | 'evidence' | 'appliedPolicy' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'requireTaskReport' | 'evidence' | 'appliedPolicy' | 'delegatedContext' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);
@@ -851,6 +854,7 @@ export class LocalAgentRunTracker {
     if (patch.usage && isLocalAgentRunLive(rec.snapshot.phase)) recordUsage(rec, patch.usage);
     if (patch.routeDecision) rec.snapshot.routeDecision = structuredClone(patch.routeDecision);
     if (patch.appliedPolicy) rec.snapshot.appliedPolicy = { ...patch.appliedPolicy, additionalReadRoots: [...patch.appliedPolicy.additionalReadRoots] };
+    if (patch.delegatedContext) rec.snapshot.delegatedContext = deepCloneJson(patch.delegatedContext);
     if (patch.worktree) rec.snapshot.worktree = { ...patch.worktree };
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
     rec.snapshot.updatedAt = Date.now();
@@ -1704,6 +1708,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     ...(snapshot.telemetry && { telemetry: structuredClone(snapshot.telemetry) }),
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
     ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
+    ...(snapshot.delegatedContext ? { delegatedContext: deepCloneJson(snapshot.delegatedContext) } : {}),
     ...(snapshot.readPaths ? { readPaths: [...snapshot.readPaths] } : {}),
     ...(snapshot.appliedPolicy ? {
       appliedPolicy: {

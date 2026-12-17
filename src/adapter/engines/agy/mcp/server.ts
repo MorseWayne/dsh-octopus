@@ -676,7 +676,7 @@ export class ReverseMcpBridge {
       : coordinator
         ? name === READ_HISTORY_TOOL_NAME
           ? AGY_MCP_READ_HISTORY_INLINE_BYTES
-          : name === 'read'
+          : name === 'read' || name === 'glob' || name === 'grep'
             ? AGY_MCP_READ_INLINE_BYTES
             : AGY_MCP_DEFAULT_INLINE_BYTES
         : AGY_MCP_DEFAULT_INLINE_BYTES

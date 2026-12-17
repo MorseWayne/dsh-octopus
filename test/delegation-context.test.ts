@@ -1,0 +1,542 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { createVolatile } from '@deepseek-ai/cosmokit';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { defineTool } from '@deepseek-ai/dsh-tools';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
+import { TeamRouter } from '../src/index.ts';
+import {
+  DEFAULT_MAX_EAGER_SCHEMA_BYTES,
+  resolveEffectiveMcpToolPolicy,
+} from '../src/core/agy-mcp-tool-policy.ts';
+import { COORDINATOR_PRESET } from '../src/core/coordinator.ts';
+import {
+  APPROVED_PLAN_BRIEF_NAME,
+  buildContextReuseGuidance,
+  buildDelegatedContextBlock,
+  parseBriefRefs,
+  parseContextFromRuns,
+  parseFocusFiles,
+  parseInlineContext,
+  parseInspectRunId,
+  redactDelegatedText,
+  validateBriefName,
+} from '../src/core/delegation-context.ts';
+import { buildHandoffPrompt } from '../src/core/diff-annotations.ts';
+import { isUnshareableHostTool } from '../src/core/host-tool-policy.ts';
+import { createDefaultLocalAgentsConfig, DEFAULT_LOCAL_EXECUTION } from '../src/core/local-agents.ts';
+import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import * as coordinatorPreset from '../src/adapter/dsh/coordinator-preset.ts';
+import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
+import type { LocalAgentExecutionRequest } from '../src/adapter/dsh/local-agent-executor.ts';
+import { coldRecoveryPrompt } from '../src/adapter/dsh/local-agent-inputs.ts';
+import { prepareMcpDeclarations } from '../src/adapter/engines/agy/mcp/server.ts';
+import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts';
+import { buildDelegatedBwrapMaskArgs } from '../src/adapter/sandbox/bwrap-masks.ts';
+import {
+  isPhysicalWorkspaceSearchPath,
+  isSessionContextPath,
+  validateExplicitReadPaths,
+} from '../src/adapter/sandbox/path-policy.ts';
+import { NativeHarness } from './helpers.ts';
+
+function initGitRepo(dir: string): void {
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'auth.ts'), 'export function login() { return true; }\n');
+  execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+}
+
+test('pure delegation-context validation, redaction, budgeting, and unmerged worktree warnings', () => {
+  assert.equal(validateBriefName('approved-plan.md'), 'approved-plan.md');
+  assert.equal(validateBriefName('  auth_spec-v2.txt '), 'auth_spec-v2.txt');
+  for (const bad of ['', '../escape.md', 'a/b.md', '.hidden.md', '.env', 'index.json', 'a'.repeat(65)]) {
+    assert.throws(() => validateBriefName(bad), /Brief name/, bad);
+  }
+
+  assert.deepEqual(parseFocusFiles(['./src/auth.ts:10-40', 'src\\api.ts:5', 'src/auth.ts:10-40']), [
+    'src/auth.ts:10-40',
+    'src/api.ts:5',
+  ]);
+  for (const bad of [['/etc/passwd'], ['../secret.ts'], ['src/.env'], ['.git/config'], ['src/a.ts:50-10'], ['src/a.ts:0']]) {
+    assert.throws(() => parseFocusFiles(bad), /focus_files/, JSON.stringify(bad));
+  }
+
+  assert.deepEqual(
+    parseContextFromRuns(['lar-0123456789ab', 'lar-0123456789ab:2', 'lar-0123456789ab']),
+    [{ runId: 'lar-0123456789ab' }, { runId: 'lar-0123456789ab', turn: 2 }],
+  );
+  assert.throws(() => parseContextFromRuns(['bad-id']), /context_from_runs/);
+  assert.throws(() => parseContextFromRuns(['lar-0123456789ab:0']), /context_from_runs/);
+
+  assert.equal(parseInspectRunId(' lar-0123456789ab '), 'lar-0123456789ab');
+  assert.throws(() => parseInspectRunId('lar-short'), /inspect_run_id/);
+  assert.equal(parseInlineContext('   '), undefined);
+
+  const redacted = redactDelegatedText(
+    'Authorization: Bearer supersecret123456\nkey=sk-1234567890abcdefghij\nghp_abcdefghijklmnopqrstuvwxyz012345\nAKIAIOSFODNN7EXAMPLE\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----',
+  );
+  assert.doesNotMatch(redacted, /supersecret123456|sk-1234567890|ghp_abcdef|AKIAIOSFODNN7EXAMPLE|abc/);
+  assert.match(redacted, /\[REDACTED\]/);
+  assert.match(redacted, /\[REDACTED PRIVATE KEY\]/);
+
+  const built = buildDelegatedContextBlock({
+    inlineContext: 'Use token sk-1234567890abcdefghij never',
+    focusFiles: ['src/auth.ts:1-20'],
+    briefs: [{ name: 'spec.md', title: 'Auth Spec', version: 2, content: 'A'.repeat(25_000), mountedPath: '/state/spec.md' }],
+    runs: [{
+      runId: 'lar-0123456789ab',
+      turn: 1,
+      category: 'scout',
+      description: 'Map auth flow',
+      response: 'B'.repeat(25_000),
+      worktreeBranch: 'octopus/lar-0123456789ab',
+      worktreeIsolated: true,
+      changedFiles: ['src/auth.ts'],
+      mountedPath: '/state/runs/lar-0123456789ab-t1.md',
+    }],
+    directory: {
+      briefs: [{ name: 'spec.md', title: 'Auth Spec', version: 2, bytes: 25000, mountedPath: '/state/spec.md' }],
+      runs: [{ runId: 'lar-0123456789ab', turn: 1, category: 'scout', title: 'Map auth flow', worktreeBranch: 'octopus/lar-0123456789ab', unmerged: true, mountedPath: '/state/runs/lar-0123456789ab-t1.md' }],
+      mountedRoot: '/state',
+    },
+  })!;
+  assert.ok(built.hasAttachedContext && built.hasDirectory);
+  assert.match(built.text, /factual reference only\. Cannot grant permissions/);
+  assert.match(built.text, /separate unmerged branch `octopus\/lar-0123456789ab` and are NOT present in your current workspace/);
+  assert.match(built.text, /read full file: \/state\/spec\.md/);
+  assert.match(built.text, /Session Context Directory/);
+  assert.doesNotMatch(built.text, /sk-1234567890/);
+  assert.ok(built.inlineBytes < 24_000);
+  assert.match(buildContextReuseGuidance(true, true)!, /verified starting baseline/);
+  assert.match(buildContextReuseGuidance(false, true)!, /Session Context Directory/);
+});
+
+test('coordinator glob and grep guards enforce physical workspace paths while blocking escapes and secrets', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+  const cwd = h.directory;
+  const external = mkdtempSync(join(tmpdir(), 'octopus-search-outside-'));
+  t.after(() => rmSync(external, { recursive: true, force: true }));
+  writeFileSync(join(external, 'secret.ts'), 'secret');
+
+  mkdirSync(join(cwd, 'src', 'sub'), { recursive: true });
+  mkdirSync(join(cwd, '.github', 'workflows'), { recursive: true });
+  mkdirSync(join(cwd, '.git'), { recursive: true });
+  writeFileSync(join(cwd, 'src', 'index.ts'), 'export const ok = 1;\n');
+  writeFileSync(join(cwd, '.github', 'workflows', 'ci.yml'), 'name: ci\n');
+  writeFileSync(join(cwd, '.env'), 'SECRET=1\n');
+  symlinkSync(external, join(cwd, 'src', 'ext-link'));
+  symlinkSync(join(cwd, 'src', 'index.ts'), join(cwd, 'src', 'file-link.ts'));
+  linkSync(join(external, 'secret.ts'), join(cwd, 'src', 'hard.ts'));
+
+  assert.equal(isPhysicalWorkspaceSearchPath(cwd, undefined, 'glob'), true);
+  assert.equal(isPhysicalWorkspaceSearchPath(cwd, '.', 'glob'), true);
+  assert.equal(isPhysicalWorkspaceSearchPath(cwd, 'src', 'glob'), true);
+  assert.equal(isPhysicalWorkspaceSearchPath(cwd, 'src/', 'glob'), true);
+  assert.equal(isPhysicalWorkspaceSearchPath(cwd, '.github/workflows', 'glob'), true);
+  assert.equal(isPhysicalWorkspaceSearchPath(cwd, 'src/index.ts', 'glob'), false, 'glob requires a directory');
+  assert.equal(isPhysicalWorkspaceSearchPath(cwd, 'src/index.ts', 'grep'), true, 'grep allows a single physical file');
+  for (const bad of [external, '../', '.git', '.env', 'src/ext-link', 'src/file-link.ts', 'src/hard.ts']) {
+    assert.equal(isPhysicalWorkspaceSearchPath(cwd, bad, 'glob'), false, `glob blocked: ${bad}`);
+    assert.equal(isPhysicalWorkspaceSearchPath(cwd, bad, 'grep'), false, `grep blocked: ${bad}`);
+  }
+
+  const handle = await ctx.agents.create({
+    sessionId: SessionId('coord-search'),
+    meta: { cwd, agentPreset: COORDINATOR_PRESET },
+    agentOptions: { provider: 'offline', model: 'demo' },
+    setup: async view => { await view.plugin(coordinatorPreset); },
+  });
+  h.handles.push(handle);
+  const owner = handle.agent;
+  ctx.tools.register(defineTool({
+    name: 'glob',
+    description: 'Glob',
+    parameters: { pattern: { type: 'string', required: true }, path: { type: 'string' } },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    execute: async args => `glob:${String(args.path ?? '.')}`,
+  }));
+  ctx.tools.register(defineTool({
+    name: 'grep',
+    description: 'Grep',
+    parameters: { pattern: { type: 'string', required: true }, path: { type: 'string' }, include: { type: 'string' } },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    execute: async args => `grep:${String(args.path ?? '.')}`,
+  }));
+  const toolStep = ToolStep.capture(ctx.tools, owner);
+  assert.ok(toolStep.declarations.some(d => d.name === 'glob'));
+  assert.ok(toolStep.declarations.some(d => d.name === 'grep'));
+
+  const batch = await ctx.tools.execute({
+    agent: owner,
+    signal: h.signals.signal,
+    toolStep,
+    calls: [
+      { type: 'tool-call', id: ToolCallId('g1'), name: 'glob', arguments: JSON.stringify({ pattern: '*.ts', path: 'src' }) },
+      { type: 'tool-call', id: ToolCallId('g2'), name: 'glob', arguments: JSON.stringify({ pattern: '*', path: external }) },
+      { type: 'tool-call', id: ToolCallId('r1'), name: 'grep', arguments: JSON.stringify({ pattern: 'ok', path: 'src/index.ts' }) },
+      { type: 'tool-call', id: ToolCallId('r2'), name: 'grep', arguments: JSON.stringify({ pattern: 'SECRET', path: '.env' }) },
+    ],
+  });
+  assert.equal(batch.results[0]!.result.isError, false);
+  assert.equal(batch.results[1]!.result.isError, true);
+  assert.equal(batch.results[2]!.result.isError, false);
+  assert.equal(batch.results[3]!.result.isError, true);
+});
+
+async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean } = {}) {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  if (opts.gitRepo) initGitRepo(h.directory);
+
+  const selected = new WeakSet<object>();
+  let planning = false;
+  h.ctx.provide('agentPresets', {
+    composedPreset: (view: object) => selected.has(view) ? COORDINATOR_PRESET : 'standard',
+    presetForSession: () => null,
+    serviceFor: () => ({ get: () => ({ active: planning }) }),
+  });
+  h.ctx.provide('sandboxPolicy', {
+    resolve: ({ session }: { session: { id: string } }) => ({
+      sessionId: session.id,
+      mode: 'workspace-write',
+      workspaceRoot: h.directory,
+    }),
+  });
+
+  const cfg = createDefaultRoutingConfig();
+  cfg.localAgents = createDefaultLocalAgentsConfig();
+  cfg.localAgents.writePolicy = 'worktree';
+  cfg.localAgents.agents.agy.enabled = false;
+  cfg.localAgents.agents.opencode = { enabled: false };
+  cfg.builtins.scout = { enabled: true };
+
+  const discovery = new LocalAgentDiscovery({
+    probeFn: async id => ({
+      id,
+      label: id === 'codex' ? 'Codex' : id,
+      enabled: id === 'codex',
+      available: id === 'codex',
+      ...(id === 'codex' ? { command: '/usr/bin/codex' } : {}),
+      models: id === 'codex' ? [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['medium', 'high'] }] : [],
+      probedAt: Date.now(),
+    }),
+  });
+
+  const captured: LocalAgentExecutionRequest[] = [];
+  const stateDir = mkdtempSync(join(tmpdir(), 'octopus-ctx-state-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+
+  const router = new TeamRouter(
+    h.ctx,
+    { routing: createVolatile(cfg), stateDir, localAgentExecution: DEFAULT_LOCAL_EXECUTION } as never,
+    {
+      localAgentDiscovery: discovery,
+      localAgentRunner: async req => {
+        captured.push(req);
+        if (req.allowWrite && req.inWorktree) {
+          writeFileSync(join(req.cwd, 'src', 'auth.ts'), 'export function login() { return "fixed"; }\n');
+        }
+        return {
+          response: `Done in ${req.cwd} (turn ${req.turnIndex})`,
+          durationMs: 12,
+          threadId: req.resumeThreadId ?? `th-${captured.length}`,
+        };
+      },
+    },
+  );
+  await router.start();
+  t.after(() => router.stop());
+
+  const makeCoord = async (id: string) => {
+    const handle = await h.ctx.agents.create({
+      sessionId: SessionId(id),
+      meta: { cwd: h.directory, agentPreset: COORDINATOR_PRESET },
+      agentOptions: { provider: 'offline', model: 'demo' },
+      setup: async view => { selected.add(view); await view.plugin(coordinatorPreset); },
+    });
+    h.handles.push(handle);
+    return handle.agent;
+  };
+  const owner = await makeCoord('coord-a');
+  const other = await makeCoord('coord-b');
+
+  const waitTurn = async (runId: string, turn: number) => {
+    if (router.localAgents.tracker.turnResult(runId, turn)) return;
+    await new Promise<void>(resolve => {
+      const off = router.localAgents.tracker.subscribe(() => {
+        if (router.localAgents.tracker.turnResult(runId, turn)) {
+          off();
+          resolve();
+        }
+      });
+    });
+  };
+
+  return {
+    h,
+    router,
+    owner,
+    other,
+    stateDir,
+    captured,
+    waitTurn,
+    setPlanning: (v: boolean) => { planning = v; },
+  };
+}
+
+test('end-to-end briefs, Plan auto-archive, progressive disclosure directory, context_from_runs, inspect_run_id, S5 isolation, and AGY MCP budget', async t => {
+  const { h, router, owner, other, stateDir, captured, waitTurn, setPlanning } = await createContextFixture(t, { gitRepo: true });
+
+  // 0) Host tool policy blocks subagents from mutating session briefs.
+  assert.equal(isUnshareableHostTool('local_agent_brief'), true);
+
+  // 1) Plan Mode auto-archives approved plans via `tools/result` without modifying the Git repo.
+  setPlanning(true);
+  h.ctx.tools.register(defineTool({
+    name: 'exit_plan_mode',
+    description: 'Exit plan mode',
+    parameters: { plan: { type: 'string', required: true } },
+    output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+    execute: async args => {
+      if (String(args.plan).includes('REJECT')) throw new Error('keep planning');
+      return { approved: true };
+    },
+  }));
+  const planStep = ToolStep.capture(h.ctx.tools, owner);
+  await h.ctx.tools.execute({
+    agent: owner,
+    signal: h.signals.signal,
+    toolStep: planStep,
+    calls: [{ type: 'tool-call', id: ToolCallId('p-rej'), name: 'exit_plan_mode', arguments: JSON.stringify({ plan: '# REJECT\nNo' }) }],
+  });
+  assert.equal(router.localAgents.sessionContext.readBrief(String(owner.id), APPROVED_PLAN_BRIEF_NAME), undefined);
+
+  await h.ctx.tools.execute({
+    agent: owner,
+    signal: h.signals.signal,
+    toolStep: planStep,
+    calls: [{ type: 'tool-call', id: ToolCallId('p-ok'), name: 'exit_plan_mode', arguments: JSON.stringify({ plan: '# Auth Concurrency Plan\nFix src/auth.ts:1 and verify.' }) }],
+  });
+  const archivedPlan = router.localAgents.sessionContext.readBrief(String(owner.id), APPROVED_PLAN_BRIEF_NAME);
+  assert.ok(archivedPlan);
+  assert.equal(archivedPlan.title, 'Auth Concurrency Plan');
+  assert.equal(archivedPlan.source, 'plan-mode');
+
+  // 2) `local_agent_brief` works in Plan Mode, redacts credentials, isolates sessions, and keeps git status clean.
+  const written = await h.tool<{ ok: true; version: number }>(owner, 'local_agent_brief', {
+    action: 'write',
+    name: 'auth-spec.md',
+    content: '# Auth Spec\nNever expose Bearer secret-token-value-12345.\nTarget: src/auth.ts',
+  });
+  assert.equal(written.ok, true);
+  assert.equal(written.version, 1);
+  const readBack = await h.tool<{ content: string }>(owner, 'local_agent_brief', { action: 'read', name: 'auth-spec.md' });
+  assert.doesNotMatch(readBack.content, /secret-token-value-12345/);
+  assert.match(readBack.content, /\[REDACTED\]/);
+  assert.equal(execFileSync('git', ['status', '--short'], { cwd: h.directory, encoding: 'utf8' }).trim(), '');
+
+  // Cross-session S5: `other` cannot see `owner`'s briefs.
+  const otherList = await h.tool<{ briefs: unknown[] }>(other, 'local_agent_brief', { action: 'list' });
+  assert.equal(otherList.briefs.length, 0);
+  await assert.rejects(h.tool(other, 'local_agent_brief', { action: 'read', name: 'auth-spec.md' }), /not found/);
+
+  // 3) Run read-only scout in Plan Mode, then exit Plan Mode and run implementation worktree with full context.
+  const scout = await h.tool<{ runId: string; turn: number }>(owner, 'local_agent_delegate', {
+    category: 'scout',
+    description: 'Scout auth flow',
+    prompt: 'Map src/auth.ts',
+    worktree: false,
+  });
+  await waitTurn(scout.runId, 1);
+
+  // Even without explicit briefs/context_from_runs, scout saw the progressive-disclosure directory (titles only, no body).
+  assert.match(captured[0]!.prompt, /Session Context Directory/);
+  assert.match(captured[0]!.prompt, /approved-plan\.md/);
+  assert.doesNotMatch(captured[0]!.prompt, /Fix src\/auth\.ts:1 and verify\./);
+  assert.equal(captured[0]!.systemInstructions ?? '', '');
+
+  setPlanning(false);
+  const impl = await h.tool<{ runId: string; turn: number }>(owner, 'local_agent_delegate', {
+    category: 'deep',
+    description: 'Implement auth fix',
+    prompt: 'Fix login() return value.',
+    worktree: true,
+    context: 'User confirmed login() should return "fixed".',
+    focus_files: ['src/auth.ts:1'],
+    briefs: ['approved-plan.md', 'auth-spec.md'],
+    context_from_runs: [scout.runId],
+  });
+  await waitTurn(impl.runId, 1);
+
+  const implReq = captured[1]!;
+  assert.match(implReq.prompt, /Context reuse: treat the attached \[Delegated Context\]/);
+  assert.match(implReq.prompt, /User confirmed login\(\) should return "fixed"/);
+  assert.match(implReq.prompt, /src\/auth\.ts:1/);
+  assert.match(implReq.prompt, /Auth Concurrency Plan/);
+  assert.match(implReq.prompt, new RegExp(`Upstream Run \`${scout.runId}:1\``));
+  assert.equal(implReq.systemInstructions ?? '', '', 'Delegated context must NEVER enter systemInstructions / developerInstructions');
+  const sessionCtxRoot = router.localAgents.sessionContext.sessionRootPath(String(owner.id))!;
+  assert.ok(implReq.additionalReadRoots?.some(root => root === sessionCtxRoot || root.endsWith(sessionCtxRoot)));
+
+  // Task card prompt stays clean; metadata & status transcript record context summary.
+  const implSnap = router.localAgents.tracker.get(impl.runId, true)!;
+  assert.equal(implSnap.prompt, 'Fix login() return value.');
+  assert.deepEqual(implSnap.delegatedContext?.briefs, ['approved-plan.md', 'auth-spec.md']);
+  assert.deepEqual(implSnap.delegatedContext?.fromRuns, [`${scout.runId}:1`]);
+  assert.ok(implSnap.transcript?.some(item => item.kind === 'status' && item.id === 'delegated-context-t1'));
+
+  // Cold recovery and UI handoff preserve delegated context metadata.
+  const cold = await coldRecoveryPrompt(implSnap, 2, 'partial', 'finish');
+  assert.match(cold, /Preserved delegation context:/);
+  assert.match(cold, /approved-plan\.md/);
+  const handoff = buildHandoffPrompt({
+    sourceAgentLabel: 'Codex',
+    category: 'deep',
+    description: implSnap.description,
+    originalPrompt: implSnap.prompt,
+    delegatedContext: 'Referenced session briefs: approved-plan.md',
+  });
+  assert.match(handoff, /Preserved delegation context/);
+
+  // 4) Unmerged worktree isolation warning when another run cites `impl` without inspecting its worktree.
+  const sibling = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', {
+    category: 'scout',
+    description: 'Follow-up check',
+    prompt: 'Analyze implications.',
+    worktree: false,
+    context_from_runs: [impl.runId],
+  });
+  await waitTurn(sibling.runId, 1);
+  assert.match(captured[2]!.prompt, /separate unmerged branch.*NOT present in your current workspace/);
+
+  // 5) `inspect_run_id`: strict read-only inspection directly inside the active unmerged worktree (works in Plan Mode too!).
+  await assert.rejects(
+    h.tool(owner, 'local_agent_delegate', {
+      category: 'code-review',
+      description: 'Bad write inspect',
+      prompt: 'Review',
+      worktree: true,
+      inspect_run_id: impl.runId,
+    }),
+    /inspect_run_id is read-only/,
+  );
+  await assert.rejects(
+    h.tool(other, 'local_agent_delegate', {
+      category: 'code-review',
+      description: 'Cross-session inspect',
+      prompt: 'Review',
+      worktree: false,
+      inspect_run_id: impl.runId,
+    }),
+    /not found in this session/,
+  );
+  await assert.rejects(
+    h.tool(other, 'local_agent_delegate', {
+      category: 'scout',
+      description: 'Cross-session upstream ref',
+      prompt: 'Steal context',
+      worktree: false,
+      context_from_runs: [scout.runId],
+    }),
+    /not found in this session/,
+  );
+
+  setPlanning(true);
+  const review = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', {
+    category: 'code-review',
+    description: 'Review auth worktree',
+    prompt: 'Review the fix against the plan.',
+    worktree: false,
+    inspect_run_id: impl.runId,
+    briefs: ['approved-plan.md'],
+    context_from_runs: [impl.runId],
+  });
+  await waitTurn(review.runId, 1);
+  const reviewReq = captured[3]!;
+  assert.equal(reviewReq.allowWrite, false);
+  assert.equal(reviewReq.cwd, implSnap.worktree!.path);
+  assert.match(reviewReq.prompt, /### Inspected Worktree \(READ-ONLY\)/);
+  assert.match(reviewReq.prompt, /src\/auth\.ts/);
+  assert.doesNotMatch(reviewReq.prompt, /NOT present in your current workspace/);
+  setPlanning(false);
+
+  // 6) Warm resume with `context_from_runs` delivers review findings straight back into the implementation worktree.
+  const fixTurn2 = await h.tool<{ runId: string; turn: number }>(owner, 'local_agent_delegate', {
+    resume_run_id: impl.runId,
+    prompt: 'Address review findings.',
+    context_from_runs: [review.runId],
+  });
+  assert.equal(fixTurn2.turn, 2);
+  await waitTurn(impl.runId, 2);
+  assert.match(captured[4]!.prompt, new RegExp(`Upstream Run \`${review.runId}:1\``));
+
+  // 7) Caller-supplied `read_paths` cannot target `<stateDir>/session-context`, and bwrap masks isolate sibling sessions.
+  const otherBrief = router.localAgents.sessionContext.writeBrief(String(other.id), 'secret-b.md', '# Secret B\nConfidential');
+  assert.equal(otherBrief.name, 'secret-b.md');
+  const otherSessionRoot = router.localAgents.sessionContext.sessionRootPath(String(other.id))!;
+  assert.equal(isSessionContextPath(otherSessionRoot, stateDir), true);
+  assert.throws(() => validateExplicitReadPaths([otherSessionRoot], h.directory, stateDir), /protected/);
+
+  // Create a non-/tmp parent root check for bwrap scoped container masking (simulate ~/.dsh-like stateDir).
+  const bwrapArgs = buildDelegatedBwrapMaskArgs({
+    mode: 'read-only',
+    workspaceRoot: h.directory,
+    stateDir,
+    additionalReadRoots: [sessionCtxRoot],
+    hostHome: stateDir,
+  });
+  const ctxContainer = join(stateDir, 'session-context');
+  const tmpfsIdx = bwrapArgs.indexOf(ctxContainer);
+  assert.ok(tmpfsIdx >= 1 && bwrapArgs[tmpfsIdx - 1] === '--tmpfs', 'session-context container must be shadowed with --tmpfs');
+  assert.ok(bwrapArgs.includes(sessionCtxRoot), 'own session context dir must be re-bound read-only');
+  assert.equal(bwrapArgs.includes(otherSessionRoot), false, 'sibling session context dir must never be exposed');
+  assert.ok(existsSync(join(sessionCtxRoot, 'briefs', 'auth-spec.md')));
+  assert.match(readFileSync(join(sessionCtxRoot, 'runs', `${scout.runId}-t1.md`), 'utf8'), /# Run/);
+
+  // 8) Hard guard: AGY coordinator eager MCP declarations stay under 20 KB without triggering compaction.
+  for (const name of ['read', 'glob', 'grep', 'bash', 'ask_user_question', 'todo_write']) {
+    if (!h.ctx.tools.get(name, owner)) {
+      h.ctx.tools.register(defineTool({
+        name,
+        description: `Host ${name} tool for coordinator budget test.`,
+        parameters: {
+          ...(name === 'read' ? { file_path: { type: 'string', required: true }, offset: { type: 'integer' }, limit: { type: 'integer' } } : {}),
+          ...(name === 'glob' ? { pattern: { type: 'string', required: true }, path: { type: 'string' } } : {}),
+          ...(name === 'grep' ? { pattern: { type: 'string', required: true }, path: { type: 'string' }, include: { type: 'string' } } : {}),
+          ...(name === 'bash' ? { command: { type: 'string', required: true } } : {}),
+        },
+        output: { schema: { type: 'string' }, render: () => [] },
+        execute: async () => 'ok',
+      }));
+    }
+  }
+  const schemas = ToolStep.capture(h.ctx.tools, owner).declarations.map(tool => ({
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.parameters,
+  }));
+  const mcp = prepareMcpDeclarations(schemas, sessionMcpPolicy(resolveEffectiveMcpToolPolicy(), true));
+  assert.equal(
+    mcp.budgeted.compacted,
+    false,
+    `Coordinator eager MCP schemas must not compact (original=${mcp.budgeted.originalEstimatedBytes}, final=${mcp.budgeted.finalEstimatedBytes})`,
+  );
+  assert.ok(
+    mcp.budgeted.finalEstimatedBytes < DEFAULT_MAX_EAGER_SCHEMA_BYTES,
+    `Coordinator eager MCP bytes (${mcp.budgeted.finalEstimatedBytes}) must stay below ${DEFAULT_MAX_EAGER_SCHEMA_BYTES}`,
+  );
+  assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_brief'));
+  assert.ok(mcp.eager.some(tool => tool.name === 'glob'));
+  assert.ok(mcp.eager.some(tool => tool.name === 'grep'));
+});

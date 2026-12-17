@@ -7,6 +7,7 @@ import {
   codexAccountRoots,
   codexStoreInUse,
   isSensitivePathSegment,
+  sessionContextRoots,
 } from './paths.ts';
 
 export const MAX_EXPLICIT_READ_PATHS = 16;
@@ -103,6 +104,18 @@ export function isCanonicalCodexAccountPath(real: string, stateDir?: string, inc
 
 export function isCodexAccountPath(target: string, stateDir?: string, includeParents = false): boolean {
   return isCanonicalCodexAccountPath(canonicalOrLexical(target), stateDir, includeParents);
+}
+
+/** Checks whether a path falls inside internal per-session context storage (`<stateDir>/session-context`). */
+export function isSessionContextPath(target: string, stateDir?: string): boolean {
+  const real = canonicalOrLexical(target);
+  if (/(?:^|\/)\.dsh\/storages\/octopus\/session-context(?:\/|$)/i.test(real.split(path.sep).join('/'))) {
+    return true;
+  }
+  return sessionContextRoots(stateDir).some(root => {
+    const resolvedRoot = canonicalIfExists(root) ?? path.join(canonicalOrLexical(path.dirname(root)), path.basename(root));
+    return isSubpathOf(real, resolvedRoot);
+  });
 }
 
 export function isWithinRoots(
@@ -338,7 +351,7 @@ export function validateExplicitReadPaths(value: unknown, baseDir: string, state
     if (!st.isFile() && !st.isDirectory()) {
       throw new Error('read_paths entry must be a regular file or directory.');
     }
-    if (isProtectedExternalReadPath(real, stateDir)) {
+    if (isProtectedExternalReadPath(real, stateDir) || isSessionContextPath(real, stateDir)) {
       throw new Error('read_paths entry points to a protected, sensitive, or overly broad path and is not permitted.');
     }
     const key = normalizePathCase(real);
@@ -456,6 +469,85 @@ export function isPhysicalWorkspaceFile(workspaceRoot: string, targetPath: strin
     }
     if (info.isSymbolicLink() || (expectFile ? !info.isFile() || info.nlink !== 1 : !info.isDirectory())) {
       return false;
+    }
+  }
+  try {
+    if (realpathSync(current) !== current) return false;
+  } catch {
+    return false;
+  }
+  return !isCodexAccountPath(current);
+}
+
+/**
+ * Fail-closed check for coordinator read-only workspace search (`glob` / `grep`):
+ * allows the workspace root (when omitted or ".") or a physical, non-symlink path
+ * inside `workspaceRoot` with no sensitive/hidden segments (except `.github` / `.github/workflows`).
+ */
+export function isPhysicalWorkspaceSearchPath(
+  workspaceRoot: string,
+  targetPath: string | undefined,
+  kind: 'glob' | 'grep',
+): boolean {
+  if (!workspaceRoot || /[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(workspaceRoot)) return false;
+  const resolvedRoot = path.resolve(workspaceRoot);
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(resolvedRoot);
+    if (!lstatSync(realRoot).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  if (isCodexAccountPath(realRoot)) return false;
+  if (targetPath === undefined) return true;
+  if (typeof targetPath !== 'string' || /[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(targetPath)) return false;
+  const trimmed = targetPath.trim();
+  if (!trimmed || trimmed === '.') return true;
+
+  const stripped = trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, '') : trimmed;
+  if (!stripped) return false;
+
+  let candidate: string;
+  if (path.isAbsolute(stripped)) {
+    const normalized = path.normalize(stripped);
+    if (normalized !== stripped) return false;
+    if (resolvedRoot !== realRoot && (normalized === resolvedRoot || normalized.startsWith(resolvedRoot + path.sep))) {
+      candidate = realRoot + normalized.slice(resolvedRoot.length);
+    } else {
+      candidate = normalized;
+    }
+  } else {
+    candidate = path.resolve(realRoot, stripped);
+  }
+  const rel = path.relative(realRoot, candidate);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  if (!rel || rel === '.') return true;
+
+  const parts = rel.split(path.sep);
+  const allowGithub =
+    parts[0] === '.github' &&
+    (parts.length === 1 || (parts[1] === 'workflows' && (parts.length === 2 || (parts.length === 3 && /^[\w-][\w.-]*\.ya?ml$/.test(parts[2]!)))));
+  if (parts.some((part, i) => !part || part === '.' || part === '..' || isSensitivePathSegment(part) || (part.startsWith('.') && !(allowGithub && i === 0)))) {
+    return false;
+  }
+
+  let current = realRoot;
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]!);
+    const isLast = i === parts.length - 1;
+    let info: ReturnType<typeof lstatSync>;
+    try {
+      info = lstatSync(current);
+    } catch {
+      return false;
+    }
+    if (info.isSymbolicLink()) return false;
+    if (!isLast) {
+      if (!info.isDirectory()) return false;
+    } else if (kind === 'glob') {
+      if (!info.isDirectory()) return false;
+    } else {
+      if (!info.isDirectory() && !(info.isFile() && info.nlink === 1)) return false;
     }
   }
   try {

@@ -43,6 +43,7 @@ import { Config, installConfigValidation, readRoutingConfig } from './config.ts'
 import { promptString, CATEGORY_METADATA_BOUNDARY } from '../../core/prompt-metadata.ts';
 import { scenarioRule } from '../../core/scenario-routing.ts';
 import { COORDINATOR_ASYNC_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } from '../../core/coordinator.ts';
+import { APPROVED_PLAN_BRIEF_NAME } from '../../core/delegation-context.ts';
 import { installGoalTurnHold } from './goal-turn-hold.ts';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
 export { Config } from './config.ts';
@@ -301,6 +302,13 @@ export class OctopusRouter {
             lines.push(
               'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
             );
+            lines.push(
+              'New local agents start isolated without this conversation’s history. Pass confirmed constraints in context, known workspace paths in focus_files, completed upstream findings in context_from_runs (do not re-transcribe them), and shared specs in briefs' +
+              (visibleTools?.has('local_agent_brief')
+                ? ' (manage shared specs via local_agent_brief; approved plans are archived automatically as approved-plan.md).'
+                : '.') +
+              ' Use inspect_run_id for read-only review directly inside an active unmerged worktree. Prefer resume_run_id to continue the same worktree/module or answer a blocker rather than starting a fresh run.',
+            );
           }
           if (visibleTools?.has('local_agent_worktree')) lines.push(WORKTREE_REVIEW_GUIDANCE);
           if (visibleTools?.has('local_agent_delegate') || visibleTools?.has('local_agent_result')) {
@@ -338,6 +346,22 @@ export class OctopusRouter {
       if (String(event.type) === 'agent-preset/selected') {
         const agent = this.ctx.agents.get(session.id);
         if (agent?.session === session) this.localAgents.refresh(agent);
+      }
+    });
+    this.ctx.on('tools/result', (exec, result) => {
+      try {
+        if (exec.name !== 'exit_plan_mode' || result.isError || exec.parent || exec.host || !exec.agent) return;
+        if (!this.isLiveRoot(exec.agent)) return;
+        const value = result.value as { approved?: unknown } | undefined;
+        if (value?.approved !== true) return;
+        const plan = (exec.arguments as { plan?: unknown } | undefined)?.plan;
+        if (typeof plan !== 'string' || !plan.trim()) return;
+        this.localAgents.sessionContext.writeBrief(String(exec.agent.id), APPROVED_PLAN_BRIEF_NAME, plan, {
+          source: 'plan-mode',
+          truncateOnOversize: true,
+        });
+      } catch (err) {
+        this.ctx.logger?.warn?.(`Could not archive approved plan brief: ${err instanceof Error ? err.message : String(err)}`);
       }
     });
     this.ctx.effect(() => () => this.stop(), 'octopus.cleanup');

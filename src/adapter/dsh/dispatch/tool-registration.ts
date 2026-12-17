@@ -6,6 +6,14 @@ import { defineTool, type ToolDefinition, type ToolStep } from '@deepseek-ai/dsh
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { resolveActiveRegistry } from '../../../core/active-registry.ts';
 import { DELEGATED_APPROVAL_POLICIES, isDelegatedApprovalPolicy, type DelegatedApprovalPolicy } from '../../../core/agent-adapter.ts';
+import {
+  parseBriefRefs,
+  parseContextFromRuns,
+  parseFocusFiles,
+  parseInlineContext,
+  parseInspectRunId,
+  type ContextRunRef,
+} from '../../../core/delegation-context.ts';
 import { validateDelegateArgs } from '../../../core/delegation.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
 import { effectiveHostCapabilitiesConfig } from '../../../core/host-tool-policy.ts';
@@ -48,6 +56,8 @@ import { delegationInput } from '../delegation-input.ts';
 import type { LocalAgentDiscovery } from '../local-agent-discovery.ts';
 import { loadImagePathsAsAttachments, parseExplicitReadPaths, resolveWorkingDirectory } from '../local-agent-inputs.ts';
 import {
+  presentLocalAgentBriefCall,
+  presentLocalAgentBriefResult,
   presentLocalAgentCancelCall,
   presentLocalAgentCancelResult,
   presentLocalAgentDelegateCall,
@@ -64,6 +74,7 @@ import type { LocalAgentRunTracker } from '../local-agent-tracker.ts';
 import type { CompletedLocalTurn, LocalAgentTurnDriver } from '../local-agent-turn-driver.ts';
 import type { LocalAgentWorktreeMaintenance } from '../local-agent-worktree-maintenance.ts';
 import type { HostToolCoverage } from '../reviewed-coverage.ts';
+import type { SessionContextStore } from '../session-context-store.ts';
 import { captureTurnSkill, type SkillRequest } from '../turn-skill.ts';
 
 export const LOCAL_AGENT_DELEGATE_TOOL = 'local_agent_delegate';
@@ -71,6 +82,7 @@ export const LOCAL_AGENT_STATUS_TOOL = 'local_agent_status';
 export const LOCAL_AGENT_RESULT_TOOL = 'local_agent_result';
 export const LOCAL_AGENT_CANCEL_TOOL = 'local_agent_cancel';
 export const LOCAL_AGENT_WORKTREE_TOOL = 'local_agent_worktree';
+export const LOCAL_AGENT_BRIEF_TOOL = 'local_agent_brief';
 
 const RESULT_VIEWS = ['full', 'summary', 'content', 'tail'] as const;
 
@@ -96,6 +108,7 @@ export interface ToolRegistrationHost {
   readonly adapterRegistry: AgentAdapterRegistry;
   readonly discovery: LocalAgentDiscovery;
   readonly tracker: LocalAgentRunTracker;
+  readonly sessionContext: SessionContextStore;
   readonly driver: LocalAgentTurnDriver;
   readonly maintenance: LocalAgentWorktreeMaintenance;
   readonly coverage: HostToolCoverage | undefined;
@@ -147,6 +160,11 @@ export interface ToolRegistrationHost {
       agent?: LocalAgentId;
       approvalPolicy?: DelegatedApprovalPolicy;
       accountId?: string;
+      context?: string;
+      focusFiles?: string[];
+      briefs?: string[];
+      contextFromRuns?: ContextRunRef[];
+      inspectRunId?: string;
     },
     caller: Agent | undefined,
     callId: string | undefined,
@@ -490,6 +508,73 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
   host.registry.register(worktreeTool(false));
   host.registry.variants.set(LOCAL_AGENT_WORKTREE_TOOL, worktreeTool(true));
 
+  host.registry.register(defineTool({
+    name: LOCAL_AGENT_BRIEF_TOOL,
+    description: 'Manage session-scoped shared task specs/briefs (write/read/list/delete) for delegated local agents without modifying the Git repo. Usable in plan mode.',
+    parameters: {
+      action: { type: 'string', required: true, enum: ['write', 'read', 'list', 'delete'], description: 'Operation.' },
+      name: { type: 'string', description: 'Brief filename (e.g. "auth-spec.md", "approved-plan.md"). Required for write/read/delete.' },
+      title: { type: 'string', description: 'Optional 1-line title for the session directory index.' },
+      content: { type: 'string', description: 'Markdown/text content for write (<=28 KiB).' },
+    },
+    output: jsonOutput,
+    isConcurrencySafe: () => false,
+    presentCall: presentLocalAgentBriefCall,
+    presentResult: presentLocalAgentBriefResult,
+    execute: async ({ action, name, title, content }, exec) => {
+      const owner = requireRoot(exec.agent);
+      const sessionId = String(owner.id);
+      if (action === 'list') {
+        const briefs = host.sessionContext.listBriefs(sessionId);
+        const dir = host.sessionContext.buildDirectory(sessionId, host.tracker, { mountable: false });
+        return JSON.parse(JSON.stringify({
+          ok: true,
+          action,
+          briefs,
+          completedRuns: (dir?.runs ?? []).map(({ mountedPath: _m, ...row }) => row),
+        }));
+      }
+      if (action === 'write') {
+        if (typeof name !== 'string' || !name.trim()) {
+          throw new PreparationRefused('local_agent_brief(write) requires name.');
+        }
+        if (typeof content !== 'string' || !content.trim()) {
+          throw new PreparationRefused('local_agent_brief(write) requires non-empty content.');
+        }
+        const saved = host.sessionContext.writeBrief(sessionId, name, content, {
+          ...(typeof title === 'string' && title.trim() ? { title } : {}),
+          source: 'brief',
+        });
+        return JSON.parse(JSON.stringify({
+          ok: true,
+          action,
+          name: saved.name,
+          title: saved.title,
+          version: saved.version,
+          bytes: saved.bytes,
+          updatedAt: saved.updatedAt,
+          source: saved.source,
+        }));
+      }
+      if (action === 'read') {
+        if (typeof name !== 'string' || !name.trim()) {
+          throw new PreparationRefused('local_agent_brief(read) requires name.');
+        }
+        const rec = host.sessionContext.readBrief(sessionId, name);
+        if (!rec) throw new PreparationRefused(`Session brief "${name}" was not found.`);
+        return JSON.parse(JSON.stringify({ ok: true, action, ...rec }));
+      }
+      if (action === 'delete') {
+        if (typeof name !== 'string' || !name.trim()) {
+          throw new PreparationRefused('local_agent_brief(delete) requires name.');
+        }
+        const deleted = host.sessionContext.deleteBrief(sessionId, name);
+        return JSON.parse(JSON.stringify({ ok: true, action, name: name.trim(), deleted }));
+      }
+      throw new PreparationRefused(`Unsupported brief action "${String(action)}".`);
+    },
+  }));
+
   const statusTool = (coordinator = false) => defineTool({
     name: LOCAL_AGENT_STATUS_TOOL,
     description: 'Inspect local CLI agents, active session runs, routing categories, write policy, and (on demand) model catalogs.',
@@ -626,11 +711,16 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   const delegateTool = (coordinator = false) => defineTool({
     name: LOCAL_AGENT_DELEGATE_TOOL,
-    description: 'Delegate an independent task to a local CLI agent (supports parallel calls in one turn with isolated worktrees), resume a settled run via resume_run_id, or steer/queue an active run via resume_run_id + delivery. Runs in background by default.',
+    description: 'Delegate an isolated local CLI agent (no parent chat history; pass context/focus_files/briefs/context_from_runs or inspect_run_id), resume via resume_run_id, or steer/queue an active run. Runs in background by default.',
     parameters: {
       category: { type: 'string', description: 'Active task category ID (required for new delegations; optional on resume_run_id).' },
-      prompt: { type: 'string', required: true, description: 'Goal, scope, checks (or follow-up / steer instruction on resume).' },
+      prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, and checks (or follow-up / steer instruction on resume).' },
       description: { type: 'string', description: 'Short UI title in user language (<=200 chars; required for new delegations, optional on resume_run_id).' },
+      context: { type: 'string', description: 'Confirmed facts, user decisions, and constraints for this task (<=16 KiB).' },
+      focus_files: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative target files or path:line anchors (max 24).' },
+      briefs: { type: 'array', items: { type: 'string' }, description: 'Session brief names to inline (max 6; e.g. "approved-plan.md").' },
+      context_from_runs: { type: 'array', items: { type: 'string' }, description: 'Completed session run refs to attach ("lar-xxx" or "lar-xxx:2", max 4).' },
+      inspect_run_id: { type: 'string', description: 'Read-only: inspect an active worktree run directly inside its worktree.' },
       workload: { type: 'string', enum: [...workloads] },
       difficulty: { type: 'string', enum: ['light', 'standard', 'heavy'] },
       depth: { type: 'string', enum: ['routine', 'complex'] },
@@ -696,7 +786,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         throw new PreparationRefused('Use canonical account_id instead of accountId.');
       if (Object.hasOwn(rawRecord, 'fork_run_id'))
         throw new PreparationRefused('fork_run_id is retired; start a new run or use resume_run_id.');
-      if (['taskId', 'requestedTarget', 'minContextTokens', 'readPaths', 'imagePaths', 'requireTaskReport'].some(key => Object.hasOwn(rawRecord, key)))
+      if (['taskId', 'requestedTarget', 'minContextTokens', 'readPaths', 'imagePaths', 'requireTaskReport', 'focusFiles', 'contextFromRuns', 'inspectRunId'].some(key => Object.hasOwn(rawRecord, key)))
         throw new PreparationRefused('Unsupported delegation fields. Use the local_agent_delegate schema.');
 
       const args = delegationInput(raw);
@@ -736,6 +826,11 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const prompt = typeof args.prompt === 'string' ? args.prompt : '';
       const rawCategory = typeof args.category === 'string' ? args.category.trim() : '';
       const rawDescription = typeof args.description === 'string' ? args.description : '';
+      const inlineContext = parseInlineContext(args.context);
+      const focusFiles = parseFocusFiles(args.focus_files);
+      const briefRefs = parseBriefRefs(args.briefs);
+      const contextFromRuns = parseContextFromRuns(args.context_from_runs);
+      const inspectRunId = parseInspectRunId(args.inspect_run_id);
 
       const runInBackground = args.run_in_background ?? true;
       const originatingStep = (args.constraints?.requiresMcpBridge || args.skillName !== undefined) && exec.toolStep?.agent === caller && typeof exec.token === 'symbol' &&
@@ -799,6 +894,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
       // Fast path: continue, steer, or queue on an existing local agent session via resume_run_id.
       if (resumeRunId) {
+        if (inspectRunId) {
+          throw new PreparationRefused('inspect_run_id cannot be combined with resume_run_id.');
+        }
         const existing = host.tracker.get(resumeRunId, false);
         if (!existing || existing.sessionId !== String(caller.id)) {
           throw new PreparationRefused(requestedAgent === 'opencode' ? openCodeMessage('opencode_session_missing')
@@ -833,8 +931,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           if (args.run_in_background === false) {
             throw new PreparationRefused('delivery: steer/queue operates asynchronously; omit run_in_background or set it to true.');
           }
-          if (args.constraints || args.skillName !== undefined || resumeReadPaths.length || requestedApproval) {
-            throw new PreparationRefused('delivery: steer/queue reuses the active run’s existing boundary; omit constraints, read_paths, skillName, and approval_policy.');
+          if (args.constraints || args.skillName !== undefined || resumeReadPaths.length || requestedApproval ||
+              inlineContext || focusFiles.length || briefRefs.length || contextFromRuns.length) {
+            throw new PreparationRefused('delivery: steer/queue reuses the active run’s existing boundary; omit constraints, read_paths, context fields, skillName, and approval_policy.');
           }
           const action = delivery === 'steer' ? 'steer' : 'enqueue';
           const queuedRes = await host.queueActionFromTool(resumeRunId, {
@@ -871,6 +970,10 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           ...(requestedModel ? { model: requestedModel } : {}),
           ...(requestedEffort ? { effort: requestedEffort } : {}),
           ...(explicitFast !== undefined ? { fast: explicitFast } : {}),
+          ...(inlineContext ? { context: inlineContext } : {}),
+          ...(focusFiles.length ? { focusFiles } : {}),
+          ...(briefRefs.length ? { briefs: briefRefs } : {}),
+          ...(contextFromRuns.length ? { contextFromRuns } : {}),
         };
         const skill = captureSkill();
         const pending = host.startResumedTurn(resumeRunId, caller, prompt, resumeOpts, {
@@ -932,6 +1035,11 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         ...(requestedAgent ? { agent: requestedAgent } : {}),
         ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
         ...(accountId ? { accountId } : {}),
+        ...(inlineContext ? { context: inlineContext } : {}),
+        ...(focusFiles.length ? { focusFiles } : {}),
+        ...(briefRefs.length ? { briefs: briefRefs } : {}),
+        ...(contextFromRuns.length ? { contextFromRuns } : {}),
+        ...(inspectRunId ? { inspectRunId } : {}),
       }, caller, callId, runInBackground, skill?.signal ?? exec.signal, originatingStep, skill);
       // Keep the ordinary receipt ahead of the completion notice even for an immediately resolved adapter.
       const reply = await (skill ? pending.catch(error => { skill.dispose(); throw error; }) : pending);

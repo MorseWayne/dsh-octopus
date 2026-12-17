@@ -4,6 +4,7 @@ import { basename, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
+import { formatDelegatedContextForRecovery } from '../../core/delegation-context.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   DELEGATED_APPROVAL_POLICIES,
@@ -41,6 +42,7 @@ import {
 import type { scenarioRule } from '../../core/scenario-routing.ts';
 import {
   isProtectedExternalReadPath,
+  isSessionContextPath,
   validateExplicitReadPaths,
 } from '../sandbox/path-policy.ts';
 
@@ -115,9 +117,11 @@ export async function coldRecoveryPrompt(
       status = truncateRunText(stdout, 3000) || '(clean)';
     } catch { status = '(status unavailable)'; }
   }
+  const preservedContext = formatDelegatedContextForRecovery(run.delegatedContext);
   return [
     'The previous attempt was interrupted before its thread could be resumed. Continue the same task in place on this fresh thread.',
     `Original task: ${truncateRunText(run.description, 1000)}\n${truncateRunText(run.prompt ?? '', 4000)}`,
+    preservedContext,
     `Recent progress:\n${progress.join('\n')}\n${truncateRunText(previous ?? '', 2000)}`,
     status && `Inspect existing worktree edits before continuing:\n${status}`,
     `Follow-up:\n${followUp}`,
@@ -167,7 +171,7 @@ export function loadImagePathsAsAttachments(
     if (!st.isFile()) {
       throw new PreparationRefused('image_paths entry must be a regular image file.');
     }
-    if (isProtectedExternalReadPath(real, stateDir)) {
+    if (isProtectedExternalReadPath(real, stateDir) || isSessionContextPath(real, stateDir)) {
       throw new PreparationRefused('image_paths entry points to a protected or sensitive location and is not permitted.');
     }
     if (st.size <= 0 || st.size > MAX_LOCAL_AGENT_IMAGE_BYTES) {

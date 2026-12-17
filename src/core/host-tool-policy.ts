@@ -82,7 +82,7 @@ export function isNativeControlTool(name: string): boolean {
 
 const blockedTools = new Set<string>([
   'local_agent_delegate',
-  'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'workflow', 'ask_user_question', 'agy_acp_tool',
+  'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief', 'workflow', 'ask_user_question', 'agy_acp_tool',
   'agy_read_history', 'run_code', 'create_skill', 'timeline_tree', 'timeline_tasks', 'timeline_reply', 'timeline_pull',
   'exit_plan_mode',
   'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'bash', 'pwsh', 'job_list', 'job_output', 'job_kill',

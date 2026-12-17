@@ -20,9 +20,9 @@ import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
 
 import { LOCAL_AGENT_MCP_INLINE_BYTES } from '../src/core/local-agent-delivery.ts'
 
-const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status']
-const coordinatorEager = [...local, 'read']
-const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command', 'write', 'edit', 'apply_patch', 'glob', 'grep',
+const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status', 'local_agent_brief']
+const coordinatorEager = [...local, 'read', 'glob', 'grep']
+const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command', 'write', 'edit', 'apply_patch',
   'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'unknown_plugin']
 const standard = resolveEffectiveMcpToolPolicy({
   replace: { subagents: 'native', shell_jobs: 'replace' },
@@ -175,7 +175,7 @@ test('result and worktree pages retain UTF-8 and continuation fields without nat
   let output = page
   const bridge = new ReverseMcpBridge({ listTools: () => all, toolPolicy: coordinator,
     callTool: async () => ({ content: [{ type: 'text', text: output }] }) })
-  for (const name of ['local_agent_result', 'local_agent_worktree']) {
+  for (const name of ['local_agent_result', 'local_agent_worktree', 'local_agent_brief']) {
     output = page
     assert.equal(text(await call(bridge, name)), page)
     output = '😀'.repeat(9500) + ' nextOffset=19000'
@@ -186,12 +186,14 @@ test('result and worktree pages retain UTF-8 and continuation fields without nat
   }
   output = '[More recorded output: nextOffset=4096]\n' + '界'.repeat(4096)
   assert.equal(text(await call(bridge, 'dsh_call_tool', { name: READ_HISTORY_TOOL_NAME })), output)
-  output = 'a'.repeat(20_000)
-  assert.equal(text(await call(bridge, 'read')), output)
-  output = 'a'.repeat(30_000)
-  const trimmedRead = text(await call(bridge, 'read'))
-  assert.ok(Buffer.byteLength(trimmedRead) <= 24_000)
-  assert.match(trimmedRead, /pagination/)
+  for (const name of ['read', 'glob', 'grep']) {
+    output = 'a'.repeat(20_000)
+    assert.equal(text(await call(bridge, name)), output)
+    output = 'a'.repeat(30_000)
+    const trimmedRead = text(await call(bridge, name))
+    assert.ok(Buffer.byteLength(trimmedRead) <= 24_000)
+    assert.match(trimmedRead, /pagination/)
+  }
 })
 
 // Stop exactly at the adapter's ACP launch boundary. No process, account or model is used.
@@ -245,6 +247,7 @@ test('coordinator always uses default and the injected proxy, worker retains nat
   assert.doesNotMatch(root.trace.prompt, /mcp_dsh-tools_|run_command|run_code|unknown_plugin|agy_acp_tool|read_file/)
   assert.match(root.trace.prompt, /AGY native file tools, commands, direct edits, other MCP servers or native subagents/)
   assert.match(root.trace.prompt, /call ToolName=\\"read\\" via dsh-tools with the exact path supplied by the user or confirmed by evidence/)
+  assert.match(root.trace.prompt, /For targeted workspace path or content lookup, call ToolName=\\"glob\\" or ToolName=\\"grep\\" via dsh-tools/)
   assert.match(root.trace.prompt, /outside the workspace.*local_agent_delegate.*read_paths.*Never guess or batch-probe filenames/)
   assert.match(root.trace.prompt, /permission is denied.*stop that action, report the blocker once, and answer what existing evidence supports. Never retry through another route or ask for repeated approval/)
   assert.match(root.trace.prompt, /When host bash or pwsh is authorized by the host rules above, discover it via dsh_discover_tools and invoke it via dsh_call_tool on dsh-tools\./)

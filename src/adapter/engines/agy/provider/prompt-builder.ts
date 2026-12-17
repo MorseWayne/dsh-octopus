@@ -150,10 +150,12 @@ export function coordinatorPromptMessages(messages: readonly PromptMessage[], to
 
 function coordinatorGuidance(names: ReadonlySet<string>): string {
   const shells = ['bash', 'pwsh'].filter(name => names.has(name))
+  const searchTools = ['glob', 'grep'].filter(name => names.has(name))
   return [
     '[Octopus coordinator · AGY bridge]',
     'Invoke bridged DSH tools via call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. Never use AGY native file tools, commands, direct edits, other MCP servers or native subagents.',
     names.has('read') && 'For one project file inside the workspace, call ToolName="read" via dsh-tools with the exact path supplied by the user or confirmed by evidence. For files outside the workspace, hidden paths, or broad inspection, delegate via local_agent_delegate (with read_paths when reading outside the workspace). Never guess or batch-probe filenames.',
+    searchTools.length > 0 && `For targeted workspace path or content lookup, call ${searchTools.map(name => `ToolName="${name}"`).join(' or ')} via dsh-tools; delegate broad multi-module exploration to local_agent_delegate.`,
     shells.length > 0 && `When host ${shells.join(' or ')} is authorized by the host rules above, discover it via dsh_discover_tools and invoke it via dsh_call_tool on dsh-tools.`,
     names.has('ask_user_question') && 'Prefer DSH ask_user_question via dsh-tools (dsh_discover_tools / dsh_call_tool) over native ask_question for essential user decisions. Do not ask for routine tool approvals.',
     names.has('local_agent_result') && 'For long bounded MCP responses, follow the returned pagination fields, passing nextOffset as offset where supported. Never infer missing text or repeat a mutation to fetch output.',

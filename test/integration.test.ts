@@ -47,10 +47,10 @@ async function setup(t,rule?,unavailable=[],fail=false,legacy=false){
  };
  return {h,router,root,send,calls,probes,cfg};
 }
-test('no Team or subagent services, only five local task tools and no native guidance',async t=>{
+test('no Team or subagent services, only six local task tools and no native guidance',async t=>{
  const {h,root,cfg}=await setup(t);
  const names=h.ctx.tools.getAll(root).map(x=>x.name);
- assert.deepEqual(names.filter(n=>n.startsWith('local_agent_')).sort(),['local_agent_cancel','local_agent_delegate','local_agent_result','local_agent_status','local_agent_worktree']);
+ assert.deepEqual(names.filter(n=>n.startsWith('local_agent_')).sort(),['local_agent_brief','local_agent_cancel','local_agent_delegate','local_agent_result','local_agent_status','local_agent_worktree']);
  assert.ok(retired.every(n=>!names.includes(n)));
  assert.ok(!('priority' in resolveRoutingConfig(cfg).localAgents));
  const {sections}=await h.ctx.systemPrompt.assemble({scope:root,agent:root});

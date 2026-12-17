@@ -5,7 +5,7 @@ import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME } from '../../core/agy-types.ts';
 import { COORDINATOR_PRESET, isCoordinatorTool } from '../../core/coordinator.ts';
-import { isPhysicalWorkspaceFile } from '../sandbox/path-policy.ts';
+import { isPhysicalWorkspaceFile, isPhysicalWorkspaceSearchPath } from '../sandbox/path-policy.ts';
 import { installCoordinatorPromptGovernance } from './coordinator-prompt-governance.ts';
 
 export const name = 'octopus-coordinator-tools';
@@ -69,6 +69,16 @@ function guard(ctx: Context, exec: ToolExecution) {
     if (!isLiveRoot(ctx, exec.agent)) return 'Octopus coordinator: shell commands require a root session.';
     if (coordinatorShellBlockedByPlanMode(ctx, exec.agent)) return 'Octopus coordinator: shell commands are unavailable in plan mode.';
   }
+  if (exec.name === 'glob' || exec.name === 'grep') {
+    const args = exec.arguments as { path?: unknown } | undefined;
+    const wd = ctx.workingDirectory;
+    const root = wd.get(exec.agent.session);
+    const invalid = 'Only physical project workspace paths are available for search. Delegate external or broad inspection.';
+    if (!root || wd.host(exec.agent.session)) return invalid;
+    if (args?.path !== undefined && typeof args.path !== 'string') return invalid;
+    if (!isPhysicalWorkspaceSearchPath(root, args?.path, exec.name)) return invalid;
+    return;
+  }
   if (exec.name !== 'read' && exec.name !== 'read_image' && exec.name !== 'present') return;
   const args = exec.arguments as { file_path?: unknown; path?: unknown; files?: {path?: unknown}[] };
   const paths = exec.name === 'present'
@@ -84,8 +94,8 @@ function guard(ctx: Context, exec: ToolExecution) {
 }
 
 const COORDINATOR_DENIED_INHERITED_TOOLS = [
-  // File writes, edits, and bulk search
-  'write', 'edit', 'apply_patch', 'str_replace_editor', 'glob', 'grep',
+  // File writes and edits
+  'write', 'edit', 'apply_patch', 'str_replace_editor',
   // Native subagents, subagent control, workflows, and ralph
   'subagent', 'subagent_fork', 'list_subagent_models',
   'list_agents', 'wait_agent', 'send_message', 'interrupt_agent',

@@ -14,6 +14,7 @@ import {
   isSensitivePathSegment,
   isSubpath,
   isWithinDirectory,
+  sessionContextRoots,
 } from './paths.ts';
 import type { DelegatedBwrapMaskOptions } from './types.ts';
 
@@ -377,6 +378,40 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
   }
   for (const agyRoot of agyRoots) {
     maskAgyRoot(agyRoot);
+  }
+
+  // Isolate `<stateDir>/session-context` atomically so sibling sessions' briefs and run projections
+  // cannot be enumerated or read; re-expose only this session's mounted read-only directory (if any).
+  const nonReadVisible = [
+    options.workspaceRoot,
+    options.activeAccountHome,
+    options.executablePath,
+    ...(options.additionalWritableRoots ?? []),
+  ]
+    .map(canonicalIfExists)
+    .filter((entry): entry is string => entry !== null);
+  for (const ctxRoot of sessionContextRoots(options.stateDir, hostHome ?? os.homedir())) {
+    const realCtxRoot = canonicalIfExists(ctxRoot);
+    if (!realCtxRoot || seen.has(realCtxRoot) || hiddenByPrivateTmp(realCtxRoot)) continue;
+    try {
+      if (!statSync(realCtxRoot).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (nonReadVisible.some(p => p === realCtxRoot || isSubpath(p, realCtxRoot) || isSubpath(realCtxRoot, p))) {
+      continue;
+    }
+    const mountedSessionDirs = realReadRoots.filter(r => isSubpath(r, realCtxRoot));
+    seen.add(realCtxRoot);
+    if (mountedSessionDirs.length === 0) {
+      args.push('--tmpfs', realCtxRoot, '--remount-ro', realCtxRoot);
+    } else {
+      args.push('--tmpfs', realCtxRoot);
+      for (const dir of mountedSessionDirs) {
+        args.push('--ro-bind', dir, dir);
+      }
+      args.push('--remount-ro', realCtxRoot);
+    }
   }
 
   const realWorkspace = canonicalIfExists(options.workspaceRoot);

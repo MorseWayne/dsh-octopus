@@ -194,8 +194,8 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
     description: '借助 Octopus 选择本地执行器',
     nativeLabel: 'invoke_subagent / manage_subagents',
     defaultMode: 'replace',
-    tools: ['local_agent_delegate','local_agent_status','local_agent_result','local_agent_cancel','local_agent_worktree'],
-    defaultLazyTools: ['local_agent_status','local_agent_cancel','local_agent_worktree'],
+    tools: ['local_agent_delegate','local_agent_status','local_agent_result','local_agent_cancel','local_agent_worktree','local_agent_brief'],
+    defaultLazyTools: ['local_agent_status','local_agent_cancel','local_agent_worktree','local_agent_brief'],
     replacementGuidance: SUBAGENT_REPLACEMENT_GUIDANCE,
   },
   {
@@ -367,7 +367,7 @@ export function resolveToolExposure(
       toolName !== DSH_CALL_TOOL_NAME && toolName !== DSH_DISCOVER_TOOLS_NAME &&
       effective.coordinatorTool(toolName)
     )
-    const mode = !allowed ? 'off' : (group.id === 'subagents' || toolName === 'read') ? 'eager' : 'lazy'
+    const mode = !allowed ? 'off' : (group.id === 'subagents' || toolName === 'read' || toolName === 'glob' || toolName === 'grep') ? 'eager' : 'lazy'
     return { mode, group, replacedNative: false, overridden: false }
   }
   const override = Object.hasOwn(effective.overrides, toolName) ? effective.overrides[toolName] : undefined

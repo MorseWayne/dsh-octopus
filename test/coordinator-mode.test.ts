@@ -60,7 +60,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.equal(sessionMode(ctx, owner), 'coordinator');
   const def = (name: string) => defineTool({ name, description: 'test', parameters: {},
     output: { schema: { type: 'boolean' }, render: () => [] }, execute: async () => true });
-  for (const name of ['write', 'edit', 'apply_patch', 'glob', 'grep', 'subagent', 'subagent_fork', 'workflow',
+  for (const name of ['write', 'edit', 'apply_patch', 'subagent', 'subagent_fork', 'workflow',
     'job_list', 'job_output', 'job_kill', 'terminal_open', 'dsh_call_tool', 'late_plugin']) {
     ctx.tools.register(def(name));
     assert.ok(ctx.tools.get(name, standard));
@@ -72,7 +72,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   owner.ctx.tools.register(def('local_terminal'));
   assert.equal(ctx.tools.get('local_terminal', owner), undefined);
   const step = ctx.tools.getAll(owner);
-  assert.equal(step.filter(t => t.name.startsWith('local_agent_')).length, 5);
+  assert.equal(step.filter(t => t.name.startsWith('local_agent_')).length, 6);
   assert.equal(ctx.tools.get('local_agent_wait', standard), undefined);
   assert.equal(ctx.tools.get('local_agent_wait', owner), undefined);
   const schemas = ToolStep.capture(ctx.tools, owner).declarations.map(tool => ({
@@ -81,6 +81,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   const mcp = prepareMcpDeclarations(schemas, sessionMcpPolicy(resolveEffectiveMcpToolPolicy(), true));
   assert.equal(mcp.eager.some(tool => tool.name === 'local_agent_wait'), false);
   assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_result'));
+  assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_brief'));
   for (const tool of step) assert.equal(ctx.tools.get(tool.name, owner), tool);
   const schema = (name: string) => JSON.stringify(ctx.tools.get(name, owner)?.parameters);
   const standardPrompt = await ctx.systemPrompt.assemble({ scope: standard, agent: standard });
@@ -183,6 +184,11 @@ test('the shipped preset mounts only the platform shell and read-only file tools
     const fs = plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs')?.config;
     assert.ok(fs);
     assert.deepEqual([fs.write, fs.edit, fs.applyPatch], [false, false, false]);
+    assert.equal(fs.readLimit, 400);
+    assert.equal(fs.readMaxBytes, 24576);
+    const fsSearch = plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs-search')?.config;
+    assert.ok(fsSearch);
+    assert.equal(fsSearch.sampleOverCapGlobResults, false);
   }
 });
 

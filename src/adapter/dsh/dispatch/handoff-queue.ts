@@ -4,6 +4,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { resolveActiveRegistry } from '../../../core/active-registry.ts';
 import type { DelegatedApprovalPolicy, LocalAgentRunEvidence } from '../../../core/agent-adapter.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
+import { formatDelegatedContextForRecovery } from '../../../core/delegation-context.ts';
 import { buildHandoffPrompt } from '../../../core/diff-annotations.ts';
 import {
   canResumeLocalAgentRun,
@@ -472,6 +473,7 @@ function commitHandoff(
   const original = source.transcript?.find(item => item.kind === 'user' && item.id === 'user-turn-1');
   const originalPrompt = source.prompt || (original?.kind === 'user' ? original.text : undefined);
   const latestCorrection = host.tracker.handoffCorrection(sourceRunId);
+  const preservedContext = formatDelegatedContextForRecovery(source.delegatedContext);
   const sourceResponse = source.response || source.responsePreview;
   const handoffPrompt = buildHandoffPrompt({
     sourceAgentLabel: source.agentLabel ?? (source.agent ? formatLocalAgentLabel(source.agent) : 'Local Agent'),
@@ -479,6 +481,7 @@ function commitHandoff(
     category: source.category,
     description: source.description,
     ...(originalPrompt ? { originalPrompt } : {}),
+    ...(preservedContext ? { delegatedContext: preservedContext } : {}),
     ...(latestCorrection ? { latestCorrection } : {}),
     ...(sourceResponse ? { sourceResponse } : {}),
     ...(transferredWorktree ? { worktreeBranch: transferredWorktree.branch } : {}),
@@ -491,6 +494,7 @@ function commitHandoff(
     category: source.category,
     description: `[Handoff] ${source.description}`,
     prompt: handoffPrompt,
+    ...(source.delegatedContext ? { delegatedContext: source.delegatedContext } : {}),
     readOnly: !effectiveAllowWrite,
     cwd: effectiveCwd,
     cwdIdentity: directWorkspaceIdentity(transferredWorktree?.repoRoot ?? effectiveCwd),

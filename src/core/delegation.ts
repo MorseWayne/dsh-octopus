@@ -24,16 +24,26 @@ export function validateDelegateArgs(args: DelegateArgs): void {
   if ((args.prompt?.length ?? 0) > PROMPT_LIMIT || (args.description?.length ?? 0) > DESCRIPTION_LIMIT) throw new PreparationRefused('Task prompt or description exceeds the routing limit');
 }
 
-export function buildCategoryPrompt(category: ActiveCategory, prompt: string): string {
+export interface BuildCategoryPromptOptions {
+  readonly contextGuidance?: string;
+}
+
+export function buildCategoryPrompt(
+  category: ActiveCategory,
+  prompt: string,
+  options?: BuildCategoryPromptOptions,
+): string {
   const purpose = category.origin === 'custom'
     ? `Deliverable metadata (JSON): {"purpose":${promptString(category.purposeEn)}${category.avoidEn === undefined ? '' : `,"avoid":${promptString(category.avoidEn)}`}}`
     : `Deliverable: ${category.purposeEn}`;
   const evidence = category.origin === 'custom' ? CUSTOM_EXPECTED_EVIDENCE : category.deliverableCheckEn ?? CUSTOM_EXPECTED_EVIDENCE;
+  const contextGuidance = options?.contextGuidance?.trim();
   return [
     `[Task category: ${category.id}]`, purpose,
     `Expected evidence: ${evidence}`,
     ...(category.id === 'scout' && category.avoidEn ? [`Avoid (not for): ${category.avoidEn}`] : []),
     'Hand-back: stay within scope; if prerequisites, interfaces, or constraints contradict the brief, stop and report the blocker with evidence instead of expanding scope.',
+    ...(contextGuidance ? [contextGuidance] : []),
     HANDOFF, CATEGORY_METADATA_BOUNDARY,
     '', prompt,
   ].join('\n');

@@ -78,7 +78,7 @@ export function agyReadOnlyGuidance(
   cwd: string,
   shellAccess: boolean,
   bridge?: { toolNames: readonly string[]; lazyToolNames: readonly string[] },
-  extraRead?: { explicitPaths?: readonly string[]; hasSkillRoots?: boolean },
+  extraRead?: { explicitPaths?: readonly string[]; hasSkillRoots?: boolean; contextDir?: string },
 ): string {
   const alternatives = [
     ['mnemon_document_search', 'search project documents'],
@@ -96,6 +96,7 @@ export function agyReadOnlyGuidance(
   return [
     `Use the native file reader exposed in this session (read_file with Path or view_file with AbsolutePath). Supply a concrete absolute path inside ${JSON.stringify(cwd)}.`,
     ...(explicitPaths.length ? [`Additional permitted read-only paths for this turn: ${explicitPaths.map(p => JSON.stringify(p)).join(', ')}.`] : []),
+    ...(extraRead?.contextDir ? [`Session context directory (briefs and prior run reports, read-only): ${JSON.stringify(extraRead.contextDir)}.`] : []),
     ...(extraRead?.hasSkillRoots ? ['Installed DSH skill directories are also readable for referenced skill files.'] : []),
     shellAccess
       ? 'You may use the terminal for read-only workspace inspection (such as listing files, searching content, and git status/diff/log); filesystem writes are blocked by the OS read-only sandbox.'

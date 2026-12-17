@@ -126,6 +126,11 @@ export function presentLocalAgentDelegateCall(args: unknown): ToolCallView {
     ...(typeof input.depth === 'string' ? { depth: input.depth } : {}),
     ...(typeof input.run_in_background === 'boolean' ? { run_in_background: input.run_in_background } : {}),
     ...(typeof input.description === 'string' ? { description: input.description } : {}),
+    ...(typeof input.inspect_run_id === 'string' && input.inspect_run_id.trim() ? { inspect_run_id: input.inspect_run_id.trim() } : {}),
+    ...(Array.isArray(input.briefs) && input.briefs.length ? { briefs: input.briefs } : {}),
+    ...(Array.isArray(input.context_from_runs) && input.context_from_runs.length ? { context_from_runs: input.context_from_runs } : {}),
+    ...(Array.isArray(input.focus_files) && input.focus_files.length ? { focus_files: input.focus_files } : {}),
+    ...(typeof input.context === 'string' && input.context.trim() ? { contextBytes: Buffer.byteLength(input.context.trim(), 'utf8') } : {}),
   };
   return {
     card: 'generic',
@@ -341,6 +346,54 @@ export function presentLocalAgentWorktreeResult(_args: unknown, result: ToolResu
   return {
     card: 'generic',
     title: `Worktree review · ${action}`,
+    content: [{ type: 'text', text: lines.join('\n') }],
+  };
+}
+
+export function presentLocalAgentBriefCall(args: unknown): ToolCallView {
+  const input = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>;
+  const action = typeof input.action === 'string' ? input.action : 'list';
+  const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : undefined;
+  const title = name ? `Session brief (${action}) · ${name}` : `Session briefs (${action})`;
+  return {
+    card: 'generic',
+    title,
+    kind: action === 'read' || action === 'list' ? 'read' : 'execute',
+  };
+}
+
+export function presentLocalAgentBriefResult(_args: unknown, result: ToolResult): ToolResultView | undefined {
+  if (result.isError) return undefined;
+  const data = parseToolResultJson(result);
+  if (!data) return undefined;
+  const action = typeof data.action === 'string' ? data.action : 'list';
+  if (action === 'list') {
+    const briefs = Array.isArray(data.briefs) ? data.briefs as Record<string, unknown>[] : [];
+    const runs = Array.isArray(data.completedRuns) ? data.completedRuns as Record<string, unknown>[] : [];
+    const lines = [`**Briefs:** ${briefs.length} · **Completed runs:** ${runs.length}`];
+    for (const brief of briefs.slice(0, 10)) {
+      lines.push(`- \`${String(brief.name ?? '')}\` (v${String(brief.version ?? 1)}): ${truncateRunText(String(brief.title ?? ''), 80)}`);
+    }
+    for (const run of runs.slice(0, 8)) {
+      lines.push(`- Run \`${String(run.runId ?? '')}:${String(run.turn ?? 1)}\` [${String(run.category ?? '')}]: ${truncateRunText(String(run.title ?? ''), 80)}`);
+    }
+    return {
+      card: 'generic',
+      title: 'Session context directory',
+      content: [{ type: 'text', text: lines.join('\n') }],
+    };
+  }
+  const name = typeof data.name === 'string' ? data.name : '';
+  const version = typeof data.version === 'number' ? data.version : undefined;
+  const bytes = typeof data.bytes === 'number' ? data.bytes : undefined;
+  const lines = [
+    `**Brief:** \`${name}\`${version !== undefined ? ` · v${version}` : ''}${bytes !== undefined ? ` · ${bytes} B` : ''}`,
+    ...(typeof data.title === 'string' && data.title ? [`- ${data.title}`] : []),
+    ...(action === 'delete' ? [`- Deleted: ${data.deleted === true ? 'yes' : 'no'}`] : []),
+  ];
+  return {
+    card: 'generic',
+    title: `Session brief · ${action}${name ? ` (${name})` : ''}`,
     content: [{ type: 'text', text: lines.join('\n') }],
   };
 }
