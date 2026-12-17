@@ -18,7 +18,15 @@ import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
 import { buildMidTurnPromptBlock } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
 import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
 
-import { LOCAL_AGENT_MCP_INLINE_BYTES } from '../src/core/local-agent-delivery.ts'
+import {
+  AGY_MCP_READ_HISTORY_INLINE_BYTES,
+  AGY_MCP_READ_INLINE_BYTES,
+  AGY_RESULT_PAGE_BYTES,
+  AGY_WORKTREE_PAGE_BYTES,
+  COORDINATOR_RESULT_PAGE_BYTES,
+  DIRECT_RESULT_PAGE_BYTES,
+  LOCAL_AGENT_MCP_INLINE_BYTES,
+} from '../src/core/local-agent-delivery.ts'
 
 const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status', 'local_agent_brief']
 const coordinatorEager = [...local, 'read', 'glob', 'grep']
@@ -171,27 +179,41 @@ test('mid-turn messages follow the preview and stay out of native spills and pri
 })
 
 test('result and worktree pages retain UTF-8 and continuation fields without native spill-file guidance', async () => {
-  const page = JSON.stringify({ body: '界'.repeat(9000), nextOffset: 9000 })
+  assert.equal(AGY_RESULT_PAGE_BYTES, 8_192)
+  assert.equal(AGY_WORKTREE_PAGE_BYTES, 8_192)
+  assert.equal(COORDINATOR_RESULT_PAGE_BYTES, 28_000)
+  assert.equal(DIRECT_RESULT_PAGE_BYTES, 64_000)
+  assert.equal(LOCAL_AGENT_MCP_INLINE_BYTES, 9_600)
+  assert.equal(AGY_MCP_READ_INLINE_BYTES, 9_000)
+  assert.equal(AGY_MCP_READ_HISTORY_INLINE_BYTES, 9_000)
+
+  const page = JSON.stringify({ body: '界'.repeat(2700), nextOffset: 2700 })
+  assert.ok(Buffer.byteLength(page) <= LOCAL_AGENT_MCP_INLINE_BYTES)
   let output = page
   const bridge = new ReverseMcpBridge({ listTools: () => all, toolPolicy: coordinator,
     callTool: async () => ({ content: [{ type: 'text', text: output }] }) })
   for (const name of ['local_agent_result', 'local_agent_worktree', 'local_agent_brief']) {
     output = page
     assert.equal(text(await call(bridge, name)), page)
-    output = '😀'.repeat(9500) + ' nextOffset=19000'
+    output = '😀'.repeat(3000) + ' nextOffset=6000'
     const preview = text(await call(bridge, 'dsh_call_tool', { name }))
     assert.ok(Buffer.byteLength(preview) <= LOCAL_AGENT_MCP_INLINE_BYTES)
-    assert.match(preview, /pagination.*\n.*nextOffset=19000/u)
+    assert.match(preview, /pagination.*\n.*nextOffset=6000/u)
     assert.doesNotMatch(preview, /Read this file|\.txt|\uFFFD/)
   }
-  output = '[More recorded output: nextOffset=4096]\n' + '界'.repeat(4096)
+  output = '[More recorded output: nextOffset=2800]\n' + '界'.repeat(2800)
+  assert.ok(Buffer.byteLength(output) <= AGY_MCP_READ_HISTORY_INLINE_BYTES)
   assert.equal(text(await call(bridge, 'dsh_call_tool', { name: READ_HISTORY_TOOL_NAME })), output)
+  output = 'a'.repeat(12_000)
+  const trimmedHistory = text(await call(bridge, 'dsh_call_tool', { name: READ_HISTORY_TOOL_NAME }))
+  assert.ok(Buffer.byteLength(trimmedHistory) <= AGY_MCP_READ_HISTORY_INLINE_BYTES)
+  assert.match(trimmedHistory, /pagination/)
   for (const name of ['read', 'glob', 'grep']) {
-    output = 'a'.repeat(20_000)
+    output = 'a'.repeat(8_500)
     assert.equal(text(await call(bridge, name)), output)
-    output = 'a'.repeat(30_000)
+    output = 'a'.repeat(12_000)
     const trimmedRead = text(await call(bridge, name))
-    assert.ok(Buffer.byteLength(trimmedRead) <= 24_000)
+    assert.ok(Buffer.byteLength(trimmedRead) <= AGY_MCP_READ_INLINE_BYTES)
     assert.match(trimmedRead, /pagination/)
   }
 })

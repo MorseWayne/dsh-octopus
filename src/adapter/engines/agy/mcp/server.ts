@@ -669,8 +669,9 @@ export class ReverseMcpBridge {
   }
 
   private async previewHostResult(name: string, result: McpToolResult, coordinator: boolean): Promise<McpToolResult> {
-    // Structured local_agent_* tools self-paginate under LOCAL_AGENT_MCP_INLINE_BYTES (32 KiB)
-    // so reverse-MCP never slices JSON mid-envelope or forces spill-file round-trips.
+    // Structured local_agent_* tools self-paginate under LOCAL_AGENT_MCP_INLINE_BYTES (9,600 B,
+    // safely below AGY CLI's ~10 KiB inline spill threshold) so reverse-MCP never slices JSON
+    // mid-envelope or forces spill-file round-trips.
     const defaultLimit = LOCAL_AGENT_MCP_TOOLS.has(name)
       ? LOCAL_AGENT_MCP_INLINE_BYTES
       : coordinator

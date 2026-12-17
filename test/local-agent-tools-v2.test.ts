@@ -4,7 +4,13 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
 import { TeamRouter } from '../src/index.ts';
+import { PROVIDER_ID as AGY_PROVIDER_ID } from '../src/core/agy-types.ts';
 import { COORDINATOR_PRESET } from '../src/core/coordinator.ts';
+import {
+  AGY_RESULT_PAGE_BYTES,
+  COORDINATOR_RESULT_PAGE_BYTES,
+  DIRECT_RESULT_PAGE_BYTES,
+} from '../src/core/local-agent-delivery.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
@@ -19,7 +25,7 @@ import {
 } from '../src/adapter/dsh/local-agent-presenters.ts';
 import { NativeHarness } from './helpers.ts';
 
-async function fixture(t: TestContext, opts: { coordinator?: boolean; maxConcurrent?: number } = {}) {
+async function fixture(t: TestContext, opts: { coordinator?: boolean; isAgy?: boolean; maxConcurrent?: number } = {}) {
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   if (opts.coordinator) {
@@ -96,6 +102,10 @@ async function fixture(t: TestContext, opts: { coordinator?: boolean; maxConcurr
   await router.start();
   t.after(() => router.stop());
   const owner = await h.lead('owner');
+  if (opts.isAgy) {
+    const origCurrent = owner.model.current.bind(owner.model);
+    owner.model.current = () => ({ ...(origCurrent() ?? {}), provider: AGY_PROVIDER_ID } as never);
+  }
   const other = await h.lead('other');
   const waitTurn = async (runId: string, turn: number) => {
     if (router.localAgents.tracker.turnResult(runId, turn)) return;
@@ -334,4 +344,173 @@ test('local_agent_status reports accurate modelCount, activeCategories, sessionR
   assert.ok(presentLocalAgentCancelResult({}, { content: [{ type: 'text', text: JSON.stringify(cancelled) }], isError: false } as never));
   assert.match(presentLocalAgentWorktreeCall({ action: 'inspect', run_id: live.runId }).title, new RegExp(live.runId));
   assert.ok(presentLocalAgentWorktreeResult({}, { content: [{ type: 'text', text: JSON.stringify({ action: 'inspect', totalFiles: 2, inlineDiffs: [{}, {}] }) }], isError: false } as never));
+});
+
+test('3-tier delivery budgets (AGY 8 KiB / coordinator 28 KiB / direct 64 KiB), batch budget conservation, brief pagination, and foreground metadata', async t => {
+  const bigBody = 'Line "content" 😀 '.repeat(4500);
+
+  // 1) Verify all 3 tiers on local_agent_result single-run pagination.
+  for (const [label, opts, expectedBudget] of [
+    ['agy', { coordinator: true, isAgy: true }, AGY_RESULT_PAGE_BYTES],
+    ['coordinator', { coordinator: true, isAgy: false }, COORDINATOR_RESULT_PAGE_BYTES],
+    ['direct', { coordinator: false, isAgy: false }, DIRECT_RESULT_PAGE_BYTES],
+  ] as const) {
+    const { h, router, owner } = await fixture(t, opts);
+    const id = router.localAgents.tracker.start({
+      sessionId: owner.id, category: 'code-review', description: `tier-${label}`, background: true, readOnly: true,
+    });
+    router.localAgents.tracker.finish(id, { phase: 'completed', response: bigBody });
+
+    const page = await h.tool<Record<string, unknown>>(owner, 'local_agent_result', { run_id: id });
+    const bytes = Buffer.byteLength(JSON.stringify(page), 'utf8');
+    assert.ok(bytes <= expectedBudget, `${label}: ${bytes} must be <= ${expectedBudget}`);
+    assert.ok(bytes > expectedBudget * 0.85, `${label}: ${bytes} should utilize its tier budget ${expectedBudget}`);
+    assert.equal(page.hasMore, true);
+  }
+
+  // 2) AGY tier: 16-run batch mode strictly obeys Buffer.byteLength(JSON.stringify(res), 'utf8') <= AGY_RESULT_PAGE_BYTES,
+  //    brief(read) paginates within 8 KiB, and foreground delegate preserves agentLabel/model/effort/category/durationMs/readOnly.
+  const { h, router, owner } = await fixture(t, { coordinator: true, isAgy: true, maxConcurrent: 4 });
+  const runIds: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    const id = router.localAgents.tracker.start({
+      sessionId: owner.id,
+      category: 'code-review',
+      description: `batch-run-${i}`,
+      background: true,
+      readOnly: true,
+    });
+    router.localAgents.tracker.finish(id, {
+      phase: 'completed',
+      response: `Run ${i}: ` + 'Z'.repeat(3000),
+      routeSummary: 'r'.repeat(600),
+    });
+    runIds.push(id);
+  }
+  const batchRes = await h.tool<{ mode: string; count: number; results: Record<string, unknown>[] }>(owner, 'local_agent_result', {
+    runs: runIds.map(run_id => ({ run_id, turn: 1 })),
+  });
+  assert.equal(batchRes.mode, 'batch');
+  assert.equal(batchRes.count, 16);
+  const batchBytes = Buffer.byteLength(JSON.stringify(batchRes), 'utf8');
+  assert.ok(batchBytes <= AGY_RESULT_PAGE_BYTES, `16-run AGY batch (${batchBytes} B) must stay <= ${AGY_RESULT_PAGE_BYTES} B`);
+  for (const entry of batchRes.results) {
+    if (entry.deferred) {
+      assert.equal(entry.reason, 'batch_budget_exhausted');
+      assert.equal(typeof entry.runId, 'string');
+    } else {
+      assert.equal(typeof entry.response, 'string');
+    }
+  }
+
+  // 3) local_agent_brief(read) paginates cleanly under AGY 8 KiB budget.
+  const longBrief = 'Spec paragraph 😀 "escaped"\n'.repeat(800);
+  await h.tool(owner, 'local_agent_brief', {
+    action: 'write',
+    name: 'large-spec.md',
+    title: 'Large Spec',
+    content: longBrief,
+  });
+  let briefJoined = '';
+  let briefPages = 0;
+  for (;;) {
+    const bPage = await h.tool<Record<string, unknown>>(owner, 'local_agent_brief', {
+      action: 'read',
+      name: 'large-spec.md',
+      ...(briefJoined.length > 0 ? { offset: briefJoined.length } : {}),
+    });
+    const bBytes = Buffer.byteLength(JSON.stringify(bPage), 'utf8');
+    assert.ok(bBytes <= AGY_RESULT_PAGE_BYTES, `brief page (${bBytes} B) must stay <= ${AGY_RESULT_PAGE_BYTES} B`);
+    assert.equal(bPage.ok, true);
+    assert.equal(bPage.action, 'read');
+    assert.equal(bPage.name, 'large-spec.md');
+    briefJoined += String(bPage.content);
+    briefPages++;
+    if (!bPage.hasMore) break;
+    assert.equal(bPage.nextOffset, briefJoined.length);
+  }
+  assert.ok(briefPages >= 3);
+  assert.equal(briefJoined, longBrief.trim());
+
+  // 4) Foreground delegate capping under AGY preserves essential metadata without falling back to 'Local Agent'.
+  const fgReply = await h.tool<Record<string, unknown>>(owner, 'local_agent_delegate', {
+    category: 'code-review',
+    description: 'foreground large reply',
+    prompt: 'LONG ' + 'Q'.repeat(15_000),
+    worktree: false,
+    run_in_background: false,
+  });
+  const fgBytes = Buffer.byteLength(JSON.stringify(fgReply), 'utf8');
+  assert.ok(fgBytes <= AGY_RESULT_PAGE_BYTES, `foreground AGY reply (${fgBytes} B) must stay <= ${AGY_RESULT_PAGE_BYTES} B`);
+  assert.equal(fgReply.status, 'completed');
+  assert.equal(fgReply.hasMore, true);
+  assert.equal(fgReply.agent, 'codex');
+  assert.equal(fgReply.agentLabel, 'Codex');
+  assert.equal(typeof fgReply.model, 'string');
+  assert.ok('effort' in fgReply);
+  assert.equal(fgReply.category, 'code-review');
+  assert.equal(typeof fgReply.durationMs, 'number');
+  assert.equal(fgReply.readOnly, true);
+  assert.equal(typeof fgReply.selectionMode, 'string');
+
+  // 5) Adversarial long run_ids in batch mode still strictly obey AGY_RESULT_PAGE_BYTES.
+  const longIds16 = Array.from({ length: 16 }, (_, idx) => ({
+    run_id: `lar-adversarial-${idx}-` + 'x'.repeat(512),
+    turn: 1,
+  }));
+  const advBatch16 = await h.tool<{ mode: string; count: number; results: Record<string, unknown>[] }>(owner, 'local_agent_result', {
+    runs: longIds16,
+  });
+  assert.equal(advBatch16.count, 16);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(advBatch16), 'utf8') <= AGY_RESULT_PAGE_BYTES,
+    `16x512-char adversarial batch must stay <= ${AGY_RESULT_PAGE_BYTES} B`,
+  );
+
+  const advBatchSingle = await h.tool<{ mode: string; count: number; results: Record<string, unknown>[] }>(owner, 'local_agent_result', {
+    runs: [{ run_id: 'lar-giant-' + 'y'.repeat(8192), turn: 1 }],
+  });
+  assert.equal(advBatchSingle.count, 1);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(advBatchSingle), 'utf8') <= AGY_RESULT_PAGE_BYTES,
+    `8192-char single adversarial batch must stay <= ${AGY_RESULT_PAGE_BYTES} B`,
+  );
+
+  // 6) Live single-run result with 32 long nested changedFiles (>8.5 KiB raw) stays strictly <= AGY_RESULT_PAGE_BYTES.
+  const longPaths = Array.from({ length: 32 }, (_, idx) => `packages/deeply/nested/workspace/module-${idx}/` + 'segment/'.repeat(28) + `file-${idx}.ts`);
+  const liveRunId = router.localAgents.tracker.start({
+    sessionId: owner.id,
+    category: 'code-review',
+    description: 'live run with huge changedFiles',
+    background: true,
+    readOnly: false,
+    evidence: { changedFiles: longPaths },
+  });
+  for (let i = 0; i < 5; i++) {
+    router.localAgents.tracker.appendEvent(liveRunId, 'tool', `Running check ${i}: ` + 'e'.repeat(160));
+  }
+  const liveBounded = await h.tool<Record<string, unknown>>(owner, 'local_agent_result', { run_id: liveRunId });
+  const liveBytes = Buffer.byteLength(JSON.stringify(liveBounded), 'utf8');
+  assert.ok(liveBytes <= AGY_RESULT_PAGE_BYTES, `live single-run result (${liveBytes} B) must stay <= ${AGY_RESULT_PAGE_BYTES} B`);
+  assert.equal(liveBounded.status, 'selecting');
+  assert.equal(liveBounded.evidenceChangedFilesTotal, 32);
+
+  // 7) Coordinator AGY local_agent_status stays strictly <= AGY_RESULT_PAGE_BYTES even with dozens of active runs + include_models.
+  for (let i = 0; i < 45; i++) {
+    router.localAgents.tracker.start({
+      sessionId: owner.id,
+      category: 'code-review',
+      description: `active-status-stress-${i}-` + 'd'.repeat(110),
+      background: true,
+      readOnly: true,
+    });
+  }
+  const statusNoModels = await h.tool<Record<string, unknown>>(owner, 'local_agent_status', {});
+  const statusNoModelsBytes = Buffer.byteLength(JSON.stringify(statusNoModels), 'utf8');
+  assert.ok(statusNoModelsBytes <= AGY_RESULT_PAGE_BYTES, `status without models (${statusNoModelsBytes} B) must stay <= ${AGY_RESULT_PAGE_BYTES} B`);
+
+  const statusWithModels = await h.tool<Record<string, unknown>>(owner, 'local_agent_status', { include_models: true });
+  const statusWithModelsBytes = Buffer.byteLength(JSON.stringify(statusWithModels), 'utf8');
+  assert.ok(statusWithModelsBytes <= AGY_RESULT_PAGE_BYTES, `status with models (${statusWithModelsBytes} B) must stay <= ${AGY_RESULT_PAGE_BYTES} B`);
+  assert.ok(Array.isArray(statusWithModels.items) && statusWithModels.items.length > 0);
 });

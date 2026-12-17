@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { coordinatorResultPage } from '../src/adapter/dsh/coordinator-delivery.ts';
-import { COORDINATOR_RESULT_PAGE_BYTES } from '../src/core/local-agent-delivery.ts';
+import { capForegroundReply, coordinatorResultPage, formatBriefPage } from '../src/adapter/dsh/coordinator-delivery.ts';
+import { AGY_RESULT_PAGE_BYTES, COORDINATOR_RESULT_PAGE_BYTES } from '../src/core/local-agent-delivery.ts';
 import { canResumeLocalAgentRun } from '../src/core/local-agent-runs.ts';
 import { fixture } from './fixtures/agent-merge.ts';
 
@@ -127,4 +127,195 @@ test('legacy checks require their original turn and snapshot, and arbitrary diag
   assert.doesNotMatch(JSON.stringify([status, coordinatorResultPage(f.tools.tracker.turnResult(f.id, 1)!, 0)]), /private/i);
   await f.send('inspect');
   assert.equal((await f.send('status')).items[0].checksStatus, 'failed');
+});
+
+test('formatBriefPage paginates large briefs under AGY 8 KiB budget losslessly and keeps small briefs backward-compatible', () => {
+  const smallRecord = {
+    name: 'short.md',
+    title: 'Short spec',
+    version: 2,
+    bytes: 11,
+    updatedAt: 1700000000000,
+    source: 'brief' as const,
+    content: 'Hello world',
+  };
+  const smallPage = formatBriefPage(smallRecord, 0, { budgetBytes: AGY_RESULT_PAGE_BYTES });
+  assert.equal(smallPage.ok, true);
+  assert.equal(smallPage.action, 'read');
+  assert.equal(smallPage.name, 'short.md');
+  assert.equal(smallPage.title, 'Short spec');
+  assert.equal(smallPage.version, 2);
+  assert.equal(smallPage.bytes, 11);
+  assert.equal(smallPage.content, 'Hello world');
+  assert.equal(smallPage.totalChars, 11);
+  assert.equal(smallPage.totalBytes, 11);
+  assert.equal(smallPage.offset, 0);
+  assert.equal(smallPage.returnedChars, 11);
+  assert.equal(smallPage.remainingChars, 0);
+  assert.equal(smallPage.hasMore, false);
+  assert.equal('nextOffset' in smallPage, false);
+
+  const largeContent = 'a😀中文\n"\\'.repeat(2200);
+  const largeRecord = {
+    name: 'approved-plan.md',
+    title: 'Approved Plan',
+    version: 1,
+    bytes: Buffer.byteLength(largeContent, 'utf8'),
+    updatedAt: 1700000000000,
+    source: 'approved-plan' as const,
+    content: largeContent,
+  };
+  let joined = '';
+  let pages = 0;
+  for (;;) {
+    const page = formatBriefPage(largeRecord, joined.length, { budgetBytes: AGY_RESULT_PAGE_BYTES });
+    assert.ok(Buffer.byteLength(JSON.stringify(page), 'utf8') <= AGY_RESULT_PAGE_BYTES);
+    assert.equal(page.ok, true);
+    assert.equal(page.action, 'read');
+    assert.equal(page.name, 'approved-plan.md');
+    assert.equal(page.totalChars, largeContent.length);
+    assert.equal(page.totalBytes, largeRecord.bytes);
+    assert.equal(page.offset, joined.length);
+    const slice = String(page.content);
+    assert.ok(slice.isWellFormed());
+    joined += slice;
+    pages++;
+    assert.equal(page.returnedChars, slice.length);
+    assert.equal(page.remainingChars, largeContent.length - joined.length);
+    assert.equal(page.hasMore, joined.length < largeContent.length);
+    if (!page.hasMore) break;
+    assert.equal(page.nextOffset, joined.length);
+  }
+  assert.ok(pages >= 3);
+  assert.equal(joined, largeContent);
+  assert.throws(() => formatBriefPage(largeRecord, 2, { budgetBytes: AGY_RESULT_PAGE_BYTES }), /nextOffset/);
+
+  // Index 50 lands mid-surrogate on `😀` in `'a😀中文\n"\\'`, so limit aligns back to 49 cleanly.
+  const limited = formatBriefPage(largeRecord, 0, { budgetBytes: AGY_RESULT_PAGE_BYTES, limit: 50 });
+  assert.equal(limited.returnedChars, 49);
+  assert.ok(String(limited.content).isWellFormed());
+  assert.equal(limited.hasMore, true);
+  assert.equal(limited.nextOffset, 49);
+});
+
+test('capForegroundReply preserves essential foreground metadata within AGY and coordinator budgets', () => {
+  const fullText = 'Detail line "quoted"\\n😀 '.repeat(2000);
+  const saved = {
+    runId: 'lar-meta001',
+    turn: 1,
+    status: 'completed' as const,
+    response: fullText,
+    receipt: { source: 'worker' as const, delivery: 'answer' as const, acceptance: 'not_requested' as const, sideEffects: 'unknown' as const },
+  };
+  const reply = {
+    ...saved,
+    agent: 'codex',
+    agentLabel: 'Codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    category: 'deep',
+    durationMs: 1234,
+    readOnly: false,
+    selectionMode: 'auto',
+    response: fullText.slice(0, 12000),
+  };
+
+  for (const budget of [AGY_RESULT_PAGE_BYTES, COORDINATOR_RESULT_PAGE_BYTES]) {
+    const capped = capForegroundReply(reply, budget, { saved });
+    assert.ok(Buffer.byteLength(JSON.stringify(capped), 'utf8') <= budget);
+    assert.equal(capped.agent, 'codex');
+    assert.equal(capped.agentLabel, 'Codex');
+    assert.equal(capped.model, 'gpt-5.4');
+    assert.equal(capped.effort, 'high');
+    assert.equal(capped.category, 'deep');
+    assert.equal(capped.durationMs, 1234);
+    assert.equal(capped.readOnly, false);
+    assert.equal(capped.selectionMode, 'auto');
+    assert.equal(capped.totalChars, fullText.length);
+    assert.equal(capped.hasMore, true);
+    assert.ok(typeof capped.nextOffset === 'number' && capped.nextOffset > 0);
+  }
+});
+
+test('formatResultPage and formatBriefPage advance past a leading surrogate pair when limit is 1', () => {
+  const result = { runId: 'demo', turn: 1, status: 'completed' as const, response: '😀x' };
+  const rPage1 = coordinatorResultPage(result, 0, { limit: 1 });
+  assert.equal(rPage1.response, '😀');
+  assert.equal(rPage1.returnedChars, 2);
+  assert.equal(rPage1.hasMore, true);
+  assert.equal(rPage1.nextOffset, 2);
+  const rPage2 = coordinatorResultPage(result, rPage1.nextOffset as number, { limit: 1 });
+  assert.equal(rPage2.response, 'x');
+  assert.equal(rPage2.hasMore, false);
+
+  const brief = {
+    name: 'emoji.md',
+    title: 'Emoji',
+    version: 1,
+    bytes: Buffer.byteLength('😀x', 'utf8'),
+    updatedAt: 1700000000000,
+    source: 'brief' as const,
+    content: '😀x',
+  };
+  const bPage1 = formatBriefPage(brief, 0, { budgetBytes: AGY_RESULT_PAGE_BYTES, limit: 1 });
+  assert.equal(bPage1.content, '😀');
+  assert.equal(bPage1.returnedChars, 2);
+  assert.equal(bPage1.hasMore, true);
+  assert.equal(bPage1.nextOffset, 2);
+  const bPage2 = formatBriefPage(brief, bPage1.nextOffset as number, { budgetBytes: AGY_RESULT_PAGE_BYTES, limit: 1 });
+  assert.equal(bPage2.content, 'x');
+  assert.equal(bPage2.hasMore, false);
+});
+
+test('capForegroundReply gracefully degrades when taskReport alone exceeds budgetBytes instead of failing a completed turn', () => {
+  const receipt = { source: 'worker' as const, delivery: 'report' as const, acceptance: 'pending_review' as const, sideEffects: 'observed' as const };
+  for (const [budget, reportSize] of [
+    [AGY_RESULT_PAGE_BYTES, 10_500],
+    [COORDINATOR_RESULT_PAGE_BYTES, 30_000],
+  ] as const) {
+    const saved = {
+      runId: 'lar-huge-report',
+      turn: 2,
+      status: 'completed' as const,
+      response: 'Completed body text.',
+      receipt,
+      taskReport: {
+        runId: 'lar-huge-report',
+        turn: 2,
+        outcome: 'completed' as const,
+        summary: 'S'.repeat(reportSize),
+        evidence: [],
+        changedFiles: [],
+        gaps: [],
+      },
+    };
+    const reply = {
+      ...saved,
+      agent: 'codex',
+      agentLabel: 'Codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+      category: 'deep',
+      durationMs: 999,
+      readOnly: false,
+      selectionMode: 'auto',
+    };
+    const capped = capForegroundReply(reply, budget, { saved });
+    assert.ok(Buffer.byteLength(JSON.stringify(capped), 'utf8') <= budget);
+    assert.equal(capped.status, 'completed');
+    assert.equal(capped.runId, 'lar-huge-report');
+    assert.equal(capped.turn, 2);
+    assert.deepEqual(capped.receipt, receipt);
+    assert.equal(capped.agent, 'codex');
+    assert.equal(capped.agentLabel, 'Codex');
+    assert.equal(capped.model, 'gpt-5.4');
+    assert.equal(capped.category, 'deep');
+    assert.equal(capped.durationMs, 999);
+    assert.equal(capped.metadataOmitted, true);
+    assert.equal(capped.totalChars, 'Completed body text.'.length);
+    assert.equal(capped.totalBytes, Buffer.byteLength('Completed body text.', 'utf8'));
+    assert.equal(capped.hasMore, true);
+    assert.equal(capped.nextOffset, 0);
+    assert.deepEqual(capped.readWith, { tool: 'local_agent_result', run_id: 'lar-huge-report', turn: 2 });
+  }
 });

@@ -4,16 +4,24 @@
  * from this module so JSON envelopes never collide with transport truncation limits.
  */
 export const AGY_MCP_DEFAULT_INLINE_BYTES = 6_500;
-export const AGY_MCP_READ_HISTORY_INLINE_BYTES = 13_000;
-export const AGY_MCP_READ_INLINE_BYTES = 24_000;
+/** Strictly below AGY CLI's ~10 KiB inline spill threshold so coordinator reads never spill to unreadable /tmp files. */
+export const AGY_MCP_READ_HISTORY_INLINE_BYTES = 9_000;
+export const AGY_MCP_READ_INLINE_BYTES = 9_000;
 
-/** Reverse-MCP inline cap for structured/paged `local_agent_*` tool responses (32 KiB). */
-export const LOCAL_AGENT_MCP_INLINE_BYTES = 32_768;
+/**
+ * Reverse-MCP inline cap for structured/paged `local_agent_*` tool responses (9,600 B).
+ * Empirical AGY CLI (1.5.32) measurement: 9,159 B inlines cleanly while 12,137 B is forcibly
+ * spilled by AGY to `/tmp/.../output.txt` (unreadable in coordinator mode). Leaves headroom
+ * below ~10 KiB while staying above `AGY_RESULT_PAGE_BYTES` plus mid-turn control blocks.
+ */
+export const LOCAL_AGENT_MCP_INLINE_BYTES = 9_600;
+
+/** Serialized JSON UTF-8 byte budget for paged `local_agent_*` responses over AGY reverse-MCP. */
+export const AGY_RESULT_PAGE_BYTES = 8_192;
 
 /**
  * Serialized JSON UTF-8 byte budget for paged `local_agent_result` / `local_agent_delegate`
- * responses over AGY reverse-MCP or coordinator steps. Leaves >4 KiB headroom below
- * `LOCAL_AGENT_MCP_INLINE_BYTES` for envelope overhead and mid-turn control blocks.
+ * responses in non-AGY coordinator sessions.
  */
 export const COORDINATOR_RESULT_PAGE_BYTES = 28_000;
 
@@ -21,6 +29,7 @@ export const COORDINATOR_RESULT_PAGE_BYTES = 28_000;
 export const DIRECT_RESULT_PAGE_BYTES = 64_000;
 
 /** Serialized JSON UTF-8 byte budget for `local_agent_worktree` review pages. */
+export const AGY_WORKTREE_PAGE_BYTES = 8_192;
 export const COORDINATOR_WORKTREE_PAGE_BYTES = 28_000;
 export const DIRECT_WORKTREE_PAGE_BYTES = 48_000;
 

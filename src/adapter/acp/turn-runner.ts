@@ -17,19 +17,69 @@ import { meetsMinimumVersion } from './version.ts';
  * Shared ACP delegated turn runner built on top of Layer 1 (`AgentConfinement`),
  * `AcpClient`, `decideDelegatedPermission`, and `createAcpTranscript`.
  */
-const MAX_ANSWER_CHARS = 1024 * 1024;
+export const MAX_ANSWER_CHARS = 1024 * 1024;
+const ANSWER_TRUNCATION_MARKER = `\n\n[Output truncated at ${MAX_ANSWER_CHARS.toLocaleString('en-US')} characters]`;
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isRfc3986SchemeChar(code: number): boolean {
+  return isAsciiAlpha(code) || (code >= 48 && code <= 57) || code === 43 || code === 45 || code === 46;
+}
+
+/**
+ * Linear-time O(N) URL userinfo redactor anchored on `://`.
+ * Walks backward over RFC 3986 scheme chars (`[A-Za-z0-9+.-]`, verifying leading `[A-Za-z]`)
+ * so Markdown punctuation like `_https://user:pass@host_` is redacted cleanly with zero ReDoS.
+ */
+function redactUrlCredentials(text: string): string {
+  let sep = text.indexOf('://');
+  if (sep === -1) return text;
+  let out = '';
+  let copiedUntil = 0;
+  while (sep !== -1) {
+    let schemeStart = sep;
+    while (schemeStart > copiedUntil && isRfc3986SchemeChar(text.charCodeAt(schemeStart - 1))) {
+      schemeStart--;
+    }
+    while (schemeStart < sep && !isAsciiAlpha(text.charCodeAt(schemeStart))) {
+      schemeStart++;
+    }
+    const authorityStart = sep + 3;
+    let scanEnd = authorityStart;
+    let atIndex = -1;
+    if (schemeStart < sep) {
+      while (scanEnd < text.length) {
+        const ch = text[scanEnd]!;
+        if (ch === '/' || ch === '?' || ch === '#' || /\s/.test(ch)) break;
+        if (ch === '@') atIndex = scanEnd;
+        scanEnd++;
+      }
+    }
+    if (atIndex > authorityStart) {
+      out += text.slice(copiedUntil, authorityStart) + '[REDACTED]';
+      copiedUntil = atIndex;
+      sep = text.indexOf('://', atIndex + 1);
+    } else {
+      sep = text.indexOf('://', Math.max(authorityStart, scanEnd - 1));
+    }
+  }
+  if (copiedUntil === 0) return text;
+  return out + text.slice(copiedUntil);
+}
 
 // Redact high-confidence credential literals and control sequences from final ACP answers
 // without corrupting normal code snippets (e.g. `code=0`, `state=ready`, `secret=blocked`).
 function redactAnswerCredentials(raw: string): string {
   if (!raw) return '';
-  return raw
+  const stripped = raw
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
     .replace(/https:\/\/(?:accounts\.google\.com\/|antigravity\.google\/oauth-callback\b)[^\s<>"']*/gi, '[REDACTED]')
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, '$1 [REDACTED]')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]+:[^/\s@]+)@/gi, '$1***@')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, '$1 [REDACTED]');
+  return redactUrlCredentials(stripped)
     .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]')
     .replace(/\bya29\.[0-9A-Za-z._-]+/g, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]')
@@ -44,10 +94,12 @@ function isFallbackableSessionError(error: unknown): boolean {
   return /\b(?:not found|unsupported|unknown|missing|invalid|method|unimplemented)\b/i.test(error.message);
 }
 
-function appendBounded(current: string, chunk: string): string {
-  if (!chunk || current.length >= MAX_ANSWER_CHARS) return current;
+function appendBounded(current: string, chunk: string): { text: string; truncated: boolean } {
+  if (!chunk) return { text: current, truncated: false };
+  if (current.length >= MAX_ANSWER_CHARS) return { text: current, truncated: true };
   const remaining = MAX_ANSWER_CHARS - current.length;
-  return chunk.length <= remaining ? current + chunk : current + chunk.slice(0, remaining);
+  if (chunk.length <= remaining) return { text: current + chunk, truncated: false };
+  return { text: current + chunk.slice(0, remaining), truncated: true };
 }
 
 export async function runAcpDelegatedTurn(
@@ -171,7 +223,40 @@ export async function runAcpDelegatedTurn(
 
     let answer = '';
     let activeMessageId: string | undefined;
+    let pendingMessageSeparator = false;
+    let answerTruncated = false;
     let promptActive = false;
+
+    const emitTruncationWarning = () => {
+      if (answerTruncated) return;
+      answerTruncated = true;
+      const summary = `${dialect.id} answer exceeded ${MAX_ANSWER_CHARS.toLocaleString('en-US')} characters and was truncated`;
+      const detail = 'Remaining answer text was dropped to stay within the ACP response limit.';
+      input.onEvent?.({
+        kind: 'phase',
+        summary,
+        detail,
+        transcript: {
+          id: `acp-truncated-t${input.turnIndex ?? 1}`,
+          kind: 'status',
+          at: Date.now(),
+          title: summary,
+          detail,
+          tone: 'warning',
+        },
+      });
+    };
+
+    const appendAnswer = (chunk: string) => {
+      if (!chunk) return;
+      const toAppend = pendingMessageSeparator ? `\n\n${chunk}` : chunk;
+      pendingMessageSeparator = false;
+      const next = appendBounded(answer, toAppend);
+      answer = next.text;
+      if (next.truncated) {
+        emitTruncationWarning();
+      }
+    };
 
     const handleUpdate = (update: SessionUpdatePayload) => {
       if (!promptActive) return;
@@ -179,13 +264,14 @@ export async function runAcpDelegatedTurn(
       if (kind === 'agent_message_chunk') {
         const content = (update as { content?: { type?: string; text?: string } }).content;
         if (content?.type === 'text' && typeof content.text === 'string') {
+          if (content.text.length === 0) return;
           const rawMsgId = (update as Record<string, unknown>).messageId;
           const msgId = typeof rawMsgId === 'string' ? rawMsgId : undefined;
           if (msgId && activeMessageId !== msgId) {
-            answer = '';
+            if (answer.length > 0) pendingMessageSeparator = true;
             activeMessageId = msgId;
           }
-          answer = appendBounded(answer, content.text);
+          appendAnswer(content.text);
           transcript.update(update as Record<string, unknown>);
         }
       } else if (kind === 'usage_update' || kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update') {
@@ -194,6 +280,8 @@ export async function runAcpDelegatedTurn(
           // so async completion updates cannot wipe out a final answer already streaming.
           answer = '';
           activeMessageId = undefined;
+          pendingMessageSeparator = false;
+          answerTruncated = false;
         }
         transcript.update(update as Record<string, unknown>);
       }
@@ -238,6 +326,8 @@ export async function runAcpDelegatedTurn(
       const remainingMs = Math.max(5_000, input.timeoutMs - (Date.now() - startedAt));
       answer = '';
       activeMessageId = undefined;
+      pendingMessageSeparator = false;
+      answerTruncated = false;
       promptActive = true;
       promptResult = await client.sessionPrompt(
         {
@@ -260,7 +350,18 @@ export async function runAcpDelegatedTurn(
     if (promptResult.stopReason === 'cancelled') {
       throw new Error(`${dialect.id} turn cancelled`);
     }
-    const trimmed = redactAnswerCredentials(answer.trim());
+    let trimmed = redactAnswerCredentials(answer.trim());
+    if (trimmed.length > MAX_ANSWER_CHARS) {
+      emitTruncationWarning();
+    }
+    if (answerTruncated) {
+      const bodyLimit = MAX_ANSWER_CHARS - ANSWER_TRUNCATION_MARKER.length;
+      let body = trimmed.length > bodyLimit ? trimmed.slice(0, bodyLimit) : trimmed;
+      if (body.length > 0 && /[\uD800-\uDBFF]/.test(body[body.length - 1]!)) {
+        body = body.slice(0, -1);
+      }
+      trimmed = body + ANSWER_TRUNCATION_MARKER;
+    }
     if (!trimmed) {
       throw new Error(`${dialect.id} completed without a final text answer (stopReason=${promptResult.stopReason})`);
     }

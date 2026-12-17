@@ -5,8 +5,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { DEFAULT_LOCAL_EXECUTION } from '../../core/local-agents.ts';
 import { DIRECT_RESULT_PAGE_BYTES, NOTICE_INLINE_BYTES } from '../../core/local-agent-delivery.ts';
-import { formatRunDuration, safeSlice, truncateRunText } from '../../core/local-agent-runs.ts';
-import { buildHeadTailPreview, resultPage } from './coordinator-delivery.ts';
+import { formatRunDuration, truncateRunText } from '../../core/local-agent-runs.ts';
+import { buildHeadTailPreview, capForegroundReply, resultPage } from './coordinator-delivery.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
@@ -169,19 +169,14 @@ export class LocalAgentTurnDriver {
       if (saved.taskReport) payload.taskReport = saved.taskReport;
       if (saved.receipt) payload.receipt = saved.receipt;
       if (saved.persistenceWarning) payload.persistenceWarning = saved.persistenceWarning;
-      // Cap inline foreground responses to the direct result page budget so huge replies
-      // cannot flood the parent LLM context window; callers read more via local_agent_result.
-      if (typeof payload.response === 'string' && Buffer.byteLength(payload.response, 'utf8') > DIRECT_RESULT_PAGE_BYTES) {
-        const sliced = safeSlice(payload.response, Math.min(payload.response.length, DIRECT_RESULT_PAGE_BYTES));
-        let clipped = sliced;
-        while (clipped.length > 0 && Buffer.byteLength(clipped, 'utf8') > DIRECT_RESULT_PAGE_BYTES) {
-          clipped = safeSlice(clipped, Math.max(1, Math.floor(clipped.length * 0.85)));
-        }
-        payload.totalChars = payload.response.length;
-        payload.totalBytes = Buffer.byteLength(payload.response, 'utf8');
-        payload.response = clipped;
-        payload.nextOffset = clipped.length;
-        payload.hasMore = clipped.length < (payload.totalChars as number);
+      // Cap inline foreground responses to the direct result page budget measuring the full
+      // serialized JSON payload so metadata + response never exceed DIRECT_RESULT_PAGE_BYTES;
+      // callers read remaining pages via local_agent_result.
+      if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > DIRECT_RESULT_PAGE_BYTES) {
+        return capForegroundReply(payload, DIRECT_RESULT_PAGE_BYTES, {
+          saved,
+          keepExtraFields: true,
+        }) as CompletedLocalTurn;
       }
       return payload;
     }).finally(() => {

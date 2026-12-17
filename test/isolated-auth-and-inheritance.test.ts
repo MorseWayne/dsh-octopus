@@ -1052,3 +1052,154 @@ rl.on('line', line => {
   const probeCwd = readFileSync(recordedCwdFile, 'utf8');
   assert.equal(realpathSync(probeCwd), realpathSync(tmpdir()));
 });
+
+test('ACP turn-runner concatenates consecutive messageIds without tool_call, clears pre-tool narration on tool_call, and signals MAX_ANSWER_CHARS truncation', async t => {
+  const { runAcpDelegatedTurn } = await import('../src/adapter/acp/turn-runner.ts');
+  const base = mkdtempSync(join(tmpdir(), 'acp-turn-runner-capture-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const ws = join(base, 'ws');
+  mkdirSync(ws, { recursive: true });
+
+  const fakeAcp = join(base, 'fake-acp-capture.mjs');
+  writeFileSync(fakeAcp, `#!${process.execPath}
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.id == null) return;
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: 'fake-acp', version: '2.5.0' }, agentCapabilities: {} },
+    }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-capture' } }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? '';
+    const send = update => process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update },
+    }) + '\\n');
+    if (text === 'multi-message') {
+      send({ sessionUpdate: 'agent_message_chunk', messageId: 'pre-1', content: { type: 'text', text: 'Pre-tool narration' } });
+      send({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'read', status: 'in_progress' });
+      send({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Part 1a' } });
+      send({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: ' + Part 1b' } });
+      send({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: 'Part 2' } });
+      send({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' });
+      send({ sessionUpdate: 'agent_message_chunk', messageId: 'm3', content: { type: 'text', text: 'Part 3' } });
+    } else if (text === 'overflow') {
+      const chunk = 'A'.repeat(300_000);
+      for (let i = 0; i < 4; i++) {
+        send({ sessionUpdate: 'agent_message_chunk', messageId: 'big', content: { type: 'text', text: chunk } });
+      }
+    } else if (text === 'empty-chunk') {
+      send({ sessionUpdate: 'agent_message_chunk', messageId: 'A', content: { type: 'text', text: 'foo' } });
+      send({ sessionUpdate: 'agent_message_chunk', messageId: 'B', content: { type: 'text', text: '' } });
+      send({ sessionUpdate: 'agent_message_chunk', messageId: 'A', content: { type: 'text', text: 'bar' } });
+    } else if (text === 'url-redaction') {
+      send({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'u1',
+        content: {
+          type: 'text',
+          text: '_https://user:password@host/path_ and custom+very-long-rfc3986-scheme-with-more-than-thirty-two-chars://alice:secret@db.internal/v1 and https://example.com/pkg@1.0?mail=a@b.com#sec@2',
+        },
+      });
+    } else if (text === 'post-redaction-expand') {
+      // 145,000 * 7 = 1,015,000 chars (< 1 MiB raw), expands to ~1,595,000 chars after ya29.a -> [REDACTED].
+      const block = 'ya29.a '.repeat(29_000);
+      for (let i = 0; i < 5; i++) {
+        send({ sessionUpdate: 'agent_message_chunk', messageId: 'exp', content: { type: 'text', text: block } });
+      }
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+  }
+});
+`, { mode: 0o755 });
+
+  const passthroughConfinement = {
+    canConfine: () => true,
+    prepare: async (argv: readonly string[]) => ({ argv: [...argv], cwd: ws, backend: 'bwrap' as const, enforcement: 'full' as const }),
+  };
+  const dialect = {
+    id: 'demo-acp',
+    buildLaunch: async () => ({
+      command: [fakeAcp],
+      env: { PATH: process.env.PATH },
+      confinement: { sessionId: 's1', mode: 'read-only' as const, workspaceRoot: ws },
+    }),
+  };
+
+  // 1) Pre-tool narration cleared on tool_call; consecutive messageIds without tool_call concatenated with '\n\n'.
+  const multi = await runAcpDelegatedTurn(dialect, passthroughConfinement, {
+    cwd: ws,
+    prompt: 'multi-message',
+    model: 'demo',
+    mode: 'read-only',
+    timeoutMs: 10_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(multi.response, 'Part 1a + Part 1b\n\nPart 2\n\nPart 3');
+  assert.doesNotMatch(multi.response, /Pre-tool narration/);
+
+  // 2) Overflow past MAX_ANSWER_CHARS appends explicit truncation marker within cap and emits warning event once.
+  const events: { kind: string; summary: string; transcript?: { tone?: string } }[] = [];
+  const overflow = await runAcpDelegatedTurn(dialect, passthroughConfinement, {
+    cwd: ws,
+    prompt: 'overflow',
+    model: 'demo',
+    mode: 'read-only',
+    timeoutMs: 10_000,
+    signal: new AbortController().signal,
+    onEvent: ev => events.push({ kind: ev.kind, summary: ev.summary, ...(ev.transcript && 'tone' in ev.transcript ? { transcript: { tone: ev.transcript.tone } } : {}) }),
+  });
+  assert.ok(overflow.response.length <= 1024 * 1024, `length ${overflow.response.length} must stay <= 1 MiB`);
+  assert.ok(overflow.response.endsWith('\n\n[Output truncated at 1,048,576 characters]'));
+  const warnings = events.filter(e => /truncated/i.test(e.summary));
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0]?.transcript?.tone, 'warning');
+
+  // 3) Empty chunk with different messageId does not inject spurious '\n\n' separator.
+  const emptyChunk = await runAcpDelegatedTurn(dialect, passthroughConfinement, {
+    cwd: ws,
+    prompt: 'empty-chunk',
+    model: 'demo',
+    mode: 'read-only',
+    timeoutMs: 10_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(emptyChunk.response, 'foobar');
+
+  // 4) Linear-time URL credential redactor handles Markdown underscores (`_https://..._`), >32-char RFC 3986 schemes,
+  //    and leaves non-userinfo `@` in path/query/fragment untouched.
+  const urlRedacted = await runAcpDelegatedTurn(dialect, passthroughConfinement, {
+    cwd: ws,
+    prompt: 'url-redaction',
+    model: 'demo',
+    mode: 'read-only',
+    timeoutMs: 10_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(
+    urlRedacted.response,
+    '_https://[REDACTED]@host/path_ and custom+very-long-rfc3986-scheme-with-more-than-thirty-two-chars://[REDACTED]@db.internal/v1 and https://example.com/pkg@1.0?mail=a@b.com#sec@2',
+  );
+
+  // 5) Post-redaction expansion exceeding MAX_ANSWER_CHARS is still capped with marker and emits warning once.
+  const expandEvents: { summary: string; tone?: string }[] = [];
+  const expanded = await runAcpDelegatedTurn(dialect, passthroughConfinement, {
+    cwd: ws,
+    prompt: 'post-redaction-expand',
+    model: 'demo',
+    mode: 'read-only',
+    timeoutMs: 10_000,
+    signal: new AbortController().signal,
+    onEvent: ev => expandEvents.push({ summary: ev.summary, ...(ev.transcript && 'tone' in ev.transcript ? { tone: ev.transcript.tone } : {}) }),
+  });
+  assert.ok(expanded.response.length <= 1024 * 1024, `post-redaction length ${expanded.response.length} must stay <= 1 MiB`);
+  assert.ok(expanded.response.endsWith('\n\n[Output truncated at 1,048,576 characters]'));
+  const expandWarnings = expandEvents.filter(e => /truncated/i.test(e.summary));
+  assert.equal(expandWarnings.length, 1);
+  assert.equal(expandWarnings[0]?.tone, 'warning');
+});

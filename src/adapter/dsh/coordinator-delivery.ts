@@ -1,3 +1,4 @@
+import type { SessionBriefRecord } from '../../core/delegation-context.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   COORDINATOR_RESULT_PAGE_BYTES,
@@ -20,6 +21,22 @@ export interface ResultPageOptions {
   view?: LocalResultView;
   limit?: number;
 }
+
+export interface BriefPageOptions {
+  budgetBytes?: number;
+  limit?: number;
+}
+
+export const FOREGROUND_METADATA_KEYS = [
+  'agent',
+  'agentLabel',
+  'model',
+  'effort',
+  'category',
+  'durationMs',
+  'readOnly',
+  'selectionMode',
+] as const;
 
 const VALID_VIEWS = new Set<LocalResultView>(['full', 'summary', 'content', 'tail']);
 const MAX_COMPACT_CHANGED_FILES = 64;
@@ -299,20 +316,17 @@ export function formatResultPage(
   };
 
   const remaining = totalChars - offset;
+  const minUnit = remaining > 0 ? (isSurrogateSplit(body, offset + 1) ? 2 : 1) : 0;
   const maxLen = limit !== undefined ? Math.min(limit, remaining) : remaining;
-  const maxEnd = alignEndBack(body, offset, maxLen);
+  let maxEnd = alignEndBack(body, offset, maxLen);
+  if (remaining > 0 && maxEnd === offset) {
+    // Edge case: `limit: 1` landed mid-surrogate-pair; advance by one complete code point.
+    maxEnd = offset + minUnit;
+  }
   const fullCandidate = makePage(maxEnd);
   if (jsonBytes(fullCandidate) <= budgetBytes) return fullCandidate;
 
-  if (maxLen === 0) {
-    throw new PreparationRefused('Result metadata exceeds the inline budget.');
-  }
-
-  const minUnit = isSurrogateSplit(body, offset + 1) ? 2 : 1;
-  if (minUnit > maxLen) {
-    // Edge case: `limit: 1` right on a surrogate pair; advance past the single code point.
-    const pairCandidate = makePage(offset + minUnit);
-    if (jsonBytes(pairCandidate) <= budgetBytes) return pairCandidate;
+  if (maxLen === 0 || minUnit >= maxEnd - offset) {
     throw new PreparationRefused('Result metadata exceeds the inline budget.');
   }
 
@@ -322,7 +336,7 @@ export function formatResultPage(
   }
 
   let lo = minUnit;
-  let hi = maxLen - 1;
+  let hi = maxEnd - offset - 1;
   let bestEnd = offset + minUnit;
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
@@ -357,6 +371,295 @@ export function resultPage(
   options: ResultPageOptions = {},
 ): Record<string, unknown> {
   return formatResultPage(result, offset, { budgetBytes: DIRECT_RESULT_PAGE_BYTES, ...options });
+}
+
+/**
+ * Formats a `local_agent_brief(read)` page within an exact escaped JSON UTF-8 byte budget.
+ * Surrogate-pair safe and backward-compatible with full small brief payloads.
+ */
+export function formatBriefPage(
+  record: SessionBriefRecord,
+  offset = 0,
+  options: BriefPageOptions = {},
+): Record<string, unknown> {
+  const budgetBytes = options.budgetBytes ?? COORDINATOR_RESULT_PAGE_BYTES;
+  const limit = options.limit;
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new PreparationRefused('Invalid brief limit');
+  }
+  const { content, ...meta } = record;
+  const totalChars = content.length;
+  const totalBytes = Buffer.byteLength(content, 'utf8');
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > totalChars) {
+    throw new PreparationRefused('Invalid brief offset');
+  }
+  if (offset > 0 && isSurrogateSplit(content, offset)) {
+    throw new PreparationRefused('Invalid brief offset: use nextOffset from the previous page');
+  }
+
+  const base = {
+    ok: true as const,
+    action: 'read' as const,
+    ...meta,
+    totalChars,
+    totalBytes,
+    offset,
+  };
+
+  const makePage = (end: number) => {
+    const slice = content.slice(offset, end);
+    const hasMore = end < totalChars;
+    return {
+      ...base,
+      returnedChars: slice.length,
+      remainingChars: totalChars - end,
+      hasMore,
+      ...(hasMore ? { nextOffset: end } : {}),
+      content: slice,
+    };
+  };
+
+  const remaining = totalChars - offset;
+  const minUnit = remaining > 0 ? (isSurrogateSplit(content, offset + 1) ? 2 : 1) : 0;
+  const maxLen = limit !== undefined ? Math.min(limit, remaining) : remaining;
+  let maxEnd = alignEndBack(content, offset, maxLen);
+  if (remaining > 0 && maxEnd === offset) {
+    // Edge case: `limit: 1` landed mid-surrogate-pair; advance by one complete code point.
+    maxEnd = offset + minUnit;
+  }
+  const fullCandidate = makePage(maxEnd);
+  if (jsonBytes(fullCandidate) <= budgetBytes) return fullCandidate;
+
+  if (maxLen === 0 || minUnit >= maxEnd - offset) {
+    throw new PreparationRefused('Brief metadata exceeds the inline budget.');
+  }
+
+  const minPage = makePage(offset + minUnit);
+  if (jsonBytes(minPage) > budgetBytes) {
+    throw new PreparationRefused('Brief metadata exceeds the inline budget.');
+  }
+
+  let lo = minUnit;
+  let hi = maxEnd - offset - 1;
+  let bestEnd = offset + minUnit;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const end = alignEndBack(content, offset, mid);
+    if (end <= bestEnd) {
+      lo = mid + 1;
+      continue;
+    }
+    if (jsonBytes(makePage(end)) <= budgetBytes) {
+      bestEnd = end;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return makePage(bestEnd);
+}
+
+/**
+ * Caps a completed foreground reply so its entire serialized JSON stays within `budgetBytes`
+ * while preserving essential foreground metadata (`agent`, `agentLabel`, `model`, `effort`,
+ * `category`, `durationMs`, `readOnly`, `selectionMode`).
+ */
+export function capForegroundReply(
+  reply: Record<string, unknown>,
+  budgetBytes: number,
+  options: { saved?: LocalAgentTurnResult; keepExtraFields?: boolean } = {},
+): Record<string, unknown> {
+  if (reply.status !== 'completed') return reply;
+  const saved = options.saved;
+  const alreadyFull = saved?.response === undefined || reply.response === saved.response;
+  if (alreadyFull && jsonBytes(reply) <= budgetBytes) return reply;
+
+  const preservedMeta: Record<string, unknown> = {};
+  for (const key of FOREGROUND_METADATA_KEYS) {
+    if (reply[key] !== undefined) preservedMeta[key] = reply[key];
+  }
+
+  const authoritativeResponse = typeof saved?.response === 'string'
+    ? saved.response
+    : typeof reply.response === 'string'
+      ? reply.response
+      : undefined;
+
+  const minimalSource: LocalAgentTurnResult & Record<string, unknown> = saved
+    ? {
+        ...saved,
+        ...(saved.taskReport === undefined && reply.taskReport !== undefined
+          ? { taskReport: reply.taskReport as NonNullable<LocalAgentTurnResult['taskReport']> }
+          : {}),
+        ...preservedMeta,
+      }
+    : {
+        runId: String(reply.runId ?? ''),
+        turn: Number(reply.turn ?? 1),
+        status: 'completed',
+        ...(authoritativeResponse !== undefined ? { response: authoritativeResponse } : {}),
+        ...(reply.receipt !== undefined ? { receipt: reply.receipt as NonNullable<LocalAgentTurnResult['receipt']> } : {}),
+        ...(reply.taskReport !== undefined ? { taskReport: reply.taskReport as NonNullable<LocalAgentTurnResult['taskReport']> } : {}),
+        ...(reply.persistenceWarning !== undefined ? { persistenceWarning: String(reply.persistenceWarning) } : {}),
+        ...(reply.routeSummary !== undefined ? { routeSummary: String(reply.routeSummary) } : {}),
+        ...(reply.evidence !== undefined ? { evidence: reply.evidence as NonNullable<LocalAgentTurnResult['evidence']> } : {}),
+        ...(reply.agentMerge !== undefined ? { agentMerge: reply.agentMerge as NonNullable<LocalAgentTurnResult['agentMerge']> } : {}),
+        ...(reply.accountId !== undefined ? { accountId: String(reply.accountId) } : {}),
+        ...preservedMeta,
+      };
+
+  if (options.keepExtraFields) {
+    const richSource: Record<string, unknown> = {
+      ...reply,
+      ...(authoritativeResponse !== undefined ? { response: authoritativeResponse } : {}),
+    };
+    delete richSource.totalChars;
+    delete richSource.totalBytes;
+    delete richSource.offset;
+    delete richSource.returnedChars;
+    delete richSource.remainingChars;
+    delete richSource.hasMore;
+    delete richSource.nextOffset;
+    try {
+      return formatResultPage(richSource as unknown as LocalAgentTurnResult, 0, { budgetBytes });
+    } catch (err) {
+      if (!(err instanceof PreparationRefused)) throw err;
+    }
+  }
+
+  try {
+    return formatResultPage(minimalSource, 0, { budgetBytes });
+  } catch (err) {
+    if (!(err instanceof PreparationRefused)) throw err;
+  }
+
+  // Graceful compact fallback when oversized optional metadata (e.g. a huge taskReport or evidence)
+  // exceeds `budgetBytes`: never turn a completed foreground turn into a failure.
+  const runId = String(minimalSource.runId ?? '');
+  const turn = Number(minimalSource.turn ?? 1);
+  const fullText = authoritativeResponse ?? '';
+  const totalChars = fullText.length;
+  const totalBytes = Buffer.byteLength(fullText, 'utf8');
+  const compactMeta: Record<string, unknown> = {};
+  for (const key of FOREGROUND_METADATA_KEYS) {
+    const value = preservedMeta[key];
+    if (value === undefined) continue;
+    compactMeta[key] = typeof value === 'string' ? truncateRunText(value, 120) : value;
+  }
+  const compactFallback: Record<string, unknown> = {
+    runId,
+    turn,
+    status: 'completed',
+    ...(minimalSource.receipt ? { receipt: minimalSource.receipt } : {}),
+    ...compactMeta,
+    metadataOmitted: true,
+    totalChars,
+    totalBytes,
+    offset: 0,
+    returnedChars: 0,
+    remainingChars: totalChars,
+    hasMore: true,
+    nextOffset: 0,
+    response: '',
+    readWith: { tool: 'local_agent_result', run_id: runId, turn },
+  };
+  if (jsonBytes(compactFallback) <= budgetBytes) return compactFallback;
+
+  const shortRunId = truncateRunText(runId, 128);
+  return {
+    runId: shortRunId,
+    turn,
+    status: 'completed',
+    metadataOmitted: true,
+    totalChars,
+    totalBytes,
+    offset: 0,
+    returnedChars: 0,
+    remainingChars: totalChars,
+    hasMore: true,
+    nextOffset: 0,
+    response: '',
+    readWith: { tool: 'local_agent_result', run_id: shortRunId, turn },
+  };
+}
+
+/**
+ * Formats an in-flight local agent progress snapshot within an exact serialized JSON byte budget,
+ * progressively shrinking `evidence.changedFiles` and `progress.recentEvents` when needed.
+ */
+export function formatLiveResult(
+  snapshot: LocalAgentRunSnapshot,
+  runId: string,
+  turn: number,
+  budgetBytes: number,
+): Record<string, unknown> {
+  const fullProgress = localTurnProgress(snapshot);
+  const queued = snapshot.queuedPrompts?.length ? { queuedPromptsCount: snapshot.queuedPrompts.length } : {};
+  const makePayload = (
+    progress: ReturnType<typeof localTurnProgress>,
+    ev: { evidence?: LocalAgentRunEvidence; evidenceChangedFilesTotal?: number },
+  ): Record<string, unknown> => ({
+    runId,
+    turn,
+    status: snapshot.phase,
+    progress,
+    ...queued,
+    ...ev,
+  });
+
+  const initialEv = compactEvidence(snapshot.evidence, 32);
+  const fullCandidate = makePayload(fullProgress, initialEv);
+  if (jsonBytes(fullCandidate) <= budgetBytes) return fullCandidate;
+
+  // 1) Binary-search `evidence.changedFiles` count while keeping full `progress` intact.
+  const allFiles = snapshot.evidence?.changedFiles;
+  if (allFiles && allFiles.length > 0) {
+    const emptyFilesEv = compactEvidence(snapshot.evidence, 0);
+    if (jsonBytes(makePayload(fullProgress, emptyFilesEv)) <= budgetBytes) {
+      let lo = 0;
+      let hi = Math.min(32, allFiles.length) - 1;
+      let best = 0;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (jsonBytes(makePayload(fullProgress, compactEvidence(snapshot.evidence, mid))) <= budgetBytes) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return makePayload(fullProgress, compactEvidence(snapshot.evidence, best));
+    }
+  }
+
+  // 2) Shrink `progress.recentEvents` with empty changedFiles (or original non-file evidence).
+  const minFilesEv = allFiles ? compactEvidence(snapshot.evidence, 0) : initialEv;
+  const trimProgress = (maxEvents: number, includeDetail = true): ReturnType<typeof localTurnProgress> => {
+    const recentEvents = fullProgress.recentEvents?.slice(-maxEvents);
+    const { recentEvents: _re, phaseDetail, lastEvent, ...coreProgress } = fullProgress;
+    return {
+      ...coreProgress,
+      ...(includeDetail && phaseDetail ? { phaseDetail } : {}),
+      ...(includeDetail && lastEvent ? { lastEvent } : {}),
+      ...(recentEvents && recentEvents.length > 0 ? { recentEvents } : {}),
+    };
+  };
+
+  for (let n = (fullProgress.recentEvents?.length ?? 0) - 1; n >= 0; n--) {
+    const candidate = makePayload(trimProgress(n, true), minFilesEv);
+    if (jsonBytes(candidate) <= budgetBytes) return candidate;
+  }
+
+  // 3) Omit bulky evidence while retaining compact progress.
+  const omittedEv = allFiles?.length ? { evidenceChangedFilesTotal: allFiles.length } : {};
+  for (let n = fullProgress.recentEvents?.length ?? 0; n >= 0; n--) {
+    const candidate = makePayload(trimProgress(n, true), omittedEv);
+    if (jsonBytes(candidate) <= budgetBytes) return candidate;
+  }
+  const minimalCandidate = makePayload(trimProgress(0, false), omittedEv);
+  if (jsonBytes(minimalCandidate) <= budgetBytes) return minimalCandidate;
+
+  throw new PreparationRefused('Result metadata exceeds the inline budget.');
 }
 
 export function pageItems(

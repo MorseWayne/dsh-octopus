@@ -18,6 +18,8 @@ import { validateDelegateArgs } from '../../../core/delegation.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
 import { effectiveHostCapabilitiesConfig } from '../../../core/host-tool-policy.ts';
 import {
+  AGY_RESULT_PAGE_BYTES,
+  AGY_WORKTREE_PAGE_BYTES,
   COORDINATOR_RESULT_PAGE_BYTES,
   COORDINATOR_WORKTREE_PAGE_BYTES,
   DIRECT_RESULT_PAGE_BYTES,
@@ -43,9 +45,10 @@ import { workloads } from '../../../core/reviewed-routing.ts';
 import { DEFAULT_EFFORT_PROFILE, scenarioRule } from '../../../core/scenario-routing.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
 import {
-  compactEvidence,
-  coordinatorResultPage,
+  capForegroundReply,
   coordinatorWorktreeActions,
+  formatBriefPage,
+  formatLiveResult,
   formatResultPage,
   localTurnProgress,
   pageItems,
@@ -199,7 +202,38 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
     return agent;
   };
 
-  const useCompactBudget = (owner?: Agent): boolean => host.coordinator(owner) || host.isAgy(owner);
+  const resultBudgetBytes = (owner?: Agent): number =>
+    host.isAgy(owner)
+      ? AGY_RESULT_PAGE_BYTES
+      : host.coordinator(owner)
+        ? COORDINATOR_RESULT_PAGE_BYTES
+        : DIRECT_RESULT_PAGE_BYTES;
+
+  const worktreeBudgetBytes = (owner?: Agent): number =>
+    host.isAgy(owner)
+      ? AGY_WORKTREE_PAGE_BYTES
+      : host.coordinator(owner)
+        ? COORDINATOR_WORKTREE_PAGE_BYTES
+        : DIRECT_WORKTREE_PAGE_BYTES;
+
+  const boundStubRunId = (raw: string, maxJsonBytes = 128): string => {
+    if (typeof raw !== 'string') return '';
+    if (Buffer.byteLength(JSON.stringify(raw), 'utf8') <= maxJsonBytes) return raw;
+    let lo = 0;
+    let hi = Math.min(raw.length, maxJsonBytes);
+    let best = '';
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const candidate = truncateRunText(raw, Math.max(1, mid));
+      if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= maxJsonBytes) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  };
 
   const readSingleResult = (
     sessionId: string,
@@ -219,21 +253,14 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
     const saved = host.tracker.turnResultForSession(sessionId, runId, effectiveTurn, true);
     if (saved) {
       const page = formatResultPage(saved.result, options.offset ?? 0, {
-        budgetBytes: options.budgetBytes,
+        budgetBytes: saved.archived ? Math.max(1, options.budgetBytes - 16) : options.budgetBytes,
         ...(options.view ? { view: options.view } : {}),
         ...(options.limit !== undefined ? { limit: options.limit } : {}),
       });
       return saved.archived ? { ...page, archived: true } : page;
     }
     if (!found.archived && (found.snapshot.turns ?? 1) === effectiveTurn && isLocalAgentRunLive(found.snapshot.phase)) {
-      return {
-        runId,
-        turn: effectiveTurn,
-        status: found.snapshot.phase,
-        progress: localTurnProgress(found.snapshot),
-        ...(found.snapshot.queuedPrompts?.length ? { queuedPromptsCount: found.snapshot.queuedPrompts.length } : {}),
-        ...compactEvidence(found.snapshot.evidence, 32),
-      };
+      return formatLiveResult(found.snapshot, runId, effectiveTurn, options.budgetBytes);
     }
     throw new PreparationRefused('No retained result for that turn (unknown, legacy, or expired)');
   };
@@ -271,7 +298,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
     execute: async ({ run_id, turn, runs, view, offset, limit, include_archived }, exec) => {
       const owner = requireRoot(exec.agent);
       const sessionId = String(owner.id);
-      const budgetBytes = useCompactBudget(owner) ? COORDINATOR_RESULT_PAGE_BYTES : DIRECT_RESULT_PAGE_BYTES;
+      const budgetBytes = resultBudgetBytes(owner);
 
       if (run_id !== undefined && runs !== undefined) {
         throw new PreparationRefused('Specify either run_id or runs, not both.');
@@ -315,46 +342,104 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
             ...(row.worktreeStatus ? { worktreeStatus: row.worktreeStatus } : {}),
           })),
         ];
-        return JSON.parse(JSON.stringify({
+        const listBase = {
           mode: 'list',
           activeCount,
           maxConcurrent: host.driver.maxConcurrentPerSession,
           totalRuns: hot.length,
           archivedCount,
-          ...pageItems(rows, offset ?? 0, budgetBytes),
+        };
+        const listOverhead = Buffer.byteLength(JSON.stringify(listBase), 'utf8');
+        const itemsBudget = Math.max(0, budgetBytes - listOverhead);
+        return JSON.parse(JSON.stringify({
+          ...listBase,
+          ...pageItems(rows, offset ?? 0, itemsBudget),
         }));
       }
 
-      // Batch mode: read up to MAX_RESULT_BATCH runs inside one shared byte budget.
+      // Batch mode: read up to MAX_RESULT_BATCH runs inside one strict shared byte budget.
       if (runs !== undefined) {
         if (!Array.isArray(runs) || runs.length === 0 || runs.length > MAX_RESULT_BATCH) {
           throw new PreparationRefused(`Select 1–${MAX_RESULT_BATCH} runs for batch reading.`);
         }
-        const envelopeOverhead = 160;
-        let remainingBudget = Math.max(2048, budgetBytes - envelopeOverhead);
+        const makeDeferredStub = (item: { run_id: string; turn?: number }): Record<string, unknown> => ({
+          runId: boundStubRunId(item.run_id),
+          ...(item.turn !== undefined ? { turn: item.turn } : {}),
+          deferred: true,
+          reason: 'batch_budget_exhausted',
+        });
+        const stubSizes = runs.map(item => Buffer.byteLength(JSON.stringify(makeDeferredStub(item)), 'utf8'));
+        const suffixReserve = new Array<number>(runs.length).fill(0);
+        for (let i = runs.length - 2; i >= 0; i--) {
+          suffixReserve[i] = suffixReserve[i + 1]! + 1 + stubSizes[i + 1]!;
+        }
+        let currentEnvelopeBytes = Buffer.byteLength(
+          JSON.stringify({ mode: 'batch', count: runs.length, results: [] }),
+          'utf8',
+        );
+        const minTotalBytes = currentEnvelopeBytes + stubSizes[0]! + suffixReserve[0]!;
+        if (minTotalBytes > budgetBytes) {
+          throw new PreparationRefused('Batch request exceeds the inline budget.');
+        }
         const results: Record<string, unknown>[] = [];
         for (let i = 0; i < runs.length; i++) {
           const item = runs[i]!;
+          const commaBytes = i > 0 ? 1 : 0;
           const remainingCount = runs.length - i;
-          const share = Math.max(1200, Math.floor(remainingBudget / remainingCount));
+          const maxEntryBytes = budgetBytes - currentEnvelopeBytes - commaBytes - suffixReserve[i]!;
+          const availableForRemaining = budgetBytes - currentEnvelopeBytes - commaBytes - (remainingCount - 1);
+          const fairShare = Math.floor(availableForRemaining / remainingCount);
+          const entryBudget = Math.min(maxEntryBytes, fairShare);
+
           let entry: Record<string, unknown>;
-          try {
-            entry = readSingleResult(sessionId, item.run_id, item.turn, {
-              budgetBytes: share,
+          if (entryBudget <= 0) {
+            entry = makeDeferredStub(item);
+          } else {
+            const readOpts = {
               view: (item.view ?? view) as LocalResultView | undefined,
               offset: item.offset,
               limit: item.limit ?? limit,
-            });
-          } catch (err) {
-            entry = {
-              runId: item.run_id,
-              ...(item.turn !== undefined ? { turn: item.turn } : {}),
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
             };
+            try {
+              entry = readSingleResult(sessionId, item.run_id, item.turn, {
+                budgetBytes: entryBudget,
+                ...readOpts,
+              });
+            } catch (err) {
+              const isBudgetErr = err instanceof PreparationRefused && /exceeds the inline budget/i.test(err.message);
+              if (isBudgetErr) {
+                const retryBudget = Math.min(maxEntryBytes, Math.max(entryBudget * 2, 1_536));
+                if (retryBudget > entryBudget) {
+                  try {
+                    entry = readSingleResult(sessionId, item.run_id, item.turn, {
+                      budgetBytes: retryBudget,
+                      ...readOpts,
+                    });
+                  } catch {
+                    entry = makeDeferredStub(item);
+                  }
+                } else {
+                  entry = makeDeferredStub(item);
+                }
+              } else {
+                const rawError = err instanceof Error ? err.message : String(err);
+                entry = {
+                  runId: boundStubRunId(item.run_id),
+                  ...(item.turn !== undefined ? { turn: item.turn } : {}),
+                  ok: false,
+                  error: truncateRunText(rawError, 240),
+                };
+              }
+            }
+          }
+
+          let entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+          if (entryBytes > maxEntryBytes) {
+            entry = makeDeferredStub(item);
+            entryBytes = stubSizes[i]!;
           }
           results.push(entry);
-          remainingBudget = Math.max(1200, remainingBudget - Buffer.byteLength(JSON.stringify(entry), 'utf8') - 2);
+          currentEnvelopeBytes += commaBytes + entryBytes;
         }
         return JSON.parse(JSON.stringify({ mode: 'batch', count: results.length, results }));
       }
@@ -494,7 +579,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
             ...(m.turn !== undefined ? { turn: m.turn } : {}),
             ...(m.snapshot !== undefined ? { snapshot: m.snapshot } : {}),
           }));
-      const budgetBytes = useCompactBudget(exec.agent) ? COORDINATOR_WORKTREE_PAGE_BYTES : DIRECT_WORKTREE_PAGE_BYTES;
+      const budgetBytes = worktreeBudgetBytes(exec.agent);
       const result = await host.reviewWorktrees(exec.agent, action, normalizedMembers, {
         ...(path !== undefined && { path }),
         ...(paths !== undefined && { paths }),
@@ -516,12 +601,14 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       name: { type: 'string', description: 'Brief filename (e.g. "auth-spec.md", "approved-plan.md"). Required for write/read/delete.' },
       title: { type: 'string', description: 'Optional 1-line title for the session directory index.' },
       content: { type: 'string', description: 'Markdown/text content for write (<=28 KiB).' },
+      offset: { type: 'integer', description: 'For read: pass nextOffset from the previous page.' },
+      limit: { type: 'integer', description: 'For read: optional max characters per page.' },
     },
     output: jsonOutput,
     isConcurrencySafe: () => false,
     presentCall: presentLocalAgentBriefCall,
     presentResult: presentLocalAgentBriefResult,
-    execute: async ({ action, name, title, content }, exec) => {
+    execute: async ({ action, name, title, content, offset, limit }, exec) => {
       const owner = requireRoot(exec.agent);
       const sessionId = String(owner.id);
       if (action === 'list') {
@@ -562,7 +649,10 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         }
         const rec = host.sessionContext.readBrief(sessionId, name);
         if (!rec) throw new PreparationRefused(`Session brief "${name}" was not found.`);
-        return JSON.parse(JSON.stringify({ ok: true, action, ...rec }));
+        return JSON.parse(JSON.stringify(formatBriefPage(rec, offset ?? 0, {
+          budgetBytes: resultBudgetBytes(owner),
+          ...(limit !== undefined ? { limit } : {}),
+        })));
       }
       if (action === 'delete') {
         if (typeof name !== 'string' || !name.trim()) {
@@ -636,25 +726,98 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       if (host.coordinator(agent)) {
         const catalog = agents.flatMap(a => a.models.map(m => ({ agent: a.id, model: m.id, efforts: m.efforts })));
         const includeModels = args.include_models === true || args.offset !== undefined;
-        const budgetBytes = useCompactBudget(agent) ? COORDINATOR_RESULT_PAGE_BYTES : DIRECT_RESULT_PAGE_BYTES;
+        const budgetBytes = resultBudgetBytes(agent);
+        const buildBaseStatus = (opts: { maxActive?: number; maxErrorChars?: number; includeCategories?: boolean } = {}) => {
+          const limitedActive = opts.maxActive !== undefined ? activeRuns.slice(0, opts.maxActive) : activeRuns;
+          const activeTruncated = limitedActive.length < activeRuns.length;
+          return {
+            mode: 'coordinator',
+            allowWrite: false,
+            writePolicy: coordinatorPlanning(host.ctx, agent) || writePolicy === 'read-only' ? 'read-only' : 'worktree',
+            ...(opts.includeCategories !== false ? { activeCategories } : { activeCategoriesCount: activeCategories.length }),
+            sessionRuns: {
+              ...sessionRuns,
+              active: limitedActive,
+              ...(activeTruncated ? { activeTruncated: true } : {}),
+            },
+            totalModels: catalog.length,
+            agents: agents.map(({ id, label, enabled, available, code, quota, models, error }) => ({
+              id,
+              label,
+              enabled,
+              available,
+              modelCount: models.length,
+              ...(code ? { code } : {}),
+              ...(quota?.status === 'exhausted' ? { quotaState: 'exhausted' as const } : {}),
+              ...(!available && error && (opts.maxErrorChars ?? 160) > 0
+                ? { error: truncateRunText(error, opts.maxErrorChars ?? 160) }
+                : {}),
+            })),
+          };
+        };
+
+        const fitBaseStatus = (targetBytes: number) => {
+          let candidate = buildBaseStatus();
+          if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= targetBytes) return candidate;
+          if (activeRuns.length > 0) {
+            let lo = 0;
+            let hi = activeRuns.length - 1;
+            let best = 0;
+            while (lo <= hi) {
+              const mid = Math.floor((lo + hi) / 2);
+              if (Buffer.byteLength(JSON.stringify(buildBaseStatus({ maxActive: mid })), 'utf8') <= targetBytes) {
+                best = mid;
+                lo = mid + 1;
+              } else {
+                hi = mid - 1;
+              }
+            }
+            candidate = buildBaseStatus({ maxActive: best });
+            if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= targetBytes) return candidate;
+          }
+          for (const opts of [
+            { maxActive: 0, maxErrorChars: 64, includeCategories: true },
+            { maxActive: 0, maxErrorChars: 0, includeCategories: true },
+            { maxActive: 0, maxErrorChars: 0, includeCategories: false },
+          ]) {
+            candidate = buildBaseStatus(opts);
+            if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= targetBytes) return candidate;
+          }
+          return candidate;
+        };
+
+        if (!includeModels) {
+          return JSON.parse(JSON.stringify(fitBaseStatus(budgetBytes)));
+        }
+
+        const pageOffset = args.offset ?? 0;
+        const tryBuildPaged = (base: Record<string, unknown>): Record<string, unknown> | undefined => {
+          const baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8');
+          const itemsBudget = budgetBytes - baseBytes;
+          if (itemsBudget <= 0) return undefined;
+          try {
+            const paged = pageItems(catalog, pageOffset, itemsBudget);
+            const combined = { ...base, ...paged };
+            if (Buffer.byteLength(JSON.stringify(combined), 'utf8') <= budgetBytes) return combined;
+          } catch (err) {
+            if (!(err instanceof PreparationRefused) || !/metadata too large/i.test(err.message)) throw err;
+          }
+          return undefined;
+        };
+
+        const fullBase = fitBaseStatus(budgetBytes);
+        const directPaged = tryBuildPaged(fullBase);
+        if (directPaged) return JSON.parse(JSON.stringify(directPaged));
+
+        // Free space from optional baseStatus fields when `baseStatus` left too little room for a model page.
+        const compactedBase = fitBaseStatus(Math.floor(budgetBytes * 0.5));
+        const compactedPaged = tryBuildPaged(compactedBase);
+        if (compactedPaged) return JSON.parse(JSON.stringify(compactedPaged));
+
+        const remainingBudget = Math.max(0, budgetBytes - Buffer.byteLength(JSON.stringify(compactedBase), 'utf8'));
         return JSON.parse(JSON.stringify({
-          mode: 'coordinator',
-          allowWrite: false,
-          writePolicy: coordinatorPlanning(host.ctx, agent) || writePolicy === 'read-only' ? 'read-only' : 'worktree',
-          activeCategories,
-          sessionRuns,
-          totalModels: catalog.length,
-          agents: agents.map(({ id, label, enabled, available, code, quota, models, error }) => ({
-            id,
-            label,
-            enabled,
-            available,
-            modelCount: models.length,
-            ...(code ? { code } : {}),
-            ...(quota?.status === 'exhausted' ? { quotaState: 'exhausted' as const } : {}),
-            ...(!available && error ? { error: truncateRunText(error, 160) } : {}),
-          })),
-          ...(includeModels ? pageItems(catalog, args.offset ?? 0, budgetBytes) : {}),
+          ...compactedBase,
+          ...pageItems(catalog, pageOffset, remainingBudget),
         }));
       }
       const includeModels = args.include_models !== false;
@@ -856,7 +1019,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         if (prior && !runInBackground) {
           if (prior.status !== 'completed') throw new Error(JSON.stringify(prior));
           return formatResultPage(prior, 0, {
-            budgetBytes: useCompactBudget(caller) ? COORDINATOR_RESULT_PAGE_BYTES : DIRECT_RESULT_PAGE_BYTES,
+            budgetBytes: resultBudgetBytes(caller),
           });
         }
         const status = prior?.status ?? (current?.turns === admitted.turn && isLocalAgentRunLive(current.phase)
@@ -885,11 +1048,14 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         });
       };
 
-      const capForegroundReply = (reply: Record<string, unknown>) => {
-        if (reply.status !== 'completed' || !useCompactBudget(caller)) return reply;
-        if (Buffer.byteLength(JSON.stringify(reply), 'utf8') <= COORDINATOR_RESULT_PAGE_BYTES) return reply;
+      const capForeground = (reply: Record<string, unknown>) => {
+        if (reply.status !== 'completed') return reply;
+        const budgetBytes = resultBudgetBytes(caller);
+        if (Buffer.byteLength(JSON.stringify(reply), 'utf8') <= budgetBytes) return reply;
         const saved = host.tracker.turnResult(String(reply.runId), Number(reply.turn));
-        return saved ? coordinatorResultPage(saved, 0) : { runId: reply.runId, turn: reply.turn, status: 'result_unavailable' };
+        return saved
+          ? capForegroundReply(reply, budgetBytes, { saved })
+          : { runId: reply.runId, turn: reply.turn, status: 'result_unavailable' };
       };
 
       // Fast path: continue, steer, or queue on an existing local agent session via resume_run_id.
@@ -1006,7 +1172,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         }));
         if (!runInBackground) {
           const reply = await host.driver.waitOrDetach(resumeRunId, done, () => bgReceipt(true));
-          return capForegroundReply(reply as Record<string, unknown>);
+          return capForeground(reply as Record<string, unknown>);
         }
         return bgReceipt();
       }
@@ -1043,7 +1209,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       }, caller, callId, runInBackground, skill?.signal ?? exec.signal, originatingStep, skill);
       // Keep the ordinary receipt ahead of the completion notice even for an immediately resolved adapter.
       const reply = await (skill ? pending.catch(error => { skill.dispose(); throw error; }) : pending);
-      return capForegroundReply(reply);
+      return capForeground(reply);
     },
   });
 
@@ -1058,10 +1224,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       execute: async (args, exec) => {
         if (!args || typeof args !== 'object' || Object.keys(args).some(key => !allowed.has(key)))
           throw new PreparationRefused('Unsupported coordinator delegation fields. Use task requirements only.');
-        const reply = await tool.execute(args, exec) as { runId: string; turn: number; status: string };
-        if (reply.status !== 'completed' || Buffer.byteLength(JSON.stringify(reply), 'utf8') <= COORDINATOR_RESULT_PAGE_BYTES) return reply;
-        const saved = host.tracker.turnResult(reply.runId, reply.turn);
-        return saved ? coordinatorResultPage(saved, 0) : { runId: reply.runId, turn: reply.turn, status: 'result_unavailable' };
+        return await tool.execute(args, exec);
       },
     });
     return host.registry.register(delegateTool());

@@ -154,3 +154,77 @@ test('stall watchdog emits non-destructive waiting/tool-quiet notices once per s
   assert.equal(results[0]?.body, 'recovered ok');
   await driver.dispose();
 });
+
+test('direct foreground cap measures serialized JSON payload including metadata and preserves foreground metadata', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const runId = tracker.start({ sessionId: 'lead', category: 'deep', description: 'fg cap', background: false, readOnly: false });
+  const owner = {
+    id: 'lead',
+    status: 'idle',
+    followup: () => {},
+    inject: () => {},
+  } as unknown as Agent;
+  const driver = new LocalAgentTurnDriver(tracker, a => a === owner, { modelWaitStallMs: 0 }, assert.fail);
+
+  // Raw response is 50_000 bytes (< 64_000), but JSON escaping of quotes + metadata pushes
+  // serialized JSON well past DIRECT_RESULT_PAGE_BYTES (64_000).
+  const rawResponse = '"'.repeat(50_000);
+  const out = await driver.launch(owner, runId, 1, false, async () => ({
+    status: 'completed',
+    runId,
+    turn: 1,
+    response: rawResponse,
+    durationMs: 420,
+    agent: 'codex',
+    agentLabel: 'Codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    category: 'deep',
+    readOnly: false,
+    selectionMode: 'auto',
+  }));
+
+  assert.ok(Buffer.byteLength(JSON.stringify(out), 'utf8') <= DIRECT_RESULT_PAGE_BYTES);
+  assert.equal(out.agent, 'codex');
+  assert.equal(out.agentLabel, 'Codex');
+  assert.equal(out.model, 'gpt-5.4');
+  assert.equal(out.effort, 'high');
+  assert.equal(out.category, 'deep');
+  assert.equal(out.durationMs, 420);
+  assert.equal(out.readOnly, false);
+  assert.equal(out.selectionMode, 'auto');
+  assert.equal(out.totalChars, rawResponse.length);
+  assert.equal(out.hasMore, true);
+  assert.ok(typeof out.nextOffset === 'number' && out.nextOffset > 0 && out.nextOffset < rawResponse.length);
+
+  // Oversized taskReport (> 64 KiB) degrades gracefully to a bounded completed envelope instead of throwing.
+  const runId2 = tracker.start({ sessionId: 'lead', category: 'deep', description: 'huge report', background: false, readOnly: true });
+  const out2 = await driver.launch(owner, runId2, 1, false, async () => ({
+    status: 'completed',
+    runId: runId2,
+    turn: 1,
+    response: 'Short completed response',
+    durationMs: 310,
+    agent: 'codex',
+    agentLabel: 'Codex',
+    model: 'gpt-5.4',
+    category: 'deep',
+    taskReport: {
+      runId: runId2,
+      turn: 1,
+      outcome: 'completed',
+      summary: 'R'.repeat(66_000),
+      evidence: [],
+      changedFiles: [],
+      gaps: [],
+    },
+  }));
+  assert.ok(Buffer.byteLength(JSON.stringify(out2), 'utf8') <= DIRECT_RESULT_PAGE_BYTES);
+  assert.equal(out2.status, 'completed');
+  assert.equal(out2.metadataOmitted, true);
+  assert.equal(out2.hasMore, true);
+  assert.equal(out2.nextOffset, 0);
+  assert.equal(out2.agentLabel, 'Codex');
+  assert.deepEqual(out2.readWith, { tool: 'local_agent_result', run_id: runId2, turn: 1 });
+  await driver.dispose();
+});
