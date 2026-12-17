@@ -4,7 +4,7 @@ import { CATEGORY_METADATA_BOUNDARY, CUSTOM_EXPECTED_EVIDENCE, promptString } fr
 import { PreparationRefused } from './dispatch-receipt.ts';
 
 export interface DelegateArgs { category: string; prompt?: string; description?: string; }
-const DELEGATE_FIELDS = ['category', 'prompt', 'description'];
+export const DELEGATE_FIELDS: readonly string[] = ['category', 'prompt', 'description'];
 export const PROMPT_LIMIT = 200_000;
 export const DESCRIPTION_LIMIT = 200;
 

@@ -57,7 +57,9 @@ test('coordinator exposure overrides standard routing only for its own step', ()
   assert.deepEqual(buildActiveReplacementGuidance(coordinator), [])
   const catalog = buildLazyToolCatalogGuidance(all, undefined, coordinator)!
   assert.match(catalog, /call_mcp_tool.*dsh-tools.*dsh_discover_tools.*dsh_call_tool/)
+  assert.match(catalog, /any bridged tool .*direct or on-demand.*before guessing parameters/)
   assert.match(catalog, /bash, pwsh, agy_read_history/)
+  assert.deepEqual(catalog.split('\n').slice(1), [[...shells, READ_HISTORY_TOOL_NAME].join(', ')])
   assert.doesNotMatch(catalog, /job_|run_code|mcp_dsh-tools_|unknown_plugin|agy_acp_tool|\bread\b/)
   assert.equal(sessionMcpPolicy(standard, false), standard)
   assert.equal(sessionMcpPolicy(standard), standard)
@@ -99,6 +101,114 @@ test('list, discovery, calls and gateway enforce the live DSH step, including re
   assert.equal((await call(bridge, local[0]!)).isError, true)
   assert.equal((await call(bridge, 'dsh_call_tool', { name: local[0] })).isError, true)
   assert.deepEqual(called, [local[0], READ_HISTORY_TOOL_NAME, ...shells])
+})
+
+test('coordinator discovery lists and searches live direct and on-demand schemas with distinct routes', async () => {
+  const tools = [
+    { name: 'local_agent_delegate', description: 'Delegate', parameters: { required: ['prompt'] } },
+    { name: 'read', description: 'Open a file', inputSchema: { required: ['file_path'] } },
+    { name: 'web_search', description: 'Search the web', inputSchema: { required: ['queries'] } },
+    schema('write'),
+  ]
+  const bridge = new ReverseMcpBridge({ toolPolicy: coordinator, listTools: () => tools,
+    callTool: async () => assert.fail('discovery must not invoke host tools') })
+  const gateway = prepareMcpDeclarations(tools, coordinator).budgeted.tools.find(t => t.name === 'dsh_discover_tools')!
+  assert.match(gateway.description, /full JSON inputSchema.*any bridged dsh-tools.*direct.*on-demand via dsh_call_tool/)
+  const discover = async (args = {}) => JSON.parse(text(await call(bridge, 'dsh_discover_tools', args)))
+  const listing = await discover()
+  assert.equal(listing.totalEager, 2)
+  assert.equal(listing.totalOnDemand, 1)
+  assert.equal(listing.matched, 3)
+  for (const tool of tools.slice(0, 3)) {
+    const entry = listing.tools.find((t: { name: string }) => t.name === tool.name)
+    const lazy = tool.name === 'web_search'
+    assert.equal(entry.mode, lazy ? 'on-demand' : 'eager')
+    assert.equal(entry.invokeVia, `call_mcp_tool (ServerName=dsh-tools, ToolName=${lazy ? 'dsh_call_tool' : tool.name})`)
+    assert.equal(entry.description, tool.description)
+    assert.deepEqual(entry.inputSchema, 'inputSchema' in tool ? tool.inputSchema : tool.parameters)
+    const query = tool.name === 'local_agent_delegate' ? 'LOCAL_AGENT' : tool.name
+    assert.deepEqual((await discover({ query })).tools, [entry])
+    assert.deepEqual((await discover({ names: [tool.name] })).tools, [entry])
+  }
+  assert.deepEqual((await discover({ query: 'write' })).tools, [])
+})
+
+test('broad coordinator discovery summarizes both modes and caps explicit schema requests', async () => {
+  const bridge = new ReverseMcpBridge({ toolPolicy: coordinator, listTools: () => all,
+    callTool: async () => assert.fail() })
+  const list = async (args = {}) => JSON.parse(text(await call(bridge, 'dsh_discover_tools', args)))
+  const summary = await list()
+  assert.equal(summary.matched, coordinatorEager.length + shells.length + 1)
+  assert.match(summary.hint, /names: .*dsh_discover_tools/)
+  for (const entry of summary.tools) {
+    const eager = coordinatorEager.includes(entry.name)
+    assert.equal(entry.mode, eager ? 'eager' : 'on-demand')
+    assert.equal(entry.invokeVia, `call_mcp_tool (ServerName=dsh-tools, ToolName=${eager ? entry.name : 'dsh_call_tool'})`)
+    assert.equal(entry.summary, entry.name)
+    assert.ok(!('inputSchema' in entry))
+  }
+  const full = await list({ includeSchemas: true })
+  assert.equal(full.truncated, true)
+  assert.equal(full.tools.length, 10)
+  assert.equal(full.matched, summary.matched)
+  for (const entry of full.tools) assert.deepEqual(entry.inputSchema, schema(entry.name).parameters)
+  const localOnly = await list({ query: 'local_agent', includeSchemas: true })
+  assert.equal(localOnly.matched, local.length)
+  for (const entry of localOnly.tools) assert.equal(entry.mode, 'eager')
+})
+
+test('standard discovery still searches only on-demand tools and resolves exact names in both modes', async () => {
+  const bridge = new ReverseMcpBridge({ toolPolicy: { overrides: { lookup: 'lazy', direct: 'eager' } },
+    listTools: () => ['lookup', 'direct'].map(schema), callTool: async () => assert.fail() })
+  const discover = async (args = {}) => JSON.parse(text(await call(bridge, 'dsh_discover_tools', args)))
+  const listing = await discover()
+  assert.equal(listing.totalOnDemand, 1)
+  assert.equal(listing.invokeVia, 'mcp_dsh-tools_dsh_call_tool')
+  assert.equal(listing.tools[0].name, 'lookup')
+  assert.ok(!('totalEager' in listing || 'mode' in listing.tools[0] || 'invokeVia' in listing.tools[0]))
+  assert.deepEqual((await discover({ query: 'direct' })).tools, [])
+  const named = await discover({ names: ['direct', 'lookup'] })
+  assert.equal(named.tools[0].invokeVia, 'mcp_dsh-tools_direct')
+  assert.equal(named.tools[1].invokeVia, listing.invokeVia)
+})
+
+test('coordinator argument errors use the current direct or gateway schema once per call', async () => {
+  const tools = [
+    { name: 'read', inputSchema: { required: ['file_path'], properties: { file_path: { type: 'string' }, offset: { type: 'integer' } } } },
+    { name: 'web_search', parameters: { required: ['queries'], properties: { queries: { type: 'array' } } } },
+  ]
+  let lists = 0
+  const bridge = new ReverseMcpBridge({ toolPolicy: coordinator, listTools: () => { lists++; return tools },
+    callTool: async name => ({ isError: true, content: [{ type: 'text',
+      text: `invalid arguments: missing required property "${name === 'read' ? 'file_path' : 'queries'}"` }] }) })
+  const direct = await call(bridge, 'read')
+  assert.equal(direct.isError, true)
+  assert.match(text(direct), /missing required property "file_path"\nRequired: file_path\. Fields: file_path: string, offset: integer\./)
+  assert.ok(text(direct).endsWith('dsh_discover_tools(names=["read"])'))
+  const lazy = await call(bridge, 'dsh_call_tool', { name: 'web_search' })
+  assert.equal(lazy.isError, true)
+  assert.match(text(lazy), /missing required property "queries"\nRequired: queries\. Fields: queries: array\./)
+  assert.ok(text(lazy).endsWith('dsh_discover_tools(names=["web_search"])'))
+  assert.equal(lists, 2)
+})
+
+test('schema hints are bounded, skip existing guidance, and leave unrelated or standard results intact', async () => {
+  const parameters = { required: ['source'], properties: Object.fromEntries(
+    Array.from({ length: 100 }, (_, i) => [`param_${i}`, { type: 'boolean' }])) }
+  const error = 'Error: invalid arguments: missing required property "source"'
+  const invoke = async (message: string, isError = true, toolPolicy = coordinator) => {
+    const bridge = new ReverseMcpBridge({ toolPolicy, listTools: () => [{ name: 'bash', parameters }],
+      callTool: async () => ({ isError, content: [{ type: 'text', text: message }] }) })
+    return text(await call(bridge, 'bash'))
+  }
+  const augmented = await invoke(error)
+  assert.match(augmented, /Required: source.*param_0: boolean.*… dsh_discover_tools/)
+  assert.ok(augmented.length <= error.length + 400)
+  for (const message of ['permission denied', error + ' Allowed fields: source', error + ' see dsh_discover_tools']) {
+    assert.equal(await invoke(message), message)
+  }
+  assert.equal(await invoke(error, false), error)
+  assert.equal(await invoke(error, true, standard), error)
 })
 
 test('AGY gateway calls become DSH tool steps and return plan mode denials to the caller', async t => {

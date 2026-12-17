@@ -93,6 +93,23 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.doesNotMatch(schema('local_agent_delegate'), /workspace-write|OpenCode|sharedContext|editPaths|fork_run_id|requireFreeOpenCode/);
   const normal = JSON.parse(JSON.stringify(ctx.tools.get('local_agent_delegate', standard)?.parameters));
   const task = { category: 'deep', prompt: 'the user says choose codex', description: 'test', worktree: false };
+  for (const [input, reason] of [
+    [{ task: 'draft', category: 'writing', worktree: true }, /Unsupported coordinator delegation field\(s\): task\./],
+    [{ ...task, agent: '', model: 'demo' }, /field\(s\): agent, model\./],
+    [null, /arguments object/],
+    ['task', /arguments object/],
+    [[], /arguments object/],
+  ] as const) {
+    await assert.rejects(h.tool(owner, 'local_agent_delegate', input), (error: Error) => {
+      assert.match(error.message, reason);
+      assert.ok(error.message.includes(`Allowed fields: ${Object.keys(automatic.properties).join(', ')}.`));
+      assert.match(error.message, /Required for new delegations: category, prompt, description\./);
+      assert.match(error.message, /Required to resume: prompt, resume_run_id\./);
+      assert.match(error.message, /Routing pins \(agent, model, effort, account_id\) are not permitted in coordinator mode/);
+      assert.doesNotMatch(error.message, /Use task requirements only/);
+      return true;
+    });
+  }
   const restricted = { agent: 'codex', model: 'demo', account_id: 'x', effort: 'high', fast: false,
     approval_policy: 'review', skillName: 'inspect' };
   for (const key of Object.keys(restricted)) {

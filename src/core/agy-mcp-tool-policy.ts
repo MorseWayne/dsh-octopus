@@ -726,7 +726,7 @@ export function buildLazyToolCatalogGuidance(
   if (policy?.coordinatorTool) {
     const names = lazyTools.filter(t => resolveToolExposure(t.name, policy).mode === 'lazy').map(t => t.name)
     if (!names.length) return null
-    const header = `Use call_mcp_tool on dsh-tools with ${DSH_DISCOVER_TOOLS_NAME} to inspect schemas and ${DSH_CALL_TOOL_NAME} to invoke on-demand tools by name and arguments.`
+    const header = `Use call_mcp_tool on dsh-tools with ${DSH_DISCOVER_TOOLS_NAME} to inspect schemas for any bridged tool (direct or on-demand) before guessing parameters. Use ${DSH_CALL_TOOL_NAME} to invoke the on-demand tools below by name and arguments.`
     const list = names.join(', ')
     return header.length + list.length + 1 <= maxChars ? `${header}\n${list}` : header
   }

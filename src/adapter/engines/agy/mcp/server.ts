@@ -116,11 +116,39 @@ function previewText(full: Buffer, path: string | undefined, limit: number): str
   return full.toString('utf8', 0, head) + marker(tail - head) + full.toString('utf8', tail)
 }
 
+function argumentHint(tool: BridgeToolSchema, error: string): string {
+  if (!/\binvalid arguments\s*:/i.test(error) || /allowed fields:|dsh_discover_tools/i.test(error)) return ''
+  const { required, properties } = normalizeBridgeTool(tool).inputSchema
+  const keys = Array.isArray(required) ? required.filter(key => typeof key === 'string') : []
+  const fields = properties && typeof properties === 'object' ? Object.entries(properties).map(([key, spec]) => {
+    const type = spec?.type
+    return typeof type === 'string' ? `${key}: ${type}` : key
+  }) : []
+  const details = [
+    keys.length ? `Required: ${keys.join(', ')}.` : '',
+    fields.length ? `Fields: ${fields.join(', ')}.` : '',
+  ].filter(Boolean).join(' ')
+  const pointer = `${DSH_DISCOVER_TOOLS_NAME}(names=[${JSON.stringify(tool.name)}])`
+  const budget = 400 - pointer.length - 2
+  if (budget <= 0) return `\nSee ${DSH_DISCOVER_TOOLS_NAME} for the full schema.`
+  const summary = details.length > budget ? details.slice(0, budget - 1) + '…' : details
+  return summary ? `\n${summary} ${pointer}` : `\n${pointer}`
+}
+
+// DSH's own spill files live outside the coordinator workspace, even for short previews.
+function sanitizeHostSpill(text: string): string {
+  return text.replace(
+    /\(Omitted (\d+) bytes?\. Full (?:formatted )?(?:result|output) stored at:[^\r\n]*?[\\/]dsh-spill-[^\r\n]*?\)(?=[ \t]*$)/gim,
+    '[Omitted $1 bytes at host layer. Full output is outside the coordinator workspace and cannot be read or grepped directly. Narrow the request or delegate external inspection.]',
+  )
+}
+
 const gatewayTools = (coordinator: boolean): readonly NormalizedBridgeTool[] => [
   {
     name: DSH_DISCOVER_TOOLS_NAME,
-    description:
-      'Inspect full descriptions and JSON input schemas for on-demand DSH host tools before calling them via dsh_call_tool. Pass exact tool names to fetch full schemas, or pass a keyword query (or omit both) to search/list available on-demand tools.',
+    description: coordinator
+      ? 'Inspect descriptions and full JSON inputSchema for any bridged dsh-tools tool, direct (local_agent_*, read, glob, grep) or on-demand via dsh_call_tool. Pass names, search by query, or omit both to list.'
+      : 'Inspect full descriptions and JSON input schemas for on-demand DSH host tools before calling them via dsh_call_tool. Pass exact tool names to fetch full schemas, or pass a keyword query (or omit both) to search/list available on-demand tools.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -151,7 +179,7 @@ const gatewayTools = (coordinator: boolean): readonly NormalizedBridgeTool[] => 
         name: {
           type: 'string',
           description: coordinator
-            ? 'Exact name of the DSH host tool returned by dsh_discover_tools.'
+            ? 'Exact name of an on-demand tool returned by dsh_discover_tools.'
             : 'Exact name of the DSH host tool to invoke (e.g. "workflow", "office_convert", "codex_image_generate").',
         },
         arguments: {
@@ -580,42 +608,31 @@ export class ReverseMcpBridge {
     const invokeVia = (name: string) => policy?.coordinatorTool
       ? `call_mcp_tool (ServerName=dsh-tools, ToolName=${name})`
       : `mcp_dsh-tools_${name}`
-    const lazyByName = new Map(lazy.map((t) => [t.name, t]))
-    const eagerByName = new Map(eager.map((t) => [t.name, t]))
-
     const rawNames = Array.isArray(args.names)
       ? args.names.filter((v): v is string => typeof v === 'string' && v.trim() !== '').map((v) => v.trim())
       : []
 
+    const withRoute = rawNames.length > 0 || Boolean(policy?.coordinatorTool)
+    const eagerNames = new Set(eager.map(tool => tool.name))
+    const entry = (tool: NormalizedBridgeTool, full: boolean) => ({
+      name: tool.name,
+      group: classifyDshTool(tool.name).label,
+      ...(withRoute && (eagerNames.has(tool.name)
+        ? { mode: 'eager', invokeVia: invokeVia(tool.name) }
+        : { mode: 'on-demand', invokeVia: invokeVia(DSH_CALL_TOOL_NAME) })),
+      ...(full
+        ? { description: tool.description, inputSchema: tool.inputSchema }
+        : { summary: firstLineSummary(tool.description, 120) }),
+    })
+
     if (rawNames.length > 0) {
+      const byName = new Map([...eager, ...lazy].map(tool => [tool.name, tool]))
       const found: Array<Record<string, unknown>> = []
       const notFound: string[] = []
       for (const reqName of rawNames.slice(0, 12)) {
-        const lazyTool = lazyByName.get(reqName)
-        if (lazyTool) {
-          found.push({
-            name: lazyTool.name,
-            group: classifyDshTool(lazyTool.name).label,
-            mode: 'on-demand',
-            invokeVia: invokeVia(DSH_CALL_TOOL_NAME),
-            description: lazyTool.description,
-            inputSchema: lazyTool.inputSchema,
-          })
-          continue
-        }
-        const eagerTool = eagerByName.get(reqName)
-        if (eagerTool) {
-          found.push({
-            name: eagerTool.name,
-            group: classifyDshTool(eagerTool.name).label,
-            mode: 'eager',
-            invokeVia: invokeVia(eagerTool.name),
-            description: eagerTool.description,
-            inputSchema: eagerTool.inputSchema,
-          })
-          continue
-        }
-        notFound.push(reqName)
+        const tool = byName.get(reqName)
+        if (tool) found.push(entry(tool, true))
+        else notFound.push(reqName)
       }
       return {
         content: [{ type: 'text', text: JSON.stringify({ tools: found, ...(notFound.length ? { notFound } : {}) }) }],
@@ -627,7 +644,8 @@ export class ReverseMcpBridge {
     const tokens = query ? query.split(/\s+/).filter(Boolean) : []
     const includeSchemas = args.includeSchemas === true
 
-    const matched = lazy.filter((tool) => {
+    const candidates = policy?.coordinatorTool ? [...eager, ...lazy] : lazy
+    const matched = candidates.filter((tool) => {
       if (tokens.length === 0) return true
       const group = classifyDshTool(tool.name)
       const haystack = `${tool.name} ${tool.description} ${group.id} ${group.label}`.toLowerCase()
@@ -639,22 +657,8 @@ export class ReverseMcpBridge {
     const payload = {
       totalOnDemand: lazy.length,
       matched: matched.length,
-      invokeVia: invokeVia(DSH_CALL_TOOL_NAME),
-      tools: capped.map((tool) => {
-        const group = classifyDshTool(tool.name)
-        return attachFullSchemas
-          ? {
-              name: tool.name,
-              group: group.label,
-              description: tool.description,
-              inputSchema: tool.inputSchema,
-            }
-          : {
-              name: tool.name,
-              group: group.label,
-              summary: firstLineSummary(tool.description, 120),
-            }
-      }),
+      ...(policy?.coordinatorTool ? { totalEager: eager.length } : { invokeVia: invokeVia(DSH_CALL_TOOL_NAME) }),
+      tools: capped.map(tool => entry(tool, attachFullSchemas)),
       ...(!attachFullSchemas
         ? { hint: `Pass names: [...] to ${invokeVia(DSH_DISCOVER_TOOLS_NAME)} to fetch full schemas before calling.` }
         : matched.length > capped.length
@@ -681,6 +685,10 @@ export class ReverseMcpBridge {
             ? AGY_MCP_READ_INLINE_BYTES
             : AGY_MCP_DEFAULT_INLINE_BYTES
         : AGY_MCP_DEFAULT_INLINE_BYTES
+    if (coordinator) {
+      result = { ...result, content: result.content.map(block =>
+        block.type === 'text' ? { ...block, text: sanitizeHostSpill(block.text) } : block) }
+    }
     const limit = Math.floor(this.opts.maxInlineTextBytes ?? defaultLimit)
     if (!Number.isFinite(limit) || limit <= 0) return result
     const texts = result.content.flatMap(block => block.type === 'text' ? [block.text] : [])
@@ -759,7 +767,8 @@ export class ReverseMcpBridge {
         }
       }
     }
-    if (policy?.coordinatorTool && !(await this.opts.listTools()).some(tool => tool.name === name)) {
+    const tool = policy?.coordinatorTool ? (await this.opts.listTools()).find(tool => tool.name === name) : undefined
+    if (policy?.coordinatorTool && !tool) {
       return { content: [{ type: 'text', text: `Tool "${name}" is unavailable in this DSH step. Report the blocker without retrying.` }], isError: true }
     }
     if (this.inFlightCalls >= this.maxConcurrentCalls) {
@@ -805,14 +814,20 @@ export class ReverseMcpBridge {
           timer.unref?.()
         }),
       ])
+      const { controlBlocks, ...output } = result
       if (result.isError) {
         this.failedCalls++
         const text = result.content.flatMap(c => c.type === 'text' ? [c.text] : []).join(' ')
         this.lastError = sanitizeDiagnosticText(`工具 "${name}" 返回错误：${text}`, 160)
+        const hint = tool && argumentHint(tool, text)
+        if (hint) {
+          const last = output.content.findLastIndex(block => block.type === 'text')
+          output.content = output.content.map((block, i) =>
+            i === last && block.type === 'text' ? { ...block, text: block.text + hint } : block)
+        }
       } else {
         this.lastError = null
       }
-      const { controlBlocks, ...output } = result
       const { content, isError } = name === DSH_DISCOVER_TOOLS_NAME
         ? output : await this.previewHostResult(name, output, Boolean(policy?.coordinatorTool))
       return {

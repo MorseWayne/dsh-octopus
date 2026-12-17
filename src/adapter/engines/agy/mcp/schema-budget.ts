@@ -9,6 +9,8 @@ export interface BridgeToolSchema {
   name: string
   description?: string | undefined
   inputSchema?: Record<string, unknown> | undefined
+  /** Native DSH declarations use parameters for the same JSON schema. */
+  parameters?: Record<string, unknown> | undefined
 }
 
 export interface NormalizedBridgeTool {
@@ -36,7 +38,7 @@ export function normalizeBridgeTool(tool: BridgeToolSchema): NormalizedBridgeToo
   return {
     name: tool.name,
     description: tool.description ?? '',
-    inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
+    inputSchema: tool.inputSchema ?? tool.parameters ?? { type: 'object', properties: {} },
   }
 }
 

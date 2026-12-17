@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ReverseMcpBridge, type BridgeToolResult } from '../src/adapter/engines/agy/mcp/server.ts';
 import { buildActiveReplacementGuidance, resolveEffectiveMcpToolPolicy } from '../src/core/agy-mcp-tool-policy.ts';
+import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts';
 
 async function tempDirectory(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'agy-preview-'));
@@ -65,6 +66,41 @@ test('discover keeps its full schema and an unavailable spill directory preserve
   assert.deepEqual(await readdir(root), []);
   await writeFile(join(root, 'spill'), '');
   assert.deepEqual(await call(bridge, 'lookup'), result);
+});
+
+test('coordinator replaces host spill instructions before inline and oversized previews', async t => {
+  const directory = await tempDirectory(t);
+  const standard = resolveEffectiveMcpToolPolicy({ overrides: { web_fetch: 'lazy' } });
+  const coordinator = sessionMcpPolicy(standard, true);
+  const image = { type: 'image' as const, data: 'AQ==', mimeType: 'image/png' };
+  const notice = (path: string) => `(Omitted 86727 bytes. Full formatted result stored at: ${path}. Use read with offset/limit, or grep this path to search within it.)`;
+  const invoke = (result: BridgeToolResult, maxInlineTextBytes: number, toolPolicy = coordinator) =>
+    call(new ReverseMcpBridge({ toolPolicy, maxInlineTextBytes, spilloverDir: directory,
+      listTools: () => [{ name: 'web_fetch' }], callTool: async () => result }), 'dsh_call_tool', { name: 'web_fetch' });
+  for (const path of ['/tmp/dsh-spill-c0N2Nl/session-9b99a5fd7606/95db04ad43e6-web_fetch.txt',
+    String.raw`C:\Users\Example User\AppData\Local\Temp\dsh-spill-2H3\session-123\web_fetch.txt`]) {
+    const tail = '\n' + notice(path);
+    const result: BridgeToolResult = { content: [{ type: 'text', text: 'HEAD' }, image, { type: 'text', text: tail }] };
+    for (const limit of [650, 0]) {
+      const { content } = await invoke(result, limit);
+      assert.deepEqual(content.slice(0, 2), result.content.slice(0, 2));
+      const block = content[2];
+      assert.ok(block?.type === 'text');
+      assert.match(block.text, /Omitted 86727 bytes at host layer.*outside the coordinator workspace/);
+      assert.doesNotMatch(block.text, /dsh-spill-|Use read|grep this path/);
+    }
+    assert.deepEqual(await invoke(result, 650, standard), result);
+    assert.deepEqual(result.content[2], { type: 'text', text: tail });
+    const large: BridgeToolResult = { content: [{ type: 'text', text: 'HEAD' + '界'.repeat(2000) + tail }, image] };
+    const [preview, ...rest] = (await invoke(large, 650)).content;
+    assert.ok(preview?.type === 'text' && Buffer.byteLength(preview.text) <= 650);
+    assert.match(preview.text, /^HEAD.*pagination.*Omitted 86727 bytes at host layer/su);
+    assert.doesNotMatch(preview.text, /dsh-spill-|Use read|grep this path|\uFFFD/);
+    assert.deepEqual(rest, [image]);
+  }
+  const ordinary: BridgeToolResult = { content: [{ type: 'text', text: '/tmp/dsh-spill-example\n' + notice('/project/file.txt') }] };
+  assert.deepEqual(await invoke(ordinary, 650), ordinary);
+  assert.deepEqual(await readdir(directory), []);
 });
 
 test('a single long JSON block keeps both ends and the exact parseable document', async t => {

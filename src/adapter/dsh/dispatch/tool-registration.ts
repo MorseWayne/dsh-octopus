@@ -14,7 +14,7 @@ import {
   parseInspectRunId,
   type ContextRunRef,
 } from '../../../core/delegation-context.ts';
-import { validateDelegateArgs } from '../../../core/delegation.ts';
+import { DELEGATE_FIELDS, validateDelegateArgs } from '../../../core/delegation.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
 import { effectiveHostCapabilitiesConfig } from '../../../core/host-tool-policy.ts';
 import {
@@ -1217,13 +1217,24 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
     const tool = delegateTool(true);
     // defineTool validates nested constraints, but its implicit top-level object is open.
     // Reject unknown keys before normalization (including empty pins and claims of user intent).
-    const allowed = new Set(Object.keys(tool.parameters.properties as object));
+    const fields = Object.keys(tool.parameters.properties as object);
+    const allowed = new Set(fields);
+    const required = new Set(Array.isArray(tool.parameters.required) ? tool.parameters.required : []);
+    const fresh = fields.filter(key => required.has(key) || DELEGATE_FIELDS.includes(key));
+    const resume = fields.filter(key => required.has(key) || key === 'resume_run_id');
+    const guidance = `Allowed fields: ${fields.join(', ')}. Required for new delegations: ${fresh.join(', ')}. ` +
+      `Required to resume: ${resume.join(', ')}. Routing pins (agent, model, effort, account_id) are not permitted in coordinator mode.`;
     host.registry.variants.set(LOCAL_AGENT_DELEGATE_TOOL, {
       ...tool,
       parameters: { ...tool.parameters, additionalProperties: false },
       execute: async (args, exec) => {
-        if (!args || typeof args !== 'object' || Object.keys(args).some(key => !allowed.has(key)))
-          throw new PreparationRefused('Unsupported coordinator delegation fields. Use task requirements only.');
+        if (!args || typeof args !== 'object' || Array.isArray(args))
+          throw new PreparationRefused(`Coordinator delegation requires an arguments object. ${guidance}`);
+        const unknown = Object.keys(args).filter(key => !allowed.has(key));
+        if (unknown.length) {
+          const rejected = unknown.map(key => /^[a-zA-Z_]\w{0,40}$/.test(key) ? key : JSON.stringify(key)).join(', ');
+          throw new PreparationRefused(`Unsupported coordinator delegation field(s): ${rejected}. ${guidance}`);
+        }
         return await tool.execute(args, exec);
       },
     });
