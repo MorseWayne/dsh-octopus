@@ -24,6 +24,7 @@ import {
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
   type LocalAgentRunSnapshot, type LocalAgentDetailPatch,
+  type LocalAgentTurnResultResponse,
 } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
@@ -189,6 +190,37 @@ export async function fetchLocalAgentRunDetail(
     const body = await res.json() as { run?: unknown };
     if (body && typeof body.run === 'object' && body.run !== null) {
       return { run: body.run as LocalAgentRunSnapshot };
+    }
+    return { notFound: true };
+  } catch (err) {
+    if (signal?.aborted) return {};
+    return { error: err instanceof Error ? err.message : 'fetch_failed' };
+  }
+}
+
+export async function fetchLocalAgentTurnResult(
+  runId: string,
+  turn: number,
+  signal?: AbortSignal,
+): Promise<{ result?: LocalAgentTurnResultResponse; notFound?: boolean; error?: string }> {
+  try {
+    const res = await fetchRoute(
+      LOCAL_AGENT_RUNS_PATH,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      },
+      { runId, turn: String(turn), include: 'result' },
+    );
+    if (!res) return { error: 'unavailable' };
+    if (res.status === 404) return { notFound: true };
+    if (!res.ok) return { error: `HTTP ${res.status}` };
+    const body = await res.json() as Partial<LocalAgentTurnResultResponse> | null;
+    if (body && typeof body === 'object' && typeof body.runId === 'string' && typeof body.turn === 'number') {
+      return { result: body as LocalAgentTurnResultResponse };
     }
     return { notFound: true };
   } catch (err) {

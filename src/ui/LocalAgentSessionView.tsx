@@ -73,6 +73,7 @@ import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeF
 
 import { ensureSessionViewStyles, SESSION_VIEW_STYLES } from "./features/runs/session-view-styles.ts";
 import { AssistantMessage, ChevronSvg, ExpandDiffIcon, MessageCopy, PromptBubble, SendArrow, StepGroupRow, ThinkingRow, ToolItemRow } from "./features/runs/TranscriptRows.tsx";
+import { findHydratableMessageTurns, useTurnFullOutputs, type TurnFullOutputEntry } from "./features/runs/full-output.ts";
 import { useWorktreeReview, WorktreeInspectorOverview, WorktreeMergeBlockedPill, WorktreePanel } from "./features/runs/WorktreePanel.tsx";
 
 export interface LocalAgentSidebarTabProps {
@@ -144,6 +145,12 @@ const SessionTranscriptList = React.memo(function SessionTranscriptList({
   live,
   hasMessageInTranscript,
   fallbackResponse,
+  messageTurnById,
+  fallbackTurn,
+  fullOutputs,
+  expandedHugeKeys,
+  onExpandHuge,
+  onRetryFullOutput,
   t,
 }: {
   groupedEntries: ReturnType<typeof groupTranscriptEntries>;
@@ -151,6 +158,12 @@ const SessionTranscriptList = React.memo(function SessionTranscriptList({
   live: boolean;
   hasMessageInTranscript: boolean;
   fallbackResponse?: string | undefined;
+  messageTurnById: ReadonlyMap<string, number>;
+  fallbackTurn?: number | undefined;
+  fullOutputs: ReadonlyMap<number, TurnFullOutputEntry>;
+  expandedHugeKeys: Readonly<Record<string, boolean>>;
+  onExpandHuge: (key: string) => void;
+  onRetryFullOutput: (turn: number) => void;
   t: Translate;
 }) {
   return (
@@ -170,13 +183,33 @@ const SessionTranscriptList = React.memo(function SessionTranscriptList({
         if (item.kind === 'tool') {
           return <ToolItemRow key={item.id} item={item} t={t} />;
         }
+        const hydratedTurn = messageTurnById.get(item.id);
+        const fullOutput = hydratedTurn !== undefined ? fullOutputs.get(hydratedTurn) : undefined;
+        const expandKey = `msg:${item.id}`;
         return (
-          <AssistantMessage key={item.id} text={item.text} streaming={Boolean(item.streaming && live)} t={t} />
+          <AssistantMessage
+            key={item.id}
+            text={item.text}
+            streaming={Boolean(item.streaming && live)}
+            fullOutput={fullOutput}
+            hugeExpanded={Boolean(expandedHugeKeys[expandKey])}
+            onExpandHuge={() => onExpandHuge(expandKey)}
+            onRetryFullOutput={hydratedTurn !== undefined ? () => onRetryFullOutput(hydratedTurn) : undefined}
+            t={t}
+          />
         );
       })}
 
       {!hasMessageInTranscript && fallbackResponse && (
-        <AssistantMessage text={fallbackResponse} streaming={false} t={t} />
+        <AssistantMessage
+          text={fallbackResponse}
+          streaming={false}
+          fullOutput={fallbackTurn !== undefined ? fullOutputs.get(fallbackTurn) : undefined}
+          hugeExpanded={Boolean(expandedHugeKeys['fallback'])}
+          onExpandHuge={() => onExpandHuge('fallback')}
+          onRetryFullOutput={fallbackTurn !== undefined ? () => onRetryFullOutput(fallbackTurn) : undefined}
+          t={t}
+        />
       )}
     </>
   );
@@ -449,6 +482,20 @@ export function LocalAgentSessionInner({
     () => groupTranscriptEntries(transcript, live),
     [transcript, live],
   );
+  const hasMessageInTranscript = transcript.some(item => item.kind === 'message');
+  const fallbackResponse = run?.response ?? run?.responsePreview;
+  const hydration = React.useMemo(
+    () => run
+      ? findHydratableMessageTurns(transcript, run, live, hasMessageInTranscript, fallbackResponse)
+      : { messageTurnById: new Map<string, number>(), turnsToFetch: [] as number[] },
+    [transcript, run, live, hasMessageInTranscript, fallbackResponse],
+  );
+  const { entries: fullOutputs, retry: retryFullOutput } = useTurnFullOutputs(run?.runId ?? '', hydration.turnsToFetch);
+  const [expandedHugeKeys, setExpandedHugeKeys] = React.useState<Record<string, boolean>>({});
+  React.useEffect(() => { setExpandedHugeKeys({}); }, [runId]);
+  const handleExpandHuge = React.useCallback((key: string) => {
+    setExpandedHugeKeys(prev => (prev[key] ? prev : { ...prev, [key]: true }));
+  }, []);
 
   if (loading && !run) {
     return (
@@ -486,7 +533,6 @@ export function LocalAgentSessionInner({
   const hasUserItemInTranscript = transcript.some(item => item.kind === 'user');
   const activeStep = transcript.some(item => item.kind === 'tool' ? item.status === 'running'
     : (item.kind === 'thinking' || item.kind === 'message') && item.streaming);
-  const hasMessageInTranscript = transcript.some(item => item.kind === 'message');
   const currentAgentModels = nativeOpenCodeRun ? [] : currentAgentStatus?.models.filter(m => !openCode ||
     (!nativeLoginModel(m) && (!isPaidZenModel(m) || (!live && m.id === run.model && m.id === run.cliModel)) &&
       availableModelEfforts(currentAgentStatus, m, run.accountId))) ?? [];
@@ -769,7 +815,13 @@ export function LocalAgentSessionInner({
             runId={runId}
             live={live}
             hasMessageInTranscript={hasMessageInTranscript}
-            fallbackResponse={run.response ?? run.responsePreview}
+            fallbackResponse={fallbackResponse}
+            messageTurnById={hydration.messageTurnById}
+            fallbackTurn={hydration.fallbackTurn}
+            fullOutputs={fullOutputs}
+            expandedHugeKeys={expandedHugeKeys}
+            onExpandHuge={handleExpandHuge}
+            onRetryFullOutput={retryFullOutput}
             t={t}
           />
 

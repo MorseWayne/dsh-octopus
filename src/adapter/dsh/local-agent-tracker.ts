@@ -116,6 +116,16 @@ export interface LocalAgentTrackerOptions {
   onRunEvicted?: (snapshot: LocalAgentRunSnapshot) => void;
 }
 
+function normalizedLength(text: string): number {
+  let crlf = 0;
+  let idx = text.indexOf('\r\n');
+  while (idx !== -1) {
+    crlf++;
+    idx = text.indexOf('\r\n', idx + 2);
+  }
+  return text.length - crlf;
+}
+
 function clipBounded(text: string, limit: number): string {
   // Even all-CRLF input needs at most two code units per normalized character.
   // Do not normalize a multi-megabyte CLI reply just to produce its UI prefix.
@@ -520,14 +530,71 @@ export class LocalAgentRunTracker {
         delete snapshot.prompt;
         delete snapshot.latestDeliveredCorrection;
         delete snapshot.response;
-        if (wasLive) delete snapshot.responsePreview;
+        if (wasLive) {
+          delete snapshot.responsePreview;
+          delete snapshot.responseTruncated;
+          delete snapshot.responseTotalChars;
+        }
         if (snapshot.worktree && !hasPublicationJournal(snapshot.worktree) && committed?.agentMerge?.rootReview && committed.agentMerge.turn === (snapshot.turns ?? 1))
           snapshot.worktree.agentMerge = committed.agentMerge;
         if (committed?.telemetry) snapshot.telemetry = committed.telemetry;
         if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
         if (committed?.evidence) snapshot.evidence = committed.evidence;
         if (committed?.error) snapshot.error = truncateRunText(committed.error, MAX_EVENT_DETAIL_CHARS);
-        if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
+        let clippedCommittedResponse: string | undefined;
+        if (committed?.response !== undefined) {
+          if (committed.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
+          const fullLen = committed.response.length;
+          const isTruncated = fullLen > MAX_RESPONSE_CHARS;
+          if (isTruncated) snapshot.responseTruncated = true;
+          else delete snapshot.responseTruncated;
+          snapshot.responseTotalChars = fullLen;
+          clippedCommittedResponse = clipBounded(committed.response, MAX_RESPONSE_CHARS);
+          const committedTurn = snapshot.turns ?? 1;
+          let matchedFinal = false;
+          for (let i = transcript.length - 1; i >= 0; i--) {
+            const entry = transcript[i]!;
+            if (entry.kind === 'user') break;
+            if (entry.kind === 'message' && entry.text.trim() === clippedCommittedResponse.trim()) {
+              entry.turn = committedTurn;
+              if (isTruncated) {
+                entry.truncated = true;
+                entry.totalChars = fullLen;
+              } else {
+                delete entry.truncated;
+                delete entry.totalChars;
+              }
+              matchedFinal = true;
+              break;
+            }
+          }
+          if (!matchedFinal && clippedCommittedResponse.trim()) {
+            const turnSuffix = committedTurn > 1 ? `-t${committedTurn}` : '';
+            const finalId = `final-response${turnSuffix}`;
+            const finalItem: LocalAgentTranscriptItem = {
+              id: finalId,
+              kind: 'message',
+              startedAt: item.updatedAt || now,
+              updatedAt: item.updatedAt || now,
+              text: clippedCommittedResponse,
+              streaming: false,
+              turn: committedTurn,
+              ...(isTruncated ? { truncated: true, totalChars: fullLen } : {}),
+            };
+            const existingIdx = transcript.findIndex(entry => entry.id === finalId);
+            if (existingIdx >= 0) {
+              transcript[existingIdx] = finalItem;
+            } else {
+              const restartIdx = transcript.length > 0 && transcript[transcript.length - 1]!.id === `phase-restart-${now}`
+                ? transcript.length - 1
+                : transcript.length;
+              transcript.splice(restartIdx, 0, finalItem);
+              if (transcript.length > MAX_TRANSCRIPT_ITEMS) {
+                transcript.splice(0, transcript.length - MAX_TRANSCRIPT_ITEMS);
+              }
+            }
+          }
+        }
 
         const interrupted = snapshot.worktree?.agentMerge;
         if (snapshot.worktree && interrupted) {
@@ -555,7 +622,7 @@ export class LocalAgentRunTracker {
           ...(typeof item.latestDeliveredCorrection === 'string' ? { latestDeliveredCorrection: item.latestDeliveredCorrection } : {}),
           ...(typeof item.prompt === 'string' ? { prompt: item.prompt } : {}),
           ...(!wasLive && typeof item.response === 'string' ? { response: item.response } : {}),
-          ...(committed?.response !== undefined ? { response: clipBounded(committed.response, MAX_RESPONSE_CHARS) } : {}),
+          ...(clippedCommittedResponse !== undefined ? { response: clippedCommittedResponse } : {}),
           nextSeq,
         });
       }
@@ -793,6 +860,8 @@ export class LocalAgentRunTracker {
       delete rec.snapshot.continuationMode;
     }
     delete rec.snapshot.responsePreview;
+    delete rec.snapshot.responseTruncated;
+    delete rec.snapshot.responseTotalChars;
     delete rec.response;
     rec.cancelling = false;
     rec.snapshot.canCancel = Boolean(rec.cancel);
@@ -926,9 +995,25 @@ export class LocalAgentRunTracker {
   upsertTranscript(runId: string, item: LocalAgentTranscriptItem): void {
     const rec = this.records.get(runId);
     if (!rec) return;
-    const normalizedItem: LocalAgentTranscriptItem = item.kind === 'message'
-      ? { ...item, text: clipBounded(item.text, MAX_RESPONSE_CHARS) }
-      : item.kind === 'user' && item.images?.length ? { ...item, images: this.storeImages(runId, item.images) } : { ...item };
+    let normalizedItem: LocalAgentTranscriptItem;
+    if (item.kind === 'message') {
+      const turn = item.turn ?? rec.snapshot.turns ?? 1;
+      const normLen = normalizedLength(item.text);
+      const isTruncated = normLen > MAX_RESPONSE_CHARS || item.truncated === true;
+      const { truncated: _t, totalChars: _tc, ...rest } = item;
+      normalizedItem = {
+        ...rest,
+        turn,
+        text: clipBounded(item.text, MAX_RESPONSE_CHARS),
+        ...(isTruncated
+          ? { truncated: true, totalChars: Math.max(item.totalChars ?? 0, normLen) }
+          : {}),
+      };
+    } else if (item.kind === 'user' && item.images?.length) {
+      normalizedItem = { ...item, images: this.storeImages(runId, item.images) };
+    } else {
+      normalizedItem = { ...item };
+    }
 
     if (item.kind === 'user' && /^steer-\d+$/.test(item.id) && item.text.trim())
       rec.latestDeliveredCorrection = clipBounded(item.text, MAX_PROMPT_CHARS);
@@ -957,12 +1042,18 @@ export class LocalAgentRunTracker {
           text: normalizedItem.text || prev.text,
         };
       } else if (prev.kind === 'message' && normalizedItem.kind === 'message') {
-        rec.transcript[idx] = {
+        const nextMessage: Extract<LocalAgentTranscriptItem, { kind: 'message' }> = {
           ...prev,
           ...normalizedItem,
           startedAt: prev.startedAt,
           text: normalizedItem.text || prev.text,
+          turn: normalizedItem.turn ?? prev.turn ?? (rec.snapshot.turns ?? 1),
         };
+        if (normalizedItem.text && !normalizedItem.truncated && normalizedItem.text !== prev.text) {
+          delete nextMessage.truncated;
+          delete nextMessage.totalChars;
+        }
+        rec.transcript[idx] = nextMessage;
       } else {
         rec.transcript[idx] = normalizedItem;
       }
@@ -1088,6 +1179,11 @@ export class LocalAgentRunTracker {
     settleTranscriptItems(rec.transcript, outcome.phase);
 
     if (outcome.response !== undefined) {
+      const fullLen = outcome.response.length;
+      const isTruncated = fullLen > MAX_RESPONSE_CHARS;
+      if (isTruncated) rec.snapshot.responseTruncated = true;
+      else delete rec.snapshot.responseTruncated;
+      rec.snapshot.responseTotalChars = fullLen;
       rec.response = clipBounded(outcome.response, MAX_RESPONSE_CHARS);
       rec.snapshot.responsePreview = truncateRunText(rec.response, MAX_RESPONSE_PREVIEW_CHARS);
       let matchedFinal = false;
@@ -1095,21 +1191,34 @@ export class LocalAgentRunTracker {
         const entry = rec.transcript[i]!;
         if (entry.kind === 'user') break; // Only match against the current turn's messages.
         if (entry.kind === 'message' && entry.text.trim() === rec.response.trim()) {
+          entry.turn = turn;
+          if (isTruncated) {
+            entry.truncated = true;
+            entry.totalChars = fullLen;
+          } else {
+            delete entry.truncated;
+            delete entry.totalChars;
+          }
           matchedFinal = true;
           break;
         }
       }
       if (!matchedFinal && rec.response.trim()) {
-        const turnSuffix = (rec.snapshot.turns ?? 1) > 1 ? `-t${rec.snapshot.turns}` : '';
+        const turnSuffix = turn > 1 ? `-t${turn}` : '';
         this.upsertTranscript(runId, {
           id: `final-response${turnSuffix}`,
           kind: 'message',
           startedAt: now,
           updatedAt: now,
-          text: rec.response,
+          text: outcome.response,
           streaming: false,
+          turn,
+          ...(isTruncated ? { truncated: true, totalChars: fullLen } : {}),
         });
       }
+    } else {
+      delete rec.snapshot.responseTruncated;
+      delete rec.snapshot.responseTotalChars;
     }
 
     if (outcome.error !== undefined) {
@@ -1160,16 +1269,40 @@ export class LocalAgentRunTracker {
     return !!run && (run.turns ?? 1) === turn && isLocalAgentRunLive(run.phase);
   }
 
-  turnTelemetry(runId: string, turn: number) {
+  turnTelemetry(runId: string, turn: number, includeArchived = false) {
     const rec = this.records.get(runId);
-    if (!rec) return;
-    const sample = turn === rec.snapshot.turns ? rec.snapshot.telemetry?.latest : rec.history.get(turn)?.telemetry?.latest;
-    return sample?.turn === turn ? { ...sample } : undefined;
+    if (rec) {
+      const sample = turn === rec.snapshot.turns ? rec.snapshot.telemetry?.latest : rec.history.get(turn)?.telemetry?.latest;
+      return sample?.turn === turn ? { ...sample } : undefined;
+    }
+    if (!includeArchived || !this.store || !this.store.saved.has(runId)) return;
+    try {
+      const stored = this.store.readSession(runId);
+      if (!stored) return;
+      const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
+      const sample = turn === stored.snapshot.turns ? stored.snapshot.telemetry?.latest : history.get(turn)?.telemetry?.latest;
+      return sample?.turn === turn ? { ...sample } : undefined;
+    } catch {
+      return;
+    }
   }
 
-  turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined {
-    const result = this.records.get(runId)?.history.get(turn);
-    return result && this.withIndexWarning(result);
+  turnResult(runId: string, turn: number, includeArchived = false): LocalAgentTurnResult | undefined {
+    const rec = this.records.get(runId);
+    if (rec) {
+      const result = rec.history.get(turn);
+      return result && this.withIndexWarning(result);
+    }
+    if (!includeArchived || !this.store || !this.store.saved.has(runId)) return undefined;
+    try {
+      const stored = this.store.readSession(runId);
+      if (!stored) return undefined;
+      const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
+      const result = history.get(turn);
+      return result && this.withIndexWarning(result);
+    } catch {
+      return undefined;
+    }
   }
 
   /**

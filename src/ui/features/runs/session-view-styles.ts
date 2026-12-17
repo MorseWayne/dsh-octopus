@@ -286,6 +286,30 @@ ${routeEvidenceStyles}
   overflow-wrap: anywhere;
   line-height: 1.65;
 }
+.dtr-sv-output-note,
+.dtr-sv-output-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-tertiary, #888);
+}
+.dtr-sv-output-note[data-state="expired"] {
+  color: var(--dsw-alias-state-warn-label, #c48f36);
+}
+.dtr-sv-output-note[data-state="error"] {
+  color: var(--dsw-alias-state-error-primary, #e5534b);
+}
+.dtr-sv-output-banner {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.24));
+  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,.05));
+  color: var(--dsw-alias-label-secondary, inherit);
+}
 .dtr-sv-stream > :nth-last-child(n+5):is(.dtr-sv-msg,.dtr-sv-user-row,.dtr-sv-status,.dtr-sv-stepgroup,.dtr-sv-row) {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 32px;

@@ -565,6 +565,9 @@ export type LocalAgentTranscriptItem =
     text: string;
     streaming?: boolean;
     durationMs?: number;
+    turn?: number;
+    truncated?: boolean;
+    totalChars?: number;
   };
 
 export interface LocalAgentStreamEvent {
@@ -653,6 +656,8 @@ export interface LocalAgentRunSnapshot {
   error?: string;
   responsePreview?: string;
   response?: string;
+  responseTruncated?: boolean;
+  responseTotalChars?: number;
   events: LocalAgentRunEvent[];
   transcript?: LocalAgentTranscriptItem[];
   queuedPrompts?: LocalAgentQueuedPrompt[];
@@ -663,6 +668,19 @@ export interface LocalAgentRunSnapshot {
   canCancel: boolean;
   cancelRequested?: boolean;
   canResume?: boolean;
+}
+
+/** Authoritative on-demand response payload for `GET /api/octopus/runs?runId=...&turn=N&include=result`. */
+export interface LocalAgentTurnResultResponse {
+  runId: string;
+  turn: number;
+  status: 'completed' | 'failed' | 'killed';
+  response?: string;
+  error?: string;
+  totalChars: number;
+  totalBytes: number;
+  telemetry?: import('./local-agent-telemetry.ts').LocalAgentTurnTelemetry;
+  archived: boolean;
 }
 
 export function isLocalAgentRunLive(phase: LocalAgentRunPhase): boolean {

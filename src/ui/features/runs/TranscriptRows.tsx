@@ -5,6 +5,7 @@ import type { TranscriptStepGroup } from "../../../core/transcript-folding.ts";
 import { DisclosureRow, MarkdownText, StateDot, TerminalBlock, UserMessageBubble, writeClipboard } from "../../dsh-primitives.tsx";
 import { ImageStrip } from "../../image-attachments.tsx";
 import { stepSummary } from './session-format.ts';
+import { previewHugeOutput, type TurnFullOutputEntry } from './full-output.ts';
 
 const rowLayout = {
   keepContentWhenOpen: true,
@@ -86,9 +87,76 @@ export function MessageCopy({ text, t }: { text: string; t: Translate }) {
   return <button type="button" className="dtr-sv-copy" aria-label={label} title={label} onClick={() => { void writeClipboard(text).then(setCopied); }}>{copied ? '✓' : '⧉'}</button>;
 }
 
-export const AssistantMessage = React.memo(function AssistantMessage({ text, streaming, t }: { text: string; streaming: boolean; t: Translate }) {
-  const labels = React.useMemo(() => ({ code: { copyLabel: t('localAgentsCopyMessage'), copiedLabel: t('localAgentsCopiedMessage') }, footnotes: t('localAgentsFootnotes') }), [t]);
-  return <div className="dtr-sv-msg"><MarkdownText text={text} streaming={streaming} labels={labels} /><MessageCopy text={text} t={t} /></div>;
+export const AssistantMessage = React.memo(function AssistantMessage({
+  text,
+  streaming,
+  t,
+  fullOutput,
+  hugeExpanded,
+  onExpandHuge,
+  onRetryFullOutput,
+}: {
+  text: string;
+  streaming: boolean;
+  t: Translate;
+  fullOutput?: TurnFullOutputEntry | undefined;
+  hugeExpanded?: boolean | undefined;
+  onExpandHuge?: (() => void) | undefined;
+  onRetryFullOutput?: (() => void) | undefined;
+}) {
+  const [localExpanded, setLocalExpanded] = React.useState(false);
+  const labels = React.useMemo(
+    () => ({
+      code: { copyLabel: t('localAgentsCopyMessage'), copiedLabel: t('localAgentsCopiedMessage') },
+      footnotes: t('localAgentsFootnotes'),
+    }),
+    [t],
+  );
+  const effectiveText = fullOutput?.status === 'loaded' ? fullOutput.text : text;
+  const isExpanded = hugeExpanded ?? localExpanded;
+  const preview = React.useMemo(() => previewHugeOutput(effectiveText), [effectiveText]);
+  const renderedText = preview.isHuge && !isExpanded ? preview.displayText : effectiveText;
+  const handleExpandHuge = onExpandHuge ?? (() => setLocalExpanded(true));
+
+  return (
+    <div className="dtr-sv-msg">
+      <MarkdownText text={renderedText} streaming={streaming} labels={labels} />
+      <MessageCopy text={effectiveText} t={t} />
+      {fullOutput?.status === 'loading' && (
+        <div className="dtr-sv-output-note" data-state="loading" role="status">
+          {t('localAgentsFullOutputLoading')}
+        </div>
+      )}
+      {fullOutput?.status === 'expired' && (
+        <div className="dtr-sv-output-note" data-state="expired">
+          {t('localAgentsFullOutputExpired')}
+        </div>
+      )}
+      {fullOutput?.status === 'error' && (
+        <div className="dtr-sv-output-note" data-state="error">
+          <span>{t('localAgentsFullOutputError', { error: fullOutput.error })}</span>
+          {onRetryFullOutput && (
+            <button type="button" className="dtr-sv-btn" onClick={onRetryFullOutput}>
+              {t('localAgentsFullOutputRetry')}
+            </button>
+          )}
+        </div>
+      )}
+      {preview.isHuge && !isExpanded && (
+        <div className="dtr-sv-output-banner">
+          <span>
+            {t('localAgentsFullOutputHugeHint', {
+              shown: preview.shownChars.toLocaleString(),
+              total: preview.totalChars.toLocaleString(),
+            })}
+          </span>
+          <button type="button" className="dtr-sv-btn" onClick={handleExpandHuge}>
+            {t('localAgentsFullOutputShowAll', { total: preview.totalChars.toLocaleString() })}
+          </button>
+        </div>
+      )}
+    </div>
+  );
 });
 
 export const PromptBubble = React.memo(function PromptBubble({ prompt, images = [], t, runId }: { prompt: string; images?: LocalAgentImageAttachment[] | undefined; t: Translate; runId?: string }) {

@@ -301,7 +301,9 @@ export class LocalAgentTools {
           if (!run || isLocalAgentRunLive(run.phase)) return;
           unsubscribe();
           window.removeEventListener('abort', abort);
-          resolvePromise(run.phase === 'completed' ? run.response ?? '' : '');
+          resolvePromise(run.phase === 'completed'
+            ? (reviewer.tracker.turnResult(runId, 1, true)?.response ?? run.response ?? '')
+            : '');
         };
         const abort = () => {
           unsubscribe();

@@ -474,7 +474,9 @@ function commitHandoff(
   const originalPrompt = source.prompt || (original?.kind === 'user' ? original.text : undefined);
   const latestCorrection = host.tracker.handoffCorrection(sourceRunId);
   const preservedContext = formatDelegatedContextForRecovery(source.delegatedContext);
-  const sourceResponse = source.response || source.responsePreview;
+  const sourceResponse = host.tracker.turnResult(sourceRunId, source.turns ?? 1, true)?.response
+    ?? source.response
+    ?? source.responsePreview;
   const handoffPrompt = buildHandoffPrompt({
     sourceAgentLabel: source.agentLabel ?? (source.agent ? formatLocalAgentLabel(source.agent) : 'Local Agent'),
     ...(source.model ? { sourceModel: source.model } : {}),

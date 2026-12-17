@@ -202,19 +202,31 @@ export function presentLocalAgentDelegateResult(args: unknown, result: ToolResul
     const tokensText = summarizeRunTokens(data.usage as Record<string, unknown> | undefined);
     const modelSpec = model ? `${model}${effort ? ` (${effort})` : ''}` : '';
     const titleParts = [agentLabel, modelSpec, durationText].filter(Boolean);
+    const response = typeof data.response === 'string' ? data.response : '';
+    const hasMore = data.hasMore === true;
+    const returnedChars = typeof data.returnedChars === 'number' ? data.returnedChars : undefined;
+    const totalChars = typeof data.totalChars === 'number' ? data.totalChars : undefined;
+    const nextOffset = typeof data.nextOffset === 'number' ? data.nextOffset : undefined;
+    const isPaged = hasMore || (returnedChars !== undefined && totalChars !== undefined && returnedChars < totalChars);
+    const pageMeta = isPaged
+      ? `**Chars:** ${returnedChars ?? response.length}/${totalChars ?? '?'} (partial${nextOffset !== undefined ? `, nextOffset: ${nextOffset}` : ''})`
+      : '';
     const metaParts = [
       category ? `**Category:** \`${category}\`` : '',
       `**Mode:** ${readOnly ? 'read-only' : 'workspace-write'}`,
       reviewBadge ? `**Review:** ${reviewBadge}` : '',
       tokensText ? `**Usage:** ${tokensText}` : '',
+      pageMeta,
     ].filter(Boolean);
-    const response = typeof data.response === 'string' ? data.response : '';
+    const pagingFooter = isPaged
+      ? `\n\n> *Partial output (${returnedChars ?? response.length}/${totalChars ?? '?'} chars).${nextOffset !== undefined ? ` More available at offset ${nextOffset}.` : ''}*`
+      : '';
     const body = [
       metaParts.join(' · '),
       '',
       '---',
       '',
-      response,
+      response + pagingFooter,
     ].join('\n');
     return {
       card: 'generic',

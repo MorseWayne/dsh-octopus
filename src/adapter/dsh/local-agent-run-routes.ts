@@ -40,7 +40,7 @@ import type { ContextRunRef } from '../../core/delegation-context.ts';
 import type { LocalAgentRunTracker, LocalAgentTrackerChange } from './local-agent-tracker.ts';
 
 type RunRouteTracker = Pick<LocalAgentRunTracker, 'get' | 'list' | 'subscribe' | 'cancel' | 'readImage' | 'flushToDisk'>
-  & Partial<Pick<LocalAgentRunTracker, 'turnTelemetry'>>;
+  & Partial<Pick<LocalAgentRunTracker, 'turnTelemetry' | 'turnResult'>>;
 
 const SSE_HEARTBEAT_MS = 20_000;
 const noStore = { 'cache-control': 'no-store' };
@@ -308,10 +308,40 @@ export function localAgentRunsRoute(tracker: RunRouteTracker) {
       }
       const params = new URL(request.url).searchParams;
       const runId = params.get('runId')?.trim();
-      if (params.has('turn')) {
-        const turn = Number(params.get('turn'));
+      const includeResult = params.get('include') === 'result';
+      if (params.has('turn') || includeResult) {
+        const rawTurn = params.get('turn');
+        const turn = rawTurn === null || rawTurn.trim() === '' ? NaN : Number(rawTurn);
         if (!runId || !Number.isSafeInteger(turn) || turn < 1) {
           return Response.json({ error: 'invalid_turn' }, { status: 400, headers: noStore });
+        }
+        if (includeResult) {
+          const result = tracker.turnResult?.(runId, turn, true);
+          if (!result) {
+            return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
+          }
+          if (result.response === undefined && result.error === undefined && Boolean(result.persistenceWarning)) {
+            return Response.json(
+              { error: 'not_found', persistenceWarning: result.persistenceWarning },
+              { status: 404, headers: noStore },
+            );
+          }
+          const hot = tracker.get(runId, false);
+          const archived = hot ? Boolean(hot.sessionArchived) : true;
+          const telemetry = tracker.turnTelemetry?.(runId, turn, true);
+          const totalChars = typeof result.response === 'string' ? result.response.length : 0;
+          const totalBytes = typeof result.response === 'string' ? Buffer.byteLength(result.response, 'utf8') : 0;
+          return Response.json({
+            runId: result.runId,
+            turn: result.turn,
+            status: result.status,
+            ...(result.response !== undefined ? { response: result.response } : {}),
+            ...(result.error !== undefined ? { error: result.error } : {}),
+            totalChars,
+            totalBytes,
+            ...(telemetry ? { telemetry } : {}),
+            archived,
+          }, { headers: noStore });
         }
         const telemetry = tracker.turnTelemetry?.(runId, turn);
         return telemetry ? Response.json({ runId, turn, telemetry }, { headers: noStore })

@@ -153,6 +153,13 @@ const TOOL_VIEW_STYLES = `
   max-height: 360px;
   overflow-y: auto;
 }
+.dtr-tv-paged {
+  padding: 6px 14px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18));
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary, #888);
+  font-variant-numeric: tabular-nums;
+}
 .dtr-tv-prompt {
   border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18));
   padding: 8px 14px;
@@ -413,6 +420,13 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
       : 'approve')
     : undefined;
   const responseText = typeof data?.response === 'string' ? data.response : undefined;
+  const hasMore = data?.hasMore === true;
+  const returnedChars = typeof data?.returnedChars === 'number' ? data.returnedChars : undefined;
+  const totalChars = typeof data?.totalChars === 'number' ? data.totalChars : undefined;
+  const nextOffset = typeof data?.nextOffset === 'number' ? data.nextOffset : undefined;
+  const isPaged = !isError && (hasMore || (returnedChars !== undefined && totalChars !== undefined && returnedChars < totalChars));
+  const pagedReturned = returnedChars ?? responseText?.length ?? 0;
+  const pagedTotal = totalChars ?? pagedReturned;
   const promptText = typeof args.prompt === 'string' ? args.prompt : undefined;
 
   const receipt = data?.receipt ?? (isError ? undefined : liveRun?.receipt);
@@ -434,6 +448,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     settledPhase === 'killed' ? phaseLabel(settledPhase, t) : receiptLabel(receipt, t),
     model ? `${model}${effort ? ` · ${effort}` : ''}` : '',
     durationMs !== undefined ? formatRunDuration(durationMs) : (effectiveLive ? t('localAgentsPhaseRunning') : ''),
+    isPaged ? t('localAgentsOutputPagedShort', { returned: pagedReturned, total: pagedTotal }) : '',
   ].filter(Boolean).join(' · ');
 
   const canOpen = Boolean(effectiveRunId && canOpenLocalAgentRunInSidebar());
@@ -511,15 +526,25 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             {tokensText && <span><span className="dtr-tv-fact-k">Token</span>{tokensText}</span>}
             {effectiveRunId && <span><span className="dtr-tv-fact-k">{t('localAgentsFactRun')}</span><code>{effectiveRunId}</code></span>}
             {turn !== undefined && <span><span className="dtr-tv-fact-k">{t('localAgentsFactTurn')}</span>#{turn}</span>}
+            {isPaged && <span>{t('localAgentsOutputPagedShort', { returned: pagedReturned, total: pagedTotal })}</span>}
           </div>
 
           {firstDispatch && <RouteEvidence decision={firstDecision} t={t} compact />}
           {isError || diagnostic ? (
             <div className="dtr-tv-error">{diagnostic ?? rawResult ?? t('localAgentsPhaseFailed')}</div>
           ) : responseText ? (
-            <div className="dtr-tv-body">
-              <SimpleMarkdown text={responseText} onOpenFile={openFile} />
-            </div>
+            <>
+              <div className="dtr-tv-body">
+                <SimpleMarkdown text={responseText} onOpenFile={openFile} />
+              </div>
+              {isPaged && (
+                <div className="dtr-tv-paged">
+                  {nextOffset !== undefined
+                    ? t('localAgentsOutputPaged', { returned: pagedReturned, total: pagedTotal, nextOffset })
+                    : t('localAgentsOutputPagedShort', { returned: pagedReturned, total: pagedTotal })}
+                </div>
+              )}
+            </>
           ) : isBackground ? (
             <div className="dtr-tv-body" style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-secondary, inherit)' }}>
               {supersededTurn ? (
@@ -741,7 +766,7 @@ export function LocalAgentResultToolView(props: ToolCallSlotProps) {
   const raw = readResultText(props);
   const data = parseJsonObject(raw);
   const stylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES);
-  const isError = block.isError === true || data?.ok === false;
+  const toolError = block.isError === true || data?.ok === false;
   const running = phase !== 'result';
   const mode = typeof data?.mode === 'string' ? data.mode : undefined;
   const runId = typeof data?.runId === 'string'
@@ -749,10 +774,11 @@ export function LocalAgentResultToolView(props: ToolCallSlotProps) {
     : typeof args.run_id === 'string' ? args.run_id : block.args?.text?.('run_id');
   const runsArg = Array.isArray(args.runs) ? args.runs : undefined;
   const status = typeof data?.status === 'string' ? data.status : undefined;
+  const turnFailed = !toolError && !running && (status === 'failed' || status === 'killed');
   const turn = typeof data?.turn === 'number' ? data.turn : typeof args.turn === 'number' ? args.turn : undefined;
   const summary = running
     ? t('localAgentsPhaseRunning')
-    : isError
+    : toolError
       ? t('localAgentsPhaseFailed')
       : mode === 'list'
         ? `${String(data?.activeCount ?? 0)}/${String(data?.maxConcurrent ?? 0)} active · ${String(Array.isArray(data?.items) ? data.items.length : 0)} shown`
@@ -768,21 +794,60 @@ export function LocalAgentResultToolView(props: ToolCallSlotProps) {
   const progress = data?.progress && typeof data.progress === 'object'
     ? data.progress as { phaseDetail?: unknown; silentSeconds?: unknown }
     : undefined;
-  const detail = isError
-    ? (typeof data?.error === 'string' ? data.error : block.error?.message ?? raw)
-    : typeof progress?.phaseDetail === 'string' && progress.phaseDetail
-      ? `${progress.phaseDetail}${typeof progress.silentSeconds === 'number' ? ` (${progress.silentSeconds}s)` : ''}`
+  const progressText = !toolError && typeof progress?.phaseDetail === 'string' && progress.phaseDetail
+    ? `${progress.phaseDetail}${typeof progress.silentSeconds === 'number' ? ` (${progress.silentSeconds}s)` : ''}`
+    : undefined;
+  const rawBody = typeof data?.response === 'string'
+    ? data.response
+    : typeof data?.preview === 'string'
+      ? data.preview
       : undefined;
+  const responseBody = !toolError && rawBody ? rawBody : undefined;
+  const savedTurnError = !toolError && typeof data?.error === 'string' && data.error
+    ? data.error
+    : undefined;
+  const hasMore = data?.hasMore === true;
+  const returnedChars = typeof data?.returnedChars === 'number' ? data.returnedChars : undefined;
+  const totalChars = typeof data?.totalChars === 'number' ? data.totalChars : undefined;
+  const nextOffset = typeof data?.nextOffset === 'number' ? data.nextOffset : undefined;
+  const isPaged = !toolError && (hasMore || (returnedChars !== undefined && totalChars !== undefined && returnedChars < totalChars));
+  const pagedReturned = returnedChars ?? responseBody?.length ?? savedTurnError?.length ?? 0;
+  const pagedTotal = totalChars ?? pagedReturned;
+  const errorDetail = toolError
+    ? (typeof data?.error === 'string' ? data.error : block.error?.message ?? raw)
+    : savedTurnError;
+  const dotState = toolError || turnFailed ? 'error' : running ? 'ongoing' : 'done';
   return (
     <div className="dtr-tv">
       {!stylesMounted && <style>{TOOL_VIEW_STYLES}</style>}
       <div className="dtr-tv-card">
         <div className="dtr-tv-head">
-          <span className="dtr-tv-dot" data-state={isError ? 'error' : running ? 'ongoing' : 'done'} />
+          <span className="dtr-tv-dot" data-state={dotState} />
           <strong>{label}</strong>
           {summary && <span>{summary}</span>}
         </div>
-        {detail && <div className={isError ? 'dtr-tv-error' : 'dtr-tv-body'}>{detail}</div>}
+        {errorDetail && <div className="dtr-tv-error">{errorDetail}</div>}
+        {progressText && !responseBody && !errorDetail && <div className="dtr-tv-body">{progressText}</div>}
+        {progressText && (responseBody || errorDetail) && <div className="dtr-tv-facts"><span>{progressText}</span></div>}
+        {responseBody && (
+          <div className="dtr-tv-body">
+            <SimpleMarkdown text={responseBody} onOpenFile={props.openFile} />
+          </div>
+        )}
+        {isPaged && (
+          <div className="dtr-tv-paged">
+            {nextOffset !== undefined
+              ? t('localAgentsOutputPaged', {
+                  returned: pagedReturned,
+                  total: pagedTotal,
+                  nextOffset,
+                })
+              : t('localAgentsOutputPagedShort', {
+                  returned: pagedReturned,
+                  total: pagedTotal,
+                })}
+          </div>
+        )}
         {typeof runId === 'string' && canOpenLocalAgentRunInSidebar() && (
           <div className="wt-card-status wt-actions">
             <button type="button" className="wt-view" onClick={() => openLocalAgentRunInSidebar(runId)}>{t('wtInspect')}</button>
