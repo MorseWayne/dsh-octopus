@@ -5,6 +5,7 @@ import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-mi
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
+import { createOpenCodeAuthCooldown } from '../engines/opencode/auth-cooldown.ts';
 import { signedInOpenCodeAdapter } from '../agents/opencode-adapter.ts';
 import { createAgentConfinement } from '../sandbox/confinement.ts';
 import type { HostSandboxConfine } from '../sandbox/types.ts';
@@ -18,6 +19,7 @@ import { createNativeLogin } from '../engines/opencode/native-login.ts';
 import { installOpenCodeProviders } from './opencode-account-route.ts';
 import { installCodexAccounts } from './codex-account-route.ts';
 import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
+import type { AgentAdapter } from '../agents/types.ts';
 /**
  * DSH host adapter: the ONLY place that wires routing onto DSH runtime services.
  * Every host touchpoint used here is inventoried in docs/ARCHITECTURE.md (T1–T15).
@@ -59,6 +61,7 @@ export class OctopusRouter {
   private readonly ctx: Context;
   private readonly configuration: Config;
   private readonly customAcpIds = new Set<string>();
+  private readonly customAcpEntries = new Map<string, { fingerprint: string; adapter: AgentAdapter }>();
   private customAcpDigest = '';
   private readonly syncCustomAcpAdapters: () => void;
   constructor(ctx: Context, configuration: Config, dependencies?: AdapterOptions & {
@@ -93,37 +96,40 @@ export class OctopusRouter {
         : {}),
     });
     const effectiveCoverage = dependencies?.coverage ?? hostToolCoverage(ctx);
+    const confinement = createAgentConfinement({
+      hostSandbox: ctx.get('sandbox') as HostSandboxConfine | undefined,
+      stateDir,
+    });
     const checkIsolated = () => this.checkCodexLogin(join(stateDir, 'isolated-homes'));
     this.codexAccounts = new CodexAccounts(stateDir, () => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.codex;
       return resolveLocalAgentCommand('codex', entry.command).command;
     }, () => this.localAgents.discovery.invalidate(), undefined, {
-      checkWorkspace: () => this.checkCodexLogin(join(stateDir, 'codex-accounts')),
+      checkWorkspace: target => this.checkCodexLogin(join(stateDir, target === 'isolated' ? 'isolated-homes' : 'codex-accounts')),
+      inheritHostConfig: inheritHostConfig('codex'),
     });
     // Owner-only discovery also works before the user enables dispatch.
     const openCodeCommand = () => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
       if (!this.stopped) return resolveLocalAgentCommand('opencode', entry?.command).command;
     };
+    const openCodeCooldown = createOpenCodeAuthCooldown();
     const service = (nativeStorage: 'shared' | 'isolated') => createManagedService(openCodeCommand, {
-      stateDir, nativeStorage, inheritHostConfig: inheritHostConfig('opencode'), checkWorkspace: checkIsolated,
+      stateDir, nativeStorage, inheritHostConfig: inheritHostConfig('opencode'), confinement, checkWorkspace: checkIsolated,
       warn: event => ctx.logger.warn('OpenCode service %s', JSON.stringify(event)),
     });
     const login = createNativeLogin(() => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
       if (!this.stopped && entry?.enabled) return resolveLocalAgentCommand('opencode', entry.command).command;
     }, () => effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.autoParticipate === true, stateDir, service('shared'),
-      () => sessionStorageFor(effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents), 'opencode'), service('isolated'));
+      () => sessionStorageFor(effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents), 'opencode'), service('isolated'),
+      inheritHostConfig('opencode'));
     login.checkSettings();
     this.providerLifetime.signal.addEventListener('abort', login.dispose, { once: true });
     ctx.on('loader/volatile-update', login.checkSettings);
-    const confinement = createAgentConfinement({
-      hostSandbox: ctx.get('sandbox') as HostSandboxConfine | undefined,
-      stateDir,
-    });
     const adapterRegistry = dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
-      createAccountCodexAdapter(this.codexAccounts, stateDir, checkIsolated, inheritHostConfig('codex')), createEmbeddedAgyAdapter(this.agyEngine),
-      signedInOpenCodeAdapter(stateDir, login, confinement, checkIsolated, inheritHostConfig('opencode')),
+      createAccountCodexAdapter(this.codexAccounts, stateDir, checkIsolated, inheritHostConfig('codex'), confinement), createEmbeddedAgyAdapter(this.agyEngine),
+      signedInOpenCodeAdapter(stateDir, login, confinement, checkIsolated, inheritHostConfig('opencode'), openCodeCooldown),
     ]);
     this.syncCustomAcpAdapters = () => {
       if (this.stopped) return;
@@ -131,10 +137,24 @@ export class OctopusRouter {
       const digest = genericAcpConfigFingerprint(custom);
       if (digest === this.customAcpDigest) return;
       this.customAcpDigest = digest;
-      const changed = adapterRegistry.syncManaged(
-        this.customAcpIds,
-        custom.map(spec => createGenericAcpAdapter(spec, { confinement, stateDir })),
-      );
+      const nextIds = new Set<string>();
+      const nextAdapters: AgentAdapter[] = [];
+      for (const spec of custom) {
+        nextIds.add(spec.id);
+        const fingerprint = genericAcpConfigFingerprint([spec]);
+        const existing = this.customAcpEntries.get(spec.id);
+        if (existing && existing.fingerprint === fingerprint) {
+          nextAdapters.push(existing.adapter);
+        } else {
+          const adapter = createGenericAcpAdapter(spec, { confinement, stateDir });
+          this.customAcpEntries.set(spec.id, { fingerprint, adapter });
+          nextAdapters.push(adapter);
+        }
+      }
+      for (const id of [...this.customAcpEntries.keys()]) {
+        if (!nextIds.has(id)) this.customAcpEntries.delete(id);
+      }
+      const changed = adapterRegistry.syncManaged(this.customAcpIds, nextAdapters);
       if (changed) this.localAgents?.discovery.invalidate();
     };
     this.syncCustomAcpAdapters();
@@ -160,6 +180,7 @@ export class OctopusRouter {
         return undefined;
       return configuration.routing.get();
     }, login, () => {
+      openCodeCooldown.clear();
       login.invalidateCatalog();
       this.localAgents.discovery.invalidate();
     });

@@ -43,11 +43,10 @@ const NON_MCP_TOOL_KINDS = new Set(['execute', 'edit', 'delete', 'move'])
 export function isDshReverseMcpToolCall(
   tc: Pick<AcpToolCallUpdate, 'name' | 'title' | 'kind' | 'rawInput' | 'args'>,
 ): boolean {
-  if (tc.kind && NON_MCP_TOOL_KINDS.has(tc.kind)) return false
   const rawInput = asRecord(tc.rawInput) ?? asRecord(tc.args)
   if (typeof rawInput?.CommandLine === 'string') return false
   const name = tc.name?.trim() ?? ''
-  if (name && DIRECT_DSH_MCP_NAME_RE.test(name)) return true
+  // AGY 1.5.31+ may label proxied `call_mcp_tool` frames with `kind: 'execute'`; allow when ServerName matches `dsh-tools`.
   if (name === 'call_mcp_tool') {
     return rawInput?.ServerName === 'dsh-tools'
   }
@@ -56,6 +55,8 @@ export function isDshReverseMcpToolCall(
   if (proxiedTool) {
     return rawInput?.ServerName === 'dsh-tools' && rawInput?.ToolName === proxiedTool
   }
+  if (tc.kind && NON_MCP_TOOL_KINDS.has(tc.kind)) return false
+  if (name && DIRECT_DSH_MCP_NAME_RE.test(name)) return true
   return DIRECT_DSH_MCP_TITLE_RE.test(title)
 }
 

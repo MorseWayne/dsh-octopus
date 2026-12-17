@@ -2,6 +2,7 @@ import { lstatSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  agyAccountRoots,
   canonicalIfExists,
   codexAccountRoots,
   codexStoreInUse,
@@ -240,6 +241,11 @@ export function isProtectedExternalReadPath(realPath: string, stateDir?: string)
       const resolvedSubtree = canonicalOrLexical(subtree);
       if (isSubpathOf(realPath, resolvedSubtree)) return true;
     }
+  }
+
+  // Block all AGY credential storage roots (default ~/.dsh, custom DSH_HOME, custom stateDir, and env override).
+  for (const agyRoot of agyAccountRoots(stateDir)) {
+    if (isSubpathOf(realPath, canonicalOrLexical(agyRoot))) return true;
   }
 
   // Block custom AGY accounts store path and sibling accounts directory when overridden via env.

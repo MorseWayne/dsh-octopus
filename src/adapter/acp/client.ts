@@ -37,6 +37,8 @@ export interface AcpClientOptions {
   cwd?: string | undefined
   env?: NodeJS.ProcessEnv | undefined
   defaultTimeoutMs?: number
+  /** Human-readable process label used in exit and diagnostic messages (default: 'ACP'). */
+  label?: string | undefined
   clientInfo?: { name: string; version: string }
   onPermission?: PermissionHandler | undefined
   /** Native wrappers may print OAuth state to either pipe, even after the RPC resolves. */
@@ -102,11 +104,13 @@ export class AcpProcessExitError extends Error {
     signal: NodeJS.Signals | null,
     stderrTail = '',
     causeError?: string,
+    label = 'ACP',
   ) {
     const safeCause = causeError ? sanitizeDiagnosticText(causeError, 200) : undefined
+    const safeLabel = label.trim() || 'ACP'
     const base = safeCause
-      ? `agy acp process error (${safeCause})`
-      : `agy acp exited (code=${String(code)}, signal=${String(signal)})`
+      ? `${safeLabel} process error (${safeCause})`
+      : `${safeLabel} exited (code=${String(code)}, signal=${String(signal)})`
     const suffix = stderrTail ? ` [stderr: ${stderrTail}]` : ''
     super(`${base}${suffix}`)
     this.name = 'AcpProcessExitError'
@@ -125,7 +129,7 @@ const CANCEL_GRACE_MS = 2_000
 const TOOL_GRACE_MS = 30 * 60_000
 
 /**
- * Bidirectional JSON-RPC 2.0 client over stdio for `agy acp`.
+ * Bidirectional JSON-RPC 2.0 client over stdio for ACP peers.
  * Supports concurrent pending requests, server-initiated permission callbacks,
  * per-session `session/update` streaming subscriptions, and sanitized exit/timeout diagnostics.
  */
@@ -158,6 +162,10 @@ export class AcpClient {
   private readonly opts: AcpClientOptions
   constructor(opts: AcpClientOptions) {
     this.opts = opts
+  }
+
+  private get processLabel(): string {
+    return this.opts.label?.trim() || 'ACP'
   }
 
   get isRunning(): boolean {
@@ -241,7 +249,7 @@ export class AcpClient {
 
     child.on('error', (err) => {
       if (this.child !== child) return
-      this.opts.onLog?.(`agy acp spawn error: ${sanitizeDiagnosticText(err.message, 200)}`)
+      this.opts.onLog?.(`${this.processLabel} spawn error: ${sanitizeDiagnosticText(err.message, 200)}`)
       this.settleProcessTermination(null, null, err)
     })
 
@@ -302,6 +310,7 @@ export class AcpClient {
             null,
             sanitizeDiagnosticText(this.recentStderr),
             `AcpClient is not running (cannot call ${method})`,
+            this.processLabel,
           )
         }
       }
@@ -340,6 +349,7 @@ export class AcpClient {
                 null,
                 sanitizeDiagnosticText(this.readStderrSince(entry.stderrStartOffset)),
                 err.message,
+                this.processLabel,
               ),
             )
           } else {
@@ -533,12 +543,13 @@ export class AcpClient {
       signal,
       sanitizeDiagnosticText(this.recentStderr),
       causeErr?.message,
+      this.processLabel,
     )
     this.lastExitError = exitErr
     for (const [id, entry] of this.pending) {
       if (entry.timer) clearTimeout(entry.timer)
       const turnStderr = sanitizeDiagnosticText(this.readStderrSince(entry.stderrStartOffset))
-      entry.reject(new AcpProcessExitError(code, signal, turnStderr, causeErr?.message))
+      entry.reject(new AcpProcessExitError(code, signal, turnStderr, causeErr?.message, this.processLabel))
       this.pending.delete(id)
     }
     this.opts.onExit?.(code, signal, this)
@@ -552,7 +563,7 @@ export class AcpClient {
       msg = JSON.parse(trimmed) as Record<string, unknown>
     } catch {
       if (this.opts.privateAuthDiagnostics || this.hideRawDiagnostics) return
-      this.opts.onLog?.(`non-JSON stdout from agy acp: ${sanitizeDiagnosticText(trimmed, 200)}`)
+      this.opts.onLog?.(`non-JSON stdout from ${this.processLabel}: ${sanitizeDiagnosticText(trimmed, 200)}`)
       return
     }
 

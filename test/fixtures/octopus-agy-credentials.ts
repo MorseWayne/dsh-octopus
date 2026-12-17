@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -69,9 +70,35 @@ export async function verifyNativeCredentialRouting(t: TestContext, source: 'hos
 
   // The fake sandbox accepts only the fixed offline executable and this workspace.
   // No live host policy or credentials are involved.
+  const useRealBwrap = process.platform === 'linux' &&
+    spawnSync('/usr/bin/bwrap', ['--ro-bind', '/', '/', '--', '/usr/bin/true'], { stdio: 'ignore' }).status === 0;
+  let bwrapBin = '/usr/bin/bwrap';
+  if (process.platform === 'linux' && !useRealBwrap) {
+    bwrapBin = join(h.directory, 'bwrap');
+    writeFileSync(bwrapBin, `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --chdir) cd "$2" || exit 1; shift 2 ;;
+    --) shift; break ;;
+    --ro-bind|--bind) shift 3 ;;
+    --tmpfs|--remount-ro|--dev|--proc) shift 2 ;;
+    *) shift ;;
+  esac
+done
+exec "$@"
+`, { mode: 0o700 });
+  }
   h.ctx.provide('sandbox', { confine: async (argv: string[], policy: { workspaceRoot: string }) => {
     assert.equal(argv[0], peer);
     assert.equal(policy.workspaceRoot, h.directory);
+    if (process.platform === 'linux' && argv.includes('--settings')) {
+      return {
+        argv: useRealBwrap
+          ? [bwrapBin, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--', ...argv]
+          : [bwrapBin, '--ro-bind', '/', '/', '--tmpfs', '/tmp', '--', ...argv],
+        enforcement: 'full',
+      };
+    }
     return { argv, enforcement: 'full' };
   } });
   h.ctx.provide('sandboxPolicy', { resolve: ({ session }: { session: { id: string } }) => ({ sessionId: session.id, workspaceRoot: h.directory, mode: 'read-only' }) });

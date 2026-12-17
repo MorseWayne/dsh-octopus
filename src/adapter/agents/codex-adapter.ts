@@ -1,11 +1,13 @@
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
+import { existsSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import type { NativeSessionRequest, NativeSessionResult } from './types.ts';
 import { codexCliLaunch, connectCodex, type CodexConnection, runCodexRpcTask, type CodexRpcExecutionRequest } from '../dsh/local-agent-codex-rpc.ts';
 import { parseCodexModelList, parseCodexRateLimits, type LocalAgentModelEntry, type LocalAgentQuotaInfo } from '../../core/local-agents.ts';
 import type { LocalAgentContinuationMode } from '../dsh/local-agent-executor.ts';
+import type { AgentConfinement } from '../sandbox/types.ts';
 import { cliProbe, envForLocalAgent, resolveLocalAgentCommand, type ProbeOutput } from './cli.ts';
 
 const CODEX_PROBE_TIMEOUT_MS = 12_000;
@@ -24,8 +26,11 @@ function readServiceTierFromConfigResult(result: unknown): string | undefined {
 
 async function probeCodexAppServer(command: string, signal?: AbortSignal, launch?: ReturnType<typeof codexCliLaunch>): Promise<ProbeOutput> {
   signal?.throwIfAborted();
+  const codexHome = launch?.env.CODEX_HOME;
+  const safeCwd = codexHome && existsSync(codexHome) ? codexHome : tmpdir();
   return new Promise<ProbeOutput>((resolveProbe, rejectProbe) => {
     const child = spawn(command, launch?.args ?? ['app-server'], {
+      cwd: safeCwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: envForLocalAgent('codex', command, launch?.env),
       detached: process.platform !== 'win32',
@@ -229,7 +234,11 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal, launch
   });
 }
 
-export async function executeCodexTurn(request: LocalAgentExecutionRequest, managed?: CodexRpcExecutionRequest['managed']): Promise<LocalAgentExecutionResult> {
+export async function executeCodexTurn(
+  request: LocalAgentExecutionRequest,
+  managed?: CodexRpcExecutionRequest['managed'],
+  confinement?: AgentConfinement,
+): Promise<LocalAgentExecutionResult> {
   if (request.accountId !== managed?.accountId) throw new Error('Codex account unavailable');
   const bridge = request.capabilityBridge;
   const codexFallbackPrompt = request.fallbackHistoryPrompt
@@ -239,6 +248,9 @@ export async function executeCodexTurn(request: LocalAgentExecutionRequest, mana
   try {
     const outcome = await runCodexRpcTask({
       ...(managed && { managed, accountId: managed.accountId }),
+      ...(confinement && { confinement }),
+      ...(request.runId && { runId: request.runId }),
+      ...(request.additionalReadRoots?.length && { additionalReadRoots: request.additionalReadRoots }),
       ...(request.nativeStorage && { nativeStorage: request.nativeStorage }),
       ...(request.inheritHostConfig !== undefined && { inheritHostConfig: request.inheritHostConfig }),
       ...(request.stateDir && { stateDir: request.stateDir }),
@@ -263,6 +275,7 @@ export async function executeCodexTurn(request: LocalAgentExecutionRequest, mana
       ...(request.fastMode !== undefined ? { fastMode: request.fastMode } : {}),
       ...(request.modelSupportsFastTier !== undefined ? { modelSupportsFastTier: request.modelSupportsFastTier } : {}),
       ...(bridge ? { bridgeServerName: bridge.serverName, bridgeServerConfig: bridge.toCodexServerConfig() } : {}),
+      ...(request.requiresMcpBridge ? { requireBridgeConnected: true } : {}),
       ...(request.onLiveControl ? { onHandleReady: handle => request.onLiveControl?.(handle) } : {}),
       ...(request.onEvent ? { onEvent: request.onEvent } : {}),
     });
@@ -341,18 +354,24 @@ async function manageSession(request: NativeSessionRequest) {
   finally { await rpc.close(); }
 }
 
-export function createCodexAdapter(stateDir?: string, checkIsolated?: () => void, inheritHostConfig?: () => boolean): AgentAdapter {
+export function createCodexAdapter(
+  stateDir?: string,
+  checkIsolated?: () => void,
+  inheritHostConfig?: () => boolean,
+  confinement?: AgentConfinement,
+): AgentAdapter {
   const manifest = BUILTIN_AGENT_MANIFESTS.codex;
   return {
     manifest, requiresExecutable: true,
     async manageSession(request) {
       if (request.nativeStorage === 'isolated') checkIsolated?.();
-      return manageSession({ ...request, ...(stateDir && { stateDir }) });
+      const inherit = request.inheritHostConfig ?? inheritHostConfig?.() ?? true;
+      return manageSession({ ...request, inheritHostConfig: inherit, ...(stateDir && { stateDir }) });
     },
     async executeTurn(request) {
       if (request.nativeStorage === 'isolated') checkIsolated?.();
       const inherit = request.inheritHostConfig ?? inheritHostConfig?.() ?? true;
-      return executeCodexTurn({ ...request, inheritHostConfig: inherit, ...(stateDir && { stateDir }) });
+      return executeCodexTurn({ ...request, inheritHostConfig: inherit, ...(stateDir && { stateDir }) }, undefined, confinement);
     },
     async probe(entry, options) {
       options?.signal?.throwIfAborted();

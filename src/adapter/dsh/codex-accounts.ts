@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { request as httpRequest } from 'node:http';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import {
@@ -12,6 +13,7 @@ import {
   type CodexLoginStart,
   type CodexLoginStatus,
 } from '../../core/local-agent-accounts.ts';
+import { agentHomeLayout } from '../sandbox/agent-homes.ts';
 import { isolatedHome } from '../sandbox/isolated-home.ts';
 import { CodexAccountStore, fingerprint } from './codex-account-store.ts';
 import { connectCodex, type CodexConnection } from './local-agent-codex-rpc.ts';
@@ -68,8 +70,9 @@ export class CodexLoginBlocked extends Error {
 }
 
 interface LoginGuard {
-  checkWorkspace(): void;
+  checkWorkspace(target?: 'managed' | 'isolated'): void;
   canIsolate?(signal: AbortSignal): Promise<boolean>;
+  inheritHostConfig?(): boolean;
 }
 
 interface Operation {
@@ -105,6 +108,9 @@ export class CodexAccounts {
 
   isolatedStatus(): CodexIsolatedAuthStatus {
     this.lifetime.signal.throwIfAborted();
+    // Avoid creating directories on a read-only status inspection when isolated storage has not been initialized yet.
+    const rawHome = agentHomeLayout(resolve(this.stateDir), 'codex').dataDir;
+    if (!existsSync(rawHome)) return { home: rawHome, signedIn: false };
     const home = isolatedHome(this.stateDir, 'codex');
     const authFile = join(home, 'auth.json');
     if (!existsSync(authFile)) return { home, signedIn: false };
@@ -130,12 +136,13 @@ export class CodexAccounts {
     if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) {
       throw new Error('Invalid Codex API key');
     }
-    this.guard?.checkWorkspace();
+    this.guard?.checkWorkspace('isolated');
     const home = isolatedHome(this.stateDir, 'codex');
     const command = this.command();
     let storedViaRpc = false;
     if (command) {
-      const rpc = connectCodex({ command, cwd: home, signal, timeoutMs: 12_000, nativeStorage: 'isolated', stateDir: this.stateDir }, () => {});
+      const inheritHostConfig = this.guard?.inheritHostConfig?.() ?? true;
+      const rpc = connectCodex({ command, cwd: home, signal, timeoutMs: 12_000, nativeStorage: 'isolated', stateDir: this.stateDir, inheritHostConfig }, () => {});
       try {
         await Promise.race([
           rpc.failure,
@@ -161,7 +168,8 @@ export class CodexAccounts {
     const home = isolatedHome(this.stateDir, 'codex');
     const command = this.command();
     if (command) {
-      const rpc = connectCodex({ command, cwd: home, signal, timeoutMs: 8_000, nativeStorage: 'isolated', stateDir: this.stateDir }, () => {});
+      const inheritHostConfig = this.guard?.inheritHostConfig?.() ?? true;
+      const rpc = connectCodex({ command, cwd: home, signal, timeoutMs: 8_000, nativeStorage: 'isolated', stateDir: this.stateDir, inheritHostConfig }, () => {});
       try {
         await Promise.race([
           rpc.failure,
@@ -192,14 +200,14 @@ export class CodexAccounts {
     signal.throwIfAborted();
     this.lifetime.signal.throwIfAborted();
     if (this.guard) {
-      this.guard.checkWorkspace();
+      this.guard.checkWorkspace(target);
       if (this.guard.canIsolate) {
         const ready = await this.guard.canIsolate(AbortSignal.any([this.lifetime.signal, signal]));
         signal.throwIfAborted();
         this.lifetime.signal.throwIfAborted();
         if (!ready) throw new CodexLoginBlocked('account_isolation_unavailable');
         // The project and live clients can change during the functional probe.
-        this.guard.checkWorkspace();
+        this.guard.checkWorkspace(target);
       }
     }
     const command = this.command();
@@ -207,20 +215,29 @@ export class CodexAccounts {
     const reserved = target === 'managed' ? this.store.reserve() : undefined;
     const home = reserved ? reserved.home : isolatedHome(this.stateDir, 'codex');
     const enforceManagedConfig = target === 'managed';
+    const inheritHostConfig = this.guard?.inheritHostConfig?.() ?? true;
     const op: Operation = {
       id: randomBytes(16).toString('hex'), status: 'pending', abort: new AbortController(), done: Promise.resolve(),
     };
     this.operation = op;
     const started = Promise.withResolvers<CodexLoginStart>();
+    let startTimedOut = false;
     const abort = () => op.abort.abort();
-    signal.addEventListener('abort', abort, { once: true });
+    const onRequestAbort = () => abort();
+    signal.addEventListener('abort', onRequestAbort, { once: true });
     const expiresAt = Date.now() + this.ttl;
-    const timer = setTimeout(abort, Math.min(12_000, this.ttl));
+    const timer = setTimeout(() => {
+      startTimedOut = true;
+      abort();
+    }, Math.min(12_000, this.ttl));
     const deadline = setTimeout(abort, this.ttl);
     op.done = (async () => {
       try {
-        const identity = await this.login(command, home, method, enforceManagedConfig, op.abort.signal, payload => {
+        const identity = await this.login(command, home, method, enforceManagedConfig, inheritHostConfig, op.abort.signal, payload => {
           clearTimeout(timer);
+          // Detach the HTTP start-request abort listener once the login URL/code is ready:
+          // closing the initial HTTP response must never cancel the background OAuth/device-code wait.
+          signal.removeEventListener('abort', onRequestAbort);
           if (payload.method === 'oauth') {
             op.oauth = { redirectUri: payload.redirectUri, state: payload.state };
             started.resolve({
@@ -241,7 +258,7 @@ export class CodexAccounts {
         });
         // Confirm the official client persisted the same identity across processes.
         const verifyHome = reserved ? this.store.home(reserved.accountId) : home;
-        const persisted = await inspectCodex(command, verifyHome, op.abort.signal, readCodexIdentity, true, enforceManagedConfig);
+        const persisted = await inspectCodex(command, verifyHome, op.abort.signal, readCodexIdentity, inheritHostConfig, enforceManagedConfig);
         if (op.abort.signal.aborted || Date.now() >= expiresAt || persisted !== identity || this.command() !== command)
           throw unavailable();
         if (reserved) this.store.activate(reserved.accountId, identity, command);
@@ -252,13 +269,19 @@ export class CodexAccounts {
           if (reserved) {
             try { this.store.discard(reserved.accountId); } catch { /* inaccessible directories stay unregistered */ }
           }
-          op.status = Date.now() >= expiresAt ? 'expired' : op.abort.signal.aborted ? 'cancelled' : 'failed';
+          op.status = Date.now() >= expiresAt
+            ? 'expired'
+            : startTimedOut
+              ? 'failed'
+              : op.abort.signal.aborted
+                ? 'cancelled'
+                : 'failed';
         }
-        started.reject(classifyCodexLoginError(error) ?? unavailable());
+        started.reject(startTimedOut ? new CodexLoginBlocked('network_error') : classifyCodexLoginError(error) ?? unavailable());
       } finally {
         clearTimeout(timer);
         clearTimeout(deadline);
-        signal.removeEventListener('abort', abort);
+        signal.removeEventListener('abort', onRequestAbort);
       }
     })();
     return started.promise;
@@ -295,13 +318,27 @@ export class CodexAccounts {
     target.searchParams.set('code', code);
     target.searchParams.set('state', op.oauth.state);
     try {
-      const response = await fetch(target.href, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      // Connect directly to loopback without any global HTTP proxy (`agent: false`).
+      await new Promise<void>((resolveReq, rejectReq) => {
+        const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+        const req = httpRequest(
+          {
+            hostname: target.hostname.replace(/^\[|\]$/g, ''),
+            port: target.port ? Number(target.port) : 80,
+            path: target.pathname + target.search,
+            method: 'GET',
+            agent: false,
+            signal: reqSignal,
+          },
+          res => {
+            res.resume();
+            res.once('end', () => resolveReq());
+            res.once('error', rejectReq);
+          },
+        );
+        req.once('error', rejectReq);
+        req.end();
       });
-      // Drain body to release the loopback socket promptly.
-      await response.text().catch(() => {});
     } catch {
       throw new CodexLoginBlocked('network_error');
     }
@@ -315,6 +352,7 @@ export class CodexAccounts {
     home: string,
     method: CodexLoginMethod,
     enforceManagedConfig: boolean,
+    inheritHostConfig: boolean,
     signal: AbortSignal,
     ready: (payload:
       | { method: 'deviceCode'; verificationUrl: string; userCode: string }
@@ -326,7 +364,7 @@ export class CodexAccounts {
     // The start reply and completion notification can share one stdout chunk.
     const early = new Map<string, { ok: boolean; error?: string }>();
     // Keep the transport open long enough to cancel the exact login on teardown.
-    const rpc = connectCodex({ command, cwd: home, timeoutMs: this.ttl + 1000, enforceManagedConfig },
+    const rpc = connectCodex({ command, cwd: home, timeoutMs: this.ttl + 1000, inheritHostConfig, enforceManagedConfig },
       (rpcMethod, params) => {
         if (rpcMethod !== 'account/login/completed' || typeof params.loginId !== 'string') return;
         const ok = params.success === true && params.error == null;

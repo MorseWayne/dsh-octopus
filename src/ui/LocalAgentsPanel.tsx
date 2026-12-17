@@ -835,7 +835,7 @@ export function LocalAgentsPanel({
                 closeAccounts();
               }
             }}>
-              {id === 'opencode' && <OpenCodeProviders key={savedLocalCfg.opencodeSessionStorage ?? 'isolated'} zh={zh} disabled={disabled}
+              {id === 'opencode' && <OpenCodeProviders key={localDiscoveryKey(savedLocalCfg)} zh={zh} disabled={disabled}
                 savedEnabled={summary.savedEnabled && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange}
                 statusModels={status?.models}
                 refresh={() => void store.refreshAfterChange()}/>}

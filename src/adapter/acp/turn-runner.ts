@@ -1,5 +1,5 @@
 import { createAcpTranscript } from './transcript.ts';
-import { AcpClient } from './client.ts';
+import { AcpClient, AcpRpcError } from './client.ts';
 import {
   acpPromptInput,
   supportsMcpHttp,
@@ -36,6 +36,39 @@ function normalizeUsage(usage: AcpUsage | undefined): Record<string, number> | u
  * Shared ACP delegated turn runner built on top of Layer 1 (`AgentConfinement`),
  * `AcpClient`, `decideDelegatedPermission`, and `createAcpTranscript`.
  */
+const MAX_ANSWER_CHARS = 1024 * 1024;
+
+// Redact high-confidence credential literals and control sequences from final ACP answers
+// without corrupting normal code snippets (e.g. `code=0`, `state=ready`, `secret=blocked`).
+function redactAnswerCredentials(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .replace(/https:\/\/(?:accounts\.google\.com\/|antigravity\.google\/oauth-callback\b)[^\s<>"']*/gi, '[REDACTED]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, '$1 [REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]+:[^/\s@]+)@/gi, '$1***@')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]')
+    .replace(/\bya29\.[0-9A-Za-z._-]+/g, '[REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]')
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED]');
+}
+
+function isFallbackableSessionError(error: unknown): boolean {
+  if (!(error instanceof AcpRpcError)) return false;
+  if (error.code === -32601 || error.code === -32602) return true;
+  return /\b(?:not found|unsupported|unknown|missing|invalid|method|unimplemented)\b/i.test(error.message);
+}
+
+function appendBounded(current: string, chunk: string): string {
+  if (!chunk || current.length >= MAX_ANSWER_CHARS) return current;
+  const remaining = MAX_ANSWER_CHARS - current.length;
+  return chunk.length <= remaining ? current + chunk : current + chunk.slice(0, remaining);
+}
+
 function mergeUsage(
   first: Record<string, number> | undefined,
   second: Record<string, number> | undefined,
@@ -80,6 +113,7 @@ export async function runAcpDelegatedTurn(
       args,
       cwd: confined.cwd,
       env: launch.env,
+      label: dialect.id,
       defaultTimeoutMs: input.timeoutMs,
       clientInfo: dialect.clientInfo ?? { name: 'octopus', version: '3' },
       onPermission: req => {
@@ -128,10 +162,21 @@ export async function runAcpDelegatedTurn(
     let sessionResult;
 
     if (threadId) {
-      if (supportsSessionLoad(init)) {
-        resumedVia = 'load';
-        sessionResult = await client.sessionLoad({ sessionId: threadId, cwd: confined.cwd, mcpServers });
-      } else if (supportsSessionResume(init)) {
+      const canLoad = supportsSessionLoad(init);
+      const canResume = supportsSessionResume(init);
+      if (canLoad) {
+        try {
+          resumedVia = 'load';
+          sessionResult = await client.sessionLoad({ sessionId: threadId, cwd: confined.cwd, mcpServers });
+        } catch (loadErr) {
+          if (canResume && !input.signal.aborted && isFallbackableSessionError(loadErr)) {
+            resumedVia = 'resume';
+            sessionResult = await client.sessionResume({ sessionId: threadId, cwd: confined.cwd, mcpServers });
+          } else {
+            throw loadErr;
+          }
+        }
+      } else if (canResume) {
         resumedVia = 'resume';
         sessionResult = await client.sessionResume({ sessionId: threadId, cwd: confined.cwd, mcpServers });
       } else {
@@ -172,12 +217,13 @@ export async function runAcpDelegatedTurn(
             answer = '';
             activeMessageId = msgId;
           }
-          answer += content.text;
+          answer = appendBounded(answer, content.text);
           transcript.update(update as Record<string, unknown>);
         }
       } else if (kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update') {
-        if (kind === 'tool_call' || kind === 'tool_call_update') {
-          // Only record in transcript; a failed tool call never aborts the turn.
+        if (kind === 'tool_call') {
+          // Discard pre-tool narration when a new tool call starts; ignore late tool_call_update frames
+          // so async completion updates cannot wipe out a final answer already streaming.
           answer = '';
           activeMessageId = undefined;
         }
@@ -241,7 +287,7 @@ export async function runAcpDelegatedTurn(
     if (promptResult.stopReason === 'cancelled') {
       throw new Error(`${dialect.id} turn cancelled`);
     }
-    const trimmed = answer.trim();
+    const trimmed = redactAnswerCredentials(answer.trim());
     if (!trimmed) {
       throw new Error(`${dialect.id} completed without a final text answer (stopReason=${promptResult.stopReason})`);
     }
@@ -256,7 +302,9 @@ export async function runAcpDelegatedTurn(
       durationMs: Date.now() - startedAt,
     };
   } catch (error) {
-    throw dialect.mapError ? dialect.mapError(error) : error;
+    if (dialect.mapError) throw dialect.mapError(error, input.signal);
+    input.signal.throwIfAborted();
+    throw error;
   } finally {
     input.signal.removeEventListener('abort', onAbort);
     input.onLiveControl?.(undefined);

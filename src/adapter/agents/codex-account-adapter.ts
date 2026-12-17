@@ -1,7 +1,9 @@
+import { AccountModelUnsupportedError } from '../../core/agent-adapter.ts';
 import { parseCodexModelList, parseCodexRateLimits, type AgentAccountStatus, type LocalAgentModelEntry,
   type LocalAgentQuotaInfo, type LocalAgentStatus } from '../../core/local-agents.ts';
 import { inspectCodex, readCodexIdentity, type CodexAccounts } from '../dsh/codex-accounts.ts';
 import type { CodexConnection } from '../dsh/local-agent-codex-rpc.ts';
+import type { AgentConfinement } from '../sandbox/types.ts';
 import { createCodexAdapter, editCodexSession, executeCodexTurn } from './codex-adapter.ts';
 import type { AgentAdapter } from './types.ts';
 
@@ -68,8 +70,14 @@ function combine(cli: LocalAgentStatus, additional: Array<{ accountId: string; l
   };
 }
 
-export function createAccountCodexAdapter(manager: CodexAccounts, stateDir?: string, checkIsolated?: () => void, inheritHostConfig?: () => boolean): AgentAdapter {
-  const cli = createCodexAdapter(stateDir, checkIsolated, inheritHostConfig);
+export function createAccountCodexAdapter(
+  manager: CodexAccounts,
+  stateDir?: string,
+  checkIsolated?: () => void,
+  inheritHostConfig?: () => boolean,
+  confinement?: AgentConfinement,
+): AgentAdapter {
+  const cli = createCodexAdapter(stateDir, checkIsolated, inheritHostConfig, confinement);
   const lifetime = manager.lifetime.signal;
   const manifest = { ...cli.manifest, multiAccount: true, implicitAccountId: cliSelector };
   return {
@@ -101,7 +109,7 @@ export function createAccountCodexAdapter(manager: CodexAccounts, stateDir?: str
         inspectCodex(command, home, signal, async rpc => {
           if (await readCodexIdentity(rpc) !== identity) throw new Error('Codex identity changed');
           return editCodexSession(rpc, { ...request, signal });
-        }));
+        }, request.inheritHostConfig ?? inheritHostConfig?.() ?? true));
     },
     async executeTurn(request) {
       const { accountId, command } = request;
@@ -118,11 +126,12 @@ export function createAccountCodexAdapter(manager: CodexAccounts, stateDir?: str
               if (!model || data.quota?.status === 'exhausted' ||
                   (request.cliEffort && !model.efforts.includes(request.cliEffort)) ||
                   ((request.images?.length || request.requiresImage) && model.imageInput !== true) ||
-                  (request.fastMode && request.modelSupportsFastTier !== false && !model.serviceTiers?.includes('priority')))
-                throw new Error('Codex model unavailable');
+                  (request.fastMode && request.modelSupportsFastTier !== false && model.serviceTiers !== undefined && !model.serviceTiers.includes('priority')))
+                throw new AccountModelUnsupportedError(accountId, request.cliModel, 'Codex model or quota unavailable', true);
             },
-          }));
-      } catch {
+          }, confinement));
+      } catch (err) {
+        if (err instanceof AccountModelUnsupportedError) throw err;
         throw new Error(signal.aborted ? 'Codex execution cancelled' : 'Managed Codex turn failed. Check the account, model and quota.');
       }
     },

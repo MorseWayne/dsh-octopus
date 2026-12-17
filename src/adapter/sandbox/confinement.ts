@@ -127,11 +127,45 @@ export function augmentLinuxBwrapArgv(argv: string[], spec: ConfinementSpec): st
     extraPrefixArgs.push('--unshare-net');
   }
 
+  let baseArgv = argv;
+  if (codexAccountRoots(spec.stateDir, spec.hostHome).some(codexStoreInUse)) {
+    if (!isSystemBwrapCommand(baseArgv)) throw new Error('Untrusted sandbox isolation command');
+    baseArgv = [trustedBwrap(), ...baseArgv.slice(1)];
+  }
+
+  const existingBinds = new Set<string>();
+  const existingRoBinds = new Set<string>();
+  for (let i = 1; i + 2 < separator; i++) {
+    if (baseArgv[i] === '--bind' && baseArgv[i + 1] && baseArgv[i + 2]) {
+      existingBinds.add(baseArgv[i + 2]!);
+    } else if (baseArgv[i] === '--ro-bind' && baseArgv[i + 1] && baseArgv[i + 2]) {
+      existingRoBinds.add(baseArgv[i + 2]!);
+    }
+  }
+
   if (needsReadOnlyTmp) {
     extraPrefixArgs.push('--tmpfs', '/tmp');
-    const seenTmp = new Set<string>();
+  }
+
+  // Whenever `/tmp` is shadowed by a private tmpfs (whether mounted by host sandbox or standalone bwrap,
+  // and in both read-only and workspace-write modes), ensure read-only roots living under host `/tmp`
+  // remain visible without overriding already-mounted writable directories.
+  if (privateTmp) {
+    const writableSet = new Set<string>(existingBinds);
+    if (spec.mode === 'workspace-write') {
+      const wsReal = canonicalIfExists(spec.workspaceRoot) ?? resolve(spec.workspaceRoot);
+      writableSet.add(resolve(spec.workspaceRoot));
+      writableSet.add(wsReal);
+    }
+    for (const extra of spec.engineWritableRoots ?? []) {
+      const resolvedExtra = resolve(extra);
+      writableSet.add(resolvedExtra);
+      const realExtra = canonicalIfExists(resolvedExtra);
+      if (realExtra) writableSet.add(realExtra);
+    }
+    const seenTmp = new Set<string>(existingRoBinds);
     const rootsToKeep = [
-      spec.workspaceRoot,
+      ...(spec.mode === 'read-only' ? [spec.workspaceRoot] : []),
       spec.activeAccountHome,
       spec.executablePath,
       ...(spec.additionalReadRoots ?? []),
@@ -142,18 +176,17 @@ export function augmentLinuxBwrapArgv(argv: string[], spec: ConfinementSpec): st
       const real = canonicalIfExists(resolved);
       if (!real) continue;
       for (const mountPoint of [resolved, real]) {
-        if (isUnderTmp(mountPoint) && !seenTmp.has(mountPoint)) {
+        if (
+          isUnderTmp(mountPoint) &&
+          !seenTmp.has(mountPoint) &&
+          !writableSet.has(mountPoint) &&
+          ![...writableSet].some(w => isSubpath(mountPoint, w))
+        ) {
           seenTmp.add(mountPoint);
           extraPrefixArgs.push('--ro-bind', real, mountPoint);
         }
       }
     }
-  }
-
-  let baseArgv = argv;
-  if (codexAccountRoots(spec.stateDir, spec.hostHome).some(codexStoreInUse)) {
-    if (!isSystemBwrapCommand(baseArgv)) throw new Error('Untrusted sandbox isolation command');
-    baseArgv = [trustedBwrap(), ...baseArgv.slice(1)];
   }
 
   const masks = buildDelegatedBwrapMaskArgs({
@@ -177,12 +210,6 @@ export function augmentLinuxBwrapArgv(argv: string[], spec: ConfinementSpec): st
       ? buildSafeWorktreeGitBindArgs(spec.workspaceRoot)
       : [];
 
-  const existingBinds = new Set<string>();
-  for (let i = 1; i + 2 < separator; i++) {
-    if (baseArgv[i] === '--bind' && baseArgv[i + 1] && baseArgv[i + 1] === baseArgv[i + 2]) {
-      existingBinds.add(baseArgv[i + 1]!);
-    }
-  }
   if (spec.mode === 'read-only' && spec.engineWritableRoots?.length) {
     const realWs = canonicalIfExists(spec.workspaceRoot) ?? resolve(spec.workspaceRoot);
     for (const extra of spec.engineWritableRoots) {

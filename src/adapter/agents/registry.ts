@@ -44,6 +44,10 @@ export class AgentAdapterRegistry {
         // Never overwrite a built-in or externally registered adapter.
         continue;
       }
+      if (this.entries.get(id) === adapter) {
+        managedIds.add(id);
+        continue;
+      }
       this.entries.set(id, adapter);
       managedIds.add(id);
       changed = true;

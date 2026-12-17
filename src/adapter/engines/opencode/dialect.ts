@@ -2,7 +2,7 @@ import type { NativeStorage } from '../../../core/local-agents.ts';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { buildIsolatedAgentEnv } from '../../agents/cli.ts';
+import { buildIsolatedAgentEnv, ensureLoopbackNoProxy } from '../../sandbox/isolated-env.ts';
 import { prepareOpenCodeConfigHome } from './host-config.ts';
 import { loginModel } from '../../../core/opencode-login.ts';
 import {
@@ -52,12 +52,10 @@ export function buildOpenCodeConfig(options: {
       ? [
           { action: `${options.mcpServerName}_${name}`, resource: '*', effect: 'allow' },
           { action: `${options.mcpServerName}.${name}`, resource: '*', effect: 'allow' },
+          { action: `mcp_${options.mcpServerName}_${name}`, resource: '*', effect: 'allow' },
         ]
       : [{ action: name, resource: '*', effect: 'allow' }],
   );
-  if (mcpRules.length && options.mcpServerName) {
-    mcpRules.push({ action: 'execute', resource: '*', effect: 'allow' });
-  }
 
   const permissions =
     options.mode === 'read-only'
@@ -142,9 +140,16 @@ export function buildOpenCodeEnv(
     OPENCODE_DISABLE_LSP: '1',
     OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
   };
-  return mode === 'isolated'
-    ? buildIsolatedAgentEnv(overrides)
-    : { ...process.env, ...overrides };
+  if (mode === 'isolated') {
+    return buildIsolatedAgentEnv(overrides);
+  }
+  const sharedEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete sharedEnv.OPENCODE_DB;
+  delete sharedEnv.OPENCODE_CONFIG;
+  delete sharedEnv.OPENCODE_CONFIG_DIR;
+  Object.assign(sharedEnv, overrides);
+  ensureLoopbackNoProxy(sharedEnv);
+  return sharedEnv;
 }
 
 function mapRpcError(error: AcpRpcError): OpenCodeCode {
@@ -156,12 +161,14 @@ function mapRpcError(error: AcpRpcError): OpenCodeCode {
   if (status === 408 || status === 504) return 'opencode_timeout';
   if (
     status === 401 ||
-    error.code === -32000 ||
-    /\b(?:API_KEY_INVALID|invalid_api_key|authentication required|API key not valid|unauthorized)\b/i.test(text)
+    /\b(?:API_KEY_INVALID|invalid_api_key|authentication required|API key not valid|unauthorized|not signed in)\b/i.test(text)
   ) {
     return 'opencode_auth';
   }
   if (error.code === -32800) return 'opencode_peer_cancelled';
+  if (/\b(?:session|thread)\b.*\b(?:not found|missing|unknown|does not exist)\b/i.test(text)) {
+    return 'opencode_resume';
+  }
   return 'opencode_upstream';
 }
 
@@ -184,10 +191,10 @@ export function mapOpenCodeError(error: unknown, signal?: AbortSignal): OpenCode
   if (/does not support session load|session.*missing/i.test(message)) return new OpenCodeFailure('opencode_resume');
   if (/completed without a final text/i.test(message)) return new OpenCodeFailure('opencode_incomplete');
   if (/cancelled/i.test(message)) return new OpenCodeFailure('opencode_peer_cancelled');
-  if (/model|effort/i.test(message)) return new OpenCodeFailure('opencode_model');
   if (/bwrap|bubblewrap|sandbox|confinement|user namespace|socat|EROFS/i.test(message)) {
     return new OpenCodeFailure('opencode_sandbox');
   }
+  if (/model|effort/i.test(message)) return new OpenCodeFailure('opencode_model');
   return new OpenCodeFailure('opencode_probe_error');
 }
 
@@ -242,6 +249,7 @@ export async function probeOpenCodeAcp(
       bin,
       args,
       cwd: confined.cwd,
+      label: 'opencode',
       env: {
         ...buildOpenCodeEnv(data.path, {}, storage?.nativeStorage, configHome ?? probeState),
         HOME: probeState,
@@ -362,8 +370,8 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
         }
       }
     },
-    mapError(error) {
-      return mapOpenCodeError(error);
+    mapError(error, signal) {
+      return mapOpenCodeError(error, signal);
     },
   };
 }

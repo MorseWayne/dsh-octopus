@@ -51,7 +51,7 @@ export interface AcpDialect {
     session: SessionNewResult | SessionLoadResult | SessionResumeResult,
     input: AcpDelegatedTurnInput,
   ): Promise<void>;
-  mapError?(error: unknown): Error;
+  mapError?(error: unknown, signal?: AbortSignal): Error;
 }
 
 export interface AcpDelegatedTurnResult {

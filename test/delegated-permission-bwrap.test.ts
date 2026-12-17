@@ -59,7 +59,9 @@ test('buildDelegatedBwrapMaskArgs hides host credentials, sibling accounts, and 
       assert.throws(() => fs.writeFileSync(p, 'x'), err => ['EROFS', 'EACCES', 'EPERM'].includes(err.code));
     };
     assert.deepEqual(fs.readdirSync(${JSON.stringify(join(fakeHome, '.ssh'))}), []);
-    assert.deepEqual(fs.readdirSync(${JSON.stringify(siblingAcct)}), []);
+    // Sibling AGY accounts are hidden atomically by container tmpfs (not even account IDs leak).
+    assert.deepEqual(fs.readdirSync(${JSON.stringify(join(fakeHome, '.dsh', 'agy-acp', 'accounts'))}), ['acct-active']);
+    assert.throws(() => fs.readdirSync(${JSON.stringify(siblingAcct)}), err => err.code === 'ENOENT');
     assertHiddenFile(${JSON.stringify(join(fakeHome, '.npmrc'))});
     assertHiddenFile(${JSON.stringify(join(fakeHome, '.dsh', 'agy-acp', 'accounts.json'))});
     assertHiddenFile(${JSON.stringify(join(worktree, '.env'))});

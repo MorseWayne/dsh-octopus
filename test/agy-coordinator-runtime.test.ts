@@ -280,8 +280,8 @@ function poolFixture(t: TestContext) {
     },
     prepareArgv: async (argv, policy) => {
       calls.push({ argv, policy })
-      if (!launch.sandbox || !argv.includes('--agent')) return argv
-      if (launch.collide) {
+      if (!launch.sandbox || (!argv.includes('--agent') && !argv.includes('--settings'))) return argv
+      if (launch.collide && argv.includes('--agent')) {
         for (const dir of [join(cwd, '.agents', 'agents'), join(home, '.gemini', 'config', 'agents')]) {
           mkdirSync(dir, { recursive: true })
           writeFileSync(join(dir, argv[5] + '.md'), 'untrusted')
@@ -294,7 +294,9 @@ function poolFixture(t: TestContext) {
   t.after(async () => {
     pool.dispose()
     await Promise.all(closes)
-    for (const p of processes) assert.ok(!existsSync(p.env!.TMPDIR!))
+    for (const p of processes) {
+      if (p.env!.TMPDIR !== '/tmp') assert.ok(!existsSync(p.env!.TMPDIR!))
+    }
   })
   return { ...f, pool, launch, profile, index, processes, home, calls, token, open: () => pool.getOrCreateSession('main', cwd, 'a') }
 }

@@ -53,6 +53,7 @@ export type NativeSessionResult = {
 
 export interface NativeSessionRequest {
   nativeStorage?: NativeStorage;
+  inheritHostConfig?: boolean;
   cwd?: string;
   stateDir?: string;
   command: string;

@@ -16,9 +16,6 @@ function str(value: unknown): string {
 function cleanLine(value: string, maxLen = 160): string {
   return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
-function trimWorkspacePrefix(path: string): string {
-  return path.startsWith('/workspace/') ? path.slice('/workspace/'.length) : path;
-}
 
 /** Extract file locations per ACP ToolCallLocation[]. */
 function extractLocations(value: unknown): string[] | undefined {
@@ -28,9 +25,8 @@ function extractLocations(value: unknown): string[] | undefined {
     const loc = record(entry);
     const rawPath = str(loc.path).trim();
     if (!rawPath) continue;
-    const display = trimWorkspacePrefix(rawPath);
     const line = typeof loc.line === 'number' && Number.isInteger(loc.line) && loc.line > 0 ? loc.line : undefined;
-    out.push(line !== undefined ? `${display}:${line}` : display);
+    out.push(line !== undefined ? `${rawPath}:${line}` : rawPath);
     if (out.length >= 8) break;
   }
   return out.length ? out : undefined;
@@ -55,7 +51,7 @@ function extractOutput(data: Dict): { output?: string; exitCode?: number } {
       if (text) parts.push(text);
     } else if (block.type === 'diff') {
       const path = str(block.path).trim();
-      if (path) parts.push(`Diff: ${trimWorkspacePrefix(path)}`);
+      if (path) parts.push(`Diff: ${path}`);
     } else if (block.type === 'terminal') {
       const id = str(block.terminalId).trim();
       parts.push(id ? `terminal ${id}` : 'terminal');
@@ -111,7 +107,7 @@ function deriveToolTitle(toolName: string, explicitTitle: string, locations: str
     return cleanLine(`${toolName} ${suffix}`);
   }
   const path = str(inputObj.path || inputObj.filePath || inputObj.file_path || inputObj.AbsolutePath || inputObj.TargetFile).trim();
-  if (path) return cleanLine(`${toolName} ${trimWorkspacePrefix(path)}`);
+  if (path) return cleanLine(`${toolName} ${path}`);
   if (command) return cleanLine(`${toolName}: ${command}`);
   return cleaned || cleanLine(toolName) || 'tool';
 }

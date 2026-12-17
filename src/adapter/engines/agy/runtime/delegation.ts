@@ -80,7 +80,7 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
     const parentId = parent.session.id
     const controller = new AbortController()
     const scoped = AbortSignal.any([signal, controller.signal, lifetime.signal])
-    const policy = (owner: Agent): SessionPolicy => {
+    const policy = (owner: Agent, allowParentReadOnlyInWorktree = false): SessionPolicy => {
       scoped.throwIfAborted()
       if (ctx.agents.get(owner.session.id) !== owner) throw new Error('Delegation requires a live local Agent')
       const p = pool.policy(owner.session.id)
@@ -88,14 +88,15 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
         throw new Error('Delegation requires a physical local workspace')
       }
       if (owner === parent && mode === 'workspace-write') {
-        if (p.mode === 'read-only' || (!inWorktree && !isWithinRoots([cwd], p.workspaceRoot, p.additionalWritableRoots)))
+        const blockReadOnlyParent = !(inWorktree && allowParentReadOnlyInWorktree)
+        if ((blockReadOnlyParent && p.mode === 'read-only') || (!inWorktree && !isWithinRoots([cwd], p.workspaceRoot, p.additionalWritableRoots)))
           throw new Error('Delegated workspace is outside the parent write policy')
       } else if (p.workspaceRoot !== cwd) {
         throw new Error('Delegation requires the exact physical session cwd')
       }
       return p
     }
-    const parentInitial = policy(parent)
+    const parentInitial = policy(parent, false)
     const canonicalRoots = new Set<string>()
     const missingRoots = new Set<string>()
     if (mode === 'workspace-write') {
@@ -120,7 +121,9 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
     active.set(controller, owners)
     try {
       const checkParent = () => {
-        const currentParent = policy(parent)
+        // Switching the main session into Plan (read-only) mode must never kill an already-running
+        // confined background worktree subtask; only workspace-root relocation or disposal revokes it.
+        const currentParent = policy(parent, true)
         if (currentParent.workspaceRoot !== parentInitial.workspaceRoot)
           throw new Error('Delegation workspace root changed')
       }

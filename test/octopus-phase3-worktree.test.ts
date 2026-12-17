@@ -95,6 +95,17 @@ function assertPromptTiming(evidence: LocalAgentRunSnapshot['evidence'], recover
 test('named accounts resume in their managed worktree with per-turn approval and change evidence', async t => {
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
+  // Isolate HOME so host ~/.dsh/storages/octopus/isolated-homes does not interfere with the offline fake bwrap shim.
+  const origHome = process.env.HOME;
+  const origDshHome = process.env.DSH_HOME;
+  const fakeHome = join(h.directory, 'fake-home');
+  mkdirSync(fakeHome, { recursive: true });
+  process.env.HOME = fakeHome;
+  delete process.env.DSH_HOME;
+  t.after(() => {
+    if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
+    if (origDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = origDshHome;
+  });
   const repo = await makeRepo(h.directory);
   const settings = config(h.directory, repo);
   // Only the offline permission contract uses this launcher. Each turn still

@@ -27,6 +27,7 @@ import type {
 import { BUSINESS_QUOTA_UNAVAILABLE } from './account-quota.ts'
 import { SIGN_IN_FILES } from './account-credentials.ts'
 import { readAccountAuthFromHome } from './account-store.ts'
+import { buildIsolatedAgentEnv, ensureLoopbackNoProxy } from '../../../sandbox/isolated-env.ts'
 import { detectLinuxCaBundle } from './session-cleanup.ts'
 import type { CredentialSlotLeaseManager } from './credential-lease.ts'
 
@@ -219,10 +220,15 @@ export function buildAccountEnv(profile: AccountProfileConfig): NodeJS.ProcessEn
   const env: NodeJS.ProcessEnv = {}
   let modified = false
 
-  // When an account uses an isolated homeDir or explicit env, scrub ambient cloud/Gemini credentials
-  // (case-insensitive for Windows) so host variables never leak into another account.
+  // When an account uses an isolated homeDir or explicit env, start from the shared
+  // `buildIsolatedAgentEnv` blacklist (stripping AWS/GitHub/OpenAI/SSH_AUTH_SOCK/etc.)
+  // and layer AGY/Google-specific ambient credential stripping on top.
   const scrubAmbient = Boolean(profile.homeDir || Object.keys(profile.env ?? {}).length)
-  for (const [k, v] of Object.entries(process.env)) {
+  const sourceEnv = scrubAmbient ? buildIsolatedAgentEnv({}, process.env) : process.env
+  if (scrubAmbient && Object.keys(sourceEnv).length !== Object.keys(process.env).length) {
+    modified = true
+  }
+  for (const [k, v] of Object.entries(sourceEnv)) {
     const upper = k.toUpperCase()
     if ((scrubAmbient && (STRIPPED_ISOLATED_ENV_KEYS.has(upper) || /^(?:CLOUDSDK_|GOOGLE_GENAI_|AGY_.*GATEWAY|ANTIGRAVITY_.*GATEWAY|GEMINI_.*GATEWAY|GOOGLE_CLOUD_)/.test(upper))) ||
         (profile.homeDir && ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME'].includes(upper))) {
@@ -251,7 +257,6 @@ export function buildAccountEnv(profile: AccountProfileConfig): NodeJS.ProcessEn
     modified = true
   }
 
-  let hasProxy = false
   if (profile.env) {
     for (const [k, v] of Object.entries(profile.env)) {
       const key = process.platform === 'win32' ? k.toUpperCase() : k
@@ -259,8 +264,12 @@ export function buildAccountEnv(profile: AccountProfileConfig): NodeJS.ProcessEn
         for (const prev of Object.keys(env)) if (prev !== key && prev.toUpperCase() === key) delete env[prev]
       }
       env[key] = v
-      if ((PROXY_ENV_KEYS as readonly string[]).includes(k) && v.trim()) {
-        hasProxy = true
+      // Keep uppercase/lowercase proxy variants synchronized on Unix so host lowercase proxy vars
+      // never override an account-scoped uppercase proxy override (or vice versa).
+      const upper = k.toUpperCase()
+      if (process.platform !== 'win32' && (upper === 'HTTP_PROXY' || upper === 'HTTPS_PROXY' || upper === 'ALL_PROXY')) {
+        env[upper] = v
+        env[upper.toLowerCase()] = v
       }
       modified = true
     }
@@ -272,11 +281,9 @@ export function buildAccountEnv(profile: AccountProfileConfig): NodeJS.ProcessEn
     modified = true
   }
 
-  if (hasProxy) {
-    const existingNoProxy = [env.NO_PROXY, env.no_proxy].filter((v): v is string => Boolean(v?.trim())).join(',')
-    const merged = mergeLoopbackNoProxy(existingNoProxy)
-    env.NO_PROXY = merged
-    env.no_proxy = merged
+  const hasAnyProxy = (PROXY_ENV_KEYS as readonly string[]).some(k => Boolean(env[k]?.trim()))
+  if (hasAnyProxy) {
+    ensureLoopbackNoProxy(env)
     modified = true
   }
 

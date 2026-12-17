@@ -1,7 +1,6 @@
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { loginModel } from '../../../core/opencode-login.ts';
+import { parseOpenCodeConfigFile, resolveHostOpenCodeConfigHome } from './host-config.ts';
 
 export const DEFAULT_OPENCODE_AUTH_COOLDOWN_MS = 10 * 60_000;
 
@@ -16,23 +15,14 @@ export function providerPrefixOfModel(modelOrProvider: string | undefined): stri
 }
 
 /**
- * Safely reads the non-secret top-level `model` preference from `$XDG_CONFIG_HOME/opencode/opencode.json`
- * (or `~/.config/opencode/opencode.json`), if configured by the user.
+ * Safely reads the non-secret top-level `model` preference from `$XDG_CONFIG_HOME/opencode/opencode.json(c)`
+ * (or `~/.config/opencode/opencode.json(c)`), if configured by the user.
  */
 export function readConfiguredOpenCodeDefaultModel(configHome?: string): string | undefined {
-  const base =
-    configHome?.trim() ||
-    process.env.XDG_CONFIG_HOME?.trim() ||
-    join(homedir(), '.config');
-  try {
-    const raw = readFileSync(join(base, 'opencode', 'opencode.json'), 'utf8');
-    if (raw.length > 256 * 1024) return undefined;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const candidate = typeof parsed?.model === 'string' ? parsed.model.trim() : undefined;
-    return candidate && loginModel(candidate) ? candidate : undefined;
-  } catch {
-    return undefined;
-  }
+  const base = resolveHostOpenCodeConfigHome(configHome);
+  const parsed = parseOpenCodeConfigFile(join(base, 'opencode'));
+  const candidate = typeof parsed?.model === 'string' ? parsed.model.trim() : undefined;
+  return candidate && loginModel(candidate) ? candidate : undefined;
 }
 
 export interface OpenCodeAuthCooldown {

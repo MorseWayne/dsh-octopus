@@ -32,8 +32,9 @@ const SAFE_BASE_ENV_KEYS = [
   'PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'NO_COLOR', 'COLORTERM',
   'USER', 'LOGNAME', 'SHELL', 'HOME',
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
-  'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NIX_SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
 ] as const;
 
 const SAFE_READ_ONLY_MODES = new Set(['default', 'plan']);
@@ -240,6 +241,7 @@ export function createGenericAcpAdapter(
           bin,
           args: argv,
           cwd: confined.cwd,
+          label: spec.id,
           env: buildGenericAcpEnv(spec, command, baseEnv, {
             XDG_CACHE_HOME: probeState,
             XDG_STATE_HOME: probeState,
@@ -269,13 +271,27 @@ export function createGenericAcpAdapter(
         };
 
         let sessionInfo: SessionNewResult | undefined;
+        let sessionError: unknown;
         try {
           sessionInfo = await client.sessionNew({ cwd: confined.cwd, mcpServers: [] });
-        } catch {
-          // Some ACP peers require provider auth only on session/new; fall back to defaultModel when configured.
+        } catch (err) {
+          // Some ACP peers require provider auth only on session/new; fall back only when defaultModel is configured.
           sessionInfo = undefined;
+          sessionError = err;
         }
         signal.throwIfAborted();
+        if (!sessionInfo && !spec.defaultModel?.trim()) {
+          const msg = sessionError instanceof Error ? sessionError.message : String(sessionError ?? 'session/new failed');
+          const signedOut = /\b(?:auth|login|sign.?in|unauthorized|401|api.?key|credential)\b/i.test(msg);
+          return {
+            ...base,
+            manifest: buildManifest(),
+            command,
+            ...(version ? { version } : {}),
+            ...(signedOut ? { signedIn: false, unavailableReason: 'signed-out' as const } : {}),
+            error: msg.slice(0, 240),
+          };
+        }
 
         const models = extractAcpModels(sessionInfo, spec.defaultModel).map(m => ({
           ...m,
@@ -293,6 +309,7 @@ export function createGenericAcpAdapter(
           ...(verifiedMcpBridge ? { verifiedMcpBridge } : {}),
         };
       } catch (err) {
+        signal.throwIfAborted();
         return {
           ...base,
           manifest: buildManifest(),
@@ -402,6 +419,7 @@ export function createGenericAcpAdapter(
         ? `${request.systemInstructions}\n\n${request.prompt}`
         : request.prompt;
 
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]);
       const bridge = request.capabilityBridge;
       const result = await runAcpDelegatedTurn(dialect, confinement, {
         cwd: realCwd,
@@ -414,13 +432,17 @@ export function createGenericAcpAdapter(
         ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
         ...(request.turnIndex !== undefined ? { turnIndex: request.turnIndex } : {}),
         timeoutMs: request.timeoutMs,
-        signal: request.signal,
+        signal,
         ...(request.additionalReadRoots?.length ? { additionalReadRoots: request.additionalReadRoots } : {}),
         ...(bridge ? { bridgeServerName: bridge.serverName, bridgeTools: bridge.toolNames } : {}),
         ...(bridge && spec.mcpBridge !== 'none'
           ? { mcpServers: (supportsHttp: boolean) => (supportsHttp ? [bridge.toAcpMcpServer({ preferHttp: true })] : []) }
           : {}),
         ...(request.onEvent ? { onEvent: request.onEvent } : {}),
+        onLiveControl: control => {
+          if (!request.onLiveControl) return;
+          request.onLiveControl(control ? { steer: async () => false, interrupt: control.interrupt } : undefined);
+        },
       });
 
       return {

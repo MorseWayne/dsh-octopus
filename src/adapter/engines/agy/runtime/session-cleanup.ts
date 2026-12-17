@@ -9,7 +9,6 @@ export {
   hasPrivateTmpMount,
   isSystemBwrapCommand,
   maskCodexAccounts,
-  probeCodexIsolation,
   trustedBwrap,
 } from '../../../sandbox/bwrap-masks.ts'
 export type { DelegatedBwrapMaskOptions } from '../../../sandbox/types.ts'

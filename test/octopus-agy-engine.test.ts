@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ExactRouteSpec } from '../src/adapter/engines/agy/transport/sse.ts';
@@ -154,7 +155,32 @@ test('confined read-only AGY delegation accepts default mode, downgrades auto mo
   ] }));
   writeFileSync(join(storage, 'config.json'), JSON.stringify({ version: 1, config: { agyBin: peer, geoFenceMode: 'off' } }));
   const cwd = h.directory;
-  h.ctx.provide('sandbox', { confine: async (argv: string[]) => ({ argv, enforcement: 'full' }) });
+  const useRealBwrap = process.platform === 'linux' &&
+    spawnSync('/usr/bin/bwrap', ['--ro-bind', '/', '/', '--', '/usr/bin/true'], { stdio: 'ignore' }).status === 0;
+  let bwrapBin = '/usr/bin/bwrap';
+  if (process.platform === 'linux' && !useRealBwrap) {
+    bwrapBin = join(h.directory, 'bwrap');
+    writeFileSync(bwrapBin, `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --chdir) cd "$2" || exit 1; shift 2 ;;
+    --) shift; break ;;
+    --ro-bind|--bind) shift 3 ;;
+    --tmpfs|--remount-ro|--dev|--proc) shift 2 ;;
+    *) shift ;;
+  esac
+done
+exec "$@"
+`, { mode: 0o700 });
+  }
+  h.ctx.provide('sandbox', { confine: async (argv: string[]) => ({
+    argv: process.platform === 'linux' && argv.includes('--settings')
+      ? (useRealBwrap
+          ? [bwrapBin, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--', ...argv]
+          : [bwrapBin, '--ro-bind', '/', '/', '--tmpfs', '/tmp', '--', ...argv])
+      : argv,
+    enforcement: 'full',
+  }) });
   h.ctx.provide('sandboxPolicy', { resolve: ({ session }: { session: { id: string } }) => ({
     sessionId: session.id, workspaceRoot: cwd, mode: 'read-only',
   }) });

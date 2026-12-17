@@ -8,7 +8,7 @@ import { agyPromptInput } from '../../../acp/protocol.ts'
 import { cancelled, codexStoreInUse, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { addAbortListener, EventEmitter } from 'node:events'
 import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../../../acp/client.ts'
@@ -114,7 +114,7 @@ import {
 } from './account-quota.ts'
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
 import { augmentLinuxBwrapArgv } from '../../../sandbox/confinement.ts'
-import { maskCodexAccounts, isSystemBwrapCommand, probeCodexIsolation, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
+import { maskCodexAccounts, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
 import { syncAgyHostConfig } from './host-config.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
@@ -1026,30 +1026,33 @@ export class AcpSessionPool extends EventEmitter {
     const isBwrap = process.platform === 'linux' && basename(argv[0] ?? '') === 'bwrap'
     const separator = isBwrap ? argv.indexOf('--') : -1
     const hasTmp = isBwrap && hasPrivateTmpMount(argv, '/tmp')
+    // Single-account host profiles share `~` (no isolated `homeDir`). Keep only `~/.gemini` visible
+    // so HOST_MASKED_DIRS still masks `~/.ssh`, `~/.aws`, `~/.codex`, etc. without self-masking AGY auth.
+    const activeAccountHome = home ?? env?.HOME ?? (typeof account === 'string' ? join(homedir(), '.gemini') : undefined)
     const mounts = {
       stateDir: this.deps.stateDir, workspaceRoot: policy.workspaceRoot, mode: policy.mode,
-      activeAccountHome: home ?? env?.HOME, executablePath: bin,
+      activeAccountHome, executablePath: bin,
       additionalWritableRoots: filePolicy.additionalWritableRoots, additionalReadRoots: delegation?.additionalReadRoots,
     }
     if (!delegation || separator < 0) {
       argv = maskCodexAccounts(argv, command, { ...mounts, ...(hasTmp && { privateTmpRoot: '/tmp' }) }, !!delegation)
     }
     if (process.platform === 'linux' && delegation && policy.mode !== 'danger-full-access') {
-      if (policy.mode === 'workspace-write' && (separator < 0 || !hasTmp))
+      if (separator < 0)
+        throw new Error(`Delegated ${policy.mode} confinement requires Linux bwrap for credential masking`)
+      if (policy.mode === 'workspace-write' && !hasTmp)
         throw new Error('Delegated workspace-write requires Linux bwrap confinement with a private /tmp')
-      if (separator >= 0) {
-        argv = augmentLinuxBwrapArgv(argv, {
-          sessionId: policy.sessionId,
-          mode: policy.mode,
-          workspaceRoot: policy.workspaceRoot,
-          stateDir: this.deps.stateDir,
-          activeAccountHome: home ?? env?.HOME,
-          executablePath: bin,
-          engineWritableRoots: filePolicy.additionalWritableRoots,
-          additionalReadRoots: delegation.additionalReadRoots,
-          gitWritePolicy: 'safe-commit',
-        })
-      }
+      argv = augmentLinuxBwrapArgv(argv, {
+        sessionId: policy.sessionId,
+        mode: policy.mode,
+        workspaceRoot: policy.workspaceRoot,
+        stateDir: this.deps.stateDir,
+        activeAccountHome,
+        executablePath: bin,
+        engineWritableRoots: filePolicy.additionalWritableRoots,
+        additionalReadRoots: delegation.additionalReadRoots,
+        gitWritePolicy: 'safe-commit',
+      })
     }
     delegation?.validate()
     signal.throwIfAborted()
@@ -1079,7 +1082,7 @@ export class AcpSessionPool extends EventEmitter {
     const temp = isolated ?? createPrivateProcessTemp(env, { argv })
     const childEnv: NodeJS.ProcessEnv = { ...temp.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
     const closed = Promise.withResolvers<void>()
-    const client = new AcpClient({ bin: exe!, args, env: childEnv, cwd: isolated?.cwd ?? policy.workspaceRoot, privateAuthDiagnostics: business || !!delegation || !!coordinator,
+    const client = new AcpClient({ bin: exe!, args, env: childEnv, cwd: isolated?.cwd ?? policy.workspaceRoot, label: 'agy acp', privateAuthDiagnostics: business || !!delegation || !!coordinator,
       onClose: () => { try { temp.cleanup() } finally { closed.resolve() } },
       defaultTimeoutMs: this.deps.getConfig().requestTimeoutMs, onPermission, onExit, onLog: delegation || coordinator ? undefined : this.deps.log })
     const stop = () => client.dispose(signal.reason)

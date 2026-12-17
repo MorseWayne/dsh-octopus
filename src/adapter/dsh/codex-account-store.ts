@@ -63,6 +63,14 @@ export class CodexAccountStore {
     return home;
   }
 
+  private purgeRemoved() {
+    if (!this.exists()) return;
+    for (const entry of readdirSync(this.root)) {
+      if (!entry.startsWith('.removed-')) continue;
+      try { rmSync(join(this.root, entry), { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
   reserve() {
     if (!this.exists()) {
       const state = dirname(this.root);
@@ -72,6 +80,7 @@ export class CodexAccountStore {
       mkdirSync(this.root, { mode: 0o700, recursive: true });
       privateDirectory(this.root);
     }
+    this.purgeRemoved();
     check(readdirSync(this.root).length < CODEX_ACCOUNT_LIMIT);
     const id = 'cx-' + randomBytes(16).toString('hex');
     const dir = this.path(id);
@@ -109,6 +118,7 @@ export class CodexAccountStore {
 
   private records() {
     if (!this.exists()) return [];
+    this.purgeRemoved();
     const entries = readdirSync(this.root);
     check(entries.length <= CODEX_ACCOUNT_LIMIT);
     return entries.filter(id => accountIdSchema.safeParse(id).success)

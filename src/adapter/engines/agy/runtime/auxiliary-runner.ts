@@ -18,7 +18,7 @@ import type {
   SessionNewResult,
   SessionPromptResult,
 } from '../../../acp/protocol.ts'
-import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
+import { createTurnOutcomeWatcher, evaluateInlineWarningFallback } from '../acp/turn-outcome.ts'
 import { isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { EgressBlockedError } from './egress-guard.ts'
 import { selectOption, values } from './model-catalog.ts'
@@ -198,26 +198,33 @@ export async function executeAgyAuxiliaryPrompt(
       // Auxiliary attempts have no mirror recording in the pool. Retain only a digest and
       // status per tool until this physical prompt returns (never aggregate across failover).
       const diagnostics = host.log ? new PromptDiagnostics(randomUUID().slice(0, 12)) : undefined
-      if (diagnostics) {
-        const states = new Map<string, 'in_progress' | 'completed' | 'failed'>()
-        unsub = client.onSessionUpdate(acpSessionId, update => {
-          if (!diagnostics.responded) {
-            diagnostics.observe(update)
-            if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-              const id = typeof update.toolCallId === 'string' && update.toolCallId
-                ? createHash('sha256').update(update.toolCallId).digest('hex') : `missing:${states.size}`
-              const previous = states.get(id)
-              if (previous === undefined && states.size >= 256) diagnostics.droppedToolFrames++
-              else {
-                const next = update.status === 'completed' || update.status === 'failed' ? update.status : previous ?? 'in_progress'
-                diagnostics.tool(previous, next)
-                states.set(id, next)
-              }
+      let inlineText = ''
+      let hasThoughtOrTool = false
+      const states = diagnostics ? new Map<string, 'in_progress' | 'completed' | 'failed'>() : undefined
+      unsub = client.onSessionUpdate(acpSessionId, update => {
+        if (update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+          hasThoughtOrTool = true
+        } else if (update.sessionUpdate === 'agent_message_chunk' && update.content && typeof update.content === 'object' &&
+            'type' in update.content && update.content.type === 'text' && 'text' in update.content && typeof update.content.text === 'string' &&
+            inlineText.length < 2048) {
+          inlineText += update.content.text
+        }
+        if (diagnostics && states && !diagnostics.responded) {
+          diagnostics.observe(update)
+          if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+            const id = typeof update.toolCallId === 'string' && update.toolCallId
+              ? createHash('sha256').update(update.toolCallId).digest('hex') : `missing:${states.size}`
+            const previous = states.get(id)
+            if (previous === undefined && states.size >= 256) diagnostics.droppedToolFrames++
+            else {
+              const next = update.status === 'completed' || update.status === 'failed' ? update.status : previous ?? 'in_progress'
+              diagnostics.tool(previous, next)
+              states.set(id, next)
             }
           }
-          params.onUpdate?.(update)
-        })
-      } else if (params.onUpdate) unsub = client.onSessionUpdate(acpSessionId, params.onUpdate)
+        }
+        params.onUpdate?.(update)
+      })
       runSignal.addEventListener('abort', onAbort, { once: true })
       runSignal.throwIfAborted()
 
@@ -234,7 +241,10 @@ export async function executeAgyAuxiliaryPrompt(
           mode: 'read-only', preset: 'read-only', approval: 'never' }, result.stopReason, aborted)
       }
       runSignal.throwIfAborted()
-      const hidden = completed && watcher.check(result)
+      const hidden = completed && (
+        watcher.check(result) ??
+        evaluateInlineWarningFallback(result.stopReason, inlineText, hasThoughtOrTool, result.usage)
+      )
       if (hidden) {
         host.recordTurnUsage(result.usage, { ...meta, countRequest: false })
         throw Object.assign(new Error(`${hidden.kind === 'quota' ? 'QUOTA_EXHAUSTED' : hidden.code}: ${hidden.message}`), { resetAt: hidden.resetAt })

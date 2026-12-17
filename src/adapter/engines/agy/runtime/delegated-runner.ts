@@ -19,7 +19,7 @@ import {
   type RequestPermissionResult,
   type SessionNewResult,
 } from '../../../acp/protocol.ts'
-import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
+import { createTurnOutcomeWatcher, evaluateInlineWarningFallback } from '../acp/turn-outcome.ts'
 import { classifyAccountError } from './account-pool.ts'
 import { mapQuotaGroupsToFamilies, requireFileCredentialMode } from './account-quota.ts'
 import { selectOption, values } from './model-catalog.ts'
@@ -248,6 +248,7 @@ export async function runAgyDelegatedPrompt(
       return current
     }
     actualCwd()
+    let hasThoughtOrTool = false
     client.onSessionUpdate(sessionId, update => {
       if (readOnly && update.sessionUpdate === 'config_option_update') {
         const opts = Array.isArray(update.configOptions) ? update.configOptions : []
@@ -256,6 +257,8 @@ export async function runAgyDelegatedPrompt(
       } else if (update.sessionUpdate === 'current_mode_update') {
         const nextMode = typeof update.currentModeId === 'string' ? update.currentModeId : ''
         if (readOnly && !safeReadOnlyModes.has(nextMode)) local.abort()
+      } else if (update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        hasThoughtOrTool = true
       } else if (update.sessionUpdate === 'agent_message_chunk' && update.content && typeof update.content === 'object' &&
           'type' in update.content && update.content.type === 'text' && 'text' in update.content && typeof update.content.text === 'string') {
         if (text.length + update.content.text.length > 1024 * 1024) local.abort()
@@ -274,11 +277,13 @@ export async function runAgyDelegatedPrompt(
     options.onPhase?.('execution')
     const result = await client.sessionPrompt({ sessionId, prompt: acpPromptInput(prompt, options.images) }, timeoutMs)
     const cwd = actualCwd()
-    const failure = watcher.check(result)
+    const failure =
+      watcher.check(result) ??
+      evaluateInlineWarningFallback(result.stopReason, text.slice(denialOffset), hasThoughtOrTool, result.usage)
     host.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })
     if (result.stopReason === 'cancelled' || result.stopReason === 'aborted')
       throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
-    if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.code, policyDenials), { resetAt: failure.resetAt })
+    if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.kind === 'quota' ? `QUOTA_EXHAUSTED: ${failure.message}` : `${failure.code}: ${failure.message}`, policyDenials), { resetAt: failure.resetAt })
     if (!['end_turn', 'stop'].includes(result.stopReason))
       throw new LocalTurnFailure('upstream', 'Incomplete delegated turn', policyDenials)
     let answer = text.slice(denialOffset)

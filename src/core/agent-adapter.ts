@@ -258,7 +258,12 @@ export function hostMcpBridgeKind(executor: string | undefined, manifest: AgentC
   if (executor === 'opencode') {
     return manifest.executionBoundary === 'confined' && manifest.supportsMcpBridge.length ? 'shared' : 'opencode-context';
   }
-  if (manifest.mcpBridgeScope === 'read-only' || requiresMcpHandshake(manifest)) return 'unwired';
+  if (manifest.mcpBridgeScope === 'read-only') return 'unwired';
+  // Any confined executor (including custom Generic ACP adapters) declaring HTTP MCP support
+  // is wired through the shared loopback MCP bridge; transport verification is enforced separately
+  // by `effectiveMcpTransports`.
+  if (manifest.executionBoundary === 'confined' && manifest.supportsMcpBridge.length) return 'shared';
+  if (requiresMcpHandshake(manifest)) return 'unwired';
   return manifest.supportsMcpBridge.length ? 'shared' : 'none';
 }
 

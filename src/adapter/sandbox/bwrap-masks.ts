@@ -1,15 +1,13 @@
-import { execFile } from 'node:child_process';
-import { lstatSync, readdirSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { chmodSync, closeSync, constants, lstatSync, openSync, readdirSync, statSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import {
   ISOLATED_HOMES_DIRNAME,
-  isolatedHomesContainer,
   resolveActiveIsolatedAgent,
   siblingIsolatedAgentRoots,
 } from './agent-homes.ts';
 import {
+  agyAccountRoots,
   canonicalIfExists,
   codexAccountRoots,
   codexStoreInUse,
@@ -49,16 +47,6 @@ const MAX_WORKSPACE_MASK_DEPTH = 4;
 const MAX_WORKSPACE_MASK_ENTRIES = 4_000;
 
 const SYSTEM_BWRAP = '/usr/bin/bwrap';
-const ISOLATION_ARGS = [
-  '--unshare-user',
-  '--disable-userns',
-  '--cap-drop',
-  'ALL',
-  '--unshare-pid',
-  '--proc',
-  '/proc',
-  '--die-with-parent',
-];
 
 /** Detects `bwrap ... --tmpfs /tmp ... -- <cmd>` where host `/tmp` is shadowed by a fresh tmpfs. */
 export function hasPrivateTmpMount(argv: readonly string[] | undefined, hostTmpRoot: string): boolean {
@@ -106,46 +94,85 @@ export function trustedBwrap(): string {
   return SYSTEM_BWRAP;
 }
 
-export async function probeCodexIsolation(signal?: AbortSignal): Promise<void> {
-  await promisify(execFile)(
-    trustedBwrap(),
-    ['--ro-bind', '/', '/', ...ISOLATION_ARGS, '--tmpfs', '/tmp', '--remount-ro', '/tmp', '--', '/usr/bin/true'],
-    { cwd: '/', env: {}, timeout: 3000, ...(signal ? { signal } : {}), maxBuffer: 4096 },
-  );
+let cachedEmptyMaskFile: string | undefined;
+
+/**
+ * Returns a host-owned 0-byte read-only regular file used to shadow sensitive single files
+ * (such as `.profile` or `.env*`) inside Linux `bwrap`.
+ * Using a regular file instead of `/dev/null` avoids `EACCES` on `MS_NODEV` bind mounts.
+ */
+function emptyMaskFile(): string {
+  const uid = process.getuid?.();
+  if (cachedEmptyMaskFile) {
+    const st = lstatSync(cachedEmptyMaskFile, { throwIfNoEntry: false });
+    if (st && st.isFile() && !st.isSymbolicLink() && st.size === 0 && (uid === undefined || st.uid === uid)) {
+      return cachedEmptyMaskFile;
+    }
+    cachedEmptyMaskFile = undefined;
+  }
+  const candidate = path.join(os.tmpdir(), `octopus-bwrap-empty-${uid ?? 'u'}`);
+  try {
+    const existing = lstatSync(candidate, { throwIfNoEntry: false });
+    if (existing && existing.isFile() && !existing.isSymbolicLink() && existing.size === 0 && (uid === undefined || existing.uid === uid)) {
+      cachedEmptyMaskFile = canonicalIfExists(candidate) ?? candidate;
+      return cachedEmptyMaskFile;
+    }
+    if (!existing) {
+      const fd = openSync(candidate, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o444);
+      closeSync(fd);
+      try { chmodSync(candidate, 0o444); } catch { /* best-effort */ }
+      cachedEmptyMaskFile = canonicalIfExists(candidate) ?? candidate;
+      return cachedEmptyMaskFile;
+    }
+  } catch { /* fall back to /dev/null if tmpdir cannot host a regular mask file */ }
+  return '/dev/null';
 }
 
-/** Codex applies its own write policy inside the app server. Hide inactive
- * storage from that server and all its children on a best-effort basis on Linux. */
-export function maskCodexTurn(command: string, args: string[], stateDir?: string, isolated = false) {
-  if (!stateDir || process.platform !== 'linux') return { command, args };
-  const root = isolatedHomesContainer(path.resolve(stateDir));
-  const targets = isolated ? siblingIsolatedAgentRoots(root, 'codex') : [root];
-  const maskArgs: string[] = [];
-  for (const target of targets) {
-    if (!lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) continue;
-    const realTarget = canonicalIfExists(target);
-    if (realTarget) maskArgs.push('--tmpfs', realTarget, '--remount-ro', realTarget);
+/**
+ * Masks an account container directory (`--tmpfs <container>`) while re-exposing only the active
+ * account subtree (read-only by default, plus any explicitly requested writable roots inside it)
+ * before remounting the outer container read-only. Avoids sibling directory enumeration TOCTOU
+ * and prevents leaking sibling account IDs.
+ */
+function pushScopedContainerMask(
+  args: string[],
+  containerDir: string,
+  activeRoot: string,
+  writableRoots: readonly string[],
+  readRoots: readonly string[],
+): void {
+  const activeWritable = writableRoots.some(w => w === activeRoot || isSubpath(activeRoot, w));
+  args.push('--tmpfs', containerDir);
+  args.push(activeWritable ? '--bind' : '--ro-bind', activeRoot, activeRoot);
+  if (!activeWritable) {
+    for (const w of writableRoots) {
+      if (isSubpath(w, activeRoot)) {
+        args.push('--bind', w, w);
+      }
+    }
   }
-  if (!maskArgs.length) return { command, args };
-  try {
-    return {
-      command: trustedBwrap(),
-      args: ['--bind', '/', '/', '--unshare-pid', '--proc', '/proc', '--die-with-parent',
-        ...maskArgs, '--', command, ...args],
-    };
-  } catch {
-    return { command, args };
+  for (const r of readRoots) {
+    if (isSubpath(r, containerDir) && !isWithinDirectory(r, activeRoot)) {
+      args.push('--ro-bind', r, r);
+    }
   }
+  args.push('--remount-ro', containerDir);
 }
 
 /** Masks private session storage so sibling agents cannot read credentials. */
 export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] {
+  const writable = (options.additionalWritableRoots ?? [])
+    .map(canonicalIfExists)
+    .filter((p): p is string => p !== null);
+  const readable = (options.additionalReadRoots ?? [])
+    .map(canonicalIfExists)
+    .filter((p): p is string => p !== null);
   const visible = [
     options.workspaceRoot,
     options.activeAccountHome,
     options.executablePath,
-    ...(options.additionalWritableRoots ?? []),
-    ...(options.additionalReadRoots ?? []),
+    ...writable,
+    ...readable,
   ]
     .map(canonicalIfExists)
     .filter((p): p is string => p !== null);
@@ -171,6 +198,22 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
           const realSibling = canonicalIfExists(sibling);
           if (realSibling) masks.push('--tmpfs', realSibling, '--remount-ro', realSibling);
         }
+      }
+      masked.add(store);
+      continue;
+    }
+    if (!isIsolatedRoot && active && isSubpath(active, store)) {
+      // Active managed Codex account under `<stateDir>/codex-accounts/<id>/...`:
+      // ensure no other visible path crosses into sibling managed accounts or the container itself,
+      // then shadow the whole `codex-accounts` container and re-expose only the active home.
+      const rel = path.relative(store, active);
+      const firstSegment = rel.split(path.sep)[0];
+      const activeAccountDir = firstSegment ? path.join(store, firstSegment) : undefined;
+      if (!activeAccountDir || visible.some(p => !isWithinDirectory(p, activeAccountDir) && isWithinDirectory(p, store))) {
+        throw new Error('Agent launch path overlaps protected Codex account storage');
+      }
+      if (!(tmp && isSubpath(store, tmp) && !visible.some(p => isSubpath(p, tmp) && isWithinDirectory(store, p)))) {
+        pushScopedContainerMask(masks, store, active, writable, readable);
       }
       masked.add(store);
       continue;
@@ -265,7 +308,7 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
     if (expectedKind === 'file' && isDir) return;
     seen.add(resolved.realPath);
     if (isDir) args.push('--tmpfs', resolved.realPath, '--remount-ro', resolved.realPath);
-    else args.push('--ro-bind', '/dev/null', resolved.realPath);
+    else args.push('--ro-bind', emptyMaskFile(), resolved.realPath);
   };
 
   const protectReadOnly = (targetPath: string) => {
@@ -275,16 +318,46 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
     args.push('--ro-bind', resolved.realPath, resolved.realPath);
   };
 
+  const realActiveAccount = canonicalIfExists(options.activeAccountHome);
+  const realWritableRoots = (options.additionalWritableRoots ?? [])
+    .map(canonicalIfExists)
+    .filter((entry): entry is string => entry !== null);
+  const realReadRoots = (options.additionalReadRoots ?? [])
+    .map(canonicalIfExists)
+    .filter((entry): entry is string => entry !== null);
+
   const maskAgyRoot = (agyRoot: string) => {
+    const realRoot = canonicalIfExists(agyRoot);
+    if (!realRoot || seen.has(realRoot) || hiddenByPrivateTmp(realRoot)) return;
     try {
-      for (const entry of readdirSync(agyRoot, { withFileTypes: true })) {
-        const entryPath = path.join(agyRoot, entry.name);
+      if (!statSync(realRoot).isDirectory()) return;
+    } catch {
+      return;
+    }
+    // Non-AGY launches (or launches whose active account is outside this AGY root) mask the entire
+    // AGY directory atomically so sibling account IDs and concurrent pending logins are never visible.
+    if (!blocksKeepVisible(realRoot)) {
+      seen.add(realRoot);
+      args.push('--tmpfs', realRoot, '--remount-ro', realRoot);
+      return;
+    }
+    try {
+      for (const entry of readdirSync(realRoot, { withFileTypes: true })) {
+        const entryPath = path.join(realRoot, entry.name);
         if (entry.name === 'accounts') {
-          try {
-            for (const acct of readdirSync(entryPath, { withFileTypes: true })) {
-              maskEntry(path.join(entryPath, acct.name));
-            }
-          } catch { /* ignore unreadable accounts directory */ }
+          const accountsDir = canonicalIfExists(entryPath);
+          if (!accountsDir || seen.has(accountsDir) || hiddenByPrivateTmp(accountsDir)) continue;
+          if (realActiveAccount && isSubpath(realActiveAccount, accountsDir) &&
+              !keepVisible.some(p => isWithinDirectory(p, accountsDir) && !isWithinDirectory(p, realActiveAccount))) {
+            seen.add(accountsDir);
+            pushScopedContainerMask(args, accountsDir, realActiveAccount, realWritableRoots, realReadRoots);
+          } else {
+            try {
+              for (const acct of readdirSync(accountsDir, { withFileTypes: true })) {
+                maskEntry(path.join(accountsDir, acct.name));
+              }
+            } catch { /* ignore unreadable accounts directory */ }
+          }
           continue;
         }
         if (!entry.isDirectory()) maskEntry(entryPath, 'file');
@@ -296,18 +369,14 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
   if (hostHome) {
     for (const rel of HOST_MASKED_DIRS) maskEntry(path.join(hostHome, rel), 'dir');
     for (const rel of HOST_MASKED_FILES) maskEntry(path.join(hostHome, rel), 'file');
-    maskAgyRoot(path.join(hostHome, '.dsh', 'agy-acp'));
-    maskAgyRoot(path.join(hostHome, '.dsh', 'storages', 'octopus', 'agy-acp'));
   }
   if (process.env.XDG_DATA_HOME) maskEntry(path.join(process.env.XDG_DATA_HOME, 'opencode'), 'dir');
-  const customDshHome = canonicalIfExists(process.env.DSH_HOME?.trim());
-  if (customDshHome) {
-    maskAgyRoot(path.join(customDshHome, 'agy-acp'));
-    maskAgyRoot(path.join(customDshHome, 'storages', 'octopus', 'agy-acp'));
-  }
-  const realActiveAccount = canonicalIfExists(options.activeAccountHome);
+  const agyRoots = new Set(agyAccountRoots(options.stateDir, hostHome ?? os.homedir()));
   if (realActiveAccount && path.basename(path.dirname(realActiveAccount)) === 'accounts') {
-    maskAgyRoot(path.dirname(path.dirname(realActiveAccount)));
+    agyRoots.add(path.dirname(path.dirname(realActiveAccount)));
+  }
+  for (const agyRoot of agyRoots) {
+    maskAgyRoot(agyRoot);
   }
 
   const realWorkspace = canonicalIfExists(options.workspaceRoot);

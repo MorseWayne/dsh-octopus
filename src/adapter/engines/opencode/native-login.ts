@@ -1,6 +1,6 @@
 import { createManagedService } from './managed-service.ts';
 import { loginModel, withLoginModels, type NativeLoginStatus } from '../../../core/opencode-login.ts';
-import type { NativeStorage, LocalAgentModelEntry, LocalAgentStatus } from '../../../core/local-agents.ts';
+import { DEFAULT_NATIVE_STORAGE, type NativeStorage, type LocalAgentModelEntry, type LocalAgentStatus } from '../../../core/local-agents.ts';
 import {
   canProjectLogin,
   type OpenCodeVersion,
@@ -98,21 +98,25 @@ export function createNativeLogin(
   command: () => string | undefined,
   _automatic: () => boolean,
   stateDir?: string,
-  shared = createManagedService(command),
-  storage: () => NativeStorage = () => 'shared',
+  shared = createManagedService(command, { nativeStorage: 'shared' }),
+  storage: () => NativeStorage = () => stateDir ? DEFAULT_NATIVE_STORAGE : 'shared',
   isolated = createManagedService(command, { stateDir, nativeStorage: 'isolated' }),
+  inheritHostConfig: () => boolean = () => true,
 ) {
   const scopes = { shared: createLoginScope(command, shared), isolated: createLoginScope(command, isolated) };
   let current = storage();
+  let currentInherit = inheritHostConfig();
   function dispose() {
     scopes.shared.dispose();
     scopes.isolated.dispose();
   }
   function select(mode?: NativeStorage) {
     const next = storage();
-    if (next !== current) {
+    const nextInherit = inheritHostConfig();
+    if (next !== current || nextInherit !== currentInherit) {
       dispose();
       current = next;
+      currentInherit = nextInherit;
     }
     return scopes[mode ?? current];
   }

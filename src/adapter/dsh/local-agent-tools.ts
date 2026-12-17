@@ -100,7 +100,6 @@ import { sameOriginLoginWorkbench } from './opencode-account-route.ts';
 import { LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_HANDOFF_PATH } from '../../core/local-agent-runs.ts';
 import { loginModel, loginRouteGuard, mayUseNativeLogin, nativeLoginModel } from '../../core/opencode-login.ts';
 import type { HostToolCoverage } from './reviewed-coverage.ts';
-import { reviewEdit } from './opencode-worktree.ts';
 import { captureTurnSkill, type SkillRequest } from './turn-skill.ts';
 import { allowedOpenCodeModel, openCodeMessage, openCodeModelAvailable, openCodeSupportsMcp, OpenCodeFailure } from '../../core/opencode.ts';
 import {
@@ -372,8 +371,9 @@ export class LocalAgentTools {
     // Report a known publication refusal during preview, before reserving a
     // run or sending the prompt. Full directory stamps are still checked at use.
     const root = statSync(cwd, { throwIfNoEntry: false });
-    if (!root?.isDirectory() || realpathSync.native(cwd) !== cwd || root.uid !== process.getuid?.() || (root.mode & 0o022))
-      throw new PreparationRefused('OpenCode direct writes require an owner-controlled checkout that is not writable by group or others. Use an isolated worktree instead.');
+    // Permit standard group-writable directories (e.g. Linux umask 0002 -> 0775); still block world-writable checkouts.
+    if (!root?.isDirectory() || realpathSync.native(cwd) !== cwd || root.uid !== process.getuid?.() || (root.mode & 0o002))
+      throw new PreparationRefused('OpenCode direct writes require an owner-controlled checkout that is not world-writable. Use an isolated worktree instead.');
     if (this.tracker.list().some(run => run.worktree?.repoRoot === cwd &&
         pendingPublication(run.worktree)))
       throw new PreparationRefused('A worktree publication needs attention before OpenCode direct writes.');
@@ -526,7 +526,8 @@ export class LocalAgentTools {
             (request.resumeThreadId && run.threadId !== request.resumeThreadId))
           throw new OpenCodeFailure('opencode_session_mismatch');
         const logged = this.adapterRegistry.get(request.agent)?.nativeLogin?.readTurn?.(request);
-        if (logged && (logged.write !== !!(native || request.openCodeDirect) || run.readOnly === logged.write ||
+        const expectsWrite = Boolean(native || request.openCodeDirect || (worktree && request.allowWrite));
+        if (logged && (logged.write !== expectsWrite || run.readOnly === logged.write ||
             run.threadId !== request.resumeThreadId || run.model !== request.cliModel || run.evidence?.writeBoundary !== evidence.writeBoundary))
           throw new OpenCodeFailure('opencode_denied');
         if (request.openCodeDirect) {
@@ -1077,7 +1078,7 @@ export class LocalAgentTools {
       ...(plan.login && plan.boundary === 'workspace-write' && {openCodeDirect: true, checkOpenCodeTurn: plan.checkPolicy}),
       ...(options?.requireTaskReport ? { requireTaskReport: true } : {}),
       agent,
-      ...(existing.agent === 'opencode' && options?.constraints?.requiresMcpBridge && { requiresMcpBridge: true }),
+      ...(options?.constraints?.requiresMcpBridge && { requiresMcpBridge: true }),
       ...(options?.constraints?.requiresImage && { requiresImage: true }),
       ...(options?.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
       ...route,
@@ -1894,7 +1895,7 @@ export class LocalAgentTools {
           } }),
           ...(args.requireTaskReport ? { requireTaskReport: true } : {}),
           agent: finalAgent,
-          ...(finalAgent === 'opencode' && constraints.requiresMcpBridge && { requiresMcpBridge: true }),
+          ...(constraints.requiresMcpBridge && { requiresMcpBridge: true }),
           ...(constraints?.requiresImage && { requiresImage: true }),
           ...(constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
           ...route,

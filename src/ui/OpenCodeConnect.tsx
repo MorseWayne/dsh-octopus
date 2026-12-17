@@ -70,13 +70,19 @@ export function OpenCodeConnect({ zh, disabled, post, onChanged }: Props) {
     }
   }
 
-  // Poll pending OAuth attempt
+  // Poll pending OAuth attempt with expiry and consecutive-error bounds.
   React.useEffect(() => {
     if (!oauth) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let consecutiveErrors = 0;
     const poll = async () => {
       if (controller.signal.aborted) return;
+      if (oauth.expiresAt && Date.now() >= oauth.expiresAt) {
+        setOauth(undefined);
+        setError(text('OAuth 授权已超时过期，请重试。', 'OAuth sign-in expired. Try again.'));
+        return;
+      }
       try {
         const res = await post({
           action: 'oauthStatus',
@@ -84,6 +90,7 @@ export function OpenCodeConnect({ zh, disabled, post, onChanged }: Props) {
           attemptID: oauth.attemptID,
         }, controller.signal) as OpenCodeOAuthStatus;
         if (controller.signal.aborted) return;
+        consecutiveErrors = 0;
         if (res.status === 'complete') {
           setOauth(undefined);
           setOauthCode('');
@@ -100,7 +107,14 @@ export function OpenCodeConnect({ zh, disabled, post, onChanged }: Props) {
         }
         timer = setTimeout(poll, 2000);
       } catch {
-        if (!controller.signal.aborted) timer = setTimeout(poll, 3000);
+        if (controller.signal.aborted) return;
+        consecutiveErrors++;
+        if (consecutiveErrors >= 5) {
+          setOauth(undefined);
+          setError(text('查询 OAuth 授权状态持续失败，请刷新或重新发起授权。', 'Lost OAuth status polling connection. Refresh or start sign-in again.'));
+          return;
+        }
+        timer = setTimeout(poll, 3000);
       }
     };
     timer = setTimeout(poll, 1500);
@@ -176,7 +190,7 @@ export function OpenCodeConnect({ zh, disabled, post, onChanged }: Props) {
         code: oauthCode.trim(),
       }, controller.signal);
       setOauthCode('');
-      if (oauth.mode === 'code') {
+      if (oauth.mode === 'code' || oauth.paste) {
         setOauth(undefined);
         setOpen(false);
         setNotice(text('已完成 OpenCode 供应商 OAuth 授权。', 'Connected OpenCode provider via OAuth.'));

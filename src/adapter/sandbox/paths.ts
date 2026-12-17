@@ -67,6 +67,26 @@ export function isolatedHomesRoots(stateDir?: string, hostHome = os.homedir()): 
   return octopusStateDirs(stateDir, hostHome).map(dir => path.resolve(dir, 'isolated-homes'));
 }
 
+/** Protected AGY account storage roots across default DSH home, custom DSH_HOME, stateDir, and env overrides. */
+export function agyAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
+  const customDsh = process.env.DSH_HOME?.trim();
+  const customAccounts = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim();
+  const roots = [
+    path.join(hostHome, '.dsh', 'agy-acp'),
+    path.join(hostHome, '.dsh', 'storages', 'octopus', 'agy-acp'),
+  ];
+  if (customDsh) {
+    roots.push(path.join(customDsh, 'agy-acp'), path.join(customDsh, 'storages', 'octopus', 'agy-acp'));
+  }
+  if (stateDir) {
+    roots.push(path.join(stateDir, 'agy-acp'));
+  }
+  if (customAccounts) {
+    roots.push(path.dirname(path.resolve(customAccounts)));
+  }
+  return [...new Set(roots.map(dir => path.resolve(dir)))];
+}
+
 /** Protected agent credential storage roots (both managed Codex accounts and per-agent isolated homes). */
 export function codexAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
   return [...new Set([

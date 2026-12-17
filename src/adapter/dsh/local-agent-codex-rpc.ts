@@ -1,10 +1,11 @@
-import { maskCodexTurn } from '../sandbox/bwrap-masks.ts';
+import { existsSync } from 'node:fs';
 import { isolatedHome } from '../sandbox/isolated-home.ts';
-import { syncCodexHostConfig } from './codex-host-config.ts';
+import { resolveHostCodexHome, syncCodexHostConfig } from './codex-host-config.ts';
 import { spawn } from 'node:child_process';
 import { delimiter, isAbsolute } from 'node:path';
 import { dataUrlForImage, safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import { buildIsolatedAgentEnv, envForLocalAgent } from '../agents/cli.ts';
+import type { AgentConfinement } from '../sandbox/types.ts';
 import { resolveSafeWorktreeGitWritableDirs } from '../sandbox/worktree-git.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from './local-agent-executor.ts';
@@ -36,6 +37,7 @@ export interface CodexRpcExecutionRequest extends Omit<LocalAgentExecutionReques
   /** Per-server config fields, e.g. { url, http_headers } or { command, args, env }. */
   bridgeServerConfig?: Fields;
   requireBridgeConnected?: boolean;
+  confinement?: AgentConfinement;
   onHandleReady?: (handle: CodexLiveTurnHandle) => void;
 }
 
@@ -103,13 +105,28 @@ function checkManagedConfig(config: Fields) {
     throw new Error('Unexpected managed Codex configuration');
 }
 
-// A session owns one subprocess. Transport failures wake both the handshake and an idle active turn.
-export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir' | 'inheritHostConfig'> & { signal?: AbortSignal; maintenance?: boolean; enforceManagedConfig?: boolean },
-  notify: (method: string, params: Fields) => void, home?: string) {
-  // Start outside the project and user home. thread/start supplies the actual workspace.
+export interface PreparedCodexLaunch {
+  readonly command: string;
+  readonly args: string[];
+  readonly cwd?: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly enforceManaged: boolean;
+  readonly activeHome?: string;
+}
+
+function buildCodexLaunchPlan(
+  req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'nativeStorage' | 'stateDir' | 'inheritHostConfig'> & {
+    maintenance?: boolean;
+    enforceManagedConfig?: boolean;
+  },
+  home?: string,
+): PreparedCodexLaunch {
   const inheritHost = req.inheritHostConfig !== false;
-  if (home) syncCodexHostConfig(home, inheritHost);
-  const isolated = !home && req.nativeStorage === 'isolated' ? codexCliLaunch(req.stateDir, req.maintenance ? undefined : req.cwd, inheritHost) : undefined;
+  const enforceManaged = home ? req.enforceManagedConfig !== false : false;
+  if (home) syncCodexHostConfig(home, inheritHost, undefined, { managed: enforceManaged });
+  const isolated = !home && req.nativeStorage === 'isolated'
+    ? codexCliLaunch(req.stateDir, req.maintenance ? undefined : req.cwd, inheritHost)
+    : undefined;
   const env = home
     ? buildIsolatedAgentEnv({
       HOME: home,
@@ -118,14 +135,29 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
       PATH: (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter),
     })
     : isolated?.env ?? process.env;
-  const enforceManaged = home ? req.enforceManagedConfig !== false : false;
   const args = home
     ? ['app-server', '-c', 'cli_auth_credentials_store="file"', ...(enforceManaged ? ['-c', 'model_provider="openai"'] : [])]
     : isolated?.args ?? ['app-server'];
-  const launch = maskCodexTurn(req.command, args, req.maintenance ? undefined : req.stateDir, !!isolated);
-  const child = spawn(launch.command, launch.args, {
+  const activeHome = home ?? isolated?.env.CODEX_HOME ?? resolveHostCodexHome();
+  return {
+    command: req.command,
+    args,
     cwd: home ?? (req.maintenance ? isolated?.env.CODEX_HOME : undefined) ?? req.cwd,
-    env: envForLocalAgent('codex', req.command, env), stdio: ['pipe', 'pipe', 'pipe'],
+    env,
+    enforceManaged,
+    activeHome,
+  };
+}
+
+// A session owns one subprocess. Transport failures wake both the handshake and an idle active turn.
+export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir' | 'inheritHostConfig'> & { signal?: AbortSignal; maintenance?: boolean; enforceManagedConfig?: boolean },
+  notify: (method: string, params: Fields) => void, home?: string, prepared?: PreparedCodexLaunch) {
+  // Start outside the project and user home unless a prepared confined launch overrides argv/cwd.
+  const plan = prepared ?? buildCodexLaunchPlan(req, home);
+  const enforceManaged = plan.enforceManaged;
+  const child = spawn(plan.command, plan.args, {
+    cwd: plan.cwd ?? req.cwd,
+    env: envForLocalAgent('codex', req.command, plan.env), stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32', windowsHide: true,
   });
   const pending = new Map<number, ReturnType<typeof deferred<Fields>>>();
@@ -424,7 +456,41 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       event({ kind: 'phase', summary: 'Codex token usage updated', threadId, usage, usageOnly: true });
     } else if (method.startsWith('item/')) transcript.update(method, p);
   }
-  const rpc = connectCodex(req, notify, req.managed?.home);
+  let launchPlan = buildCodexLaunchPlan(req, req.managed?.home);
+  let externallyConfined = false;
+  if (req.confinement && process.platform === 'linux' && req.confinement.canConfine()) {
+    const activeHome = launchPlan.activeHome;
+    const writableRoots = activeHome && existsSync(activeHome) ? [activeHome] : [];
+    const imageReadRoots = (req.images ?? [])
+      .map(img => img.localPath)
+      .filter((p): p is string => Boolean(p));
+    const additionalReadRoots = [...(req.additionalReadRoots ?? []), ...imageReadRoots];
+    const confined = await req.confinement.prepare(
+      [launchPlan.command, ...launchPlan.args],
+      {
+        sessionId: req.runId ?? 'codex-turn',
+        mode: req.allowWrite ? 'workspace-write' : 'read-only',
+        workspaceRoot: req.cwd,
+        ...(req.stateDir ? { stateDir: req.stateDir } : {}),
+        ...(activeHome ? { activeAccountHome: activeHome } : {}),
+        ...(writableRoots.length ? { engineWritableRoots: writableRoots } : {}),
+        ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
+        executablePath: req.command,
+        gitWritePolicy: 'safe-commit',
+      },
+      req.signal,
+    );
+    const [bin, ...argv] = confined.argv;
+    if (!bin) throw new Error('Confined Codex launch command is empty');
+    launchPlan = {
+      ...launchPlan,
+      command: bin,
+      args: argv,
+      cwd: confined.cwd,
+    };
+    externallyConfined = true;
+  }
+  const rpc = connectCodex(req, notify, req.managed?.home, launchPlan);
   const input = codexUserInput;
   async function execute() {
     const configObj = await rpc.initialize();
@@ -500,12 +566,15 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     }
 
     startingTurn = true;
-    const worktreeGitRoots = req.allowWrite ? resolveSafeWorktreeGitWritableDirs(req.cwd) : [];
+    const worktreeGitRoots = !externallyConfined && req.allowWrite ? resolveSafeWorktreeGitWritableDirs(req.cwd) : [];
+    const sandboxPolicy = externallyConfined
+      ? { type: 'externalSandbox' as const, networkAccess: 'enabled' as const }
+      : req.allowWrite
+        ? { type: 'workspaceWrite' as const, writableRoots: [req.cwd, ...worktreeGitRoots], ...(configuredNetworkAccess ? { networkAccess: true } : {}) }
+        : { type: 'readOnly' as const };
     const result = await rpc.call('turn/start', { threadId, input: input(prompt, req.images), model: req.cliModel,
       ...(req.cliEffort ? { effort: req.cliEffort } : {}), approvalPolicy: 'never',
-      sandboxPolicy: req.allowWrite
-        ? { type: 'workspaceWrite', writableRoots: [req.cwd, ...worktreeGitRoots], ...(configuredNetworkAccess ? { networkAccess: true } : {}) }
-        : { type: 'readOnly' },
+      sandboxPolicy,
       ...priority, ...(req.fastMode === false ? { serviceTierForTurn: 'default' } : {}),
     });
     turnId = requiredId(result.turn, 'turn');

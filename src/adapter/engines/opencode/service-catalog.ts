@@ -113,9 +113,11 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
 export type LoginCatalog = Map<string,string> & { version?: import('../../../core/opencode.ts').OpenCodeVersion; capabilities?: Map<string,LoginCapabilities> };
 
 export function loginCatalog(integrations: Row[], providers: Row[], models: Row[]) {
+  // Admit any integration that has at least one healthy saved credential (oauth/key) and no auth-needed errors.
   const saved = new Set(integrations.filter(({ connections }) => Array.isArray(connections) &&
-    connections.length && connections.every(c => record(c) && c.status === undefined && c.type === 'credential' &&
-      (c.method === 'oauth' || c.method === 'key'))).map(i => i.id));
+    connections.length > 0 &&
+    connections.every(c => record(c) && c.status === undefined) &&
+    connections.some(c => record(c) && c.type === 'credential' && (c.method === 'oauth' || c.method === 'key'))).map(i => i.id));
   const mapped = new Map<string, string>();
   const ids = new Set<string>();
   for (const { id, integrationID, enabled, activation } of providers) {

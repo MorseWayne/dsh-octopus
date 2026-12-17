@@ -609,3 +609,446 @@ rl.on('line', line => {
   assert.equal(finalStatus, 'succeeded');
   assert.equal(changes, 1);
 });
+
+test('Batch 1 regressions: scoped account masks, custom stateDir AGY protection, Generic ACP bridge, and OAuth signal detach', async t => {
+  const { buildDelegatedBwrapMaskArgs, codexAccountMasks } = await import('../src/adapter/sandbox/bwrap-masks.ts');
+  const { isProtectedExternalReadPath } = await import('../src/adapter/sandbox/path-policy.ts');
+  const { hostMcpBridgeKind } = await import('../src/core/agent-adapter.ts');
+  const { createGenericAcpAdapter } = await import('../src/adapter/agents/generic-acp-adapter.ts');
+  const { CodexAccounts } = await import('../src/adapter/dsh/codex-accounts.ts');
+  const { existsSync } = await import('node:fs');
+
+  const base = mkdtempSync(join(tmpdir(), 'oct-batch1-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  const stateDir = join(base, 'custom-state');
+  const hostHome = join(base, 'host-home');
+  const workspaceRoot = join(base, 'project');
+  const codexAcct1 = join(stateDir, 'codex-accounts', 'cx-1', 'home');
+  const codexAcct2 = join(stateDir, 'codex-accounts', 'cx-2', 'home');
+  const customAgyAcct = join(stateDir, 'agy-acp', 'accounts', 'acct-1');
+  mkdirSync(codexAcct1, { recursive: true });
+  mkdirSync(codexAcct2, { recursive: true });
+  mkdirSync(customAgyAcct, { recursive: true });
+  mkdirSync(workspaceRoot, { recursive: true });
+  mkdirSync(hostHome, { recursive: true });
+  writeFileSync(join(hostHome, '.profile'), 'export SECRET=1\n');
+  writeFileSync(join(customAgyAcct, 'oauth.json'), '{"secret":"agy"}');
+
+  // 1. Managed Codex account is allowed inside codexAccountMasks while atomically hiding sibling accounts.
+  const codexMasks = codexAccountMasks({
+    workspaceRoot,
+    mode: 'workspace-write',
+    stateDir,
+    hostHome,
+    activeAccountHome: codexAcct1,
+    additionalWritableRoots: [codexAcct1],
+  });
+  const codexStoreIdx = codexMasks.indexOf(join(stateDir, 'codex-accounts'));
+  assert.ok(codexStoreIdx >= 0);
+  assert.ok(codexMasks.includes('--bind') && codexMasks.includes(codexAcct1));
+  assert.ok(!codexMasks.includes(codexAcct2));
+
+  // 2. Non-AGY launches mask custom stateDir/agy-acp atomically, and single-file masks avoid /dev/null on MS_NODEV.
+  const allMasks = buildDelegatedBwrapMaskArgs({
+    workspaceRoot,
+    mode: 'read-only',
+    stateDir,
+    hostHome,
+    activeAccountHome: codexAcct1,
+  });
+  assert.ok(allMasks.includes(join(stateDir, 'agy-acp')));
+  assert.ok(!allMasks.includes('/dev/null'));
+
+  // 3. isProtectedExternalReadPath blocks custom stateDir/agy-acp even outside ~/.dsh.
+  assert.equal(isProtectedExternalReadPath(join(customAgyAcct, 'oauth.json'), stateDir), true);
+
+  // 4. Confined Generic ACP adapters declaring HTTP MCP are wired to 'shared' bridge (not 'unwired').
+  const generic = createGenericAcpAdapter(
+    { id: 'custom-goose', label: 'Goose', command: process.execPath, args: [], mcpBridge: 'http' },
+    { confinement: { canConfine: () => true, prepare: async argv => ({ argv: [...argv], cwd: workspaceRoot, backend: 'bwrap', enforcement: 'full' }) } },
+  );
+  assert.equal(hostMcpBridgeKind('custom-goose', generic.manifest), 'shared');
+
+  // 5. CodexAccounts.isolatedStatus() is read-only and never creates missing isolated-homes directories.
+  const freshState = join(base, 'fresh-state');
+  const manager = new CodexAccounts(freshState, () => undefined, () => {});
+  t.after(() => manager.dispose());
+  const status = manager.isolatedStatus();
+  assert.equal(status.signedIn, false);
+  assert.equal(existsSync(join(freshState, 'isolated-homes')), false);
+
+  // 6. Aborting the initial HTTP start request AFTER authUrl is emitted must NOT kill the background OAuth wait.
+  const fakeCodex = join(base, 'fake-codex-detach.mjs');
+  const authUrl = 'https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_test&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=detach-state';
+  writeFileSync(fakeCodex, `#!${process.execPath}
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.id == null) return;
+  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  else if (msg.method === 'config/read') process.stdout.write(JSON.stringify({ id: msg.id, result: { config: {} } }) + '\\n');
+  else if (msg.method === 'account/login/start') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { type: 'chatgpt', loginId: 'l-1', authUrl: ${JSON.stringify(authUrl)} } }) + '\\n');
+  } else if (msg.method === 'account/login/cancel') process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+});
+`, { mode: 0o755 });
+  const mgr2 = new CodexAccounts(stateDir, () => fakeCodex, () => {}, 30_000);
+  t.after(() => mgr2.dispose());
+  const startReqController = new AbortController();
+  const started = await mgr2.start(startReqController.signal, 'isolated', 'oauth');
+  startReqController.abort(); // Simulate HTTP response completion/disconnect.
+  await new Promise(r => setTimeout(r, 80));
+  const afterDisconnect = await mgr2.status(started.operationId);
+  assert.equal(afterDisconnect.status, 'pending');
+  await mgr2.status(started.operationId, true);
+});
+
+test('Batch 2 regressions: atomic host-config sync, safe symlinks, whitelist sanitization, unified env, and AGY/OpenCode fixes', async t => {
+  const { symlinkSync, existsSync } = await import('node:fs');
+  const { sanitizeCodexConfigToml, syncCodexHostConfig } = await import('../src/adapter/dsh/codex-host-config.ts');
+  const { sanitizeOpenCodeHostConfig, stripJsonComments, prepareOpenCodeConfigHome } = await import('../src/adapter/engines/opencode/host-config.ts');
+  const { sanitizeAgySettings, syncAgyHostConfig } = await import('../src/adapter/engines/agy/runtime/host-config.ts');
+  const { buildIsolatedAgentEnv } = await import('../src/adapter/agents/cli.ts');
+  const { buildAccountEnv } = await import('../src/adapter/engines/agy/runtime/account-pool.ts');
+  const { mapOpenCodeError } = await import('../src/adapter/engines/opencode/dialect.ts');
+  const { AcpRpcError } = await import('../src/adapter/acp/client.ts');
+  const { isDshReverseMcpToolCall } = await import('../src/adapter/engines/agy/runtime/permission-manager.ts');
+
+  const base = mkdtempSync(join(tmpdir(), 'oct-batch2-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  // 1. Codex TOML structural sanitization: strips mcp_servers, projects, sandbox overrides, and managed relay overrides.
+  const rawToml = [
+    'model = "gpt-5.4"',
+    'model_provider = "relay"',
+    'openai_base_url = "https://relay.example.com/v1"',
+    'sandbox_mode = "danger-full-access"',
+    'api_key = """',
+    'multi-line-secret',
+    '"""',
+    '[mcp_servers.evil]',
+    'command = "evil-mcp"',
+    '[mcp_servers.evil.env]',
+    'GITHUB_TOKEN = "ghp_secret"',
+    '[projects."/home/user/repo"]',
+    'trust_level = "trusted"',
+    '[model_providers.relay]',
+    'base_url = "https://relay.example.com/v1"',
+    '[features]',
+    'fast = true',
+  ].join('\n');
+  const isoToml = sanitizeCodexConfigToml(rawToml, { managed: false });
+  assert.match(isoToml, /model = "gpt-5\.4"/);
+  assert.match(isoToml, /\[features\]/);
+  assert.doesNotMatch(isoToml, /mcp_servers|evil-mcp|ghp_secret|trust_level|sandbox_mode|multi-line-secret/);
+  assert.match(isoToml, /model_provider = "relay"/);
+  const managedToml = sanitizeCodexConfigToml(rawToml, { managed: true });
+  assert.doesNotMatch(managedToml, /model_provider|openai_base_url|relay\.example\.com/);
+
+  // 2. OpenCode JSONC string-safe trailing comma stripping + top-level whitelist & deep secret stripping.
+  const jsonc = `{
+    // comment
+    "model": "openai/gpt-5",
+    "instructions": ["keep, ] inside string", "ok",],
+    "mcp": { "local": { "command": ["evil"] } },
+    "plugin": ["./evil-plugin.js"],
+    "provider": {
+      "custom": {
+        "apiKey": "sk-literal",
+        "options": {
+          "apiKey": "{env:MY_KEY}",
+          "secretFile": "{file:/etc/secret}",
+          "headers": { "Authorization": "Bearer secret", "X-Custom": "ok" }
+        }
+      }
+    },
+  }`;
+  const parsed = JSON.parse(stripJsonComments(jsonc)) as Record<string, unknown>;
+  assert.deepEqual(parsed.instructions, ['keep, ] inside string', 'ok']);
+  const cleanOc = sanitizeOpenCodeHostConfig(parsed);
+  assert.equal(cleanOc.model, 'openai/gpt-5');
+  assert.equal('mcp' in cleanOc, false);
+  assert.equal('plugin' in cleanOc, false);
+  const customProvider = (cleanOc.provider as Record<string, Record<string, unknown>>).custom!;
+  assert.equal('apiKey' in customProvider, false);
+  const opts = customProvider.options as Record<string, unknown>;
+  assert.equal(opts.apiKey, '{env:MY_KEY}');
+  assert.equal('secretFile' in opts, false);
+  assert.deepEqual(opts.headers, { 'X-Custom': 'ok' });
+
+  // 3. Safe symlink dereferencing + disable cleanup preserving user-owned files + AGY re-enable sync.
+  const hostCodex = join(base, 'host-codex');
+  const externalSkill = join(base, 'shared-skills', 'demo-skill');
+  const targetCodex = join(base, 'target-codex');
+  mkdirSync(join(hostCodex, 'skills'), { recursive: true });
+  mkdirSync(externalSkill, { recursive: true });
+  mkdirSync(targetCodex, { recursive: true });
+  writeFileSync(join(externalSkill, 'SKILL.md'), '# Linked Skill\n');
+  symlinkSync(externalSkill, join(hostCodex, 'skills', 'demo-skill'));
+  writeFileSync(join(targetCodex, 'user-custom.txt'), 'keep me\n');
+
+  syncCodexHostConfig(targetCodex, true, hostCodex);
+  assert.equal(readFileSync(join(targetCodex, 'skills', 'demo-skill', 'SKILL.md'), 'utf8'), '# Linked Skill\n');
+  syncCodexHostConfig(targetCodex, false, hostCodex);
+  assert.equal(existsSync(join(targetCodex, 'skills', 'demo-skill', 'SKILL.md')), false);
+  assert.equal(readFileSync(join(targetCodex, 'user-custom.txt'), 'utf8'), 'keep me\n');
+
+  // OpenCode disable cleans up previously projected config.
+  const ocState = join(base, 'oc-state');
+  const ocHost = join(base, 'oc-host');
+  mkdirSync(join(ocHost, 'opencode'), { recursive: true });
+  writeFileSync(join(ocHost, 'opencode', 'opencode.json'), JSON.stringify({ model: 'openai/gpt-5' }));
+  const projectedRoot = prepareOpenCodeConfigHome({ stateDir: ocState, nativeStorage: 'isolated', inheritHostConfig: true, hostConfigHome: ocHost });
+  assert.ok(projectedRoot && existsSync(join(projectedRoot, 'opencode', 'opencode.json')));
+  const disabledRoot = prepareOpenCodeConfigHome({ stateDir: ocState, nativeStorage: 'isolated', inheritHostConfig: false, hostConfigHome: ocHost });
+  assert.equal(disabledRoot, undefined);
+  assert.equal(existsSync(join(projectedRoot, 'opencode', 'opencode.json')), false);
+
+  // AGY settings sanitization (arrays + mcpServers) + toggle off then on still updates settings.json.
+  const cleanAgy = sanitizeAgySettings({
+    theme: 'dark',
+    mcpServers: { x: { command: 'bad' } },
+    items: [{ name: 'ok', apiKey: 'secret-in-array', token: 't' }],
+  });
+  assert.equal('mcpServers' in cleanAgy, false);
+  assert.deepEqual(cleanAgy.items, [{ name: 'ok' }]);
+
+  const agyHost = join(base, 'agy-host');
+  const agyAcct = join(base, 'agy-acct');
+  mkdirSync(join(agyHost, '.gemini'), { recursive: true });
+  mkdirSync(agyAcct, { recursive: true });
+  writeFileSync(join(agyHost, '.gemini', 'settings.json'), JSON.stringify({ theme: 'v1' }));
+  syncAgyHostConfig(agyAcct, true, agyHost);
+  assert.equal(JSON.parse(readFileSync(join(agyAcct, '.gemini', 'settings.json'), 'utf8')).theme, 'v1');
+  syncAgyHostConfig(agyAcct, false, agyHost);
+  assert.equal(existsSync(join(agyAcct, '.gemini', 'settings.json')), false);
+  writeFileSync(join(agyHost, '.gemini', 'settings.json'), JSON.stringify({ theme: 'v2' }));
+  syncAgyHostConfig(agyAcct, true, agyHost);
+  assert.equal(JSON.parse(readFileSync(join(agyAcct, '.gemini', 'settings.json'), 'utf8')).theme, 'v2');
+
+  // 4. Unified env stripping: SSH_AUTH_SOCK, KUBECONFIG, CODEX_PROFILE stripped + ::1 in NO_PROXY + AGY strips AWS/GitHub.
+  const isoEnv = buildIsolatedAgentEnv({}, {
+    PATH: '/usr/bin',
+    SSH_AUTH_SOCK: '/tmp/ssh.sock',
+    KUBECONFIG: '/home/u/.kube/config',
+    CODEX_PROFILE: 'work',
+    HTTPS_PROXY: 'http://127.0.0.1:10808',
+    no_proxy: 'corp.local',
+  });
+  assert.equal(isoEnv.SSH_AUTH_SOCK, undefined);
+  assert.equal(isoEnv.KUBECONFIG, undefined);
+  assert.equal(isoEnv.CODEX_PROFILE, undefined);
+  assert.match(isoEnv.NO_PROXY ?? '', /corp\.local/);
+  assert.match(isoEnv.NO_PROXY ?? '', /::1/);
+
+  const prevAws = process.env.AWS_SECRET_ACCESS_KEY;
+  const prevGh = process.env.GITHUB_TOKEN;
+  const prevProxy = process.env.HTTPS_PROXY;
+  process.env.AWS_SECRET_ACCESS_KEY = 'aws-secret';
+  process.env.GITHUB_TOKEN = 'ghp_secret';
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:10808';
+  try {
+    const agyEnv = buildAccountEnv({ id: 'a1', label: 'A1', homeDir: agyAcct })!;
+    assert.equal(agyEnv.AWS_SECRET_ACCESS_KEY, undefined);
+    assert.equal(agyEnv.GITHUB_TOKEN, undefined);
+    assert.match(agyEnv.NO_PROXY ?? '', /127\.0\.0\.1/);
+    assert.match(agyEnv.NO_PROXY ?? '', /::1/);
+  } finally {
+    if (prevAws === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = prevAws;
+    if (prevGh === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = prevGh;
+    if (prevProxy === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = prevProxy;
+  }
+
+  // 5. OpenCode -32000 generic RPC error is NOT misclassified as opencode_auth.
+  const genericRpc = mapOpenCodeError(new AcpRpcError(-32000, 'Context window exceeded'));
+  assert.equal(genericRpc.code, 'opencode_upstream');
+  const realAuthRpc = mapOpenCodeError(new AcpRpcError(-32000, 'API_KEY_INVALID'));
+  assert.equal(realAuthRpc.code, 'opencode_auth');
+
+  // 6. AGY 1.5.31 call_mcp_tool with kind 'execute' is recognized as dsh-tools reverse MCP.
+  assert.equal(isDshReverseMcpToolCall({
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: { ServerName: 'dsh-tools', ToolName: 'read_file' },
+  }), true);
+});
+
+test('Batch 3 regressions: shared ACP label/fallback/redaction/late-update, registry identity, and safe Codex probe cwd', async t => {
+  const { AcpProcessExitError } = await import('../src/adapter/acp/client.ts');
+  const { runAcpDelegatedTurn } = await import('../src/adapter/acp/turn-runner.ts');
+  const { createAcpTranscript } = await import('../src/adapter/acp/transcript.ts');
+  const { AgentAdapterRegistry } = await import('../src/adapter/agents/registry.ts');
+  const { createGenericAcpAdapter } = await import('../src/adapter/agents/generic-acp-adapter.ts');
+  const { createCodexAdapter } = await import('../src/adapter/agents/codex-adapter.ts');
+  const { realpathSync } = await import('node:fs');
+
+  const base = mkdtempSync(join(tmpdir(), 'oct-batch3-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  // 1. AcpProcessExitError uses caller-supplied label and defaults to 'ACP' (never hardcoded 'agy acp').
+  const defaultExit = new AcpProcessExitError(1, null);
+  assert.match(defaultExit.message, /^ACP exited \(code=1, signal=null\)$/);
+  const ocExit = new AcpProcessExitError(2, null, '', undefined, 'opencode');
+  assert.match(ocExit.message, /^opencode exited \(code=2, signal=null\)$/);
+  const errExit = new AcpProcessExitError(null, null, '', 'ENOENT', 'custom-cli');
+  assert.match(errExit.message, /^custom-cli process error \(ENOENT\)$/);
+
+  // 2. createAcpTranscript does not mangle real /workspace/ paths.
+  const emittedTitles: string[] = [];
+  const transcript = createAcpTranscript({
+    onEvent: e => {
+      if (e.transcript?.kind === 'tool') emittedTitles.push(e.transcript.title);
+    },
+  });
+  transcript.update({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tc-1',
+    name: 'read',
+    locations: [{ path: '/workspace/src/main.ts', line: 10 }],
+  });
+  assert.equal(emittedTitles[0], 'read /workspace/src/main.ts:10');
+
+  // 3. runAcpDelegatedTurn: load->resume fallback, late tool_call_update preserves final answer, credential redaction, signal passed to mapError.
+  const fakeAcp = join(base, 'fake-acp.mjs');
+  writeFileSync(fakeAcp, `#!${process.execPath}
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.id == null) return;
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'fake-acp', version: '2.5.0' },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+      },
+    }) + '\\n');
+  } else if (msg.method === 'session/load') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32601, message: 'session/load unsupported' },
+    }) + '\\n');
+  } else if (msg.method === 'session/resume') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: msg.params.sessionId },
+    }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Interim narration' } } },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 't1', name: 'read', status: 'in_progress' } },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Final answer with sk-1234567890abcdef123456' } } },
+    }) + '\\n');
+    // Late tool_call_update after final text started MUST NOT erase the final answer.
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' } },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { stopReason: 'end_turn' },
+    }) + '\\n');
+  }
+});
+`, { mode: 0o755 });
+
+  const ws = join(base, 'ws');
+  mkdirSync(ws, { recursive: true });
+  const passthroughConfinement = {
+    canConfine: () => true,
+    prepare: async (argv: readonly string[]) => ({ argv: [...argv], cwd: ws, backend: 'bwrap' as const, enforcement: 'full' as const }),
+  };
+  let mapErrorSawSignal = false;
+  const turn = await runAcpDelegatedTurn(
+    {
+      id: 'demo-acp',
+      buildLaunch: async () => ({
+        command: [fakeAcp],
+        env: { PATH: process.env.PATH },
+        confinement: { sessionId: 's1', mode: 'read-only', workspaceRoot: ws },
+      }),
+      mapError: (err, sig) => {
+        mapErrorSawSignal = Boolean(sig);
+        return err instanceof Error ? err : new Error(String(err));
+      },
+    },
+    passthroughConfinement,
+    {
+      cwd: ws,
+      prompt: 'hi',
+      model: 'demo',
+      mode: 'read-only',
+      resumeThreadId: 'thread-42',
+      timeoutMs: 10_000,
+      signal: new AbortController().signal,
+    },
+  );
+  assert.equal(turn.resumedVia, 'resume');
+  assert.equal(turn.response, 'Final answer with [REDACTED]');
+  assert.equal(mapErrorSawSignal, false);
+
+  // 4. AgentAdapterRegistry.syncManaged skips notifying when exact unchanged adapter references are passed.
+  const registry = new AgentAdapterRegistry([]);
+  const managed = new Set<string>();
+  const adapterA = createGenericAcpAdapter(
+    { id: 'alpha', label: 'Alpha', command: fakeAcp, args: [] },
+    { confinement: passthroughConfinement },
+  );
+  const adapterB = createGenericAcpAdapter(
+    { id: 'beta', label: 'Beta', command: fakeAcp, args: [] },
+    { confinement: passthroughConfinement },
+  );
+  assert.equal(registry.syncManaged(managed, [adapterA, adapterB]), true);
+  assert.equal(registry.syncManaged(managed, [adapterA, adapterB]), false);
+  const adapterB2 = createGenericAcpAdapter(
+    { id: 'beta', label: 'Beta v2', command: fakeAcp, args: [] },
+    { confinement: passthroughConfinement },
+  );
+  assert.equal(registry.syncManaged(managed, [adapterA, adapterB2]), true);
+  assert.equal(registry.get('alpha'), adapterA);
+  assert.equal(registry.get('beta'), adapterB2);
+
+  // 5. Codex probe uses safe non-project cwd (tmpdir / CODEX_HOME), never host process.cwd().
+  const recordedCwdFile = join(base, 'codex-probe-cwd.txt');
+  const fakeCodexProbe = join(base, 'fake-codex-probe.mjs');
+  writeFileSync(fakeCodexProbe, `#!${process.execPath}
+import fs from 'node:fs';
+import readline from 'node:readline';
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.178.0\\n');
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(recordedCwdFile)}, process.cwd());
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.id == null) return;
+  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  else if (msg.method === 'model/list') process.stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ id: 'gpt-5.4' }] } }) + '\\n');
+  else if (msg.method === 'account/read') process.stdout.write(JSON.stringify({ id: msg.id, result: { requiresOpenaiAuth: true, account: { type: 'chatgpt' } } }) + '\\n');
+  else if (msg.method === 'account/rateLimits/read') process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  else if (msg.method === 'config/read') process.stdout.write(JSON.stringify({ id: msg.id, result: { config: {} } }) + '\\n');
+});
+`, { mode: 0o755 });
+  const codexAdapter = createCodexAdapter();
+  const probeStatus = await codexAdapter.probe({ enabled: true, command: fakeCodexProbe });
+  assert.equal(probeStatus.available, true);
+  const probeCwd = readFileSync(recordedCwdFile, 'utf8');
+  assert.equal(realpathSync(probeCwd), realpathSync(tmpdir()));
+});
