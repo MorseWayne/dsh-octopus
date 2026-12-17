@@ -82,13 +82,15 @@ function toolLayers(context: Context): ToolLayers | undefined {
 }
 
 /** RC.2 tool-skill registers one direct entry in the mount's own layer.
- * A same-name shadow, including one already present at step capture, is not it. */
-export function ownsNativeSkill(ctx: Context, agent: Agent, definition: ToolDefinition, name: string) {
+ * A same-name shadow, including one already present at step capture, is not it.
+ * Only a verified mount can return a set, even when it excludes no names. */
+export function nativeSkillExcludedNames(ctx: Context, agent: Agent, definition: ToolDefinition): ReadonlySet<string> | undefined {
+  if (definition.name !== 'skill' || !ctx.registry?.get) return undefined;
   const host = verifiedToolsModule(ctx);
-  if (!host || definition.name !== 'skill') return false;
+  if (!host) return undefined;
   const { scopeOf, scopeChainOf } = host('@deepseek-ai/dsh-scope');
   const layers = toolLayers(ctx);
-  if (!layers || scopeOf(agent.ctx) !== agent) return false;
+  if (!layers || scopeOf(agent.ctx) !== agent) return undefined;
   const pkg = '@deepseek-ai/dsh-tool-skill';
   for (const req of hostPackageSources(ctx)) try {
     if (!isCompatibleDshVersion(req(pkg + '/package.json').version)) continue;
@@ -103,14 +105,19 @@ export function ownsNativeSkill(ctx: Context, agent: Agent, definition: ToolDefi
       if (scope === undefined ? hasScopeTag(fiber.ctx) : !scopeChainOf(agent).includes(scope)) continue;
       const layer = scope === undefined ? layers.global : layers.peek(scope);
       if (layer?.tools.get('skill') !== definition) continue;
-      const excluded = (fiber.effectiveConfig as { excludedSkills?: string[] }).excludedSkills;
-      if (excluded?.includes(name)) return false;
       if (['tools', 'skills', 'workingDirectory'].every(key =>
         serviceIdentity(ctx.get(key)) === serviceIdentity(fiber.ctx.get(key)) &&
-        serviceIdentity(ctx.get(key)) === serviceIdentity(agent.ctx.get(key)))) return true;
+        serviceIdentity(ctx.get(key)) === serviceIdentity(agent.ctx.get(key)))) {
+        return new Set((fiber.effectiveConfig as { excludedSkills?: string[] }).excludedSkills);
+      }
     }
   } catch { /* Unverified mounts confer no authority. */ }
-  return false;
+  return undefined;
+}
+
+export function ownsNativeSkill(ctx: Context, agent: Agent, definition: ToolDefinition, name: string) {
+  const excluded = nativeSkillExcludedNames(ctx, agent, definition);
+  return excluded !== undefined && !excluded.has(name);
 }
 
 export function hostToolCoverage(ctx: Context): HostToolCoverage {

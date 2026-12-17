@@ -8,12 +8,15 @@ import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { SkillRegistry } from '@deepseek-ai/dsh-skill';
+import * as toolSkill from '@deepseek-ai/dsh-tool-skill';
 import { defineTool, type ToolBatchInput } from '@deepseek-ai/dsh-tools';
 import {
   listShareableHostToolsCatalog,
   scanShareableHostToolsCatalog, startLocalAgentCapabilityBridge,
   type LocalAgentCapabilityBridgeOptions, type BridgeToolSchema,
 } from '../src/adapter/dsh/local-agent-bridge.ts';
+import { ownsNativeSkill } from '../src/adapter/dsh/reviewed-coverage.ts';
 
 import { agyReadOnlyGuidance } from '../src/core/local-task-capabilities.ts';
 import { NativeHarness } from './helpers.ts';
@@ -76,7 +79,9 @@ test('eager and lazy tools respect disclosure, schema budgets and toolSummary de
   const huge = { ...tool('read_image'), description: '大'.repeat(14000) };
   const h = await fixture(t, { listTools: () => [tool('web_fetch'), tool('lookup', { toolSummary: { type: 'string' } }), huge] });
   assert.deepEqual((await h.list()).map(t => t.name), ['web_fetch', 'dsh_discover_tools', 'dsh_call_tool']);
-  assert.match(h.bridge.buildCapabilityPromptSupplement(), /2 additional tools/);
+  const prompt = h.bridge.buildCapabilityPromptSupplement();
+  assert.match(prompt, /Use dsh_discover_tools and dsh_call_tool for 2 additional tools.*lookup, read_image/);
+  assert.doesNotMatch(prompt, /toolSummary|Description of|大|more\)/);
   const guide = agyReadOnlyGuidance('/project', false, h.bridge);
   assert.match(guide, /read_image via dsh_discover_tools\/dsh_call_tool/);
   assert.match(guide, /web_fetch to read a known URL/);
@@ -89,6 +94,25 @@ test('eager and lazy tools respect disclosure, schema budgets and toolSummary de
   assert.deepEqual(await h.call('dsh_call_tool', { name: 'lookup', arguments: { toolSummary: 'real input' } }), ok('lookup'));
   assert.deepEqual(h.calls, [{ name: 'web_fetch', args: { url: 'test' } }, { name: 'lookup', args: { toolSummary: 'real input' } }]);
   assert.equal((await h.call('dsh_call_tool', { name: 'lookup', arguments: [] })).isError, true);
+});
+
+test('lazy tool hints bound the list without truncating names or limiting discovery', async t => {
+  const names = Array.from({ length: 27 }, (_, i) => 'lookup_' + i);
+  const h = await fixture(t, {
+    listTools: () => names.map(name => tool(name)),
+    policy: { ...policy, allowedTools: names },
+  });
+  const prompt = h.bridge.buildCapabilityPromptSupplement();
+  assert.match(prompt, /27 additional tools.*lookup_0, lookup_1, .*lookup_23 \(\+3 more\)/);
+  assert.doesNotMatch(prompt, /lookup_24/);
+  assert.deepEqual(await h.call('dsh_call_tool', { name: 'lookup_26' }), ok('lookup_26'));
+
+  const longNames = Array.from({ length: 9 }, (_, i) => 'x'.repeat(54) + i);
+  const long = await fixture(t, {
+    listTools: () => longNames.map(name => tool(name)),
+    policy: { ...policy, allowedTools: longNames },
+  });
+  assert.ok(long.bridge.buildCapabilityPromptSupplement().includes(longNames.slice(0, 7).join(', ') + ' (+2 more)'));
 });
 
 test('hard blocks apply to discovery and every dispatch path even when explicitly whitelisted', async t => {
@@ -441,6 +465,29 @@ test('source stdio child forwards MCP calls with hostile proxy settings and supp
   assert.deepEqual(h.calls, [{ name: 'web_fetch', args: {} }]);
 });
 
+test('native skill exclusions apply to both the prompt and skillReadRoots', async t => {
+  const host = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => host.close());
+  const { ctx, directory } = host;
+  host.fibers.push(await ctx.plugin(SkillRegistry));
+  host.fibers.push(await ctx.plugin(toolSkill, { excludedSkills: ['audit'] }));
+  for (const name of ['audit', 'audit-ui']) {
+    const path = join(directory, name);
+    mkdirSync(path);
+    ctx.skills.register({ name, description: 'Inspect ' + name, content: 'Instructions', source: 'runtime',
+      resourceBase: { kind: 'directory', path } });
+  }
+  const agent = await host.lead();
+  const { bridge } = await fixture(t, { ctx, agent, cwd: directory });
+  const prompt = bridge.buildCapabilityPromptSupplement();
+  assert.match(prompt, /- audit-ui — Inspect audit-ui/);
+  assert.doesNotMatch(prompt, /- audit —/);
+  assert.deepEqual(bridge.skillReadRoots, [join(directory, 'audit-ui')]);
+  const definition = ctx.tools.get('skill', agent)!;
+  assert.equal(ownsNativeSkill(ctx, agent, definition, 'audit'), false);
+  assert.equal(ownsNativeSkill(ctx, agent, definition, 'audit-ui'), true);
+});
+
 test('capability bridge collects safe skillReadRoots and forwards MCP image blocks for read_image', async t => {
   const base = mkdtempSync(join(tmpdir(), 'dtr-bridge-skill-img-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
@@ -498,7 +545,10 @@ test('capability bridge collects safe skillReadRoots and forwards MCP image bloc
     },
   } as unknown as Context;
 
-  const h = await fixture(t, { ctx: fakeCtx, cwd: base, readOnlyRun: true });
+  const agent = {} as Agent;
+  const h = await fixture(t, { ctx: fakeCtx, agent, cwd: base, readOnlyRun: true });
+  assert.equal(ownsNativeSkill(fakeCtx, agent, definitions[0]!, 'impeccable'), false);
+  assert.match(h.bridge.buildCapabilityPromptSupplement(), /- impeccable — UI audit/);
   assert.equal(h.bridge.skillReadRoots.length, 2);
   assert.ok(h.bridge.skillReadRoots.some(r => r.endsWith('impeccable')));
   assert.ok(h.bridge.skillReadRoots.some(r => r.endsWith('other')));

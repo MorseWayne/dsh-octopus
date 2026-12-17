@@ -25,7 +25,7 @@ import {
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { safeSlice } from '../../core/local-agent-runs.ts';
 import { sanitizeAdditionalReadRoots } from '../sandbox/path-policy.ts';
-import { verifiedToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
+import { nativeSkillExcludedNames, verifiedToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
 import { resolveStdioBridgeInvocation } from './local-agent-stdio-bridge.ts';
 
 export { resolveStdioBridgeInvocation };
@@ -508,16 +508,17 @@ type HostSkill = BridgeSkillSummary & {
   modelInvocable?: boolean;
   invocation?: { modelInvocable?: boolean };
 };
-async function skillCatalog(ctx: Context | undefined, agent: Agent | undefined, cwd: string) {
+async function skillCatalog(ctx: Context | undefined, agent: Agent | undefined, cwd: string, skillDefinition: ToolDefinition | undefined) {
   const service = ctx?.get?.('skills') as {
     list(options: { cwd: string; scope?: Agent }): MaybePromise<readonly HostSkill[]>;
   } | undefined;
   const entries = await service?.list({ cwd, ...(agent ? { scope: agent } : {}) }) ?? [];
+  const excluded = ctx && agent && skillDefinition ? nativeSkillExcludedNames(ctx, agent, skillDefinition) : undefined;
   const lines: string[] = [];
   const rawRoots: string[] = [];
   let bytes = 0;
   for (const entry of entries) {
-    if (entry.invocation?.modelInvocable === false || entry.modelInvocable === false) continue;
+    if (excluded?.has(entry.name) || entry.invocation?.modelInvocable === false || entry.modelInvocable === false) continue;
     if (entry.resourceBase?.kind === 'directory' && typeof entry.resourceBase.path === 'string' && isAbsolute(entry.resourceBase.path)) {
       rawRoots.push(entry.resourceBase.path);
     } else if (typeof entry.path === 'string' && isAbsolute(entry.path)) {
@@ -569,6 +570,18 @@ function selectTools(tools: readonly BridgeToolSchema[], policy: BridgeHostCapab
     } else if (!directOnly) lazy.set(tool.name, annotated);
   }
   return { eager, lazy };
+}
+
+function lazyToolNames(lazy: ReadonlyMap<string, BridgeToolSchema>): string {
+  let names = '';
+  let shown = 0;
+  for (const name of lazy.keys()) {
+    const separator = shown ? ', ' : '';
+    if (shown === 24 || names.length + separator.length + name.length > 400) break;
+    names += separator + name;
+    shown++;
+  }
+  return shown === lazy.size ? names : `${names} (+${lazy.size - shown} more)`.trimStart();
 }
 
 /** A lost grant stays lost for this turn, even if the same name is selected again. */
@@ -697,7 +710,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   const { eager, lazy } = selected;
   const shared = watchSharedTools(options, selected, definitions);
   const hasTool = (name: string) => eager.has(name) || lazy.has(name);
-  const skillInfo = hasTool('skill') ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd())
+  const skillInfo = hasTool('skill') ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd(), definitions.get('skill'))
     .catch(error => { shared?.dispose(); throw error; }) : { lines: [], readRoots: [] };
   shared?.refresh();
   const skills = skillInfo.lines;
@@ -881,7 +894,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
         `DSH capabilities on ${configuredName}: ${currentList().map(tool => tool.name).join(', ') || 'none'}.`,
         ...(hasMnemon ? ['Use Mnemon for read-only memory search.'] : []),
         ...(hasTool('skill') ? ['Load DSH skills on demand with skill.', ...skills] : []),
-        ...(lazy.size ? [`Use dsh_discover_tools and dsh_call_tool for ${lazy.size} additional tools.`] : []),
+        ...(lazy.size ? [`Use dsh_discover_tools and dsh_call_tool for ${lazy.size} additional tools. ${lazyToolNames(lazy)}`] : []),
         ...(hasMnemon ? [
           'Memory access is READ-ONLY. If you discover durable new project conventions, architectural invariants, or verified root-cause lessons, append a concise section at the very end for the main DSH assistant to review and persist:',
           '### Memory Candidates', '- [project-doc | runtime-rule | memory-space] <fact> (evidence: <path:line>)',
