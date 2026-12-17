@@ -75,7 +75,7 @@ import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeF
 
 import { ensureSessionViewStyles, SESSION_VIEW_STYLES } from "./features/runs/session-view-styles.ts";
 import { AssistantMessage, ChevronSvg, ExpandDiffIcon, MessageCopy, PromptBubble, SendArrow, StepGroupRow, ThinkingRow, ToolItemRow } from "./features/runs/TranscriptRows.tsx";
-import { useWorktreeReview, WorktreeInspectorOverview, WorktreePanel } from "./features/runs/WorktreePanel.tsx";
+import { useWorktreeReview, WorktreeInspectorOverview, WorktreeMergeBlockedPill, WorktreePanel } from "./features/runs/WorktreePanel.tsx";
 
 export interface LocalAgentSidebarTabProps {
   t: Translate;
@@ -577,8 +577,11 @@ export function LocalAgentSessionInner({
                 {stopping ? t('localAgentsStopping') : t('localAgentsStop')}
               </button>
             )}
-            {workbench && !inspectorOpen && run.worktree?.status === 'active' && <ManualMergeButton run={review.run} t={t} className="dtr-sv-btn" onChange={review.merged}
-              disabled={review.busyAction !== null || review.confirmAction !== null || review.diffData?.hasChanges === false}/>}
+            {workbench && !inspectorOpen && run.worktree?.status === 'active' && <>
+              <ManualMergeButton run={review.run} t={t} className="dtr-sv-btn" onChange={review.merged}
+                disabled={review.busyAction !== null || review.confirmAction !== null || review.diffData?.hasChanges === false}/>
+              {!live && <WorktreeMergeBlockedPill run={review.run} t={t} />}
+            </>}
             {workbench && <button type="button" className="dtr-sv-btn oct-inspector-toggle" aria-expanded={inspectorOpen} onClick={() => setInspectorChoice(!inspectorOpen)}>
               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true"><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5c0 4-8 2-8 6"/></svg>
               {t('octopusInspector')}{run.worktree?.status === 'active' && <span className="oct-inspector-indicator">{worktreeDiff?.files.length || '•'}</span>}

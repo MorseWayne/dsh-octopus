@@ -109,6 +109,15 @@ ${routeEvidenceStyles}
   line-height: 16px;
   white-space: nowrap;
 }
+.dtr-sv-pill[data-merge-blocked] {
+  cursor: help;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2));
+}
+.dtr-sv-pill[data-merge-blocked][data-tone="warn"] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c68616) 12%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c68616) 30%, transparent);
+  color: var(--dsw-alias-state-warn-label, #c68616);
+}
 .dtr-sv-scroll {
   flex: 1 1 auto;
   min-height: 0;

@@ -5,7 +5,8 @@ import { type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from '../src/
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { parseUnifiedDiff } from '../src/core/diff-annotations.ts';
 import { groupWorkbenchRuns } from '../src/ui/workbench-grouping.ts';
-import { hasPendingWorktree, hasReviewOnlyWorktree, isOpenCodeEditWorktree, isRunPendingMerge, historySummary } from '../src/ui/worktree-state.ts';
+import { hasPendingWorktree, hasReviewOnlyWorktree, isOpenCodeEditWorktree, isRunPendingMerge, historySummary,
+  manualMember, manualMergeBlockCopy, manualMergeBlockReason } from '../src/ui/worktree-state.ts';
 import { makeRun, makeWorktree, makeOpenCodeEditWorktree } from './fixtures/opencode-ui.ts';
 import { loadStatefulUiBundle } from './fixtures/stateful-ui.ts';
 import { makeT } from './native-ui-helpers.ts';
@@ -787,4 +788,276 @@ test('native OpenCode worktrees expose one manual merge button per current task 
   assert.deepEqual(dock.controls.filter(c => c.props['data-manual-merge']).map(c => c.props['data-manual-merge']), ['native']);
   assert.doesNotMatch(dock.html, /Wrong session/);
   assert.deepEqual(posts, []);
+});
+
+test('LocalAgentWorktreeDock adapts single-item tray vs multi-item collapsible panel and supports clickable title and inline confirm', async t => {
+  const openedSidebar: Array<{ runId: string; view?: string }> = [];
+  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+  const streamReady = new Map<string, PromiseWithResolvers<ReadableStreamDefaultController<Uint8Array>>>();
+  const getReady = (sid: string) => {
+    let p = streamReady.get(sid);
+    if (!p) {
+      p = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+      streamReady.set(sid, p);
+    }
+    return p;
+  };
+  const h = await loadStatefulUiBundle(`
+    export { LocalAgentWorktreeDock, SessionWorktrees } from './src/ui/LocalAgentWorktreeDock.tsx';
+    export { observeLocalAgentRunsList, registerLocalAgentSidebarOpener } from './src/ui/local-agent-runs-client.ts';
+  `, {
+    window: { location: new URL('https://example.test/dsh/chat'), addEventListener() {}, removeEventListener() {} },
+    document: { baseURI: 'https://example.test/dsh/', visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    fetch: async (url: string) => {
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/runs/stream')) {
+        const sid = parsed.searchParams.get('sessionId') ?? '__all__';
+        return new Response(new ReadableStream({
+          start(controller) {
+            streams.set(sid, controller);
+            getReady(sid).resolve(controller);
+          },
+        }));
+      }
+      return Response.json({ runs: [] });
+    },
+  });
+  t.after(() => {
+    for (const c of streams.values()) c.close();
+    h.resetHooks();
+  });
+  h.exports.registerLocalAgentSidebarOpener((runId: string, view?: string) => {
+    openedSidebar.push({ runId, ...(view ? { view } : {}) });
+  });
+  const encoder = new TextEncoder();
+  const publish = async (sid: string, runs: LocalAgentRunSnapshot[]) => {
+    const obs = h.exports.observeLocalAgentRunsList(sid);
+    const done = Promise.withResolvers<void>();
+    const unsub = obs.subscribe(() => done.resolve());
+    const ctrl = streams.get(sid) ?? await getReady(sid).promise;
+    ctrl.enqueue(encoder.encode(`event: snapshot\ndata: ${JSON.stringify({ runs })}\n\n`));
+    await done.promise;
+    unsub();
+  };
+
+  const r1 = makeRun({
+    runId: 'single-1',
+    sessionId: 'sess-layout',
+    agent: 'codex',
+    agentLabel: 'Codex',
+    description: 'Refine dock layout',
+    receipt,
+    worktree: makeWorktree({ branch: 'octopus/lar-single', baseBranch: 'main', directoryIdentity: '1/10' }),
+  });
+  const rHist = makeRun({
+    runId: 'hist-1',
+    sessionId: 'sess-layout',
+    agent: 'codex',
+    description: 'Merged cleanup',
+    worktree: makeWorktree({ branch: 'octopus/lar-hist', status: 'merged', mergeCommit: 'a'.repeat(40) }),
+  });
+  await publish('sess-layout', [r1, rHist]);
+
+  const singleDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-layout', t: tZh });
+  assert.match(singleDock.html, /class="wt-tray"/);
+  assert.match(singleDock.html, /class="wt-task wt-task-single" data-run-id="single-1"/);
+  assert.doesNotMatch(singleDock.html, /<details class="wt-task-panel">/);
+  assert.match(singleDock.html, /<details class="wt-task-panel wt-history-panel">/);
+  assert.match(singleDock.html, /class="wt-chip wt-chip-agent">Codex<\/span>/);
+  assert.match(singleDock.html, /octopus\/lar-single/);
+  assert.match(singleDock.html, /→ main/);
+
+  const titleBtn = singleDock.controls.find(c => c.tag === 'button' && c.text === 'Refine dock layout');
+  assert.ok(titleBtn, 'single-item title is clickable when diff view is available');
+  titleBtn.props.onClick();
+  assert.deepEqual(openedSidebar, [{ runId: 'single-1', view: 'diff' }]);
+
+  const discardBtn = singleDock.controls.find(c => c.tag === 'button' && c.text === '丢弃')!;
+  discardBtn.props.onClick();
+  const confirmDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-layout', t: tZh });
+  assert.match(confirmDock.html, /class="wt-confirm-group"/);
+  assert.match(confirmDock.html, /class="wt-confirm-prompt" title="丢弃 octopus\/lar-single 上的变更？"/);
+
+  const r2 = makeRun({
+    runId: 'multi-2',
+    sessionId: 'sess-layout',
+    agent: 'agy',
+    agentLabel: 'AGY',
+    description: 'Polish merge dialog',
+    receipt,
+    worktree: makeWorktree({ branch: 'octopus/lar-multi', baseBranch: 'main', directoryIdentity: '1/11' }),
+  });
+  await publish('sess-layout', [r1, r2]);
+  h.resetHooks();
+  const multiDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-layout', t: tZh });
+  assert.match(multiDock.html, /<details class="wt-task-panel">/);
+  assert.match(multiDock.html, /<span class="wt-count-pill">2<\/span>/);
+  assert.doesNotMatch(multiDock.html, /wt-task-single/);
+});
+
+test('manualMergeBlockReason classifies every ineligible pending worktree cause without weakening manualMember', () => {
+  const base = makeRun({
+    runId: 'elig-1',
+    sessionId: 'sess-1',
+    phase: 'completed',
+    readOnly: false,
+    receipt,
+    evidence: { writeBoundary: 'worktree', approvalPolicy: 'auto' },
+    worktree: makeWorktree({ branch: 'octopus/elig-1', directoryIdentity: '1/100' }),
+  });
+  assert.ok(manualMember(base));
+  assert.equal(manualMergeBlockReason(base), undefined);
+  assert.equal(manualMergeBlockReason({ ...base, phase: 'running' }), undefined);
+  assert.equal(manualMergeBlockReason({ ...base, worktree: makeOpenCodeEditWorktree() }), undefined);
+  assert.equal(manualMergeBlockReason({ ...base, worktree: { ...base.worktree!, status: 'merged' } }), undefined);
+
+  const killed = { ...base, phase: 'killed' as const };
+  assert.equal(manualMember(killed), undefined);
+  assert.equal(manualMergeBlockReason(killed), 'killed');
+  assert.equal(manualMergeBlockCopy('killed', killed, tZh).label, '已中断 · 不可合入');
+  assert.equal(manualMergeBlockCopy('killed', killed, tEn).label, 'Stopped · cannot merge');
+
+  const failed = { ...base, phase: 'failed' as const };
+  assert.equal(manualMember(failed), undefined);
+  assert.equal(manualMergeBlockReason(failed), 'failed');
+
+  const denied = { ...base, receipt: { ...receipt, policyDenials: 2 } };
+  assert.equal(manualMember(denied), undefined);
+  assert.equal(manualMergeBlockReason(denied), 'policy_denials');
+  const deniedZh = manualMergeBlockCopy('policy_denials', denied, tZh);
+  const deniedEn = manualMergeBlockCopy('policy_denials', denied, tEn);
+  assert.equal(deniedZh.label, '策略拦截 · 不可合入');
+  assert.match(deniedZh.title, /2/);
+  assert.equal(deniedEn.label, 'Policy denied · cannot merge');
+  assert.match(deniedEn.title, /2/);
+
+  const queued = { ...base, queuedPrompts: [{ id: 'q1', prompt: 'next', createdAt: 1 }] };
+  assert.equal(manualMember(queued), undefined);
+  assert.equal(manualMergeBlockReason(queued), 'queued_prompts');
+
+  const nonWorktree = { ...base, evidence: { writeBoundary: 'workspace-write' as const, approvalPolicy: 'auto' as const } };
+  assert.equal(manualMember(nonWorktree), undefined);
+  assert.equal(manualMergeBlockReason(nonWorktree), 'write_boundary');
+
+  const badReceipt = { ...base, receipt: { ...receipt, source: 'host' as const, delivery: 'missing' as const } };
+  assert.equal(manualMember(badReceipt), undefined);
+  assert.equal(manualMergeBlockReason(badReceipt), 'invalid_receipt');
+
+  const pubPending = {
+    ...base,
+    worktree: {
+      ...base.worktree!,
+      agentMerge: { status: 'processing' as const, turn: 1, plannedCommit: 'a'.repeat(40) },
+    },
+  };
+  assert.equal(manualMember(pubPending), undefined);
+  assert.equal(manualMergeBlockReason(pubPending), 'publication_pending');
+
+  const handedOff = { ...base, worktree: { ...base.worktree!, handedOffToRunId: 'other-run' } };
+  assert.equal(manualMember(handedOff), undefined);
+  assert.equal(manualMergeBlockReason(handedOff), 'worktree_state');
+
+  const noDirId = { ...base, worktree: { ...base.worktree!, directoryIdentity: undefined } };
+  assert.equal(manualMember(noDirId), undefined);
+  assert.equal(manualMergeBlockReason(noDirId), 'ineligible');
+});
+
+test('LocalAgentWorktreeDock, WorktreeActions and WorktreeMergeBlockedPill explain non-mergeable pending runs clearly', async t => {
+  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+  const streamReady = new Map<string, PromiseWithResolvers<ReadableStreamDefaultController<Uint8Array>>>();
+  const getReady = (sid: string) => {
+    let p = streamReady.get(sid);
+    if (!p) {
+      p = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+      streamReady.set(sid, p);
+    }
+    return p;
+  };
+  const h = await loadStatefulUiBundle(`
+    export { LocalAgentWorktreeDock, WorktreeActions } from './src/ui/LocalAgentWorktreeDock.tsx';
+    export { WorktreeMergeBlockedPill } from './src/ui/features/runs/WorktreePanel.tsx';
+    export { observeLocalAgentRunsList, registerLocalAgentSidebarOpener } from './src/ui/local-agent-runs-client.ts';
+  `, {
+    window: { location: new URL('https://example.test/dsh/chat'), addEventListener() {}, removeEventListener() {} },
+    document: { baseURI: 'https://example.test/dsh/', visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    fetch: async (url: string) => {
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/runs/stream')) {
+        const sid = parsed.searchParams.get('sessionId') ?? '__all__';
+        return new Response(new ReadableStream({
+          start(controller) {
+            streams.set(sid, controller);
+            getReady(sid).resolve(controller);
+          },
+        }));
+      }
+      return Response.json({ runs: [] });
+    },
+  });
+  t.after(() => {
+    for (const c of streams.values()) c.close();
+    h.resetHooks();
+  });
+  h.exports.registerLocalAgentSidebarOpener(() => {});
+  const encoder = new TextEncoder();
+  const publish = async (sid: string, runs: LocalAgentRunSnapshot[]) => {
+    const obs = h.exports.observeLocalAgentRunsList(sid);
+    const done = Promise.withResolvers<void>();
+    const unsub = obs.subscribe(() => done.resolve());
+    const ctrl = streams.get(sid) ?? await getReady(sid).promise;
+    ctrl.enqueue(encoder.encode(`event: snapshot\ndata: ${JSON.stringify({ runs })}\n\n`));
+    await done.promise;
+    unsub();
+  };
+
+  const killedRun = makeRun({
+    runId: 'lar-killed',
+    sessionId: 'sess-blocked',
+    agent: 'codex',
+    agentLabel: 'Codex',
+    description: 'Redesign dock',
+    phase: 'killed',
+    receipt: { source: 'host_cancel', delivery: 'missing', acceptance: 'not_requested', sideEffects: 'unknown' },
+    worktree: makeWorktree({ branch: 'octopus/lar-killed', baseBranch: 'main', directoryIdentity: '1/20' }),
+  });
+  const deniedRun = makeRun({
+    runId: 'lar-denied',
+    sessionId: 'sess-blocked',
+    agent: 'codex',
+    agentLabel: 'Codex',
+    description: 'Redesign dock',
+    phase: 'completed',
+    receipt: { ...receipt, policyDenials: 2 },
+    worktree: makeWorktree({ branch: 'octopus/lar-denied', baseBranch: 'main', directoryIdentity: '1/21' }),
+  });
+
+  await publish('sess-blocked', [killedRun, deniedRun]);
+
+  const dockZh = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-blocked', t: tZh });
+  assert.match(dockZh.html, /data-merge-blocked="killed"[^>]*data-tone="warn"[^>]*>已中断 · 不可合入<\/span>/);
+  assert.match(dockZh.html, /data-merge-blocked="policy_denials"[^>]*data-tone="warn"[^>]*title="[^"]*2[^"]*"[^>]*>策略拦截 · 不可合入<\/span>/);
+  assert.match(dockZh.html, /data-phase="killed"/);
+  assert.match(dockZh.html, /octopus\/lar-killed/);
+  assert.match(dockZh.html, /octopus\/lar-denied/);
+  assert.equal(dockZh.controls.filter(c => c.props['data-manual-merge']).length, 0);
+  assert.match(dockZh.html, />查看变更</);
+  assert.match(dockZh.html, />丢弃</);
+
+  const dockEn = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-blocked', t: tEn });
+  assert.match(dockEn.html, />Stopped · cannot merge<\/span>/);
+  assert.match(dockEn.html, />Policy denied · cannot merge<\/span>/);
+
+  h.resetHooks();
+  const pillDenied = h.render(h.exports.WorktreeMergeBlockedPill, { run: deniedRun, t: tZh });
+  assert.match(pillDenied.html, /data-merge-blocked="policy_denials"[^>]*>策略拦截 · 不可合入<\/span>/);
+
+  const eligibleRun = makeRun({
+    runId: 'lar-clean',
+    sessionId: 'sess-blocked',
+    phase: 'completed',
+    receipt,
+    worktree: makeWorktree({ branch: 'octopus/lar-clean', baseBranch: 'main', directoryIdentity: '1/22' }),
+  });
+  h.resetHooks();
+  assert.equal(h.render(h.exports.WorktreeMergeBlockedPill, { run: eligibleRun, t: tZh }).html, '');
 });

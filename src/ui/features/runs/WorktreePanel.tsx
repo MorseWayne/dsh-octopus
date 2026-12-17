@@ -6,10 +6,11 @@ import { discardLocalAgentWorktree, fetchLocalAgentDiff, fetchLocalAgentFileDiff
 import { openWorkbench } from "../../octopus-navigation.ts";
 import { readStoredBoolean, readStoredDiffMode, STORAGE_DIFF_HIDE_GENERATED, STORAGE_DIFF_WRAP, writeStoredBoolean, writeStoredDiffMode } from "../../workbench-layout.ts";
 import { ManualMergeButton } from "../../ManualMerge.tsx";
+import { pendingFor, pendingMerges, subscribePending } from "../../pending-merge.ts";
 import type { Translate } from "../../settings-copy.ts";
 import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeFileDiffState } from "../../WorktreeDiffReviewer.tsx";
 import { WorktreeHistory } from "../../WorktreeMergeNotice.tsx";
-import { getActiveWorktreeAction, isOpenCodeEditWorktree, releaseWorktreeAction, sameReviewTree, subscribeWorktreeAction, tryAcquireWorktreeAction } from "../../worktree-state.ts";
+import { getActiveWorktreeAction, isOpenCodeEditWorktree, manualMergeBlockCopy, manualMergeBlockReason, releaseWorktreeAction, sameReviewTree, subscribeWorktreeAction, tryAcquireWorktreeAction } from "../../worktree-state.ts";
 import { ChevronSvg, ExpandDiffIcon } from "./TranscriptRows.tsx";
 
 export interface SharedWorktreeReview {
@@ -308,6 +309,19 @@ export function worktreeSetupChips(worktree: LocalAgentWorktreeInfo, t: Translat
   return setupChips;
 }
 
+export function WorktreeMergeBlockedPill({ run, t }: { run: LocalAgentRunSnapshot | undefined; t: Translate }) {
+  React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
+  if (!run || isOpenCodeEditWorktree(run.worktree) || pendingFor(run)) return null;
+  const reason = manualMergeBlockReason(run);
+  if (!reason) return null;
+  const info = manualMergeBlockCopy(reason, run, t);
+  return (
+    <span className="dtr-sv-pill" data-merge-blocked={reason} data-tone={info.tone} title={info.title}>
+      {info.label}
+    </span>
+  );
+}
+
 /** Compact overview drawer rendered inside the workbench right sidebar; clicking expand or any file launches Full-Page Diff. */
 export function WorktreeInspectorOverview({
   runId,
@@ -469,6 +483,7 @@ export function WorktreeInspectorOverview({
           <div className="oct-ins-actions">
             <ManualMergeButton run={review.run} t={t} className="dtr-sv-btn dtr-sv-btn-primary" onChange={review.merged}
               disabled={review.busyAction !== null || review.diffData?.hasChanges === false}/>
+            <WorktreeMergeBlockedPill run={review.run} t={t} />
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-danger"
@@ -737,6 +752,7 @@ export function WorktreePanel({
               <>
                 <ManualMergeButton run={review.run} t={t} className="dtr-sv-btn dtr-sv-btn-primary" onChange={review.merged}
                   disabled={review.busyAction !== null || diffData?.hasChanges === false}/>
+                <WorktreeMergeBlockedPill run={review.run} t={t} />
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-danger"

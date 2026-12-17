@@ -645,25 +645,30 @@ test('shipped client registers native slots, navigates the global layout and ret
       const requestCount = requests.length;
       const single = renderDock();
       assert.equal(requests.length, requestCount);
-      assert.match(single, /<details class="wt-task-panel">/);
-      for (const pattern of [/>Fix toolbar</, />View Diff</, /data-manual-merge="first"/, />Discard</]) assert.match(single, pattern);
+      assert.doesNotMatch(single, /<details class="wt-task-panel">/);
+      for (const pattern of [/>Fix toolbar</, />toolbar</, />View Diff</, /data-manual-merge="first"/, />Discard</]) assert.match(single, pattern);
       assert.doesNotMatch(single, /Foreign leak/);
       assert.match(single, /<div class="wt-dock-shell"/);
-      assert.match(single, /<li\b[^>]*\bdata-run-id="first"/);
+      assert.match(single, /<div class="wt-tray"/);
+      assert.match(single, /<div\b[^>]*class="wt-task wt-task-single"[^>]*\bdata-run-id="first"/);
       await publish({ ...run, worktree: { ...run.worktree, status: 'merged' } });
       assert.match(renderDock(), /Merge history/);
       await publish(run, foreignRun);
       const activity = slots.get('conversation.session.panel.section/local-agent-review')!;
       const sidebar = renderToStaticMarkup(React.createElement(activity, { sessionId, t }));
       assert.doesNotMatch(sidebar, /Foreign leak/);
+      assert.match(sidebar, /<details class="wt-task-panel" open=""/);
       assert.equal(sidebar.split('>Fix toolbar<').length - 1, 1);
       assert.match(sidebar, />Discard</);
       await publish(run, ...Array.from({ length: 11 }, (_, i) => ({
         ...run, runId: 'menu-' + i, finishedAt: i + 2, description: 'Fix menu ' + i,
       })));
-      assert.equal((renderDock().match(/<li\b[^>]*\bdata-run-id="/g) ?? []).length, 12);
-      assert.match(renderDock(), />Fix menu 10</);
-      assert.match(renderDock(), />Discard</);
+      const multi = renderDock();
+      assert.match(multi, /<details class="wt-task-panel">/);
+      assert.match(multi, /<span class="wt-count-pill">12<\/span>/);
+      assert.equal((multi.match(/<li\b[^>]*\bdata-run-id="/g) ?? []).length, 12);
+      assert.match(multi, />Fix menu 10</);
+      assert.match(multi, />Discard</);
       const delegate = slots.get('tool.call.toolview/local_agent_delegate')!;
       const renderDelegate = () => renderToStaticMarkup(React.createElement(delegate, {
         t, sessionId, phase: 'result', useDisclosure: () => ({ expanded: false, toggle() {} }),
