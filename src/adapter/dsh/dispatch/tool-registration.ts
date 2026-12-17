@@ -282,7 +282,10 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         const catalog = agents.flatMap(a => a.models.map(m => ({ agent: a.id, model: m.id, efforts: m.efforts })));
         return JSON.parse(JSON.stringify({ mode: 'coordinator', allowWrite: false,
           writePolicy: coordinatorPlanning(host.ctx, agent) || writePolicy === 'read-only' ? 'read-only' : 'worktree',
-          agents: agents.map(({ id, enabled, available, code }) => ({ id, enabled, available, code })),
+          agents: agents.map(({ id, enabled, available, code, quota }) => ({
+            id, enabled, available, code,
+            ...(quota?.status === 'exhausted' ? { quotaState: 'exhausted' as const } : {}),
+          })),
           ...pageItems(catalog, args.offset ?? 0) }));
       }
       return JSON.parse(JSON.stringify({
@@ -308,8 +311,10 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           manifest: s.manifest ?? host.adapterRegistry.get(s.id).manifest,
           ...(s.accounts ? { accounts: s.accounts.map(({ modelCapabilities: _mc, modelEfforts: _me, ...a }) => ({ ...a,
             quotaState: s.manifest?.quotaGranularity === 'none' ? 'unknown' : a.quotaState ?? a.quota?.status ?? 'unknown' })) } : {}),
-          quotaState: s.manifest?.quotaGranularity === 'none' ? 'unknown' : s.quota?.status ?? 'unknown',
-          ...(s.manifest?.quotaGranularity !== 'none' && s.quota ? { quota: s.quota } : {}),
+          quotaState: s.manifest?.quotaGranularity === 'none'
+            ? (s.quota?.status === 'exhausted' ? 'exhausted' : 'unknown')
+            : s.quota?.status ?? 'unknown',
+          ...((s.manifest?.quotaGranularity !== 'none' || s.quota?.status === 'exhausted') && s.quota ? { quota: s.quota } : {}),
           ...(s.coInstallConflict ? { coInstallConflict: s.coInstallConflict } : {}),
           ...(s.error ? { error: s.error } : {}),
           models: s.models.map(m => ({

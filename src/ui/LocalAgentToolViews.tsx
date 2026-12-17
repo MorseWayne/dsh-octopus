@@ -1,4 +1,4 @@
-import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
+import { formatOpenCodeDiagnostic, isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
 import { openCodeModelDetail } from './route-models.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import { RouteEvidence, routeEvidenceStyles } from './RouteEvidence.tsx';
@@ -417,7 +417,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
   const receipt = data?.receipt ?? (isError ? undefined : liveRun?.receipt);
   const code = (receipt as { code?: unknown } | undefined)?.code;
-  const diagnostic = isOpenCodeCode(code) ? openCodeMessage(code, t('language') === 'zh') : undefined;
+  const diagnostic = isOpenCodeCode(code)
+    ? formatOpenCodeDiagnostic(code, data?.error ?? liveRun?.error, t('language') === 'zh')
+    : undefined;
   const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
   const dotState = settledPhase === 'killed'
     ? 'warning'

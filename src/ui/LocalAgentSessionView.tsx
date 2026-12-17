@@ -1,4 +1,4 @@
-import { isOpenCodeCode, isPaidZenModel, openCodeMessage } from '../core/opencode.ts';
+import { formatOpenCodeDiagnostic, isOpenCodeCode, isPaidZenModel } from '../core/opencode.ts';
 import { WorktreeHistory, worktreeHistoryStyles } from './WorktreeMergeNotice.tsx';
 import { ManualMergeButton } from './ManualMerge.tsx';
 import { pendingPublication } from '../core/local-agent-runs.ts';
@@ -158,7 +158,7 @@ const SessionTranscriptList = React.memo(function SessionTranscriptList({
             <div key={item.id} className="dtr-sv-status" data-tone={item.tone ?? 'neutral'}>
               <span>▸ {item.title}</span>
               {item.detail && <span className="dtr-sv-status-detail">
-                {isOpenCodeCode(item.code) ? openCodeMessage(item.code, t('language') === 'zh') : item.detail}
+                {isOpenCodeCode(item.code) ? formatOpenCodeDiagnostic(item.code, item.detail, t('language') === 'zh') : item.detail}
               </span>}
             </div>
           );

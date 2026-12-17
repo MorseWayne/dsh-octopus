@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createOpenCodeAdapter } from '../src/adapter/agents/opencode-adapter.ts';
 import {
+  DEFAULT_OPENCODE_AUTH_COOLDOWN_MS,
+  DEFAULT_OPENCODE_QUOTA_COOLDOWN_MS,
+  DEFAULT_OPENCODE_RATE_LIMIT_COOLDOWN_MS,
   createOpenCodeAuthCooldown,
   providerPrefixOfModel,
   readConfiguredOpenCodeDefaultModel,
@@ -20,6 +23,13 @@ import {
   executorInputRefusal,
   hostMcpBridgeKind,
 } from '../src/core/agent-adapter.ts';
+import {
+  LocalCandidatesUnavailable,
+  createDefaultLocalAgentsConfig,
+  selectLocalAgentTarget,
+  type LocalAgentStatus,
+} from '../src/core/local-agents.ts';
+import { formatOpenCodeDiagnostic } from '../src/core/opencode.ts';
 import { withLoginModels } from '../src/core/opencode-login.ts';
 
 function passthroughConfinement(): AgentConfinement {
@@ -489,4 +499,247 @@ if(process.argv[4] === 'old') { fs.writeSync(2, 'Unknown command delete'); proce
   symlinkSync(shared, data);
   await assert.rejects(dialect.buildLaunch(input), /opencode_data_directory/);
   assert.equal(readFileSync(db, 'utf8'), 'private');
+});
+
+test('OpenCode classifies HTTP 402 provider.quota, preserves sanitized upstream detail, and redacts secrets', () => {
+  const quotaMsg =
+    "You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset.";
+
+  // 1. Flat provider.quota payload with HTTP 402 (OpenCode 2.5.x shape).
+  const flat402 = new AcpRpcError(-32603, 'Internal error', {
+    type: 'provider.quota',
+    status: 402,
+    message: quotaMsg,
+    response: { body: JSON.stringify({ error: { message: quotaMsg } }) },
+  });
+  const mappedFlat = mapOpenCodeError(flat402);
+  assert.equal(mappedFlat.code, 'opencode_quota');
+  assert.equal(mappedFlat.detail, quotaMsg);
+  assert.match(mappedFlat.message, /^\[opencode_quota\] /);
+  assert.match(mappedFlat.message, /monthly Google AI Ultra allowance/);
+
+  // 2. Nested JSON string inside data.response.body or data.details.
+  const nested402 = new AcpRpcError(-32603, 'Internal error', {
+    details: JSON.stringify({ error: { type: 'provider.quota', status: 402, message: quotaMsg } }),
+  });
+  const mappedNested = mapOpenCodeError(nested402);
+  assert.equal(mappedNested.code, 'opencode_quota');
+  assert.match(mappedNested.message, /monthly Google AI Ultra allowance/);
+
+  // 3. HTTP 429 rate limit classifies as opencode_rate_limit with detail.
+  const rate429 = new AcpRpcError(-32603, 'Internal error', {
+    status: 429,
+    message: 'Too Many Requests: retry after 60s',
+  });
+  const mapped429 = mapOpenCodeError(rate429);
+  assert.equal(mapped429.code, 'opencode_rate_limit');
+  assert.match(mapped429.message, /Too Many Requests: retry after 60s/);
+
+  // 4. Secrets inside upstream RPC messages are redacted before surfacing.
+  const secretErr = new AcpRpcError(-32603, 'Internal error', {
+    status: 401,
+    message: 'Invalid token sk-live-secret1234567890 and Bearer abcdefghijklmnop',
+  });
+  const mappedSecret = mapOpenCodeError(secretErr);
+  assert.equal(mappedSecret.code, 'opencode_auth');
+  assert.doesNotMatch(mappedSecret.message, /sk-live-secret|abcdefghijklmnop/);
+  assert.match(mappedSecret.message, /\[REDACTED\]/);
+
+  // 5. Generic "Internal error" without useful upstream detail does not append noisy suffix.
+  const genericErr = new AcpRpcError(-32603, 'Internal error');
+  const mappedGeneric = mapOpenCodeError(genericErr);
+  assert.equal(mappedGeneric.code, 'opencode_upstream');
+  assert.equal(mappedGeneric.detail, undefined);
+  assert.doesNotMatch(mappedGeneric.message, / — /);
+
+  // 6. Localized UI formatting preserves sanitized upstream detail for host-formatted errors,
+  //    but rejects unformatted raw strings.
+  const zhQuota = formatOpenCodeDiagnostic('opencode_quota', mappedFlat.message, true);
+  assert.match(zhQuota, /配额已耗尽/);
+  assert.match(zhQuota, /monthly Google AI Ultra allowance/);
+  const rejectedRaw = formatOpenCodeDiagnostic('opencode_rate_limit', 'sk-synthetic-diagnostic', true);
+  assert.match(rejectedRaw, /检查额度/);
+  assert.doesNotMatch(rejectedRaw, /sk-synthetic/);
+});
+
+test('OpenCode quota exhaustion cools down provider, survives routine probes, and falls back to healthy agent', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'oc-quota-fallback-'));
+  const stateDir = join(base, 'state');
+  const cwd = join(base, 'repo');
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  // 1. Per-reason TTLs and stricter-cooldown preservation.
+  const unitCooldown = createOpenCodeAuthCooldown();
+  unitCooldown.recordFailure('google-ai-plan/gemini-4-neon', 'quota', 1_000);
+  // Shorter rate_limit does not shorten an active quota cooldown.
+  unitCooldown.recordFailure('google-ai-plan/gemini-4-neon', 'rate_limit', 2_000);
+  assert.equal(
+    unitCooldown.isCooledDown('google-ai-plan/gemini-4-neon', 1_000 + DEFAULT_OPENCODE_RATE_LIMIT_COOLDOWN_MS + 5_000),
+    true,
+  );
+  assert.equal(
+    unitCooldown.isCooledDown('google-ai-plan/gemini-4-neon', 1_000 + DEFAULT_OPENCODE_QUOTA_COOLDOWN_MS + 1),
+    false,
+  );
+  unitCooldown.recordFailure('anthropic/claude-sonnet', 'auth', 1_000);
+  assert.equal(
+    unitCooldown.isCooledDown('anthropic/claude-sonnet', 1_000 + DEFAULT_OPENCODE_AUTH_COOLDOWN_MS - 1),
+    true,
+  );
+
+  // 2. End-to-end adapter + router fallback when sole OpenCode provider hits HTTP 402.
+  const quotaMockCli = join(base, 'mock-opencode-402.mjs');
+  writeFileSync(
+    quotaMockCli,
+    `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'opencode', version: '2.5.1' },
+        agentCapabilities: { loadSession: true, mcpCapabilities: { http: true }, promptCapabilities: { image: true } },
+      },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'ses_quota_402' } }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/set_config_option') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      error: {
+        code: -32603,
+        message: 'Internal error',
+        data: {
+          type: 'provider.quota',
+          status: 402,
+          message: "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+        },
+      },
+    }) + '\\n');
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const cooldown = createOpenCodeAuthCooldown({ quota: 60_000 });
+  const fakeLogin = {
+    async load() {},
+    forget() {},
+    project(baseStatus: LocalAgentStatus) {
+      return withLoginModels(
+        baseStatus,
+        ['google-ai-plan/gemini-4-neon'],
+        undefined,
+        [{ model: 'google-ai-plan/gemini-4-neon', image: true, efforts: ['high'] }],
+        'google-ai-plan/gemini-4-neon',
+      );
+    },
+  };
+  const adapter = createOpenCodeAdapter(stateDir, {
+    confinement: passthroughConfinement(),
+    login: fakeLogin as never,
+    authCooldown: cooldown,
+  });
+
+  const config = createDefaultLocalAgentsConfig();
+  config.agents.opencode = { enabled: true, command: quotaMockCli, autoParticipate: true };
+  const codexStatus: LocalAgentStatus = {
+    id: 'codex',
+    label: 'Codex',
+    enabled: true,
+    available: true,
+    signedIn: true,
+    probedAt: Date.now(),
+    manifest: BUILTIN_AGENT_MANIFESTS.codex,
+    models: [{ id: 'gpt-6.3-astra', label: 'gpt-6.3-astra', efforts: ['high'], isDefault: true }],
+  };
+  const scenarioRoutes = {
+    'visual-engineering': {
+      primary: { channel: 'local' as const, agent: 'opencode', model: 'google-ai-plan/gemini-4-neon' },
+      fallback: { channel: 'local' as const, agent: 'codex', model: 'gpt-6.3-astra' },
+      effort: 'high',
+    },
+  };
+  const selectionInput = {
+    category: 'visual-engineering',
+    scenarioRoutes,
+    scenario: { workload: 'repository-code' as const, depth: 'routine' as const, focus: 'none' as const, image: false, minContextTokens: 0 },
+  };
+
+  const initialProbe = await adapter.probe(config.agents.opencode, { nativeStorage: 'isolated', stateDir });
+  const initialOpenCode = adapter.nativeLogin!.project(initialProbe, 'isolated');
+  assert.equal(initialOpenCode.quota, undefined);
+  const before = selectLocalAgentTarget(config, [initialOpenCode, codexStatus], selectionInput);
+  assert.equal(before.agent, 'opencode');
+  assert.equal(before.selectionMode, 'scenario-primary');
+
+  // Execute a real ACP turn that hits HTTP 402 provider.quota.
+  await assert.rejects(
+    adapter.executeTurn({
+      agent: 'opencode',
+      command: quotaMockCli,
+      cliModel: 'google-ai-plan/gemini-4-neon',
+      cliEffort: 'high',
+      prompt: 'Inspect',
+      cwd,
+      allowWrite: false,
+      timeoutMs: 10_000,
+      signal: new AbortController().signal,
+      nativeStorage: 'isolated',
+      stateDir,
+    }),
+    err => {
+      assert.equal((err as { code?: string }).code, 'opencode_quota');
+      assert.match((err as Error).message, /monthly Google AI Ultra allowance/);
+      return true;
+    },
+  );
+  assert.equal(cooldown.isCooledDown('google-ai-plan/gemini-4-neon'), true);
+
+  // Routine non-manual probe MUST NOT clear active quota cooldown.
+  const routineProbe = await adapter.probe(config.agents.opencode, { nativeStorage: 'isolated', stateDir });
+  const exhaustedOpenCode = adapter.nativeLogin!.project(routineProbe, 'isolated');
+  assert.equal(exhaustedOpenCode.quota?.status, 'exhausted');
+  assert.equal(exhaustedOpenCode.models.length, 1);
+
+  // Automatic routing skips exhausted OpenCode primary and falls back to Codex!
+  const after = selectLocalAgentTarget(config, [exhaustedOpenCode, codexStatus], selectionInput);
+  assert.equal(after.agent, 'codex');
+  assert.equal(after.model, 'gpt-6.3-astra');
+  assert.equal(after.selectionMode, 'scenario-fallback');
+  assert.ok(after.explanation.excluded.some(e => e.agent === 'opencode' && e.reason === 'account-exhausted'));
+
+  // Without a healthy fallback, routing fails fast with LocalCandidatesUnavailable.
+  assert.throws(
+    () => selectLocalAgentTarget(config, [exhaustedOpenCode], selectionInput),
+    err => err instanceof LocalCandidatesUnavailable && /exhausted/i.test(err.message),
+  );
+
+  // Explicit manual refresh clears cooldown and restores OpenCode primary.
+  const refreshedProbe = await adapter.probe(config.agents.opencode, {
+    nativeStorage: 'isolated',
+    stateDir,
+    manualRefresh: true,
+  });
+  const recoveredOpenCode = adapter.nativeLogin!.project(refreshedProbe, 'isolated');
+  assert.equal(recoveredOpenCode.quota, undefined);
+  const restored = selectLocalAgentTarget(config, [recoveredOpenCode, codexStatus], selectionInput);
+  assert.equal(restored.agent, 'opencode');
+  assert.equal(restored.selectionMode, 'scenario-primary');
 });

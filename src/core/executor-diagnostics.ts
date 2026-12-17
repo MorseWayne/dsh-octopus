@@ -536,6 +536,9 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
       }
       return make('probe-failed', 'probe-endpoint-error', 'refresh-detection');
     }
+    if (status.quota?.status === 'exhausted') {
+      return make('quota-exhausted', 'quota-exhausted', 'refresh-detection');
+    }
     return make('ready', 'ready-passwordless', 'none');
   }
 

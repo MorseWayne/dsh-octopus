@@ -1440,6 +1440,7 @@ export class LocalAgentTools {
         includeNativeLogin: includeNativeLogin && nativeEligible,
         forceRefresh: args.refresh === true || constraints.requiresMcpBridge === true ||
           (nativeEligible && writeBoundary === 'read-only' && constraints.requiresShell === true),
+        ...(args.refresh === true && { manualRefresh: true }),
         ...(requestedAgent && { boundAgent: requestedAgent }),
         dispatch: requestedAgent ?? 'auto' });
       runSignal.throwIfAborted();

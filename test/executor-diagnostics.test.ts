@@ -775,3 +775,44 @@ test('All agents show the global write policy and OpenCode retains per-model edi
   }));
   assert.match(html,/opencode\/fixture.*免密.*免费.*支持写入/);
 });
+
+test('OpenCode quota exhaustion surfaces sanitized upstream detail in delegate card and quota-exhausted in diagnostics', async () => {
+  const mod = await loadNativeUiModule('src/ui/LocalAgentToolViews.tsx');
+  const view = mod.exports.LocalAgentDelegateToolView as React.ComponentType<Record<string, unknown>>;
+  const failure = {
+    runId: 'lar-402000000001',
+    turn: 1,
+    status: 'failed',
+    error: "[opencode_quota] OpenCode provider quota exhausted (HTTP 402). — You've reached your monthly Google AI Ultra allowance (key sk-secret1234567890)",
+    receipt: { code: 'opencode_quota', source: 'upstream', delivery: 'missing' },
+  };
+  for (const locale of ['en', 'zh'] as const) {
+    const html = mod.render(React.createElement(view, {
+      phase: 'result', t: makeT(locale), useDisclosure: () => ({ expanded: true, toggle() {} }),
+      block: { isError: true, call: { argsRaw: '{"agent":"opencode"}' },
+        content: [{ type: 'text', text: 'Error: ' + JSON.stringify(failure) }] },
+    }));
+    assert.match(html, /opencode_quota/);
+    assert.match(html, locale === 'zh' ? /配额已耗尽/ : /quota exhausted/);
+    assert.match(html, /monthly Google AI Ultra allowance/);
+    assert.doesNotMatch(html, /sk-secret1234567890/);
+  }
+
+  const saved = createDefaultLocalAgentsConfig();
+  saved.agents.opencode = { enabled: true, command: '/fixture/opencode' };
+  const exhaustedStatus: LocalAgentStatus = {
+    id: 'opencode',
+    label: 'OpenCode',
+    enabled: true,
+    available: true,
+    version: '2.5.1',
+    probedAt: Date.now(),
+    manifest: BUILTIN_AGENT_MANIFESTS.opencode,
+    declared: { image: true, fork: false, loadSession: true, resume: true, httpMcp: true },
+    models: [{ id: 'google-ai-plan/gemini-4-neon', label: 'google-ai-plan/gemini-4-neon', efforts: ['high'], imageInput: true,
+      openCode: { origin: 'native', anonymous: false, price: 'unknown', workspaceTool: true } }],
+    quota: { status: 'exhausted', windows: [], probedAt: Date.now(), resetsAt: Date.now() + 60_000 },
+  };
+  const diag = deriveExecutorDiagnostics({ id: 'opencode', status: exhaustedStatus, savedConfig: saved });
+  assert.equal(diag.state, 'quota-exhausted');
+});

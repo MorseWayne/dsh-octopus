@@ -71,8 +71,21 @@ export function createOpenCodeAdapter(
 
   const applyModelPreferences = (status: LocalAgentStatus, mode: NativeStorage): LocalAgentStatus => {
     if (!status.models.length) return status;
+    const now = Date.now();
     // Preserve exact row object references so WeakMap login leases remain valid.
-    const filtered = cooldown[mode].filterHealthyModels(status.models);
+    const exhaustion = cooldown[mode].allModelsCooledDown(status.models, now);
+    if (exhaustion.exhausted) {
+      return {
+        ...status,
+        quota: {
+          status: 'exhausted',
+          windows: [],
+          probedAt: now,
+          ...(exhaustion.resetsAt !== undefined ? { resetsAt: exhaustion.resetsAt } : {}),
+        },
+      };
+    }
+    const filtered = cooldown[mode].filterHealthyModels(status.models, now);
     return filtered.length === status.models.length ? status : { ...status, models: filtered };
   };
 
@@ -114,7 +127,7 @@ export function createOpenCodeAdapter(
     async probe(entry, options): Promise<LocalAgentStatus> {
       const mode = options?.nativeStorage ?? DEFAULT_NATIVE_STORAGE;
       const inheritHostConfig = options?.inheritHostConfig ?? adapterOptions.inheritHostConfig?.() ?? true;
-      cooldown[mode].clear();
+      if (options?.manualRefresh) cooldown[mode].clear();
       if (inheritHostConfig) {
         const configHome = prepareOpenCodeConfigHome({ stateDir, nativeStorage: mode, inheritHostConfig });
         defaults[mode] = adapterOptions.defaultModel ?? (configHome ? readConfiguredOpenCodeDefaultModel(configHome) : undefined);
@@ -270,19 +283,24 @@ export function createOpenCodeAdapter(
         };
       };
 
+      const effectiveModel = run.cliModel || defaults[storage];
       try {
         const result = run.turnSkill
           ? await run.turnSkill(run.cliModel, signal, skillBody =>
               executeWithPrompt(`${run.prompt}\n\n${skillBody}`),
             )
           : await executeWithPrompt(run.prompt);
-        authCooldown.recordSuccess(run.cliModel);
+        authCooldown.recordSuccess(effectiveModel);
         return result;
       } catch (error) {
         if (signal.aborted) throw openCodeAbort(signal);
         const mapped = mapOpenCodeError(error, signal);
-        if (mapped.code === 'opencode_auth' || mapped.code === 'opencode_forbidden') {
-          authCooldown.recordAuthFailure(run.cliModel);
+        if (mapped.code === 'opencode_quota') {
+          authCooldown.recordFailure(effectiveModel, 'quota');
+        } else if (mapped.code === 'opencode_rate_limit') {
+          authCooldown.recordFailure(effectiveModel, 'rate_limit');
+        } else if (mapped.code === 'opencode_auth' || mapped.code === 'opencode_forbidden') {
+          authCooldown.recordFailure(effectiveModel, 'auth');
         }
         throw mapped;
       }

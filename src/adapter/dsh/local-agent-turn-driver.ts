@@ -162,7 +162,7 @@ export class LocalAgentTurnDriver {
         const saved = this.tracker.finish(runId, {
           source, ...(err instanceof OpenCodeFailure ? { code: err.code } : {}),
           ...(err instanceof LocalTurnFailure ? { policyDenials: err.policyDenials } : {}),
-          phase: source === 'host_cancel' || source === 'peer_cancel' ? 'killed' : 'failed', error: message, phaseDetail: truncateRunText(message, 140),
+          phase: source === 'host_cancel' || source === 'peer_cancel' ? 'killed' : 'failed', error: message, phaseDetail: truncateRunText(message, 180),
         }, turn);
         if (entry.notify && saved) this.deliver(entry, saved);
         if (saved) {

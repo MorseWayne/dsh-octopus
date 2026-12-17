@@ -30,7 +30,12 @@ export async function probeSingleLocalAgent(id: LocalAgentId, config: LocalAgent
   });
 }
 
-export type LocalAgentProbeFn = (id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal) => Promise<LocalAgentStatus>;
+export type LocalAgentProbeFn = (
+  id: LocalAgentId,
+  config: LocalAgentsConfig,
+  signal?: AbortSignal,
+  options?: { manualRefresh?: boolean },
+) => Promise<LocalAgentStatus>;
 
 export class LocalAgentDiscovery {
   readonly adapterRegistry: AgentAdapterRegistry;
@@ -43,11 +48,12 @@ export class LocalAgentDiscovery {
 
   constructor(options?: AdapterOptions & { stateDir?: string | undefined; probeFn?: LocalAgentProbeFn; ttlMs?: number }) {
     this.adapterRegistry = resolveAdapterRegistry(options);
-    this.probeFn = options?.probeFn ?? ((id, config, signal) => this.adapterRegistry.get(id)
+    this.probeFn = options?.probeFn ?? ((id, config, signal, probeOptions) => this.adapterRegistry.get(id)
       .probe(config.agents[id] ?? { enabled: true }, {
         nativeStorage: sessionStorageFor(config, id),
         ...(id === 'codex' || id === 'agy' || id === 'opencode' ? { inheritHostConfig: inheritHostConfigFor(config, id) } : {}),
         ...(signal && { signal }), ...(options?.stateDir && { stateDir: options.stateDir }),
+        ...(probeOptions?.manualRefresh && { manualRefresh: true }),
       }));
     this.ttlMs = options?.ttlMs ?? LOCAL_AGENT_STATUS_TTL_MS;
   }
@@ -119,7 +125,7 @@ export class LocalAgentDiscovery {
     this.inflight.clear();
   }
 
-  private async probe(id: string, config: LocalAgentsConfig, signal: AbortSignal, allowDisabledDiagnostics = true): Promise<LocalAgentStatus> {
+  private async probe(id: string, config: LocalAgentsConfig, signal: AbortSignal, allowDisabledDiagnostics = true, manualRefresh = false): Promise<LocalAgentStatus> {
     const { manifest } = this.adapterRegistry.get(id);
     const enabled = localAgentEnabled(config, id, manifest);
     const base = { id, manifest, label: manifest.label, enabled, available: false, models: [], probedAt: Date.now() };
@@ -127,7 +133,7 @@ export class LocalAgentDiscovery {
     // but routing/dispatch probes never spawn processes for disabled agents.
     if (!enabled && (!allowDisabledDiagnostics || !participatesInRoute(id, manifest, {}))) return base;
     try {
-      const status = await this.probeFn(id, config, signal);
+      const status = await this.probeFn(id, config, signal, manualRefresh ? { manualRefresh: true } : undefined);
       return { ...status, id, enabled: enabled && status.enabled !== false, atlasProvider: manifest.atlasProvider };
     } catch {
       signal.throwIfAborted();
@@ -136,7 +142,7 @@ export class LocalAgentDiscovery {
   }
 
   async probeAll(config: LocalAgentsConfig, options?: {
-    forceRefresh?: boolean; route?: LocalAgentParticipationRequest; dispatch?: LocalAgentId | 'auto'; signal?: AbortSignal;
+    forceRefresh?: boolean; manualRefresh?: boolean; route?: LocalAgentParticipationRequest; dispatch?: LocalAgentId | 'auto'; signal?: AbortSignal;
     /** Recheck the bound executor without probing unrelated candidates. */
     boundAgent?: LocalAgentId;
     /** Legacy automatic-probe selector. New callers pass route. */
@@ -159,6 +165,7 @@ export class LocalAgentDiscovery {
       route = target === 'auto' ? {} : { agent: target };
     }
     const isDispatchRoute = Boolean(route || options?.boundAgent);
+    const manualRefresh = options?.manualRefresh ?? (!isDispatchRoute && options?.forceRefresh === true);
     const ids = this.adapterRegistry.ids().filter(id => {
       if (options?.boundAgent) return id === options.boundAgent;
       return !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
@@ -190,7 +197,7 @@ export class LocalAgentDiscovery {
       // resolve to a different binary by the time a user submits a key.
       const target = id === 'opencode' && config.agents[id]?.enabled
         ? commandTarget(resolveLocalAgentCommand(id, config.agents[id].command).command) : undefined;
-      const flight = this.probe(id, config, generation, !isDispatchRoute).then(status => {
+      const flight = this.probe(id, config, generation, !isDispatchRoute, manualRefresh).then(status => {
         if (!generation.aborted) this.cached.set(id, { status, checkedAt: Date.now(), target });
         return status;
       }).finally(() => { if (!generation.aborted) this.inflight.delete(id); });

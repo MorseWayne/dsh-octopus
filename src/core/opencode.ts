@@ -1,5 +1,6 @@
 import type { LocalAgentModelEntry, LocalAgentStatus } from './local-agents.ts';
 import type { ScenarioRouteRule } from './scenario-routing.ts';
+import { redactCredentials } from './agy-sanitize.ts';
 import { OPENCODE_PAID_DURATION_MS, type ZenPaidGrant } from './local-agent-accounts.ts';
 import { LocalTurnFailure } from './local-turn-failure.ts';
 import { localModelRef } from './opencode-local.ts';
@@ -229,6 +230,8 @@ const failures = {
     'OpenCode 认证失败。请检查所选供应商的登录状态，勿在聊天中粘贴密钥。'],
   opencode_forbidden: ['upstream', 'OpenCode provider denied access. Check model permissions for this identity.',
     '服务商拒绝访问。请检查当前身份能否使用此模型。'],
+  opencode_quota: ['upstream', 'OpenCode provider quota exhausted (HTTP 402). Switch provider/API key or wait for quota reset.',
+    'OpenCode 服务商配额已耗尽（HTTP 402）。请切换服务商/API Key 或等待额度重置。'],
   opencode_rate_limit: ['upstream', 'OpenCode rate limited (HTTP 429). Check quota and wait for the limit to reset before deciding whether to retry.',
     'OpenCode 限流（HTTP 429）。请检查额度，等限制解除后再决定是否重试。'],
   opencode_mcp_handshake: ['host', 'OpenCode HTTP MCP handshake failed or tools/list was not confirmed. Refresh detection and check shared tools.',
@@ -295,6 +298,49 @@ export function openCodeMessage(code: OpenCodeCode, zh = false) {
   return `[${code}] ${openCodeDescription(code, zh)}`;
 }
 
+const UPSTREAM_DETAIL_CODES: ReadonlySet<OpenCodeCode> = new Set([
+  'opencode_quota',
+  'opencode_rate_limit',
+  'opencode_upstream',
+  'opencode_forbidden',
+  'opencode_auth',
+  'opencode_model',
+]);
+
+const GENERIC_UPSTREAM_DETAIL_RE = /^(?:internal error|unknown error|request failed|server error|\[REDACTED\])$/i;
+const EXTRA_SECRET_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b/g;
+
+/** Redact credentials and collapse whitespace while keeping the leading human-readable error message. */
+export function sanitizeOpenCodeUpstreamDetail(raw: unknown, maxChars = 240): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = redactCredentials(raw)
+    .replace(EXTRA_SECRET_RE, '[REDACTED]')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  if (!cleaned || GENERIC_UPSTREAM_DETAIL_RE.test(cleaned)) return undefined;
+  if (maxChars > 3 && cleaned.length > maxChars) {
+    return `${cleaned.slice(0, maxChars - 3).trimEnd()}...`;
+  }
+  return cleaned;
+}
+
+/** Extract a host-formatted, redacted upstream detail suffix (`[code] ... — <detail>`). */
+export function extractOpenCodeDetail(code: OpenCodeCode, rawMessage: unknown): string | undefined {
+  if (!UPSTREAM_DETAIL_CODES.has(code) || typeof rawMessage !== 'string') return undefined;
+  if (!rawMessage.startsWith(`[${code}] `)) return undefined;
+  const sep = rawMessage.indexOf(' — ');
+  if (sep < 0) return undefined;
+  return sanitizeOpenCodeUpstreamDetail(rawMessage.slice(sep + 3));
+}
+
+/** Format a localized OpenCode diagnostic while safely retaining host-sanitized upstream details. */
+export function formatOpenCodeDiagnostic(code: OpenCodeCode, rawMessage: unknown, zh = false): string {
+  const base = openCodeMessage(code, zh);
+  const detail = extractOpenCodeDetail(code, rawMessage);
+  return detail ? `${base} — ${detail}` : base;
+}
+
 type GuardStage = 'arm' | 'before_tool' | 'after_tool' | 'submit' | 'finish' | 'commit';
 type GuardReason = 'policy' | 'workspace' | 'login' | 'turn' | 'model';
 
@@ -303,14 +349,23 @@ export class OpenCodeFailure extends LocalTurnFailure {
   declare readonly guardReason?: GuardReason;
   readonly code: OpenCodeCode;
   declare readonly serviceReason?: ServiceDiagnosticReason;
-  constructor(code: OpenCodeCode, reason?: ServiceDiagnosticReason, guard?: { stage: GuardStage; reason: GuardReason }) {
-    super(failures[code][0], openCodeMessage(code) + (guard ? ' [' + guard.stage + '/' + guard.reason + ']' : ''), code === 'opencode_denied' ? 1 : 0);
+  declare readonly detail?: string;
+  constructor(
+    code: OpenCodeCode,
+    reason?: ServiceDiagnosticReason,
+    guard?: { stage: GuardStage; reason: GuardReason },
+    detail?: string,
+  ) {
+    const safeDetail = UPSTREAM_DETAIL_CODES.has(code) ? sanitizeOpenCodeUpstreamDetail(detail) : undefined;
+    const suffix = `${guard ? ' [' + guard.stage + '/' + guard.reason + ']' : ''}${safeDetail ? ' — ' + safeDetail : ''}`;
+    super(failures[code][0], openCodeMessage(code) + suffix, code === 'opencode_denied' ? 1 : 0);
     this.code = code;
     if (guard) {
       this.guardStage = guard.stage;
       this.guardReason = guard.reason;
     }
     if (code === 'opencode_service' && isServiceDiagnosticReason(reason)) this.serviceReason = reason;
+    if (safeDetail) this.detail = safeDetail;
   }
 }
 

@@ -152,31 +152,144 @@ export function buildOpenCodeEnv(
   return sharedEnv;
 }
 
-function mapRpcError(error: AcpRpcError): OpenCodeCode {
-  const data = isObject(error.data) ? error.data : {};
-  const status = data.status ?? data.statusCode;
-  const text = `${error.message} ${typeof data.message === 'string' ? data.message : ''}`;
-  if (status === 429 || data.code === 'provider.free-limit') return 'opencode_rate_limit';
-  if (status === 403) return 'opencode_forbidden';
-  if (status === 408 || status === 504) return 'opencode_timeout';
+const GENERIC_RPC_MESSAGE_RE = /^(?:internal error|unknown error|request failed|server error)$/i;
+
+function parseHttpStatus(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599) return value;
+  if (typeof value === 'string' && /^\d{3}$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    if (parsed >= 100 && parsed <= 599) return parsed;
+  }
+  return undefined;
+}
+
+interface ExtractedRpcError {
+  status?: number | undefined;
+  types: string[];
+  detail?: string | undefined;
+  combinedText: string;
+}
+
+function extractRpcErrorInfo(error: AcpRpcError): ExtractedRpcError {
+  let status: number | undefined;
+  const types: string[] = [];
+  const messages: string[] = [];
+  const seen = new Set<unknown>();
+
+  const pushMessage = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (!messages.includes(trimmed)) messages.push(trimmed);
+  };
+
+  const pushType = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed && !types.includes(trimmed)) types.push(trimmed);
+  };
+
+  const inspect = (value: unknown, depth: number): void => {
+    if (value === null || value === undefined || depth > 3) return;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (isObject(parsed)) {
+            inspect(parsed, depth + 1);
+            return;
+          }
+        } catch {
+          // Not JSON; fall through as plain error text.
+        }
+      }
+      pushMessage(trimmed);
+      return;
+    }
+    if (!isObject(value) || seen.has(value)) return;
+    seen.add(value);
+
+    status ??= parseHttpStatus(value.status) ?? parseHttpStatus(value.statusCode);
+    pushType(value.type);
+    pushType(value.code);
+    pushType(value.name);
+
+    // Prefer nested provider error payloads first, then direct fields.
+    if (value.error !== undefined) inspect(value.error, depth + 1);
+    if (value.cause !== undefined) inspect(value.cause, depth + 1);
+    if (value.data !== undefined) inspect(value.data, depth + 1);
+    if (isObject(value.response)) {
+      status ??= parseHttpStatus(value.response.status) ?? parseHttpStatus(value.response.statusCode);
+      if (value.response.body !== undefined) inspect(value.response.body, depth + 1);
+    }
+    pushMessage(value.message);
+    pushMessage(value.detail);
+    if (typeof value.details === 'string' || isObject(value.details)) {
+      inspect(value.details, depth + 1);
+    }
+  };
+
+  inspect(error.data, 0);
+  const strippedTop = error.message.replace(/^ACP RPC error \([^)]+\):\s*/, '').trim();
+  if (strippedTop) pushMessage(strippedTop);
+
+  const combinedText = [...types, ...messages].join(' ');
+  if (status === undefined) {
+    const httpMatch = /\b(?:HTTP|status)\s*[:=]?\s*(401|402|403|408|429|504)\b/i.exec(combinedText);
+    if (httpMatch) status = Number(httpMatch[1]);
+  }
+  const detail = messages.find(msg => !GENERIC_RPC_MESSAGE_RE.test(msg));
+  return { status, types, detail, combinedText };
+}
+
+function mapRpcError(error: AcpRpcError): { code: OpenCodeCode; detail?: string | undefined } {
+  const info = extractRpcErrorInfo(error);
+  const { status, types, detail, combinedText } = info;
+  const hasType = (expected: string) => types.some(t => t.toLowerCase() === expected);
+
+  if (
+    status === 402 ||
+    hasType('provider.quota') ||
+    /\b(?:provider\.quota|insufficient_quota|quota[_\s-]?exceeded|reached\s+your\s+(?:monthly|daily|weekly)?[^.]{0,80}\ballowance|credit\s+balance\s+is\s+too\s+low|billing\s+hard\s+limit)\b/i.test(
+      combinedText,
+    )
+  ) {
+    return { code: 'opencode_quota', detail };
+  }
+  if (
+    status === 429 ||
+    hasType('provider.free-limit') ||
+    /\b(?:rate[_\s-]?limit(?:ed)?|too\s+many\s+requests)\b/i.test(combinedText)
+  ) {
+    return { code: 'opencode_rate_limit', detail };
+  }
+  if (status === 403) return { code: 'opencode_forbidden', detail };
+  if (status === 408 || status === 504) return { code: 'opencode_timeout' };
   if (
     status === 401 ||
-    /\b(?:API_KEY_INVALID|invalid_api_key|authentication required|API key not valid|unauthorized|not signed in)\b/i.test(text)
+    /\b(?:API_KEY_INVALID|invalid_api_key|authentication required|API key not valid|unauthorized|not signed in)\b/i.test(
+      combinedText,
+    )
   ) {
-    return 'opencode_auth';
+    return { code: 'opencode_auth', detail };
   }
-  if (error.code === -32800) return 'opencode_peer_cancelled';
-  if (/\b(?:session|thread)\b.*\b(?:not found|missing|unknown|does not exist)\b/i.test(text)) {
-    return 'opencode_resume';
+  if (error.code === -32800) return { code: 'opencode_peer_cancelled' };
+  if (/\b(?:session|thread)\b.*\b(?:not found|missing|unknown|does not exist)\b/i.test(combinedText)) {
+    return { code: 'opencode_resume' };
   }
-  return 'opencode_upstream';
+  return { code: 'opencode_upstream', detail };
 }
 
 export function mapOpenCodeError(error: unknown, signal?: AbortSignal): OpenCodeFailure {
   if (error instanceof OpenCodeFailure) return error;
   if (signal?.aborted) return openCodeAbort(signal);
   if (error instanceof AcpTimeoutError) return new OpenCodeFailure('opencode_timeout');
-  if (error instanceof AcpRpcError) return new OpenCodeFailure(mapRpcError(error));
+  if (error instanceof AcpRpcError) {
+    const mapped = mapRpcError(error);
+    return new OpenCodeFailure(mapped.code, undefined, undefined, mapped.detail);
+  }
   if (error instanceof AcpProcessExitError) return new OpenCodeFailure('opencode_disconnected');
   if (error instanceof StorageOverlap) return new OpenCodeFailure('opencode_workspace');
   const message = error instanceof Error ? error.message : String(error);
@@ -357,7 +470,9 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
         try {
           await client.sessionSetConfigOption({ sessionId, configId: 'model', value: input.model });
         } catch (error) {
-          if (error instanceof AcpRpcError) throw new OpenCodeFailure('opencode_model');
+          if (error instanceof AcpRpcError) {
+            throw new OpenCodeFailure('opencode_model', undefined, undefined, extractRpcErrorInfo(error).detail);
+          }
           throw error;
         }
       }
@@ -365,7 +480,9 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
         try {
           await client.sessionSetConfigOption({ sessionId, configId: 'effort', value: input.effort });
         } catch (error) {
-          if (error instanceof AcpRpcError) throw new OpenCodeFailure('opencode_model');
+          if (error instanceof AcpRpcError) {
+            throw new OpenCodeFailure('opencode_model', undefined, undefined, extractRpcErrorInfo(error).detail);
+          }
           throw error;
         }
       }
