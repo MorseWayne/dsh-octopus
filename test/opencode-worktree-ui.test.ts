@@ -1061,3 +1061,16 @@ test('LocalAgentWorktreeDock, WorktreeActions and WorktreeMergeBlockedPill expla
   h.resetHooks();
   assert.equal(h.render(h.exports.WorktreeMergeBlockedPill, { run: eligibleRun, t: tZh }).html, '');
 });
+
+test('worktreeActionStyles aligns .wt-dock-shell with DSH conversation.input.dock width and max-width constraints', async () => {
+  const h = await loadStatefulUiBundle(`
+    export { worktreeActionStyles } from './src/ui/LocalAgentWorktreeDock.tsx';
+  `);
+  const styles = String(h.exports.worktreeActionStyles);
+  const dockRule = styles.match(/\.wt-dock-shell\s*\{([^}]+)\}/);
+  assert.ok(dockRule, 'expected standalone .wt-dock-shell rule in worktreeActionStyles');
+  const body = dockRule[1]!;
+  assert.match(body, /width:\s*calc\(100% - 2 \* var\(--dsh-composer-side-clearance,\s*16px\) - 4 \* var\(--dsh-composer-dock-inset,\s*8px\)\);/);
+  assert.match(body, /max-width:\s*calc\(var\(--dsh-composer-card-max-width,\s*760px\) - 4 \* var\(--dsh-composer-dock-inset,\s*8px\)\);/);
+  assert.match(body, /margin:\s*0 auto;/);
+});

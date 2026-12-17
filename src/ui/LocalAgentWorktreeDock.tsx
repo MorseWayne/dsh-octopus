@@ -38,8 +38,9 @@ export const worktreeActionStyles = `
 }
 .wt-dock-shell {
   box-sizing: border-box;
-  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 6px));
-  margin: 6px auto 0;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  max-width: calc(var(--dsh-composer-card-max-width, 760px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  margin: 0 auto;
   font-size: 13px;
   line-height: 1.45;
   color: var(--wt-text);
