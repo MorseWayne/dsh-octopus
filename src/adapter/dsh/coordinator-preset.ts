@@ -105,6 +105,8 @@ const COORDINATOR_DENIED_INHERITED_TOOLS = [
   // Interactive PTY terminals and user terminal panel
   'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
   'user_terminal_list', 'user_terminal_read',
+  // Computer use
+  'cua', 'cua_run_code',
   // Session query and control
   'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
   'session_send_message',

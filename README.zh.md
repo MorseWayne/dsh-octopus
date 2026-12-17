@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[![Version 3.0.2](https://img.shields.io/badge/version-3.0.2-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.0.2) ![DSH 0.3.0-rc.2](https://img.shields.io/badge/DSH-0.3.0--rc.2-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
+[![Version 3.0.2](https://img.shields.io/badge/version-3.0.2-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.0.2) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
 
 **在 DeepSeek Harness（DSH）里把任务交给 Codex CLI、内置 Antigravity（AGY）或 OpenCode，直接在网页里看进度、审差异、合入代码。**
 
@@ -16,7 +16,7 @@
 
 ### 1. 安装并接入一个 Agent
 
-本版适配 **DSH `0.3.0-rc.2`** 和 **Node.js 24 或更高版本**。已安装 3.0.2 可以跳过命令。要安装与本文一致的版本，在运行 DSH 的机器上执行：
+本版适配 **DSH `0.3.0-rc.4`** 和 **Node.js 24 或更高版本**。已安装 3.0.2 可以跳过命令。要安装与本文一致的版本，在运行 DSH 的机器上执行：
 
 ```bash
 git clone --depth 1 --branch v3.0.2 https://github.com/MorseWayne/dsh-octopus.git

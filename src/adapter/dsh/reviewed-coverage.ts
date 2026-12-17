@@ -10,7 +10,7 @@ import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
 
 // The probes below use non-public host details. Accept the baseline 0.3.x release line
 // (0.3.0-rc.2 and newer 0.3.x builds) alongside runtime prototype identity verification.
-export const VERIFIED_DSH = '0.3.0-rc.2';
+export const VERIFIED_DSH = '0.3.0-rc.4';
 
 export function isCompatibleDshVersion(version: unknown): boolean {
   if (typeof version !== 'string') return false;

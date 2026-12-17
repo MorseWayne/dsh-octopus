@@ -92,6 +92,9 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
   // Hidden built-in tools (both guidance-attached and independently registered sections)
   ctx.tools.register(dummyTool('write', { order: 'TOOL_WRITE', text: 'Read before write.' }));
   ctx.tools.register(dummyTool('edit', { order: 'TOOL_EDIT', text: 'Read before edit.' }));
+  const cuaRunCode = dummyTool('cua_run_code');
+  ctx.tools.register(dummyTool('cua'));
+  ctx.tools.register(cuaRunCode);
   for (const hidden of ['job_output', 'job_list', 'job_kill', 'terminal_open', 'user_terminal_list', 'session_search', 'list_mcp_resources', 'team_task_create']) {
     ctx.tools.register(dummyTool(hidden));
   }
@@ -106,6 +109,7 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
   ctx.systemPrompt.section({ name: 'tool:session-query', order: ctx.systemPrompt.getSectionOrder('TOOL_SESSION_QUERY'), text: 'Use session_search to search past sessions.' });
   ctx.systemPrompt.section({ name: 'mcp-resource-servers', order: ctx.systemPrompt.getSectionOrder('MCP_SERVERS'), text: 'Inspect MCP resources with list_mcp_resources and read_mcp_resource.' });
   ctx.systemPrompt.section({ name: 'team:policy', order: ctx.systemPrompt.getSectionOrder('TEAM_POLICY'), text: 'Coordinate shared tasks with team_task_create and team_task_update.' });
+  ctx.systemPrompt.section({ name: 'computer-use:dsh-cua', order: ctx.systemPrompt.getSectionOrder('TOOL_COMPUTER_USE'), text: 'Control the computer with cua_run_code.' });
 
   const createAgent = async (id: string, opts: { preset?: string; recordedPreset?: string; origin?: 'user' | 'subagent'; attachPreset?: boolean }) => {
     const handle = await ctx.agents.create({
@@ -129,6 +133,7 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
 
   // Turn 1: coordinator root gets identity rewrite, keeps visible tool sections, withdraws hidden ones.
   const turn1Step = ToolStep.capture(ctx.tools, coordRoot);
+  assert.equal(turn1Step.declarations.some(tool => tool.name === 'cua' || tool.name === 'cua_run_code'), false);
   const turn1Asm = await ctx.systemPrompt.assemble({ scope: coordRoot, agent: coordRoot, session: coordRoot.session, toolStep: turn1Step });
   const identity = turn1Asm.sections.find(s => s.name === 'harness:identity');
   assert.equal(identity?.text, COORDINATOR_IDENTITY_TEXT);
@@ -136,7 +141,7 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
   assert.match(turn1Asm.sections.find(s => s.name === 'tool:goal')?.text ?? '', /create_goal/);
   assert.match(turn1Asm.sections.find(s => s.name === 'tool:read')?.text ?? '', /Use read for files/);
   assert.match(turn1Asm.sections.find(s => s.name === 'tool:bash')?.text ?? '', /exit code/);
-  for (const hidden of ['tool:pty', 'tool:pty-panel', 'tool:jobs', 'tool:session-query', 'tool:write', 'tool:edit', 'mcp-resource-servers', 'team:policy']) {
+  for (const hidden of ['tool:pty', 'tool:pty-panel', 'tool:jobs', 'tool:session-query', 'tool:write', 'tool:edit', 'mcp-resource-servers', 'team:policy', 'computer-use:dsh-cua']) {
     const sec = turn1Asm.sections.find(s => s.name === hidden);
     assert.ok(sec, `${hidden} must remain present as empty-text withdrawal entry`);
     assert.equal(sec.text, '');
@@ -164,6 +169,11 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
   const turn3Asm = await ctx.systemPrompt.assemble({ scope: coordRoot, agent: coordRoot, session: coordRoot.session, toolStep: turn2Step });
   assert.equal(turn3Asm.systemUpdates(false).length, 0);
 
+  // Simulate a visible owner without changing the coordinator allowlist.
+  const cuaStep = ToolStep.capture({ getAll: () => [cuaRunCode] }, coordRoot);
+  const cuaAsm = await ctx.systemPrompt.assemble({ scope: coordRoot, agent: coordRoot, session: coordRoot.session, toolStep: cuaStep });
+  assert.match(cuaAsm.sections.find(s => s.name === 'computer-use:dsh-cua')?.text ?? '', /cua_run_code/);
+
   // Standard root, native subagent, and preset-mismatch sessions pass through completely untouched.
   for (const untouched of [standardRoot, subagent, mismatch]) {
     const asm = await ctx.systemPrompt.assemble({ scope: untouched, agent: untouched, session: untouched.session });
@@ -172,6 +182,7 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
     assert.match(asm.sections.find(s => s.name === 'tool:pty')?.text ?? '', /terminal_open/);
     assert.match(asm.sections.find(s => s.name === 'mcp-resource-servers')?.text ?? '', /list_mcp_resources/);
     assert.match(asm.sections.find(s => s.name === 'team:policy')?.text ?? '', /team_task_create/);
+    assert.match(asm.sections.find(s => s.name === 'computer-use:dsh-cua')?.text ?? '', /cua_run_code/);
   }
 });
 
@@ -446,7 +457,7 @@ test('Invariant 6: Codex resume delta sync emits notices only on real policy/bou
   assert.equal(buildCodexResumePolicyNotice(turn3Changed, turn3Changed, 'DSH capabilities on dsh: mnemon_document_search, web_fetch.'), undefined);
 });
 
-test('Invariant 7: cordis.patch.yml disables background shell execution and timeout promotion for coordinator on all platforms', async () => {
+test('Invariant 7: coordinator excludes computer-use and disables background shell execution and timeout promotion on all platforms', async () => {
   const patch = parseEntryYaml(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'));
   type PluginRow = { id?: string; name: string; disabled?: boolean; config?: Record<string, unknown> };
   for (const platform of ['linux', 'darwin', 'win32']) {
@@ -460,6 +471,8 @@ test('Invariant 7: cordis.patch.yml disables background shell execution and time
       assert.equal(row.config?.promoteOnTimeout, false, `${shellName} must set promoteOnTimeout: false`);
     }
     const activePlugins = allPlugins.filter(p => !p.disabled);
+    const excludedSkills = activePlugins.find(p => p.name === '@deepseek-ai/dsh-tool-skill')?.config?.excludedSkills;
+    assert.ok(Array.isArray(excludedSkills) && excludedSkills.includes('computer-use'));
     assert.equal(activePlugins.some(p => p.name === '@deepseek-ai/dsh-tool-jobs'), false);
   }
 });

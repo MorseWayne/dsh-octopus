@@ -1,6 +1,6 @@
 # DSH Octopus 本地派单架构
 
-DSH 0.3.0-rc.2 提供主会话、工具执行、权限和设置。Octopus 仅向本地适配器派单。DSH 自带 Team 模式由宿主管理，插件不会创建看板任务或改写宿主委派。
+DSH 0.3.0-rc.4 提供主会话、工具执行、权限和设置。Octopus 仅向本地适配器派单。DSH 自带 Team 模式由宿主管理，插件不会创建看板任务或改写宿主委派。
 
 > 架构决策与分层守卫索引：安全与执行底座见 [ADR-0001](architecture/execution-foundation-adr.md)；分层治理、通用 ACP 适配与前端单轨统一见 [ADR-0002](architecture/platform-evolution-adr.md)（静态约束由 [layering.test.ts](../test/layering.test.ts) 守护）。历史横向对比快照见 [2026-12 多 Agent 工作台调研快照](research/2026-12-multi-agent-orchestrator-landscape.zh.md)（`verified_at: 2026-12-16`，**选型或升级前须按文档锚点复核上游最新状态**）。
 
@@ -59,7 +59,7 @@ export OPENCODE_SMOKE_BIN="$(command -v opencode)"
 OCTOPUS_NATIVE_REAL_OFFLINE=1 npm run check
 npm run test:ui
 npm pack --ignore-scripts --pack-destination "$DSH_HOME"
-node scripts/test-host-compat.mjs 0.3.0-rc.2 "$DSH_HOME"/dsh-octopus-*.tgz
+node scripts/test-host-compat.mjs 0.3.0-rc.4 "$DSH_HOME"/dsh-octopus-*.tgz
 ```
 
 - **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 先跑完整源码测试，再在 `engines.dsh` 列出的每个版本上安装同一个打包产物，检查宿主兼容性、客户端插槽与宿主集成用例。PR、发布标签和手动触发运行宿主兼容检查。

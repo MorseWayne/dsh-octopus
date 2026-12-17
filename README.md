@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh.md)
 
-[![Version 3.0.2](https://img.shields.io/badge/version-3.0.2-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.0.2) ![DSH 0.3.0-rc.2](https://img.shields.io/badge/DSH-0.3.0--rc.2-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
+[![Version 3.0.2](https://img.shields.io/badge/version-3.0.2-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.0.2) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
 
 **Delegate to Codex CLI, embedded Antigravity (AGY), or OpenCode from DeepSeek Harness (DSH). Follow each task, review diffs, and merge changes in the same web interface.**
 
@@ -16,7 +16,7 @@ Suppose a page keeps retrying requests after a login expires. Send one agent to 
 
 ### 1. Install and connect one agent
 
-This version targets **DSH `0.3.0-rc.2`** and **Node.js 24 or later**. Already on 3.0.2? Skip the commands. Otherwise, run these on the machine hosting DSH to install the version described here:
+This version targets **DSH `0.3.0-rc.4`** and **Node.js 24 or later**. Already on 3.0.2? Skip the commands. Otherwise, run these on the machine hosting DSH to install the version described here:
 
 ```bash
 git clone --depth 1 --branch v3.0.2 https://github.com/MorseWayne/dsh-octopus.git

@@ -47,6 +47,7 @@ export const BUILTIN_TOOL_SECTION_OWNERS: Readonly<Record<string, readonly strin
   'tool:subagent:depth': ['subagent', 'subagent_fork'],
   'mcp-resource-servers': ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'],
   'team:policy': ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update'],
+  'computer-use:dsh-cua': ['cua', 'cua_run_code'],
 };
 
 const DSH_DEV_SUPPRESSIBLE_NAMES: ReadonlySet<string> = new Set([HARNESS_SOURCE_NAME, WEB_SURFACE_NAME]);
