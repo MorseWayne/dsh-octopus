@@ -202,6 +202,14 @@ test('queued and incoming user input wins over notices and completion without co
 test('one deadline, no periodic reads, abort and lifetime cleanup leave the turn alone', async t => {
   const { h, tools, owner, start, tracker, wait } = await fixture(t);
   const id = start(), target = key(id);
+  tracker.appendEvent(id, 'tool', 'Read config', 'private tool output');
+  tracker.setPhase(id, 'running', 'Checking routes', false);
+  const snapshot = tracker.get(id, false)!;
+  const live = { runId: id, turn: 1, status: 'running', progress: {
+    updatedAt: snapshot.updatedAt, phaseDetail: 'Checking routes',
+    lastEvent: { at: snapshot.events.at(-1)!.at, kind: 'tool', summary: 'Read config' },
+  } };
+  assert.deepEqual(await h.tool(owner, 'local_agent_result', target), live);
   const reads = t.mock.method(tracker, 'backgroundTurnPhase');
   const listeners = tracker['listeners'].size;
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
@@ -210,7 +218,7 @@ test('one deadline, no periodic reads, abort and lifetime cleanup leave the turn
   assert.equal(reads.mock.callCount(), 1);
   assert.equal(tracker['listeners'].size, listeners + 1);
   t.mock.timers.tick(1);
-  assert.deepEqual(await pending, { status: 'timeout' });
+  assert.deepEqual(await pending, { status: 'timeout', turns: [live] });
   t.mock.timers.reset();
   const controller = new AbortController();
   const direct = () => waitForLocalTurns(owner, tracker, [target], controller.signal);
@@ -225,6 +233,22 @@ test('one deadline, no periodic reads, abort and lifetime cleanup leave the turn
   assert.ok(tracker.isLiveTurn(id, 1));
   assert.equal(tracker['listeners'].size, listeners);
   await h.unloadRouter();
+});
+
+test('timeout samples each selected turn at the deadline and bounds event summaries', async t => {
+  const { tracker, start, wait } = await fixture(t);
+  const a = start(), b = start();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = wait(key(a), key(b));
+  tracker.appendEvent(b, 'tool', '😀'.repeat(80), 'private details');
+  tracker.flushToDisk();
+  t.mock.timers.tick(LOCAL_WAIT_MS);
+  const result = await pending as { status: string; turns: { runId: string; progress: { lastEvent: { summary: string } } }[] };
+  t.mock.timers.reset();
+  assert.equal(result.status, 'timeout');
+  assert.deepEqual(result.turns.map(turn => turn.runId), [a, b]);
+  assert.match(result.turns[1]!.progress.lastEvent.summary, /^😀+…$/u);
+  assert.doesNotMatch(JSON.stringify(result), /private details/);
 });
 
 test('unloading the plugin interrupts a pending call immediately', async t => {

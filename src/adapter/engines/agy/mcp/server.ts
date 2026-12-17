@@ -17,7 +17,7 @@ import {
   type McpToolPolicyConfig,
 } from '../../../../core/agy-mcp-tool-policy.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
-import type { McpToolResult } from '../../../../core/agy-mcp-result.ts'
+import type { BridgeToolResult, McpToolResult } from '../../../../core/agy-mcp-result.ts'
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 import {
   compactToolsForAgyBudget,
@@ -32,7 +32,7 @@ export type { BridgeToolSchema } from './schema-budget.ts'
 export const DEFAULT_MCP_CALL_TIMEOUT_MS = 60_000
 export const DEFAULT_MCP_MAX_CONCURRENT_CALLS = 8
 
-export type BridgeToolResult = McpToolResult
+export type { BridgeToolResult }
 
 export interface McpBridgeStats {
   inFlightCalls: number
@@ -678,7 +678,7 @@ export class ReverseMcpBridge {
     }
   }
 
-  private async previewHostResult(name: string, result: BridgeToolResult, coordinator: boolean): Promise<BridgeToolResult> {
+  private async previewHostResult(name: string, result: McpToolResult, coordinator: boolean): Promise<McpToolResult> {
     // A history page contains up to 4096 UTF-16 units plus its offset marker;
     // coordinator single-file reads use DSH `read` pagination directly without native spill files.
     const defaultLimit = coordinator
@@ -743,7 +743,7 @@ export class ReverseMcpBridge {
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
-  ): Promise<BridgeToolResult> {
+  ): Promise<McpToolResult> {
     if (this.blocked.has(name)) {
       return {
         content: [{ type: 'text', text: `Tool "${name}" is blocked by reverse MCP bridge to prevent recursion.` }],
@@ -815,7 +815,13 @@ export class ReverseMcpBridge {
       } else {
         this.lastError = null
       }
-      return name === DSH_DISCOVER_TOOLS_NAME ? result : this.previewHostResult(name, result, Boolean(policy?.coordinatorTool))
+      const { controlBlocks, ...output } = result
+      const { content, isError } = name === DSH_DISCOVER_TOOLS_NAME
+        ? output : await this.previewHostResult(name, output, Boolean(policy?.coordinatorTool))
+      return {
+        content: controlBlocks ? [...content, ...controlBlocks] : content,
+        ...(isError !== undefined && { isError }),
+      }
     } catch (err) {
       this.failedCalls++
       const code = (err as { code?: number }).code ?? -32603

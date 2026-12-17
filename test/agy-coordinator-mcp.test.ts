@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { shellArgs, shellFixture, shells } from './coordinator-shell.ts'
@@ -12,6 +15,7 @@ import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts'
 import { prepareMcpDeclarations, ReverseMcpBridge, type BridgeToolResult } from '../src/adapter/engines/agy/mcp/server.ts'
 import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts'
 import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
+import { buildMidTurnPromptBlock } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
 import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
 
 const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_wait', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status']
@@ -126,6 +130,42 @@ test('AGY gateway calls become DSH tool steps and return plan mode denials to th
     }
   }
   assert.deepEqual(executed, shells)
+})
+
+test('mid-turn messages follow the preview and stay out of native spills and private RPC fields', async t => {
+  const spilloverDir = await mkdtemp(join(tmpdir(), 'agy-control-'))
+  t.after(() => rm(spilloverDir, { recursive: true, force: true }))
+  const output = '界'.repeat(4000)
+  const messages = [{ key: 'id:1', source: 'user', text: 'Follow up ' + '😀'.repeat(1800) }]
+  for (const toolPolicy of [coordinator, standard]) {
+    const { adapter } = fixture({ root: toolPolicy === coordinator })
+    const rec = new AcpRunStore().create('owner')
+    rec.collectMidTurnMessages(messages)
+    const bridge = new ReverseMcpBridge({
+      listTools: () => all, toolPolicy, spilloverDir,
+      callTool(name, args, signal) {
+        const index = rec.items.length
+        const pending = rec.enqueueMcpCall(name, args, signal)
+        adapter['resolveMcpReceipt'](rec, index, { content: [{ type: 'text', text: output }], isError: true })
+        assert.deepEqual(rec.undeliveredMidTurnMessages(), [])
+        return pending
+      },
+    })
+    t.after(() => rec.releaseRecording())
+    t.after(() => bridge.dispose())
+    const result = await call(bridge, 'bash')
+    const preview = text(result)
+    assert.ok(Buffer.byteLength(preview) <= 6500)
+    assert.deepEqual(result, { content: [{ type: 'text', text: preview }, buildMidTurnPromptBlock(messages)], isError: true })
+    const spills = await readdir(spilloverDir)
+    if (toolPolicy === coordinator) {
+      assert.match(preview, /pagination/)
+      assert.deepEqual(spills, [])
+    } else {
+      assert.equal(spills.length, 1)
+      assert.equal(await readFile(join(spilloverDir, spills[0]!), 'utf8'), output)
+    }
+  }
 })
 
 test('result and worktree pages retain UTF-8 and continuation fields without native spill-file guidance', async () => {

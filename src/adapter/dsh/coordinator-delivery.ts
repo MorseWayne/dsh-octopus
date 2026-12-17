@@ -7,7 +7,8 @@ export const coordinatorWorktreeActions = ['pending', 'inspect', 'diff', 'file_d
 
 // Budget the escaped JSON value, not Unicode code units. Leave room for the
 // tool envelope below the reverse MCP inline limit (6500 bytes).
-const fits = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) <= 5100;
+const INLINE_BYTES = 5100;
+const fits = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) <= INLINE_BYTES;
 
 export function coordinatorResultPage(result: LocalAgentTurnResult, offset: number) {
   const { agentMerge, ...bodyOnly } = result;
@@ -17,14 +18,22 @@ export function coordinatorResultPage(result: LocalAgentTurnResult, offset: numb
   const body = result[field] ?? '';
   const base = { runId: result.runId, turn: result.turn, status: result.status,
     ...(offset === 0 && result.receipt && { receipt: result.receipt }), metadataOmitted: true };
-  let size = Math.min(5000, body.length - offset);
+  let low = 0;
+  let high = Math.min(INLINE_BYTES, body.length - offset);
+  // Try the full remainder first: dropping nextOffset can make the last page smaller.
+  let size = high;
   for (;;) {
-    if (size && /[\uD800-\uDBFF]/.test(body[offset + size - 1]!) && /[\uDC00-\uDFFF]/.test(body[offset + size] ?? '')) size--;
-    const chunk = { ...base, [field]: body.slice(offset, offset + size),
-      ...(offset + size < body.length ? { nextOffset: offset + size } : {}) };
-    if (fits(chunk) && (size || offset === body.length)) return chunk;
-    if (size < 2) throw new PreparationRefused('Result metadata exceeds the inline budget.');
-    size = Math.floor(size / 2);
+    let end = offset + size;
+    if (size && /[\uD800-\uDBFF]/.test(body[end - 1]!) && /[\uDC00-\uDFFF]/.test(body[end] ?? '')) end++;
+    const chunk = { ...base, [field]: body.slice(offset, end), ...(end < body.length ? { nextOffset: end } : {}) };
+    if (fits(chunk)) {
+      if (size === high) return chunk;
+      low = size;
+    } else {
+      if (size < 2) throw new PreparationRefused('Result metadata exceeds the inline budget.');
+      high = size - 1;
+    }
+    size = Math.ceil((low + high) / 2);
   }
 }
 

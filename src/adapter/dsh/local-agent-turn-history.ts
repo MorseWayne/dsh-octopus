@@ -138,6 +138,15 @@ function removeTurnDirectory(dir: string): boolean {
   }
 }
 
+// Freeze owned JSON once so even nested metadata can be shared across page reads.
+function freezeStored<T>(value: T): Readonly<T> {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) freezeStored(child);
+  }
+  return value;
+}
+
 /** Full answers are written once and read on demand, independently of UI snapshots. */
 export class LocalAgentTurnHistory {
   private readonly runId: string;
@@ -159,7 +168,8 @@ export class LocalAgentTurnHistory {
         if (!ref || !Number.isSafeInteger(ref.turn) || ref.turn < 1 ||
             (ref.status !== 'completed' && ref.status !== 'failed' && ref.status !== 'killed')) continue;
         this.refs.set(ref.turn, {
-          turn: ref.turn, status: ref.status, ...(ref.agentMerge ? { agentMerge: ref.agentMerge } : {}), ...(ref.receipt ? { receipt: ref.receipt } : {}), ...(ref.callId ? { callId: ref.callId } : {}),
+          turn: ref.turn, status: ref.status, ...(ref.agentMerge && { agentMerge: freezeStored(structuredClone(ref.agentMerge)) }),
+          ...(ref.receipt ? { receipt: ref.receipt } : {}), ...(ref.callId ? { callId: ref.callId } : {}),
           ...(typeof ref.persistenceWarning === 'string' ? { persistenceWarning: ref.persistenceWarning } : {}),
         });
       }
@@ -168,7 +178,7 @@ export class LocalAgentTurnHistory {
 
   recordMerge(receipt: WorktreeAgentMerge) {
     const ref = this.refs.get(receipt.turn);
-    if (ref) ref.agentMerge = { ...receipt };
+    if (ref) ref.agentMerge = freezeStored(structuredClone(receipt));
   }
 
   index(): TurnReference[] { return [...this.refs.values()]; }
@@ -213,7 +223,8 @@ export class LocalAgentTurnHistory {
 
   save(result: StoredTurn): StoredTurn {
     const { turn, status } = result;
-    const ref: TurnReference = { turn, status, ...(result.agentMerge && { agentMerge: result.agentMerge }), ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) };
+    const ref: TurnReference = { turn, status, ...(result.agentMerge && { agentMerge: freezeStored(structuredClone(result.agentMerge)) }),
+      ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) };
     if (this.dir) {
       try {
         this.write(result);
@@ -223,7 +234,11 @@ export class LocalAgentTurnHistory {
       }
     }
     const saved = { ...result, ...ref };
-    if (!this.dir || ref.persistenceWarning) this.volatile.set(turn, saved);
+    if (!this.dir || ref.persistenceWarning) {
+      // Only metadata needs an owned copy. The unbounded answer and error are strings.
+      const { response: _response, error: _error, ...metadata } = saved;
+      this.volatile.set(turn, freezeStored({ ...saved, ...structuredClone(metadata) }));
+    }
     this.remember(ref);
     return structuredClone(saved);
   }
@@ -272,25 +287,25 @@ export class LocalAgentTurnHistory {
     if (this.dir && removeTurnDirectory(this.dir) && this.storage) this.storage.turnsBytes = 0;
   }
 
-  get(turn: number): StoredTurn | undefined {
+  get(turn: number): Readonly<StoredTurn> | undefined {
     const ref = this.refs.get(turn);
     if (!ref) return undefined;
+    const withMerge = (data: StoredTurn) => ref.agentMerge ? { ...data, agentMerge: ref.agentMerge } : data;
     const inMemory = this.volatile.get(turn) ?? (this.cached?.turn === turn ? this.cached : undefined);
-    const merge = ref.agentMerge ? { agentMerge: { ...ref.agentMerge } } : {};
-    if (inMemory) return { ...structuredClone(inMemory), ...merge };
-    const metadata = { runId: this.runId, ...structuredClone(ref) };
-    if (!this.dir) return metadata;
+    if (inMemory) return withMerge(inMemory);
+    const metadata = () => ({ runId: this.runId, ...structuredClone(ref) });
+    if (!this.dir) return metadata();
     try {
       const data = this.readFile(turn);
       if (data.status !== ref.status) throw new Error('Turn status does not match index');
       // A retried body can reach disk just before its warning is cleared in the index.
       if (ref.persistenceWarning && (data.callId !== ref.callId || data.receipt?.source !== ref.receipt?.source))
-        return metadata;
-      this.cached = data;
-      return { ...structuredClone(this.cached), ...merge };
+        return metadata();
+      this.cached = freezeStored(data);
+      return withMerge(this.cached);
     } catch (err) {
-      if (ref.persistenceWarning) return metadata;
-      return { ...metadata, persistenceWarning: persistenceWarning('Could not read the saved turn result', err) };
+      if (ref.persistenceWarning) return metadata();
+      return { ...metadata(), persistenceWarning: persistenceWarning('Could not read the saved turn result', err) };
     }
   }
 }

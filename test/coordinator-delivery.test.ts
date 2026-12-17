@@ -11,7 +11,7 @@ test('result pages fit the MCP envelope and preserve escaped Unicode and cursor 
   let joined = '';
   for (;;) {
     const page = coordinatorResultPage(result, joined.length);
-    assert.ok(Buffer.byteLength(JSON.stringify(page)) < 5200);
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 5100);
     assert.equal(typeof page.response, 'string');
     joined += page.response;
     if (!('nextOffset' in page)) break;
@@ -20,6 +20,21 @@ test('result pages fit the MCP envelope and preserve escaped Unicode and cursor 
   }
   assert.equal(joined, response);
   assert.throws(() => coordinatorResultPage(result, 2), /nextOffset/);
+});
+
+test('long result pages use the largest complete prefix within the escaped byte budget', () => {
+  for (const char of ['a', '界', '😀']) {
+    const result = { runId: 'demo', turn: 1, status: 'completed' as const, response: char.repeat(16000) };
+    const page = coordinatorResultPage(result, 0);
+    assert.ok('nextOffset' in page && page.nextOffset);
+    assert.equal(page.response, result.response.slice(0, page.nextOffset));
+    assert.ok(page.response.isWellFormed());
+    const bytes = Buffer.byteLength(JSON.stringify(page));
+    assert.ok(bytes <= 5100 && bytes + Buffer.byteLength(char) > 5100);
+  }
+  assert.throws(() => coordinatorResultPage({
+    runId: 'x'.repeat(5100), turn: 1, status: 'failed', error: '😀',
+  }, 0), /metadata exceeds/);
 });
 
 async function reviewed(t: TestContext) {

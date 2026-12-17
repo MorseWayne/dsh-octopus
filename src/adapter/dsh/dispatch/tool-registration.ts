@@ -39,7 +39,7 @@ import {
 import type { LocalAgentResumeOptions } from '../local-agent-run-routes.ts';
 import type { LocalAgentRunTracker } from '../local-agent-tracker.ts';
 import { resultPage, type CompletedLocalTurn, type LocalAgentTurnDriver } from '../local-agent-turn-driver.ts';
-import { LOCAL_WAIT_MS, MAX_WAIT_TURNS, waitForLocalTurns } from '../local-agent-wait.ts';
+import { LOCAL_WAIT_MS, MAX_WAIT_TURNS, localTurnProgress, waitForLocalTurns } from '../local-agent-wait.ts';
 import type { LocalAgentWorktreeMaintenance } from '../local-agent-worktree-maintenance.ts';
 import type { HostToolCoverage } from '../reviewed-coverage.ts';
 import { captureTurnSkill, type SkillRequest } from '../turn-skill.ts';
@@ -182,7 +182,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const result = host.tracker.turnResult(run_id, turn);
       if (result) return host.coordinator(exec.agent) || result.agentMerge
         ? coordinatorResultPage(result, offset ?? 0) : resultPage(result, offset ?? 0);
-      if (run.turns === turn && isLocalAgentRunLive(run.phase)) return { runId: run_id, turn, status: run.phase, ...(run.evidence ? { evidence: run.evidence } : {}) };
+      if (run.turns === turn && isLocalAgentRunLive(run.phase)) {
+        return { runId: run_id, turn, status: run.phase, progress: localTurnProgress(run), ...(run.evidence && { evidence: run.evidence }) };
+      }
       throw new PreparationRefused('No retained result for that turn (unknown, legacy, or expired)');
     },
   }));

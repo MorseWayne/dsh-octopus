@@ -8,7 +8,7 @@ import type { AcpToolCallContentEntry, AcpToolCallUpdate, AcpUsage, SessionUpdat
 import { mergeCallUsage, type CallUsage, type CallUsageSource } from '../acp/transcript-usage.ts'
 import { PromptDiagnostics } from '../../../acp/prompt-diagnostics.ts'
 import { asRecord, editChunks, editSegmentCount, structuredTerminalExitCode } from '../../../../core/agy-mirror-presentation.ts'
-import type { McpToolResult } from '../../../../core/agy-mcp-result.ts'
+import type { BridgeToolResult } from '../../../../core/agy-mcp-result.ts'
 import { dshReverseMcpToolName, isDshReverseMcpToolCall } from '../runtime/permission-manager.ts'
 
 export interface NormalizedLocation {
@@ -43,7 +43,7 @@ export interface ToolCompletionResult {
   runError?: string
 }
 
-export type DelegatedMcpResult = McpToolResult
+export type DelegatedMcpResult = BridgeToolResult
 
 export interface MidTurnMessage {
   readonly key: string

@@ -51,6 +51,30 @@ test('only the first terminal outcome for the expected live turn has any side ef
     { runId, turn: 2, status: 'failed', receipt: failed, error: 'second failed' });
 });
 
+test('volatile and disk-backed reads share immutable history and isolate merge updates', t => {
+  const { storagePath } = fixture(t);
+  for (const path of [undefined, storagePath]) {
+    const history = new LocalAgentTurnHistory('demo', path);
+    const receipt = { ...answer } as const;
+    history.save({ runId: 'demo', turn: 1, status: 'completed', response: 'answer', receipt });
+    const first = history.get(1)!;
+    assert.equal(history.get(1), first);
+    assert.equal(Reflect.set(first, 'response', 'changed'), false);
+    assert.equal(Reflect.set(first.receipt!, 'delivery', 'missing'), false);
+    assert.ok(!Object.isFrozen(receipt));
+    const reviewGaps = ['original'];
+    history.recordMerge({ turn: 1, status: 'needs_attention', reviewGaps });
+    reviewGaps.push('caller mutation');
+    const merged = history.get(1)!;
+    assert.equal(merged.receipt, first.receipt);
+    assert.equal(first.agentMerge, undefined);
+    assert.throws(() => merged.agentMerge!.reviewGaps!.push('changed'), TypeError);
+    assert.deepEqual(history.get(1)?.agentMerge?.reviewGaps, ['original']);
+    assert.equal(history.get(1)?.response, 'answer');
+    assert.deepEqual(history.get(1)?.receipt, answer);
+  }
+});
+
 test('full Unicode/CRLF answer survives restart without inflating UI/SSE or rewriting old turn files', async t => {
   const { tracker, storagePath } = fixture(t);
   const runId = tracker.start(task);

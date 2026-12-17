@@ -835,7 +835,7 @@ export class AcpAdapter extends LlmAdapter {
 
   private resolveMcpReceipt(rec: AcpRunRecording, itemIndex: number, result: DelegatedMcpResult): void {
     const pending = rec.undeliveredMidTurnMessages()
-    const receipt = pending.length ? { ...result, content: [...result.content, buildMidTurnPromptBlock(pending)] } : result
+    const receipt = pending.length ? { ...result, controlBlocks: [buildMidTurnPromptBlock(pending)] } : result
     if (rec.resolveMcpCall(itemIndex, receipt) && pending.length) {
       rec.markMidTurnMessagesDelivered()
       this.logContinuation(rec, pending.at(-1)!.source, 'continue', 'mcp-result')
