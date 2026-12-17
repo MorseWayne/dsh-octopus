@@ -183,6 +183,9 @@ export class LocalAgentTurnDriver {
       }, turn);
       if (entry.notify && saved) this.deliver(entry, saved);
       if (!saved || saved.status !== 'completed') throw new Error(JSON.stringify(saved ?? { runId, turn, error: 'Stale completion' }));
+      // Only Octopus stores delegated counters. Foreground callers receive
+      // the same usage-free result boundary as background notices.
+      delete payload.usage;
       if (saved.taskReport) payload.taskReport = saved.taskReport;
       if (saved.receipt) payload.receipt = saved.receipt;
       if (saved.persistenceWarning) payload.persistenceWarning = saved.persistenceWarning;

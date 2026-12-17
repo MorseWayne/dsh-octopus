@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { NativeCleanupSummary } from '../../core/agent-sessions.ts';
 import { z } from 'zod';
 import { sameOrigin } from './account-route.ts';
@@ -23,7 +24,7 @@ import {
   LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
   validateLocalAgentImages,
   type LocalAgentImageAttachment,
-  type LocalAgentRunEvent,
+  type LocalAgentDetailPatch,
   type LocalAgentRunSnapshot,
   type LocalAgentTranscriptItem,
   type LocalAgentDiffResponse,
@@ -37,7 +38,8 @@ import { MANUAL_MERGE_PATH, MAX_MANUAL_MEMBERS, type ManualMergeRequest, type Ma
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 import type { LocalAgentRunTracker, LocalAgentTrackerChange } from './local-agent-tracker.ts';
 
-type RunRouteTracker = Pick<LocalAgentRunTracker, 'get' | 'list' | 'subscribe' | 'cancel' | 'readImage' | 'flushToDisk'>;
+type RunRouteTracker = Pick<LocalAgentRunTracker, 'get' | 'list' | 'subscribe' | 'cancel' | 'readImage' | 'flushToDisk'>
+  & Partial<Pick<LocalAgentRunTracker, 'turnTelemetry'>>;
 
 const SSE_HEARTBEAT_MS = 20_000;
 const noStore = { 'cache-control': 'no-store' };
@@ -49,102 +51,73 @@ function encodeSseFrame(event: string, data: unknown): Uint8Array {
 }
 
 interface DetailDeltaCursor {
-  transcriptIds: string[];
-  transcriptHashes: Map<string, string>;
-  eventsCount: number;
-  lastEventKey: string | undefined;
+  run: LocalAgentRunSnapshot;
+  seq: number;
+  compact: boolean;
 }
 
-function transcriptItemFingerprint(item: LocalAgentTranscriptItem): string {
-  switch (item.kind) {
-    case 'message':
-      return `message:${item.startedAt}:${item.updatedAt}:${item.streaming ? 1 : 0}:${item.durationMs ?? ''}:${item.text.length}:${item.text}`;
-    case 'thinking':
-      return `thinking:${item.startedAt}:${item.updatedAt}:${item.streaming ? 1 : 0}:${item.durationMs ?? ''}:${item.title ?? ''}:${item.text.length}:${item.text}`;
-    case 'user':
-      return `user:${item.at}:${item.turn ?? ''}:${item.images?.length ?? 0}:${item.text.length}:${item.text}`;
-    case 'status':
-      return `status:${item.at}:${item.code ?? ''}:${item.tone ?? ''}:${item.title}:${item.detail ?? ''}`;
-    case 'tool':
-      return `tool:${item.startedAt}:${item.updatedAt}:${item.status}:${item.toolName}:${item.title}:${item.summary ?? ''}:${item.command ?? ''}:${item.input ?? ''}:${item.output ?? ''}:${item.exitCode ?? ''}:${item.durationMs ?? ''}`;
+function initDetailDeltaCursor(run: LocalAgentRunSnapshot, compact: boolean): DetailDeltaCursor {
+  return { run, seq: 0, compact };
+}
+
+// The tracker only evicts at the head. A missing anchor or reorder resets
+// this bounded collection, without requiring the client to refetch the run.
+function prefixDrop<T>(before: T[], after: T[], key: (item: T) => string | number) {
+  if (!before.length) return 0;
+  const drop = after.length ? before.findIndex(item => key(item) === key(after[0]!)) : -1;
+  if (drop < 0 || before.length - drop > after.length) return before.length;
+  for (let i = drop; i < before.length; i++) {
+    if (key(before[i]!) !== key(after[i - drop]!)) return before.length;
   }
-}
-
-function eventFingerprint(ev: LocalAgentRunEvent): string {
-  return `${ev.at}:${ev.kind}:${ev.summary}:${ev.detail ?? ''}`;
-}
-
-function initDetailDeltaCursor(run: LocalAgentRunSnapshot): DetailDeltaCursor {
-  const transcript = run.transcript ?? [];
-  const transcriptIds: string[] = [];
-  const transcriptHashes = new Map<string, string>();
-  for (const item of transcript) {
-    transcriptIds.push(item.id);
-    transcriptHashes.set(item.id, transcriptItemFingerprint(item));
-  }
-  const events = run.events ?? [];
-  return {
-    transcriptIds,
-    transcriptHashes,
-    eventsCount: events.length,
-    lastEventKey: events.length > 0 ? eventFingerprint(events[events.length - 1]!) : undefined,
-  };
+  return drop;
 }
 
 function buildDetailPatchAndAdvance(run: LocalAgentRunSnapshot, cursor: DetailDeltaCursor) {
-  const { transcript = [], events = [], ...base } = run;
-  const nextIds = transcript.map(item => item.id);
-  const nextHashes = new Map<string, string>();
-
-  let prefixMatches = nextIds.length >= cursor.transcriptIds.length;
-  if (prefixMatches) {
-    for (let i = 0; i < cursor.transcriptIds.length; i++) {
-      if (nextIds[i] !== cursor.transcriptIds[i]) {
-        prefixMatches = false;
-        break;
+  const { transcript = [], events, ...base } = run;
+  const { transcript: old = [], events: prior, ...previous } = cursor.run;
+  const drop = prefixDrop(old, transcript, item => item.id);
+  const removed = prefixDrop(prior, events, event => event.seq);
+  const upserts: LocalAgentTranscriptItem[] = [];
+  const textDeltas: NonNullable<LocalAgentDetailPatch['textDeltas']> = [];
+  for (const [index, item] of transcript.entries()) {
+    const before = old[index + drop];
+    if (isDeepStrictEqual(before, item)) continue;
+    if (cursor.compact && (item.kind === 'message' || item.kind === 'thinking') &&
+        before?.kind === item.kind && item.streaming && before.streaming &&
+        item.text.startsWith(before.text)) {
+      const { text, updatedAt, ...meta } = item;
+      const { text: prefix, updatedAt: _time, ...oldMeta } = before;
+      if (isDeepStrictEqual(meta, oldMeta)) {
+        textDeltas.push({ id: item.id, offset: prefix.length, text: text.slice(prefix.length), updatedAt });
+        continue;
       }
     }
+    upserts.push(item);
   }
-
-  let transcriptUpserts: LocalAgentTranscriptItem[] | undefined;
-  let transcriptReplace: LocalAgentTranscriptItem[] | undefined;
-  if (prefixMatches) {
-    const changed: LocalAgentTranscriptItem[] = [];
-    for (const item of transcript) {
-      const fp = transcriptItemFingerprint(item);
-      nextHashes.set(item.id, fp);
-      if (cursor.transcriptHashes.get(item.id) !== fp) {
-        changed.push(item);
-      }
-    }
-    if (changed.length > 0) transcriptUpserts = changed;
-  } else {
-    for (const item of transcript) nextHashes.set(item.id, transcriptItemFingerprint(item));
-    transcriptReplace = transcript;
+  const changed = events.filter((event, i) => !isDeepStrictEqual(prior[i + removed], event));
+  cursor.run = run;
+  if (!cursor.compact) {
+    // v1 clients replace base wholesale and can only append events.
+    return {
+      base,
+      ...(drop ? { transcriptReplace: transcript } : upserts.length ? { transcriptUpserts: upserts } : {}),
+      ...(removed || changed.length > events.length - prior.length ? { eventsReplace: events }
+        : changed.length ? { eventsAppend: changed } : {}),
+    };
   }
-
-  let eventsAppend: LocalAgentRunEvent[] | undefined;
-  let eventsReplace: LocalAgentRunEvent[] | undefined;
-  const prevLen = cursor.eventsCount;
-  const sameTail = prevLen === 0 || (events.length >= prevLen && eventFingerprint(events[prevLen - 1]!) === cursor.lastEventKey);
-  if (sameTail) {
-    if (events.length > prevLen) eventsAppend = events.slice(prevLen);
-  } else {
-    eventsReplace = events;
+  const unset = Object.keys(previous).filter(key => !Object.hasOwn(base, key));
+  for (const key of Object.keys(base) as (keyof typeof base)[]) {
+    if (isDeepStrictEqual(previous[key], base[key])) delete base[key];
   }
-
-  cursor.transcriptIds = nextIds;
-  cursor.transcriptHashes = nextHashes;
-  cursor.eventsCount = events.length;
-  cursor.lastEventKey = events.length > 0 ? eventFingerprint(events[events.length - 1]!) : undefined;
-
   return {
-    base,
-    ...(transcriptUpserts ? { transcriptUpserts } : {}),
-    ...(transcriptReplace ? { transcriptReplace } : {}),
-    ...(eventsAppend ? { eventsAppend } : {}),
-    ...(eventsReplace ? { eventsReplace } : {}),
-  };
+    seq: ++cursor.seq, base,
+    ...(unset.length && { unset }),
+    ...(drop && { transcriptDrop: drop }),
+    ...(upserts.length && { transcriptUpserts: upserts }),
+    ...(textDeltas.length && { textDeltas }),
+    ...(removed && { eventsDrop: removed }),
+    ...(changed.length && { eventsUpserts: changed }),
+  } satisfies LocalAgentDetailPatch;
 }
 
 interface SseClient {
@@ -152,7 +125,8 @@ interface SseClient {
   sessionId?: string | undefined;
   deltaMode: boolean;
   detailCursor?: DetailDeltaCursor | undefined;
-  sendBytes: (frame: Uint8Array, essential?: boolean) => void;
+  defer: (change: LocalAgentTrackerChange) => boolean;
+  sendBytes: (frame: Uint8Array) => void;
 }
 
 class TrackerSseHub {
@@ -178,11 +152,15 @@ class TrackerSseHub {
     };
   }
 
-  private broadcast(change: LocalAgentTrackerChange, detailsOnly = false): void {
+  catchUp(client: SseClient, change: LocalAgentTrackerChange) {
+    if (this.clients.has(client)) this.broadcast(change, false, client);
+  }
+
+  private broadcast(change: LocalAgentTrackerChange, detailsOnly = false, only?: SseClient): void {
     if (this.clients.size === 0) return;
     // A batch refreshes each affected list once, including delta subscribers.
     // Detail streams still need a separate update for their own run.
-    if (change.batch) for (const item of change.batch) this.broadcast(item, true);
+    if (!only && change.batch) for (const item of change.batch) this.broadcast(item, true);
 
     // Lazily serialize each frame kind at most once per tracker notification so N tabs share one stringify.
     let detailSnapshot: LocalAgentRunSnapshot | undefined | null = null;
@@ -196,22 +174,22 @@ class TrackerSseHub {
       return detailSnapshot;
     };
 
-    for (const client of this.clients) {
+    for (const client of only ? [only] : this.clients) {
       if (client.runId) {
-        if (change.batch || client.runId !== change.runId) continue;
+        if (change.batch || client.runId !== change.runId || (!only && client.defer(change))) continue;
         if (change.type === 'delete') {
           detailNotFoundFrame ??= encodeSseFrame('not_found', { runId: change.runId });
-          client.sendBytes(detailNotFoundFrame, true);
+          client.sendBytes(detailNotFoundFrame);
           continue;
         }
         const run = getDetailSnapshot();
         if (!run) continue;
         if (client.deltaMode && client.detailCursor) {
           const patch = buildDetailPatchAndAdvance(run, client.detailCursor);
-          client.sendBytes(encodeSseFrame('patch', patch), false);
+          client.sendBytes(encodeSseFrame('patch', patch));
         } else {
           detailFullFrame ??= encodeSseFrame('update', { run });
-          client.sendBytes(detailFullFrame, false);
+          client.sendBytes(detailFullFrame);
         }
         continue;
       }
@@ -219,17 +197,18 @@ class TrackerSseHub {
       if (detailsOnly) continue;
       if (client.sessionId && client.sessionId !== change.sessionId &&
           !change.batch?.some(item => item.sessionId === client.sessionId)) continue;
+      if (!only && client.defer(change)) continue;
       if (client.deltaMode && !change.batch) {
         if (change.type === 'delete') {
           listDeltaFrame ??= encodeSseFrame('delete', { runId: change.runId });
-          client.sendBytes(listDeltaFrame, true);
+          client.sendBytes(listDeltaFrame);
         } else {
           if (!listDeltaFrame) {
             const run = this.tracker.get(change.runId, false);
             if (!run) continue;
             listDeltaFrame = encodeSseFrame('upsert', { run });
           }
-          client.sendBytes(listDeltaFrame, false);
+          client.sendBytes(listDeltaFrame);
         }
         continue;
       }
@@ -240,7 +219,7 @@ class TrackerSseHub {
         frame = encodeSseFrame('snapshot', { runs: this.tracker.list(client.sessionId) });
         listSnapshotFrames.set(key, frame);
       }
-      client.sendBytes(frame, change.type === 'delete');
+      client.sendBytes(frame);
     }
   }
 }
@@ -324,6 +303,15 @@ export function localAgentRunsRoute(tracker: RunRouteTracker) {
       }
       const params = new URL(request.url).searchParams;
       const runId = params.get('runId')?.trim();
+      if (params.has('turn')) {
+        const turn = Number(params.get('turn'));
+        if (!runId || !Number.isSafeInteger(turn) || turn < 1) {
+          return Response.json({ error: 'invalid_turn' }, { status: 400, headers: noStore });
+        }
+        const telemetry = tracker.turnTelemetry?.(runId, turn);
+        return telemetry ? Response.json({ runId, turn, telemetry }, { headers: noStore })
+          : Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
+      }
       if (runId) {
         const run = tracker.get(runId, true);
         if (!run) {
@@ -354,7 +342,13 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
         return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
       }
 
-      const deltaMode = params.get('delta') === '1';
+      const compact = params.get('delta') === '2';
+      const deltaMode = compact || params.get('delta') === '1';
+      let client: SseClient;
+      // Store only invalidations while blocked. No frame or cursor advances
+      // until pull(), even if the very last notification was terminal.
+      const pending = new Map<string, LocalAgentTrackerChange>();
+      let resetList = false;
       const hub = getTrackerSseHub(tracker);
       let unsubscribe: (() => void) | undefined;
       let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -364,6 +358,7 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
       const cleanup = () => {
         if (closed) return;
         closed = true;
+        pending.clear();
         if (unsubscribe) {
           unsubscribe();
           unsubscribe = undefined;
@@ -380,19 +375,19 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
 
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
-          const sendBytes = (frame: Uint8Array, essential = false) => {
-            if (closed) return;
-            // Drop non-essential intermediate streaming frames when client backpressure builds up.
-            if (!essential && controller.desiredSize !== null && controller.desiredSize <= 0) return;
-            try {
-              controller.enqueue(frame);
-            } catch {
-              cleanup();
-            }
+          const defer = (change: LocalAgentTrackerChange) => {
+            if (closed) return true;
+            if ((controller.desiredSize ?? 0) > 0 && !pending.size && !resetList) return false;
+            if (!runId && (!deltaMode || change.batch || pending.size >= 32)) {
+              pending.clear();
+              resetList = true;
+            } else if (!resetList) pending.set(change.runId, change);
+            return true;
           };
-
-          const send = (event: string, data: unknown, essential = false) => {
-            sendBytes(encodeSseFrame(event, data), essential);
+          const sendBytes = (frame: Uint8Array) => {
+            if (closed) return;
+            try { controller.enqueue(frame); }
+            catch { cleanup(); }
           };
 
           onAbort = () => {
@@ -407,23 +402,18 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
           if (runId) {
             const run = tracker.get(runId, true);
             if (!run) {
-              send('not_found', { runId }, true);
+              sendBytes(encodeSseFrame('not_found', { runId }));
               onAbort();
               return;
             }
-            if (deltaMode) detailCursor = initDetailDeltaCursor(run);
-            send('snapshot', { run }, true);
+            if (deltaMode) detailCursor = initDetailDeltaCursor(run, compact);
+            sendBytes(encodeSseFrame('snapshot', { run, ...(compact && { seq: 0 }) }));
           } else {
-            send('snapshot', { runs: tracker.list(sessionId) }, true);
+            sendBytes(encodeSseFrame('snapshot', { runs: tracker.list(sessionId) }));
           }
 
-          unsubscribe = hub.add({
-            runId,
-            sessionId,
-            deltaMode,
-            detailCursor,
-            sendBytes,
-          });
+          client = { runId, sessionId, deltaMode, detailCursor, defer, sendBytes };
+          unsubscribe = hub.add(client);
 
           heartbeat = setInterval(() => {
             if (closed) return;
@@ -435,6 +425,19 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
             }
           }, SSE_HEARTBEAT_MS);
           heartbeat.unref();
+        },
+        pull(controller) {
+          if (closed || (controller.desiredSize ?? 0) <= 0) return;
+          if (resetList) {
+            resetList = false;
+            client.sendBytes(encodeSseFrame('snapshot', { runs: tracker.list(sessionId) }));
+            return;
+          }
+          const change = pending.values().next().value;
+          if (change) {
+            pending.delete(change.runId);
+            hub.catchUp(client, change);
+          }
         },
         cancel() {
           cleanup();

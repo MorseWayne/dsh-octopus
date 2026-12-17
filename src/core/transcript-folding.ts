@@ -3,7 +3,7 @@
  * Collapses settled runs of 2+ consecutive thinking/tool items into one
  * expandable summary row while keeping live trailing steps expanded.
  */
-import type { LocalAgentTranscriptItem } from './local-agent-runs.ts';
+import type { LocalAgentStepCategory, LocalAgentTranscriptItem } from './local-agent-runs.ts';
 
 export type TranscriptStepItem = Extract<LocalAgentTranscriptItem, { kind: 'thinking' | 'tool' }>;
 
@@ -14,6 +14,9 @@ export interface TranscriptStepGroup {
   thinkingCount: number;
   toolCount: number;
   failedToolCount: number;
+  categoryCounts?: Partial<Record<LocalAgentStepCategory, number>>;
+  /** Sum of step durations, only when all durations are known. */
+  durationMs?: number;
   hasRunning: boolean;
   defaultCollapsed: boolean;
 }
@@ -44,12 +47,18 @@ export function groupTranscriptEntries(
     let toolCount = 0;
     let failedToolCount = 0;
     let hasRunning = false;
+    const categoryCounts: Partial<Record<LocalAgentStepCategory, number>> = {};
+    let durationMs: number | undefined = 0;
     for (const item of buffer) {
+      if (item.durationMs === undefined) durationMs = undefined;
+      else if (durationMs !== undefined) durationMs += item.durationMs;
       if (item.kind === 'thinking') {
         thinkingCount += 1;
         if (item.streaming) hasRunning = true;
       } else {
         toolCount += 1;
+        const category = item.category ?? 'tool';
+        categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
         if (item.status === 'failed') failedToolCount += 1;
         if (item.status === 'running') hasRunning = true;
       }
@@ -63,6 +72,8 @@ export function groupTranscriptEntries(
       thinkingCount,
       toolCount,
       failedToolCount,
+      categoryCounts,
+      ...(durationMs !== undefined && { durationMs }),
       hasRunning,
       defaultCollapsed,
     });

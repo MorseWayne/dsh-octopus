@@ -44,6 +44,7 @@ export interface DelegatedPermissions {
 }
 
 export interface DelegatedTurnOptions extends DelegatedPermissions {
+  onUsage?: (usage: Record<string, number>) => void
   onPhase?: (phase: AgyTimingPhase) => void
   images?: LocalAgentImageAttachment[]
   onSessionReady?: (sessionId: string, cliVersion?: string) => void

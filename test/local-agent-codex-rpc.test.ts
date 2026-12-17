@@ -148,6 +148,9 @@ test('start handshakes, merges the bridge without owner collisions, and streams 
     assert.ok(items.some(i => i.id.endsWith(id) && i.kind === 'thinking' && i.streaming && i.text === 'think'));
     assert.ok(items.some(i => i.id.endsWith(id) && i.kind === 'thinking' && !i.streaming && i.text === 'thought'));
   }
+  assert.ok(items.some(i => i.kind === 'tool' && i.category === 'command' && i.summary === 'echo ok'));
+  assert.ok(items.some(i => i.kind === 'tool' && i.category === 'edit' && i.summary === 'a'));
+  assert.ok(items.some(i => i.kind === 'tool' && i.category === 'search' && i.summary === 'topic'));
   assert.ok(items.some(i => i.kind === 'tool' && i.status === 'running' && i.output === 'o' && i.command === 'echo ok'));
   assert.ok(items.some(i => i.kind === 'tool' && i.status === 'failed' && i.exitCode === 1 && i.durationMs === 7 && i.output === 'ok'));
   for (const type of ['mcpToolCall','fileChange','webSearch']) {

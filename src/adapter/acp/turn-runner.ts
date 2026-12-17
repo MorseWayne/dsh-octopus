@@ -1,3 +1,4 @@
+import { mergeUsage, normalizeUsage } from './usage.ts';
 import { createAcpTranscript } from './transcript.ts';
 import { AcpClient, AcpRpcError } from './client.ts';
 import {
@@ -5,32 +6,12 @@ import {
   supportsMcpHttp,
   supportsSessionLoad,
   supportsSessionResume,
-  type AcpUsage,
   type SessionUpdatePayload,
 } from './protocol.ts';
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { decideDelegatedPermission } from './delegated-policy.ts';
 import type { AcpDelegatedTurnInput, AcpDelegatedTurnResult, AcpDialect } from './dialect.ts';
 import { meetsMinimumVersion } from './version.ts';
-
-function normalizeUsage(usage: AcpUsage | undefined): Record<string, number> | undefined {
-  if (!usage || typeof usage !== 'object') return undefined;
-  const out: Record<string, number> = {};
-  for (const key of [
-    'inputTokens',
-    'cachedReadTokens',
-    'cachedWriteTokens',
-    'outputTokens',
-    'thoughtTokens',
-    'totalTokens',
-  ] as const) {
-    const val = usage[key];
-    if (typeof val === 'number' && Number.isSafeInteger(val) && val >= 0) {
-      out[key] = val;
-    }
-  }
-  return Object.keys(out).length ? out : undefined;
-}
 
 /**
  * Shared ACP delegated turn runner built on top of Layer 1 (`AgentConfinement`),
@@ -67,19 +48,6 @@ function appendBounded(current: string, chunk: string): string {
   if (!chunk || current.length >= MAX_ANSWER_CHARS) return current;
   const remaining = MAX_ANSWER_CHARS - current.length;
   return chunk.length <= remaining ? current + chunk : current + chunk.slice(0, remaining);
-}
-
-function mergeUsage(
-  first: Record<string, number> | undefined,
-  second: Record<string, number> | undefined,
-): Record<string, number> | undefined {
-  if (!first) return second;
-  if (!second) return first;
-  const merged: Record<string, number> = { ...first };
-  for (const [k, v] of Object.entries(second)) {
-    merged[k] = (merged[k] ?? 0) + v;
-  }
-  return merged;
 }
 
 export async function runAcpDelegatedTurn(
@@ -220,7 +188,7 @@ export async function runAcpDelegatedTurn(
           answer = appendBounded(answer, content.text);
           transcript.update(update as Record<string, unknown>);
         }
-      } else if (kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update') {
+      } else if (kind === 'usage_update' || kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update') {
         if (kind === 'tool_call') {
           // Discard pre-tool narration when a new tool call starts; ignore late tool_call_update frames
           // so async completion updates cannot wipe out a final answer already streaming.
@@ -253,6 +221,10 @@ export async function runAcpDelegatedTurn(
     transcript.finishText();
 
     let usage = normalizeUsage(promptResult.usage);
+    const publishUsage = () => {
+      if (usage) input.onEvent?.({ kind: 'meta', summary: 'ACP token usage', usageOnly: true, usage });
+    };
+    publishUsage();
 
     // Some ACP peers (e.g. OpenCode 2.5.1) end the current prompt with `stopReason: 'cancelled'`
     // after a host `reject_once` decision. Run one bounded recovery prompt so the agent can report
@@ -282,6 +254,7 @@ export async function runAcpDelegatedTurn(
       promptActive = false;
       transcript.finishText();
       usage = mergeUsage(usage, normalizeUsage(promptResult.usage));
+      publishUsage();
     }
 
     if (promptResult.stopReason === 'cancelled') {

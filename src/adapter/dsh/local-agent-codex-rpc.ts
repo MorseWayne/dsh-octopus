@@ -1,3 +1,4 @@
+import { tokenCount } from '../../core/local-agent-telemetry.ts';
 import { existsSync } from 'node:fs';
 import { isolatedHome } from '../sandbox/isolated-home.ts';
 import { resolveHostCodexHome, syncCodexHostConfig } from './codex-host-config.ts';
@@ -361,7 +362,8 @@ function createTranscript(emit: (item: LocalAgentTranscriptItem) => void) {
         if (messageLength > 8 * 1024 * 1024) throw new Error('Codex response too large');
         messages.set(id, text);
       }
-      next = { ...base, kind, text: safeSlice(text, kind === 'message' ? 16384 : 24000), streaming: !done };
+      next = { ...base, kind, text: safeSlice(text, kind === 'message' ? 16384 : 24000), streaming: !done,
+        ...(done && old && { durationMs: tokenCount(item.durationMs) ?? Math.max(0, now - base.startedAt) }) };
     } else {
       const prior = old?.kind === 'tool' ? old : undefined;
       let title: string;
@@ -381,15 +383,29 @@ function createTranscript(emit: (item: LocalAgentTranscriptItem) => void) {
         case 'webSearch': title = 'Web search'; input = item.query ?? item.action; break;
         default: return;
       }
+      const action = Array.isArray(item.commandActions) && item.commandActions.length === 1
+        ? fields(item.commandActions[0]) : {};
+      const category = type === 'fileChange' ? 'edit' : type === 'webSearch' || action.type === 'search' ? 'search'
+        : action.type === 'read' || action.type === 'listFiles' ? 'read'
+        : type === 'commandExecution' ? prior?.category ?? 'command' : 'tool';
+      const args = fields(item.arguments);
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const path = string(fields(changes[0]).path);
+      const argument = path ? path + (changes.length > 1 ? ` (+${changes.length - 1})` : '')
+        : string(action.query ?? action.path ?? item.query ?? fields(item.action).query ?? item.command ??
+          args.command ?? args.query ?? args.path ?? args.filePath);
+      const summary = safeSlice(argument.replace(/[\s\p{Cc}]+/gu, ' ').trim(), 160);
       const failed = item.status === 'failed' || item.status === 'declined' || !!item.error ||
         (typeof item.exitCode === 'number' && item.exitCode !== 0);
       next = { ...prior, ...base, kind: 'tool', toolName: type === 'mcpToolCall' ? title : string(type), title,
+        category, ...(summary && { summary }),
         status: done ? failed ? 'failed' : 'completed' : 'running',
         ...(typeof item.command === 'string' ? { command: display(item.command) } : {}),
         ...(input != null ? { input: display(input) } : {}),
         ...(output != null ? { output: display(output) } : {}),
         ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
-        ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
+        ...(tokenCount(item.durationMs) !== undefined ? { durationMs: item.durationMs as number }
+          : done && prior ? { durationMs: Math.max(0, now - base.startedAt) } : {}),
       };
     }
     const firstOutputDelta = type === 'commandExecution' && isDelta && !(old?.kind === 'tool' && old.output);
@@ -405,6 +421,30 @@ function requiredId(value: unknown, kind: string): string {
   return id;
 }
 
+// Thread totals include earlier turns. Anchor the first update to its last
+// model call, then use cumulative differences, including for duplicate frames.
+export function codexUsage(tokenUsage: Fields, resumed: boolean, baseline: Record<string, number>) {
+  const last = fields(tokenUsage.last);
+  const total = fields(tokenUsage.total);
+  const usage: Record<string, number> = {};
+  for (const [key, source] of Object.entries({
+    input_tokens: 'inputTokens', cached_input_tokens: 'cachedInputTokens', output_tokens: 'outputTokens',
+    reasoning_output_tokens: 'reasoningOutputTokens', total_tokens: 'totalTokens',
+  })) {
+    const value = tokenCount(last[source] ?? last[key]);
+    const running = tokenCount(total[source] ?? total[key]);
+    if (running !== undefined && (value !== undefined || !resumed || baseline[key] !== undefined)) {
+      baseline[key] ??= resumed ? Math.max(0, running - value!) : 0;
+      if (running >= baseline[key]!) usage[key] = running - baseline[key]!;
+    } else if (value !== undefined) usage[key] = value;
+  }
+  const prompt = tokenCount(last.inputTokens ?? last.input_tokens);
+  if (prompt !== undefined && prompt !== usage.input_tokens) usage.contextTokens = prompt;
+  const size = tokenCount(tokenUsage.modelContextWindow ?? tokenUsage.model_context_window);
+  if (size) usage.contextWindow = size;
+  return Object.keys(usage).length ? usage : undefined;
+}
+
 export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<CodexRpcExecutionResult> {
   if (req.accountId !== req.managed?.accountId) throw new Error('Codex account unavailable');
   if (req.signal.aborted) throw new Error('Codex execution cancelled before start');
@@ -416,6 +456,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
   let startingTurn = false;
   const early: [string, Fields][] = [];
   let usage: Record<string, number> | undefined;
+  const baseline: Record<string, number> = {};
   const completed = deferred<void>();
   const fastApplied = req.fastMode === true && req.modelSupportsFastTier !== false;
   let continuationMode: CodexRpcExecutionResult['continuationMode'] = 'started';
@@ -424,7 +465,8 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
   }
   function emit(item: LocalAgentTranscriptItem) {
     event({ kind: item.kind === 'status' || item.kind === 'user' ? 'phase' : item.kind,
-      summary: 'title' in item && item.title ? item.title : item.kind,
+      summary: item.kind === 'tool' ? [item.title, item.summary].filter(Boolean).join(' · ')
+        : 'title' in item && item.title ? item.title : item.kind,
       ...(threadId ? { threadId } : {}), transcript: { ...item, id: prefix + item.id } });
   }
   function status(id: string, title: string, tone: 'info' | 'warning' = 'info') {
@@ -445,14 +487,9 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       else completed.reject(new Error(string(fields(turn.error).message) || `Codex turn ${turn.status ?? 'failed'}`));
     } else if (method === 'thread/tokenUsage/updated') {
       const tokenUsage = fields(p.tokenUsage);
-      const counts = fields(tokenUsage.last ?? tokenUsage.total);
-      usage = {};
-      for (const [key, source] of Object.entries({
-        input_tokens: 'inputTokens', cached_input_tokens: 'cachedInputTokens', output_tokens: 'outputTokens',
-      })) {
-        const count = counts[source];
-        if (typeof count === 'number') usage[key] = count;
-      }
+      const sample = codexUsage(tokenUsage, continuationMode === 'resumed', baseline);
+      if (!sample) return;
+      usage = sample;
       event({ kind: 'phase', summary: 'Codex token usage updated', threadId, usage, usageOnly: true });
     } else if (method.startsWith('item/')) transcript.update(method, p);
   }

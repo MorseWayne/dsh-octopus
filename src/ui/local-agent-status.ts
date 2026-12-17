@@ -1,11 +1,7 @@
-import { LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, type LocalAgentStatus } from '../core/local-agents.ts';
+import { LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, type LocalAgentStatus, type LocalAgentStatusSnapshot } from '../core/local-agents.ts';
 
-export interface LocalAgentStatusFetchResult {
+export interface LocalAgentStatusFetchResult extends LocalAgentStatusSnapshot {
   ok: boolean;
-  agents: LocalAgentStatus[];
-  checkedAt?: number;
-  expiresAt?: number;
-  fresh?: boolean;
   error?: string;
 }
 
@@ -67,7 +63,7 @@ export async function fetchLocalAgentStatuses(
     if (!response.ok || response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
       return { ok: false, agents: [], error: `HTTP ${response.status}` };
     }
-    const payload = await response.json() as { agents?: unknown; error?: unknown; checkedAt?: number; expiresAt?: number; fresh?: boolean };
+    const payload = await response.json() as Partial<LocalAgentStatusSnapshot>;
     if (!Array.isArray(payload?.agents)) {
       return {
         ok: false,
@@ -76,6 +72,8 @@ export async function fetchLocalAgentStatuses(
       };
     }
     return { ok: true, agents: payload.agents as LocalAgentStatus[],
+      ...(typeof payload.partial === 'boolean' ? { partial: payload.partial } : {}),
+      ...(typeof payload.refreshing === 'boolean' ? { refreshing: payload.refreshing } : {}),
       ...(typeof payload.fresh === 'boolean' ? { fresh: payload.fresh } : {}),
       ...(Number.isFinite(payload.checkedAt) ? { checkedAt:payload.checkedAt! } : {}),
       ...(Number.isFinite(payload.expiresAt) ? { expiresAt:payload.expiresAt! } : {}) };
@@ -90,45 +88,74 @@ export type LocalAgentStatusView = View;
  * Unmount only unsubscribes; other tabs/consumers may still want this request. */
 export function createStatusView(fetchStatus = fetchLocalAgentStatuses) {
   let view: View = { busy: false };
-  let pending: Promise<void> | undefined;
-  let force = false;
   const listeners = new Set<() => void>();
   const publish = (next: View) => { view = next; for (const listener of listeners) listener(); };
-  function load(refresh: boolean) {
-    force ||= refresh;
-    if (pending) return pending;
+  const delays = [100, 300, 700, 1500, 3000, 6000, 10000];
+  let active: { controller: AbortController; promise: Promise<void>; forced: boolean } | undefined;
+
+  function load(refresh: boolean): Promise<void> {
+    if (active && (!refresh || active.forced)) return active.promise;
+    active?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
     const update = async () => {
-      const accept = (r: LocalAgentStatusFetchResult) => {
-        if (!r.ok) throw new Error(r.error ?? 'unavailable');
-        if (r.agents.length) {
-          const checkedAt = r.checkedAt ?? Math.max(...r.agents.map(s => s.probedAt));
-          const expiresAt = r.expiresAt ?? checkedAt + LOCAL_AGENT_STATUS_TTL_MS;
-          publish({ agents: r.agents, checkedAt, expiresAt, fresh: r.fresh ?? (expiresAt > Date.now()), busy: false });
-        }
-      };
-      if (!force) {
-        // Cheap read, never launches a CLI. Also sees newer dispatch-side probes.
-        const snapshot = await fetchStatus({snapshotOnly:true});
-        accept(snapshot);
-        // Prefer the host's clock (the browser may be on another machine).
-        if (!force && snapshot.agents.length && (snapshot.fresh ?? ((view.expiresAt ?? 0) > Date.now()))) return;
+      let result = await fetchStatus(refresh ? { refresh: true, signal } : { snapshotOnly: true, signal });
+      // Legacy hosts and one-shot callers have no later subscription update.
+      if (!signal.aborted && !refresh && result.ok &&
+          (!result.agents.length || result.fresh === false) &&
+          (!listeners.size || (!result.partial && !result.refreshing))) {
+        if (result.agents.length) publish({ ...result, busy: true });
+        result = await fetchStatus({ signal });
       }
-      publish({ ...view, busy:true, error:undefined });
-      const result = await fetchStatus({refresh:force});
-      if (result.ok && !result.agents.length) throw new Error('No detection snapshot available');
-      accept(result);
+      for (let attempt = 0; !signal.aborted; attempt++) {
+        if (!result.ok) throw new Error(result.error ?? 'unavailable');
+        const waiting = !!(result.partial || result.refreshing);
+        const delay = delays[attempt];
+        const busy = waiting && delay !== undefined && listeners.size > 0;
+        if (result.agents.length) {
+          const checkedAt = result.checkedAt ?? Math.max(...result.agents.map(s => s.probedAt));
+          const expiresAt = result.expiresAt ?? checkedAt + LOCAL_AGENT_STATUS_TTL_MS;
+          publish({ agents: result.agents, checkedAt, expiresAt,
+            fresh: !waiting && (result.fresh ?? expiresAt > Date.now()), busy });
+        } else if (waiting) publish({ ...view, fresh: false, busy });
+        else throw new Error('No detection snapshot available');
+        if (!busy || signal.aborted) return;
+        await new Promise<void>(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, delay);
+          signal.addEventListener('abort', finish, { once: true });
+        });
+        if (signal.aborted) return;
+        result = await fetchStatus({ snapshotOnly: true, signal });
+      }
     };
-    if (!view.agents || refresh || (view.expiresAt ?? 0) <= Date.now()) publish({...view, busy:true, error:undefined});
-    pending = update().catch(e => publish({ ...view, busy:false, error:e instanceof Error ? e.message : 'unavailable' }))
-      .finally(() => { force = false; pending = undefined; });
-    return pending;
+    if (!view.agents || refresh || (view.expiresAt ?? 0) <= Date.now()) publish({ ...view, busy: true, error: undefined });
+    const promise = update().catch(e => {
+      if (!signal.aborted) publish({ ...view, busy: false, error: e instanceof Error ? e.message : 'unavailable' });
+    }).finally(() => { if (active?.controller === controller) active = undefined; });
+    active = { controller, promise, forced: refresh };
+    return promise;
   }
-  // A probe started before an account mutation cannot attest the new state.
   async function refreshAfterChange() {
-    if (pending) await pending;
+    // An account mutation needs a new read even if a force refresh was already underway.
+    if (active?.forced) await active.promise;
     await load(true);
   }
-  return { load, refreshAfterChange, snapshot: () => view, subscribe: (f: () => void) => { listeners.add(f); return () => { listeners.delete(f); }; } };
+  function subscribe(listener: () => void) {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size && active && !active.forced) {
+        active.controller.abort();
+        active = undefined;
+      }
+    };
+  }
+  return { load, refreshAfterChange, snapshot: () => view, subscribe };
 }
 
 let lastView: {key:string; store:ReturnType<typeof createStatusView>} | undefined;

@@ -1,3 +1,4 @@
+import { mergeUsage, normalizeUsage } from '../../../acp/usage.ts'
 import { addAbortListener } from 'node:events'
 import { realpathSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
@@ -281,13 +282,14 @@ export async function runAgyDelegatedPrompt(
       watcher.check(result) ??
       evaluateInlineWarningFallback(result.stopReason, text.slice(denialOffset), hasThoughtOrTool, result.usage)
     host.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })
+    let usage = normalizeUsage(result.usage)
+    if (usage) options.onUsage?.(usage)
     if (result.stopReason === 'cancelled' || result.stopReason === 'aborted')
       throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
     if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.kind === 'quota' ? `QUOTA_EXHAUSTED: ${failure.message}` : `${failure.code}: ${failure.message}`, policyDenials), { resetAt: failure.resetAt })
     if (!['end_turn', 'stop'].includes(result.stopReason))
       throw new LocalTurnFailure('upstream', 'Incomplete delegated turn', policyDenials)
     let answer = text.slice(denialOffset)
-    let usage = result.usage
     if (isAgyProviderFailureNotice(answer))
       throw new LocalTurnFailure('upstream', 'AGY returned a provider failure notice.', policyDenials)
     if (policyDenials && !hasPostDenialAnswer(answer) && !signal.aborted) {
@@ -309,6 +311,8 @@ export async function runAgyDelegatedPrompt(
           actualCwd()
           const recoveryFailure = recoveryWatcher.check(recoveryResult)
           host.recordTurnUsage(recoveryResult.usage, { accountId: lease.accountId, model: actualModel, countRequest: !recoveryFailure })
+          usage = mergeUsage(usage, normalizeUsage(recoveryResult.usage))
+          if (usage) options.onUsage?.(usage)
           if (recoveryResult.stopReason === 'cancelled' || recoveryResult.stopReason === 'aborted') {
             throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
           }
@@ -316,28 +320,6 @@ export async function runAgyDelegatedPrompt(
             const recovered = text.slice(denialOffset)
             if (!isAgyProviderFailureNotice(recovered) && hasPostDenialAnswer(recovered)) {
               answer = recovered
-              if (recoveryResult.usage) {
-                if (!usage) {
-                  usage = recoveryResult.usage
-                } else {
-                  const addOpt = (a: number | undefined, b: number | undefined) =>
-                    a !== undefined || b !== undefined ? (a ?? 0) + (b ?? 0) : undefined
-                  const inputTokens = addOpt(usage.inputTokens, recoveryResult.usage.inputTokens)
-                  const outputTokens = addOpt(usage.outputTokens, recoveryResult.usage.outputTokens)
-                  const cachedReadTokens = addOpt(usage.cachedReadTokens, recoveryResult.usage.cachedReadTokens)
-                  const cachedWriteTokens = addOpt(usage.cachedWriteTokens, recoveryResult.usage.cachedWriteTokens)
-                  const thoughtTokens = addOpt(usage.thoughtTokens, recoveryResult.usage.thoughtTokens)
-                  const totalTokens = addOpt(usage.totalTokens, recoveryResult.usage.totalTokens)
-                  usage = {
-                    ...(inputTokens !== undefined ? { inputTokens } : {}),
-                    ...(outputTokens !== undefined ? { outputTokens } : {}),
-                    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
-                    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
-                    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
-                    ...(totalTokens !== undefined ? { totalTokens } : {}),
-                  }
-                }
-              }
             }
           }
         } catch (recoveryErr) {

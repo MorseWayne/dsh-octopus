@@ -32,6 +32,15 @@ export const DEFAULT_LOCAL_EXECUTION = Object.freeze({ maxConcurrentPerSession: 
 /** These categories need an explicit request for either kind of write. */
 export const LOCAL_AGENT_READ_ONLY_CATEGORIES = Object.freeze(['code-review', 'scout'] as const);
 
+export interface LocalAgentStatusSnapshot {
+  agents: LocalAgentStatus[];
+  checkedAt?: number;
+  expiresAt?: number;
+  partial?: boolean;
+  refreshing?: boolean;
+  fresh?: boolean;
+}
+
 export const LOCAL_AGENT_STATUS_PATH = 'api/octopus/status';
 export const LOCAL_AGENT_STATUS_TTL_MS = 5 * 60_000;
 export const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;

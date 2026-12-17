@@ -1,3 +1,5 @@
+import type { LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
+export type { LocalAgentTokens, LocalAgentTurnTelemetry, LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
 import type { RouteDecision } from './route-decision.ts';
 import type { TurnInputRequirements, WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
@@ -504,6 +506,8 @@ export interface LocalAgentDiffResponse {
   hasChanges: boolean;
 }
 
+export type LocalAgentStepCategory = 'command' | 'search' | 'read' | 'edit' | 'tool';
+
 export type LocalAgentTranscriptItem =
   | {
     id: string;
@@ -535,6 +539,7 @@ export type LocalAgentTranscriptItem =
   | {
     id: string;
     kind: 'tool';
+    category?: LocalAgentStepCategory;
     startedAt: number;
     updatedAt: number;
     toolName: string;
@@ -585,6 +590,7 @@ export interface LocalAgentRunReviewInfo {
 }
 
 export interface LocalAgentRunSnapshot {
+  telemetry?: LocalAgentRunTelemetry;
   latestDeliveredCorrection?: string; // Detail only, retained beyond transcript eviction.
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
@@ -719,7 +725,10 @@ export function runTokenCount(usage?: Record<string, unknown>): number | undefin
   const cachedRead = num('cached_read_tokens', 'cachedReadTokens');
   const cachedWrite = num('cached_write_tokens', 'cachedWriteTokens');
   const thought = num('thought_tokens', 'thoughtTokens');
-  const detailed = [input, output, cachedRead, cachedWrite, thought].filter((v): v is number => v !== undefined);
+  // Canonical ACP output already includes thoughts. Preserve the historical
+  // fallback for older mixed-format records without an aggregate output.
+  const extraThought = num('outputTokens') === undefined ? thought : undefined;
+  const detailed = [input, output, cachedRead, cachedWrite, extraThought].filter((v): v is number => v !== undefined);
   return detailed.length > 0 ? detailed.reduce((acc, v) => acc + v, 0) : undefined;
 }
 
@@ -739,4 +748,17 @@ export function formatRunDuration(ms: number): string {
   const minutes = Math.floor(totalSec / 60);
   const seconds = totalSec % 60;
   return `${minutes}m ${seconds}s`;
+}
+
+/** Detail stream delta=2. Sequence starts at zero on each new snapshot.
+ * Merge base, remove unset keys, drop prefixes, upsert by id/seq, then append text. */
+export interface LocalAgentDetailPatch {
+  seq: number;
+  base: Partial<Omit<LocalAgentRunSnapshot, 'transcript' | 'events'>>;
+  unset?: string[];
+  transcriptDrop?: number;
+  transcriptUpserts?: LocalAgentTranscriptItem[];
+  textDeltas?: { id: string; offset: number; text: string; updatedAt: number }[];
+  eventsDrop?: number;
+  eventsUpserts?: LocalAgentRunEvent[];
 }

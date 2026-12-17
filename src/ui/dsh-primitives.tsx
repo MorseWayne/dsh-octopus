@@ -2,7 +2,12 @@ import * as React from 'react';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 
 type MarkdownProps = { text: string; streaming?: boolean; labels: { code: { copyLabel: string; copiedLabel: string }; footnotes: string } };
-export type DisclosureRowProps = { icon: React.ReactNode; title: string; open: boolean; expandable: boolean; onToggle: () => void; running?: boolean | undefined; previewChevron?: boolean | undefined; expandOnRowClick?: boolean | undefined; children?: React.ReactNode; className?: string | undefined; collapsedContent?: React.ReactNode };
+export type DisclosureRowProps = {
+  keepContentWhenOpen?: boolean;
+  contentClassName?: string;
+  contentLayoutClassName?: string;
+  titleClassName?: string;
+  icon: React.ReactNode; title: string; open: boolean; expandable: boolean; onToggle: () => void; running?: boolean | undefined; previewChevron?: boolean | undefined; expandOnRowClick?: boolean | undefined; children?: React.ReactNode; className?: string | undefined; collapsedContent?: React.ReactNode };
 export type StateDotProps = { state: 'done' | 'warning' | 'ongoing' | 'error' | 'idle'; size?: number | undefined; className?: string | undefined; appearance?: 'dot' | 'step' };
 export type TerminalBlockLabels = { commandLine: (line: number) => string; signal: (signal: string) => string; exitCode: (code: number) => string; noExitCode: string; running: string; failed: string; done: string; copy: string; copied: string; noOutput: string; collapseAria: string; collapse: string; expandAria: (hidden: number) => string; expand: (hidden: number) => string };
 export type TerminalBlockProps = { command: string; output?: string | undefined; exitCode?: number | null | undefined; running?: boolean | undefined; runStateDot?: boolean | undefined; labels: TerminalBlockLabels };
@@ -25,7 +30,17 @@ try {
 
 export const MarkdownText: React.ComponentType<MarkdownProps> = primitives.MarkdownText ?? (({ text }) => <SimpleMarkdown text={text} />);
 export const UserMessageBubble: React.ComponentType<React.ComponentPropsWithoutRef<'div'>> = primitives.UserMessageBubble ?? ((props) => <div {...props} />);
-export const DisclosureRow: React.ComponentType<DisclosureRowProps> = primitives.DisclosureRow ?? (({ icon, title, open, expandable, onToggle, children, className, collapsedContent }) => <div className={className}><button type="button" onClick={onToggle} disabled={!expandable} aria-expanded={expandable ? open : undefined}>{icon} {title}</button>{!open && collapsedContent}{open && children}</div>);
+export const DisclosureRow: React.ComponentType<DisclosureRowProps> = primitives.DisclosureRow ?? (({
+  icon, title, open, expandable, onToggle, children, className, collapsedContent,
+  keepContentWhenOpen, contentClassName, contentLayoutClassName, titleClassName,
+}) => <div className={className}>
+  <button className="dtr-disclosure" type="button" onClick={onToggle} disabled={!expandable} aria-expanded={expandable ? open : undefined}>
+    {icon}<span className={contentClassName}><span className={contentLayoutClassName}>
+      <span className={titleClassName}>{title}</span>
+      {(keepContentWhenOpen || !open) && collapsedContent}
+    </span></span>
+  </button>{open && children}
+</div>);
 export const StateDot: React.ComponentType<StateDotProps> = primitives.StateDot ?? (({ state, size = 10, className }) => <span aria-hidden className={className} data-state={state} style={{ display: 'inline-block', width: size, height: size, borderRadius: '50%', background: { done: 'var(--dsw-alias-state-success-primary, #3a9b63)', warning: 'var(--dsw-alias-state-warn-label, #c98a17)', error: 'var(--dsw-alias-state-error-primary, #d44)', ongoing: '#888', idle: '#888' }[state] }} />);
 export const TerminalBlock: React.ComponentType<TerminalBlockProps> = primitives.TerminalBlock ?? (({ command, output, exitCode, labels }) => <div><pre><code>$ {command}{output ? `\n${output}` : ''}</code></pre>{exitCode !== undefined && <span>{exitCode === null ? labels.noExitCode : labels.exitCode(exitCode)}</span>}</div>);
 function FallbackImageLightbox({ src, alt, labels, onClose }: ImageLightboxProps) {

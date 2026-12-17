@@ -1,3 +1,4 @@
+import { applyLocalAgentDetailPatch, type DetailCursor } from './features/runs/detail-patch.ts';
 import { SESSION_PATH, type SessionAction, type SessionResult } from '../core/agent-sessions.ts';
 import * as React from 'react';
 import {
@@ -22,7 +23,7 @@ import {
   isLocalAgentRunLive,
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
-  type LocalAgentRunSnapshot,
+  type LocalAgentRunSnapshot, type LocalAgentDetailPatch,
 } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
@@ -512,7 +513,7 @@ interface SseCallbacks {
 }
 
 async function consumeLocalAgentSse(
-  query: { sessionId?: string; runId?: string; delta?: '1' } | undefined,
+  query: { sessionId?: string; runId?: string; delta?: '1' | '2' } | undefined,
   signal: AbortSignal,
   callbacks: SseCallbacks,
 ): Promise<'not_found' | 'ended' | 'error'> {
@@ -553,11 +554,10 @@ async function consumeLocalAgentSse(
       const evtName = currentEvent;
       currentEvent = 'message';
       dataLines = [];
-      try {
-        callbacks.onEvent(evtName, JSON.parse(rawData));
-      } catch {
-        callbacks.onEvent(evtName, rawData);
-      }
+      let data: unknown;
+      try { data = JSON.parse(rawData); }
+      catch { data = rawData; }
+      callbacks.onEvent(evtName, data);
     };
 
     try {
@@ -1009,7 +1009,10 @@ class RunDetailChannel {
     this.controller = ctrl;
 
     let sawNotFound = false;
-    const outcome = await consumeLocalAgentSse({ runId: this.runId, delta: '1' }, ctrl.signal, {
+    // HTTP refreshes and optimistic actions can move the displayed run ahead
+    // of this connection. Always patch the server's own baseline.
+    let cursor: DetailCursor | undefined;
+    const outcome = await consumeLocalAgentSse({ runId: this.runId, delta: '2' }, ctrl.signal, {
       onNotFound: () => {
         sawNotFound = true;
         if (!this.active || gen !== this.generation) return;
@@ -1023,53 +1026,24 @@ class RunDetailChannel {
           ctrl.abort();
           return;
         }
-        if ((event === 'snapshot' || event === 'update') && data && typeof data === 'object') {
-          const nextRun = (data as { run?: LocalAgentRunSnapshot }).run;
-          if (nextRun) {
-            this.consecutiveFailures = 0;
-            this.sseSeq++;
-            this.emit({ run: nextRun, loading: false, notFound: false });
-          }
-        } else if (event === 'patch' && data && typeof data === 'object') {
-          const patch = data as {
-            base?: Omit<LocalAgentRunSnapshot, 'transcript' | 'events'>;
-            transcriptUpserts?: LocalAgentRunSnapshot['transcript'];
-            transcriptReplace?: LocalAgentRunSnapshot['transcript'];
-            eventsAppend?: LocalAgentRunSnapshot['events'];
-            eventsReplace?: LocalAgentRunSnapshot['events'];
-          };
-          const prev = this.state.run;
-          if (!patch.base || !prev) return;
-          let transcript = prev.transcript ?? [];
-          if (Array.isArray(patch.transcriptReplace)) {
-            transcript = patch.transcriptReplace;
-          } else if (Array.isArray(patch.transcriptUpserts) && patch.transcriptUpserts.length > 0) {
-            const byId = new Map(transcript.map((item, idx) => [item.id, idx]));
-            const next = transcript.slice();
-            for (const item of patch.transcriptUpserts) {
-              const idx = byId.get(item.id);
-              if (idx !== undefined) next[idx] = item;
-              else {
-                byId.set(item.id, next.length);
-                next.push(item);
-              }
-            }
-            transcript = next;
-          }
-          let events = prev.events ?? [];
-          if (Array.isArray(patch.eventsReplace)) {
-            events = patch.eventsReplace;
-          } else if (Array.isArray(patch.eventsAppend) && patch.eventsAppend.length > 0) {
-            events = events.concat(patch.eventsAppend);
-          }
-          this.consecutiveFailures = 0;
-          this.sseSeq++;
-          this.emit({
-            run: { ...patch.base, transcript, events },
-            loading: false,
-            notFound: false,
-          });
-        }
+        if (ctrl.signal.aborted) return;
+        if (event === 'snapshot' || event === 'update') {
+          const initial = data as Partial<DetailCursor>;
+          if (initial?.run?.runId !== this.runId || (initial.seq !== undefined && initial.seq !== 0))
+            throw new Error('invalid_detail_snapshot');
+          cursor = { run: initial.run, seq: 0 };
+        } else if (event === 'patch') {
+          cursor = cursor && applyLocalAgentDetailPatch(cursor, data as LocalAgentDetailPatch);
+          // consumeLocalAgentSse cancels the reader and the existing fallback
+          // does one HTTP read followed by a backoff reconnect.
+          if (!cursor) throw new Error('detail_cursor_mismatch');
+        } else return;
+        if (cursor.seq > 0) this.consecutiveFailures = 0;
+        this.sseSeq++;
+        const current = this.state.run;
+        if (current && ((current.turns ?? 1) > (cursor.run.turns ?? 1) ||
+            (current.turns === cursor.run.turns && current.updatedAt > cursor.run.updatedAt))) return;
+        this.emit({ run: cursor.run, loading: false, notFound: false });
       },
     });
 

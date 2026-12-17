@@ -25,7 +25,7 @@ export function sessionSummary(run: LocalAgentRunSnapshot, storage?: SessionStor
   const createdAt = validTime(run.startedAt) ? run.startedAt : undefined;
   const durationMs = validTime(run.durationMs) ? run.durationMs :
     createdAt !== undefined && validTime(run.finishedAt) && run.finishedAt >= createdAt ? run.finishedAt - createdAt : undefined;
-  const totalTokens = runTokenCount(run.usage);
+  const totalTokens = run.telemetry ? run.telemetry.cumulative.total : runTokenCount(run.usage);
   return {
     runId: run.runId, owner: run.sessionId, title: run.sessionTitle || run.description,
     ...(run.nativeStorage && { nativeStorage: run.nativeStorage }),

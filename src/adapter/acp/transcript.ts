@@ -1,4 +1,5 @@
-import { safeSlice, type LocalAgentStreamEvent, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
+import { tokenCount } from '../../core/local-agent-telemetry.ts';
+import { safeSlice, type LocalAgentStepCategory, type LocalAgentStreamEvent, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 
 type Dict = Record<string, unknown>;
 type ToolItem = Extract<LocalAgentTranscriptItem, { kind: 'tool' }>;
@@ -14,7 +15,7 @@ function str(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 function cleanLine(value: string, maxLen = 160): string {
-  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+  return safeSlice(value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim(), maxLen);
 }
 
 /** Extract file locations per ACP ToolCallLocation[]. */
@@ -99,17 +100,22 @@ function extractOutput(data: Dict): { output?: string; exitCode?: number } {
   return { ...(combined ? { output: combined } : {}), ...(exitCode !== undefined ? { exitCode } : {}) };
 }
 
-function deriveToolTitle(toolName: string, explicitTitle: string, locations: string[] | undefined, inputObj: Dict, command: string): string {
-  const cleaned = cleanLine(explicitTitle);
-  if (cleaned && cleaned.toLowerCase() !== toolName.toLowerCase()) return cleaned;
-  if (locations?.length) {
-    const suffix = locations.length > 1 ? `${locations[0]} (+${locations.length - 1})` : locations[0]!;
-    return cleanLine(`${toolName} ${suffix}`);
-  }
-  const path = str(inputObj.path || inputObj.filePath || inputObj.file_path || inputObj.AbsolutePath || inputObj.TargetFile).trim();
-  if (path) return cleanLine(`${toolName} ${path}`);
-  if (command) return cleanLine(`${toolName}: ${command}`);
-  return cleaned || cleanLine(toolName) || 'tool';
+function toolCategory(kind: string, name: string, command: string, query: string, prior: LocalAgentStepCategory | undefined): LocalAgentStepCategory {
+  if (command || kind === 'execute') return 'command';
+  if (kind === 'search' || kind === 'read' || kind === 'edit') return kind;
+  if (kind === 'delete' || kind === 'move') return 'edit';
+  if (query || /^(grep|glob|search|web_search|grep_search)$/i.test(name)) return 'search';
+  if (/^(read|read_file|view_file|list_dir)$/i.test(name)) return 'read';
+  if (/^(edit|write|write_file|apply_patch|replace_file_content)$/i.test(name)) return 'edit';
+  return prior ?? 'tool';
+}
+
+// A peer can send e.g. Readsrc/main.ts. Keep the argument in summary
+// once, even if the peer already included it in the display label.
+function deriveToolTitle(toolName: string, title: string, summary?: string): string {
+  const label = cleanLine(title);
+  if (!summary || !label.endsWith(summary) || label === toolName) return label || toolName;
+  return label.slice(0, -summary.length).trimEnd().replace(/:$/, '') || toolName;
 }
 
 export interface AcpTranscriptOptions {
@@ -165,7 +171,8 @@ export function createAcpTranscript(options: AcpTranscriptOptions) {
     const extra = update ? options.extraEventFields?.(update, item) : undefined;
     options.onEvent?.({
       kind,
-      summary: 'title' in item && item.title ? item.title : kind,
+      summary: item.kind === 'tool' ? [item.title, item.summary].filter(Boolean).join(' · ')
+        : 'title' in item && item.title ? item.title : kind,
       ...extra,
       transcript: item,
     });
@@ -190,6 +197,15 @@ export function createAcpTranscript(options: AcpTranscriptOptions) {
   function update(data: Dict) {
     const now = Date.now();
     switch (data.sessionUpdate) {
+      case 'usage_update': {
+        const used = tokenCount(data.used);
+        const size = tokenCount(data.size);
+        if (used !== undefined || size) options.onEvent?.({
+          kind: 'meta', summary: 'Context usage', usageOnly: true,
+          usage: { ...(used !== undefined && { contextTokens: used }), ...(size && { contextWindow: size }) },
+        });
+        break;
+      }
       case 'agent_message_chunk':
       case 'agent_thought_chunk': {
         const kind = data.sessionUpdate === 'agent_message_chunk' ? 'message' : 'thinking';
@@ -283,8 +299,13 @@ export function createAcpTranscript(options: AcpTranscriptOptions) {
         const command = hasNewInput || !priorState
           ? sanitize(rawCommand || undefined, 4_000)
           : priorState.safeCommand;
-        const rawTitle = deriveToolTitle(toolName, explicitTitle, nextLocations, inputObj, rawCommand);
-        const title = sanitize(rawTitle, 160) || cleanLine(toolName, 160) || 'tool';
+        const query = str(inputObj.query || inputObj.pattern || inputObj.Query || inputObj.SearchTerm).trim();
+        const path = str(inputObj.path || inputObj.filePath || inputObj.file_path || inputObj.AbsolutePath ||
+          inputObj.TargetFile).trim() || nextLocations?.[0];
+        const category = toolCategory(kindName, toolName, rawCommand, query, prior?.category);
+        const argument = command || sanitize(query || path || undefined, 160);
+        const summary = argument && cleanLine(argument);
+        const title = deriveToolTitle(toolName, sanitize(explicitTitle, 160) ?? '', summary);
 
         const status: ToolItem['status'] =
           data.status === 'completed' || data.status === 'failed'
@@ -298,7 +319,9 @@ export function createAcpTranscript(options: AcpTranscriptOptions) {
           id: prior?.id ?? (options.formatToolId ? options.formatToolId(key, prefix) : prefix + 'tool-' + key),
           kind: 'tool',
           toolName,
+          category,
           title,
+          ...(summary && { summary }),
           startedAt: prior?.startedAt ?? now,
           updatedAt: now,
           status,
@@ -322,8 +345,11 @@ export function createAcpTranscript(options: AcpTranscriptOptions) {
           else delete item.output;
         }
         if (exitCode !== undefined) item.exitCode = exitCode;
+        if (item.exitCode && status === 'completed') item.status = 'failed';
         if (status !== 'running') {
-          item.durationMs = typeof data.durationMs === 'number' ? data.durationMs : now - item.startedAt;
+          const duration = tokenCount(data.durationMs) ?? tokenCount(record(data.rawOutput).durationMs);
+          if (duration !== undefined) item.durationMs = duration;
+          else if (prior) item.durationMs ??= Math.max(0, now - item.startedAt);
         }
 
         tools.set(key, {

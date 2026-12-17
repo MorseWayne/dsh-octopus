@@ -151,6 +151,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         ...(request.cliEffort ? { effort: request.cliEffort } : {}),
         ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
         ...(request.capabilityBridge ? { mcpServers: http => [request.capabilityBridge!.toAcpMcpServer({ preferHttp: http })] } : {}),
+        onUsage: usage => request.onEvent?.({ kind: 'meta', summary: 'AGY token usage', usageOnly: true, usage }),
         onUpdate: update => events.update({ ...update }),
       };
       const prompt = [request.systemInstructions, request.prompt].filter(Boolean).join('\n\n');

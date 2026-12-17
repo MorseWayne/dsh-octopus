@@ -7,7 +7,7 @@ import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
   findModelInAgent, projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, sessionStorageFor, inheritHostConfigFor, participatesInRoute, hasAutomaticOpenCodeModel,
-  type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
+  type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentStatusSnapshot, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { resolveAdapterRegistry, AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
@@ -44,6 +44,7 @@ export class LocalAgentDiscovery {
   private cacheKey: string | undefined;
   private readonly cached = new Map<string, { status: LocalAgentStatus; checkedAt: number; target?: string | undefined }>();
   private readonly inflight = new Map<string, Promise<LocalAgentStatus>>();
+  private refresh: { key: string; promise: Promise<void> } | undefined;
   private controller = new AbortController();
 
   constructor(options?: AdapterOptions & { stateDir?: string | undefined; probeFn?: LocalAgentProbeFn; ttlMs?: number }) {
@@ -87,11 +88,32 @@ export class LocalAgentDiscovery {
 
   snapshot(config: LocalAgentsConfig) {
     if (this.cacheKey !== this.key(config)) return undefined;
-    const entries = this.adapterRegistry.ids().map(id => this.cached.get(id));
-    if (!entries.length || entries.some(entry => !entry)) return undefined;
-    const checkedAt = Math.min(...entries.map(entry => entry!.checkedAt));
+    const ids = this.adapterRegistry.ids();
+    const entries = ids.map(id => this.cached.get(id)).filter(entry => entry !== undefined);
+    if (!entries.length) return undefined;
+    const checkedAt = Math.min(...entries.map(entry => entry.checkedAt));
     const expiresAt = checkedAt + this.ttlMs;
-    return { agents: entries.map(entry => this.currentStatus(entry!.status, config)), checkedAt, expiresAt, fresh: Date.now() < expiresAt };
+    const partial = entries.length < ids.length;
+    return { agents: entries.map(entry => this.currentStatus(entry.status, config)), checkedAt, expiresAt,
+      partial, refreshing: !!this.refresh || this.inflight.size > 0, fresh: !partial && Date.now() < expiresAt } satisfies LocalAgentStatusSnapshot;
+  }
+
+  /** Defer even synchronous adapter setup until the snapshot has been returned.
+   * The inventory joins dispatch's per-executor flights, independent of a tab's signal. */
+  revalidate(config: LocalAgentsConfig): Promise<void> {
+    const key = this.key(config);
+    if (this.refresh?.key === key) return this.refresh.promise;
+    if (this.cacheKey !== key) {
+      this.invalidate();
+      this.cacheKey = key;
+    }
+    const generation = this.controller.signal;
+    const promise = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+      if (!generation.aborted && key === this.key(config)) await this.probeAll(config);
+    }).catch(() => { /* stale inventory remains readable after invalidation */ })
+      .finally(() => { if (!generation.aborted) this.refresh = undefined; });
+    this.refresh = { key, promise };
+    return promise;
   }
 
   private isReady(id: string) {
@@ -119,6 +141,7 @@ export class LocalAgentDiscovery {
   }
 
   invalidate(): void {
+    this.refresh = undefined;
     this.controller.abort();
     this.controller = new AbortController();
     this.cached.clear();
@@ -266,10 +289,24 @@ export function localAgentStatusRoute(
       const forceRefresh = query.get('refresh') === '1' || query.get('refresh') === 'true';
       try {
         const config = getConfig();
-        if (query.get('snapshot') !== '1') await discovery.probeAll(config, { forceRefresh, signal: request.signal });
+        const snapshotOnly = query.get('snapshot') === '1';
+        const cached = discovery.snapshot(config);
+        if (!discovery.adapterRegistry.ids().length) return Response.json({ agents: [] }, { headers: noStore });
+        if (forceRefresh && !snapshotOnly) {
+          await discovery.probeAll(config, { forceRefresh, signal: request.signal });
+        } else if (!cached?.fresh) {
+          const refresh = discovery.revalidate(config);
+          // The legacy session view reads status once, without snapshot=1.
+          // Give a cold or expired catalog one short opportunity to populate.
+          if (!snapshotOnly && !cached?.partial) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try { await Promise.race([refresh, new Promise<void>(resolve => { timer = setTimeout(resolve, 50); })]); }
+            finally { clearTimeout(timer); }
+          }
+        }
         const current = getConfig();
         if (localDiscoveryKey(config) !== localDiscoveryKey(current)) return Response.json({error:'configuration_changed'}, {status:409, headers:noStore});
-        return Response.json(discovery.snapshot(current) ?? { agents: [] }, { headers: noStore });
+        return Response.json(discovery.snapshot(current) ?? { agents: [], partial: true, fresh: false, refreshing: true }, { headers: noStore });
       } catch (error) {
         return Response.json(
           { error: error instanceof Error ? error.message : 'probe_failed', agents: [] },

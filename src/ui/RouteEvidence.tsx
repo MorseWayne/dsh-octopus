@@ -14,7 +14,7 @@ const sources = {
   coordinator: 'coordinatorMode', standard: 'dispatchStandard', workbench: 'dispatchWorkbench',
   handoff: 'dispatchHandoff', maintenance: 'dispatchMaintenance',
 } as const;
-const methods = {
+export const methods = {
   'scenario-primary': 'dispatchPrimary', 'scenario-fallback': 'dispatchFallback', 'requested-once': 'dispatchPinned',
   'exception-category': 'dispatchCategoryRule', 'exception-agent': 'dispatchAgentRule',
   'auto-ranked': 'dispatchRanked', 'fallback-default': 'dispatchDefault',

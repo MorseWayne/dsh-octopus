@@ -77,7 +77,7 @@ function useAdapters(config: RoutingConfig) {
     void store.load(false);
   }, [store]);
   const { agents } = useMergedLocalStatuses(state.agents, localCfg.agents.opencode?.enabled === true);
-  return { ...state, agents };
+  return { ...state, agents, store };
 }
 
 export function OctopusIcon() {
@@ -912,6 +912,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
       {selected ? (
         <LocalAgentSessionInner
           workbench
+          statusStore={adapters.store}
           key={selected}
           runId={selected}
           t={t}

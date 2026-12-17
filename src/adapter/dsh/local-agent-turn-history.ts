@@ -1,4 +1,4 @@
-import type { WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
+import type { LocalAgentRunTelemetry, WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 import type { LocalTaskReport, LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import type { SessionStorage } from '../../core/agent-sessions.ts';
@@ -6,6 +6,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+
+export interface StoredTurn extends LocalAgentTurnResult {
+  /** Private checkpoint for recovery and the owner-only telemetry endpoint. */
+  telemetry?: LocalAgentRunTelemetry;
+}
 
 export interface LocalAgentTurnResult {
   agentMerge?: WorktreeAgentMerge;
@@ -140,10 +145,10 @@ export class LocalAgentTurnHistory {
   private readonly storage: SessionStorage | undefined;
   private readonly refs = new Map<number, TurnReference>();
   // Used only without a backing store or if a write failed.
-  private readonly volatile = new Map<number, LocalAgentTurnResult>();
+  private readonly volatile = new Map<number, StoredTurn>();
   // Paging sequentially through one answer must not parse its JSON for every page.
   private readonly expired = new Set<number>();
-  private cached: LocalAgentTurnResult | undefined;
+  private cached: StoredTurn | undefined;
 
   constructor(runId: string, storagePath?: string, refs?: TurnReference[], storage?: SessionStorage) {
     this.runId = runId;
@@ -170,7 +175,7 @@ export class LocalAgentTurnHistory {
 
   // A crash can leave the atomic turn file committed while the run index still
   // says "running". Only reconcile the exact admitted turn, never guess from logs.
-  recoverCommitted(turn: number): LocalAgentTurnResult | undefined {
+  recoverCommitted(turn: number): StoredTurn | undefined {
     if (!this.dir) return undefined;
     try {
       const result = this.readFile(turn);
@@ -182,13 +187,14 @@ export class LocalAgentTurnHistory {
     }
   }
 
-  private readFile(turn: number): LocalAgentTurnResult {
-    const data = JSON.parse(readFileSync(join(this.dir!, `${turn}.json`), 'utf8')) as LocalAgentTurnResult;
+  private readFile(turn: number): StoredTurn {
+    const data = JSON.parse(readFileSync(join(this.dir!, `${turn}.json`), 'utf8')) as StoredTurn;
     if (data?.runId !== this.runId || data.turn !== turn || !['completed', 'failed', 'killed'].includes(data.status) ||
         (data.response !== undefined && typeof data.response !== 'string') ||
         (data.error !== undefined && typeof data.error !== 'string')) throw new Error('Invalid turn result');
     return { runId: this.runId, turn, status: data.status,
       ...(data.agentMerge?.rootReview && data.agentMerge.turn === turn ? { agentMerge: data.agentMerge } : {}),
+      ...(data.telemetry ? { telemetry: data.telemetry } : {}),
       ...(data.callId ? { callId: data.callId } : {}),
       ...(data.taskReport ? { taskReport: data.taskReport } : {}),
       ...(data.receipt ? { receipt: data.receipt } : {}),
@@ -198,14 +204,14 @@ export class LocalAgentTurnHistory {
       ...(data.response !== undefined ? { response: data.response } : {}), ...(data.error !== undefined ? { error: data.error } : {}) };
   }
 
-  private write(result: LocalAgentTurnResult) {
+  private write(result: StoredTurn) {
     const path = join(this.dir!, `${result.turn}.json`);
     const previous = fileBytes(path);
     const bytes = writePrivateJson(path, result);
     if (this.storage) this.storage.turnsBytes += bytes - previous;
   }
 
-  save(result: LocalAgentTurnResult): LocalAgentTurnResult {
+  save(result: StoredTurn): StoredTurn {
     const { turn, status } = result;
     const ref: TurnReference = { turn, status, ...(result.agentMerge && { agentMerge: result.agentMerge }), ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) };
     if (this.dir) {
@@ -266,7 +272,7 @@ export class LocalAgentTurnHistory {
     if (this.dir && removeTurnDirectory(this.dir) && this.storage) this.storage.turnsBytes = 0;
   }
 
-  get(turn: number): LocalAgentTurnResult | undefined {
+  get(turn: number): StoredTurn | undefined {
     const ref = this.refs.get(turn);
     if (!ref) return undefined;
     const inMemory = this.volatile.get(turn) ?? (this.cached?.turn === turn ? this.cached : undefined);

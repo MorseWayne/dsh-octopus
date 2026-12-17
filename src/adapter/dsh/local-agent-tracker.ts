@@ -1,3 +1,4 @@
+import { runTelemetry, turnTelemetry, type LocalAgentRunTelemetry } from '../../core/local-agent-telemetry.ts';
 import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason } from '../../core/agent-sessions.ts';
@@ -28,7 +29,7 @@ import {
   type LocalAgentWorktreeInfo,
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
-import { LocalAgentTurnHistory, persistenceWarning, type LocalAgentTurnResult } from './local-agent-turn-history.ts';
+import { LocalAgentTurnHistory, persistenceWarning, type LocalAgentTurnResult, type StoredTurn } from './local-agent-turn-history.ts';
 import { LocalAgentRunStore, type StoredRun } from './local-agent-run-store.ts';
 
 const MAX_RETAINED_RUNS = 40;
@@ -44,6 +45,7 @@ const PERSIST_DEBOUNCE_MS = 750;
 const STREAM_NOTIFY_THROTTLE_MS = 80;
 
 interface MutableRunRecord {
+  priorTelemetry?: LocalAgentRunTelemetry;
   snapshot: LocalAgentRunSnapshot;
   history: LocalAgentTurnHistory;
   transcript: LocalAgentTranscriptItem[];
@@ -134,6 +136,14 @@ function deepCloneJson<T>(value: T): T {
       return value;
     }
   }
+}
+
+function recordUsage(rec: MutableRunRecord, usage: Record<string, unknown>) {
+  const snapshot = rec.snapshot;
+  const turn = snapshot.turns ?? 1;
+  const latest = turnTelemetry(snapshot.agent, turn, usage, snapshot.telemetry?.latest);
+  if (!latest) return;
+  snapshot.telemetry = runTelemetry(rec.priorTelemetry, turn, latest)!;
 }
 
 function settleTranscriptItems(transcript: LocalAgentTranscriptItem[], phase: 'completed' | 'failed' | 'killed'): void {
@@ -471,6 +481,7 @@ export class LocalAgentRunTracker {
             runId: item.runId, turn: item.turns ?? 1, status: 'killed', error: restartDetail,
             ...(item.turnCallId ? { callId: item.turnCallId } : {}), ...(receipt ? { receipt } : {}),
             ...(item.evidence ? { evidence: item.evidence } : {}),
+            ...(item.telemetry && { telemetry: item.telemetry }),
           });
           settleTranscriptItems(transcript, committed?.status ?? 'killed');
           transcript.push({
@@ -510,6 +521,7 @@ export class LocalAgentRunTracker {
         if (wasLive) delete snapshot.responsePreview;
         if (snapshot.worktree && !hasPublicationJournal(snapshot.worktree) && committed?.agentMerge?.rootReview && committed.agentMerge.turn === (snapshot.turns ?? 1))
           snapshot.worktree.agentMerge = committed.agentMerge;
+        if (committed?.telemetry) snapshot.telemetry = committed.telemetry;
         if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
         if (committed?.evidence) snapshot.evidence = committed.evidence;
         if (committed?.error) snapshot.error = truncateRunText(committed.error, MAX_EVENT_DETAIL_CHARS);
@@ -769,8 +781,12 @@ export class LocalAgentRunTracker {
     }
     delete rec.snapshot.durationMs;
     delete rec.snapshot.error;
+    delete rec.snapshot.usage;
+    if (rec.snapshot.telemetry) {
+      rec.priorTelemetry = rec.snapshot.telemetry;
+      rec.snapshot.telemetry = runTelemetry(rec.priorTelemetry, nextTurn)!;
+    }
     if (rec.snapshot.agent === 'opencode') {
-      delete rec.snapshot.usage;
       delete rec.snapshot.continuationMode;
     }
     delete rec.snapshot.responsePreview;
@@ -790,6 +806,8 @@ export class LocalAgentRunTracker {
       rec.transcript.splice(0, rec.transcript.length - MAX_TRANSCRIPT_ITEMS);
       if (this.store) this.pendingImagePrunes.add(runId);
     }
+    // Direct inserts and head eviction change the positions of indexed items.
+    delete rec.transcriptIndexById;
     this.appendEvent(runId, 'phase', `Follow-up prompt (turn ${nextTurn})`);
     this.emitChange({
       type: 'upsert',
@@ -830,6 +848,7 @@ export class LocalAgentRunTracker {
     const identityChanged = (patch.threadId && patch.threadId !== rec.snapshot.threadId)
       || (patch.agent && patch.agent !== rec.snapshot.agent);
     Object.assign(rec.snapshot, patch);
+    if (patch.usage && isLocalAgentRunLive(rec.snapshot.phase)) recordUsage(rec, patch.usage);
     if (patch.routeDecision) rec.snapshot.routeDecision = structuredClone(patch.routeDecision);
     if (patch.worktree) rec.snapshot.worktree = { ...patch.worktree };
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
@@ -1051,7 +1070,10 @@ export class LocalAgentRunTracker {
       rec.snapshot.phaseDetail = truncateRunText(outcome.phaseDetail, MAX_EVENT_SUMMARY_CHARS);
     }
     if (outcome.threadId) rec.snapshot.threadId = outcome.threadId;
-    if (outcome.usage) rec.snapshot.usage = outcome.usage;
+    if (outcome.usage) {
+      rec.snapshot.usage = outcome.usage;
+      recordUsage(rec, outcome.usage);
+    }
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
     const returned = this.returnFailedHandoff(rec.snapshot);
     if (returned) this.upsertTranscript(returned.runId, { kind: 'status', id: 'handoff-return-' + runId,
@@ -1109,6 +1131,7 @@ export class LocalAgentRunTracker {
     }
     const saved = rec.history.save({
       runId, turn, status: outcome.phase, receipt,
+      ...(rec.snapshot.telemetry && { telemetry: rec.snapshot.telemetry }),
       ...(taskReport ? { taskReport } : {}),
       ...(rec.snapshot.turnCallId ? { callId: rec.snapshot.turnCallId } : {}),
       ...(rec.snapshot.evidence ? { evidence: deepCloneJson(rec.snapshot.evidence) } : {}),
@@ -1138,6 +1161,13 @@ export class LocalAgentRunTracker {
     if (!rec || rec.snapshot.sessionId !== sessionId || !rec.snapshot.background || rec.snapshot.turns !== turn) return;
     if (isLocalAgentRunLive(rec.snapshot.phase)) return rec.snapshot.phase;
     return rec.history.index().find(ref => ref.turn === turn)?.status;
+  }
+
+  turnTelemetry(runId: string, turn: number) {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    const sample = turn === rec.snapshot.turns ? rec.snapshot.telemetry?.latest : rec.history.get(turn)?.telemetry?.latest;
+    return sample?.turn === turn ? { ...sample } : undefined;
   }
 
   turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined {
@@ -1256,7 +1286,9 @@ export class LocalAgentRunTracker {
     this.schedulePersist(runId);
   }
 
-  private withIndexWarning(result: LocalAgentTurnResult): LocalAgentTurnResult {
+  private withIndexWarning(stored: StoredTurn): LocalAgentTurnResult {
+    // Stored telemetry must not escape through tool results or parent notices.
+    const { telemetry: _checkpoint, ...result } = stored;
     if (!this.indexWarning) return result;
     return { ...result, persistenceWarning: [result.persistenceWarning, this.indexWarning].filter(Boolean).join(' ') };
   }
@@ -1596,6 +1628,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     ...(snapshot.receipt ? { receipt: structuredClone(snapshot.receipt) } : {}),
     ...(snapshot.evidence ? { evidence: deepCloneJson(snapshot.evidence) } : {}),
     ...(snapshot.review ? { review: deepCloneJson(snapshot.review) } : {}),
+    ...(snapshot.telemetry && { telemetry: structuredClone(snapshot.telemetry) }),
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
     ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
     ...(snapshot.queuedPrompts?.length ? { queuedPrompts: snapshot.queuedPrompts.map(item => ({ ...item })) } : {}),
