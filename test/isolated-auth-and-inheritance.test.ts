@@ -896,10 +896,12 @@ test('Batch 3 regressions: shared ACP label/fallback/redaction/late-update, regi
   assert.match(errExit.message, /^custom-cli process error \(ENOENT\)$/);
 
   // 2. createAcpTranscript does not mangle real /workspace/ paths.
-  const emittedTitles: string[] = [];
+  const emittedTools: Array<{ title: string; summary?: string; eventSummary: string }> = [];
   const transcript = createAcpTranscript({
     onEvent: e => {
-      if (e.transcript?.kind === 'tool') emittedTitles.push(e.transcript.title);
+      if (e.transcript?.kind === 'tool') {
+        emittedTools.push({ title: e.transcript.title, summary: e.transcript.summary, eventSummary: e.summary });
+      }
     },
   });
   transcript.update({
@@ -908,7 +910,11 @@ test('Batch 3 regressions: shared ACP label/fallback/redaction/late-update, regi
     name: 'read',
     locations: [{ path: '/workspace/src/main.ts', line: 10 }],
   });
-  assert.equal(emittedTitles[0], 'read /workspace/src/main.ts:10');
+  assert.deepEqual(emittedTools[0], {
+    title: 'read',
+    summary: '/workspace/src/main.ts:10',
+    eventSummary: 'read · /workspace/src/main.ts:10',
+  });
 
   // 3. runAcpDelegatedTurn: load->resume fallback, late tool_call_update preserves final answer, credential redaction, signal passed to mapError.
   const fakeAcp = join(base, 'fake-acp.mjs');

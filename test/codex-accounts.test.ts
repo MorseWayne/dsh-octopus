@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { appendFileSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createServer as createNetServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createRequire } from 'node:module';
@@ -20,6 +22,7 @@ const path = '/' + CODEX_ACCOUNTS_PATH;
 const secret = /SECRET|DEVICE-77|@example\.invalid|private-workspace|login-abc/;
 const server = String.raw`
 const fs = require('node:fs');
+const net = require('node:net');
 const file = name => require('node:path').join(__dirname, name);
 const read = name => fs.readFileSync(file(name), 'utf8');
 const mode = read('mode');
@@ -28,8 +31,59 @@ if (process.argv[2] !== 'app-server') process.exit(9);
 const managed = process.argv.includes('cli_auth_credentials_store="file"');
 const home = managed ? process.env.CODEX_HOME : '';
 const id = managed ? require('node:path').basename(require('node:path').dirname(home)) : 'cli';
-const record = data => fs.appendFileSync(file('events'), JSON.stringify({ pid: process.pid, id, ...data })+'\n');
-record({method:'spawn', home, cwd:process.cwd(), keys:managed?Object.keys(process.env):[],
+let useSocket = false;
+let sock = null;
+let sockBuf = '';
+let sockConnecting = null;
+const waiters = [];
+const openSocket = () => {
+  if (sock && !sock.destroyed) return Promise.resolve(sock);
+  if (sockConnecting) return sockConnecting;
+  const port = Number(read('events-port').trim());
+  sockConnecting = new Promise((resolve, reject) => {
+    const s = net.createConnection({ host: '127.0.0.1', port }, () => {
+      sock = s;
+      sockConnecting = null;
+      resolve(s);
+    });
+    s.setEncoding('utf8');
+    s.on('data', chunk => {
+      sockBuf += chunk;
+      let idx;
+      while ((idx = sockBuf.indexOf('\n')) !== -1) {
+        sockBuf = sockBuf.slice(idx + 1);
+        const next = waiters.shift();
+        if (next) next();
+      }
+    });
+    s.on('error', err => {
+      const pendingConnect = sockConnecting;
+      sockConnecting = null;
+      while (waiters.length) waiters.shift()();
+      if (pendingConnect) reject(err);
+    });
+    s.on('close', () => {
+      if (sock === s) sock = null;
+      while (waiters.length) waiters.shift()();
+    });
+  });
+  return sockConnecting;
+};
+const record = data => {
+  const line = JSON.stringify({ pid: process.pid, id, ...data }) + '\n';
+  if (!useSocket) {
+    try { fs.appendFileSync(file('events'), line); return; }
+    catch (err) {
+      if (err.code !== 'EROFS' && err.code !== 'EACCES' && err.code !== 'EPERM') throw err;
+      useSocket = true;
+    }
+  }
+  return openSocket().then(s => new Promise(resolve => {
+    waiters.push(resolve);
+    s.write(line);
+  }));
+};
+let chain = record({method:'spawn', home, cwd:process.cwd(), keys:managed?Object.keys(process.env):[],
   isolated: managed && process.env.HOME===home && process.cwd()===home && process.argv[3]==='-c',
   inherited: !managed && process.env.HOME === read('default-home')});
 if (mode==='resist') { process.on('SIGTERM', () => {}); setInterval(() => {},1000); }
@@ -38,63 +92,75 @@ const send = obj => fs.writeSync(1, JSON.stringify(obj)+'\n');
 const tell = (method, params) => send({method,params});
 const loginId='login-abc';
 let loggedIn=false;
-require('node:readline').createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})}).on('line', line => {
+const rl = require('node:readline').createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})});
+rl.on('close', () => {
+  const closeSock = () => { if (sock) sock.destroy(); };
+  if (chain) chain.finally(closeSock);
+  else closeSock();
+});
+const handleLine = line => {
   const frame=JSON.parse(line);
   const {method,params}=frame;
   const result = result => send({id:frame.id,result});
   const error = () => send({id:frame.id,error:{message:'SECRET-in-rpc'}});
-  record({method,refresh:params?.refreshToken,kind:params?.type,correct:params?.loginId===loginId,
+  const afterRecord = () => {
+    if(method==='initialize') {
+      if(mode==='crash') process.exit(3);
+      if(mode!=='hang') result({});
+    } else if(method==='account/login/start') {
+      if(!managed || params.type!=='chatgptDeviceCode' || mode==='error') return error();
+      loggedIn=true;
+      result({type:'chatgptDeviceCode',loginId,userCode:'DEVICE-77',
+        verificationUrl:mode==='bad-url'?'https://auth.openai.com.evil.test/codex/device':'https://auth.openai.com/codex/device'});
+      tell('account/login/completed',{loginId:'unrelated',success:true});
+      if(!['wait','resist'].includes(mode)) tell('account/login/completed',{loginId, success:mode!=='fail',
+        ...(mode==='fail'?{error:'SECRET-in-notice'}:{})});
+    } else if(method==='account/login/cancel') result({});
+    else if(method==='account/read') {
+      if(managed && mode==='read-error') return error();
+      if((managed && (mode==='no-identity'||(mode==='not-persisted' && !loggedIn))) || (!managed && mode==='cli-out'))
+        return result({account:null,requiresOpenaiAuth:true});
+      const uid=managed && mode==='changed'?'other':mode==='duplicate'?'duplicate':id;
+      result({account:{type:'chatgpt',email:uid+'@example.invalid',workspaceName:'private-workspace',
+        planType:'plus',accessToken:'SECRET-token'},userId:uid,requiresOpenaiAuth:true});
+    } else if(method==='config/read') result({config:{sandbox_workspace_write:{network_access:true},
+      ...(mode==='wrong-store'?{cli_auth_credentials_store:'keyring'}:{}),
+      chatgpt_base_url:mode==='wrong-endpoint'?'https://example.invalid/':'https://chatgpt.com/backend-api/'}});
+    else if(method==='model/list') {
+      if(managed && mode==='model-error') return error();
+      const capable = mode.startsWith(managed ? 'managed-vision' : 'cli-vision');
+      const unknown = mode === (managed ? 'cli-vision' : 'managed-vision') + '-unknown';
+      const row = (id, effort) => ({id, displayName:managed?'SECRET-name':id,
+        supportedReasoningEfforts:[{reasoningEffort:effort}],
+        ...(!unknown && {inputModalities:capable?['text','image']:['text'], serviceTiers:[capable?'priority':'standard']})});
+      result({data:[row('shared','high'),row('only-'+id,managed?'low':'high')]});
+    } else if(method==='account/rateLimits/read') {
+      if(mode==='switch') tell('account/updated',{});
+      const exhausted=mode==='exhaust-'+id;
+      result({rateLimits:{primary:{usedPercent:exhausted?100:managed?33:10,windowDurationMins:300},
+        ...(managed?{planType:'SECRET-plan',credits:{balance:'SECRET-balance'}}:{})}});
+    } else if(method==='thread/start' || method==='thread/resume') {
+      if(method==='thread/resume' && params.threadId!=='thread-'+id) return error();
+      result({thread:{id:'thread-'+id}});
+    } else if(method==='thread/read') {
+      if(params.threadId !== 'thread-'+id) return error();
+      result({thread:{id:params.threadId,name:'named'}});
+    } else if(method==='thread/name/set' || method==='thread/delete' || method==='thread/archive') {
+      if(params.threadId !== 'thread-'+id) return error();
+      result({});
+    } else if(method==='turn/start') {
+      result({turn:{id:'turn'}});
+      if(mode==='hold') return;
+      tell('item/completed',{item:{type:'agentMessage',id:'output',text:'executed '+id}});
+      tell('turn/completed',{turn:{id:'turn',status:'completed'}});
+    }
+  };
+  const pending = record({method,refresh:params?.refreshToken,kind:params?.type,correct:params?.loginId===loginId,
     threadId:params?.threadId,model:params?.model,sandbox:params?.sandboxPolicy,tier:params?.serviceTier});
-  if(method==='initialize') {
-    if(mode==='crash') process.exit(3);
-    if(mode!=='hang') result({});
-  } else if(method==='account/login/start') {
-    if(!managed || params.type!=='chatgptDeviceCode' || mode==='error') return error();
-    loggedIn=true;
-    result({type:'chatgptDeviceCode',loginId,userCode:'DEVICE-77',
-      verificationUrl:mode==='bad-url'?'https://auth.openai.com.evil.test/codex/device':'https://auth.openai.com/codex/device'});
-    tell('account/login/completed',{loginId:'unrelated',success:true});
-    if(!['wait','resist'].includes(mode)) tell('account/login/completed',{loginId, success:mode!=='fail',
-      ...(mode==='fail'?{error:'SECRET-in-notice'}:{})});
-  } else if(method==='account/login/cancel') result({});
-  else if(method==='account/read') {
-    if(managed && mode==='read-error') return error();
-    if((managed && (mode==='no-identity'||(mode==='not-persisted' && !loggedIn))) || (!managed && mode==='cli-out'))
-      return result({account:null,requiresOpenaiAuth:true});
-    const uid=managed && mode==='changed'?'other':mode==='duplicate'?'duplicate':id;
-    result({account:{type:'chatgpt',email:uid+'@example.invalid',workspaceName:'private-workspace',
-      planType:'plus',accessToken:'SECRET-token'},userId:uid,requiresOpenaiAuth:true});
-  } else if(method==='config/read') result({config:{sandbox_workspace_write:{network_access:true},
-    ...(mode==='wrong-store'?{cli_auth_credentials_store:'keyring'}:{}),
-    chatgpt_base_url:mode==='wrong-endpoint'?'https://example.invalid/':'https://chatgpt.com/backend-api/'}});
-  else if(method==='model/list') {
-    if(managed && mode==='model-error') return error();
-    const capable = mode.startsWith(managed ? 'managed-vision' : 'cli-vision');
-    const unknown = mode === (managed ? 'cli-vision' : 'managed-vision') + '-unknown';
-    const row = (id, effort) => ({id, displayName:managed?'SECRET-name':id,
-      supportedReasoningEfforts:[{reasoningEffort:effort}],
-      ...(!unknown && {inputModalities:capable?['text','image']:['text'], serviceTiers:[capable?'priority':'standard']})});
-    result({data:[row('shared','high'),row('only-'+id,managed?'low':'high')]});
-  } else if(method==='account/rateLimits/read') {
-    if(mode==='switch') tell('account/updated',{});
-    const exhausted=mode==='exhaust-'+id;
-    result({rateLimits:{primary:{usedPercent:exhausted?100:managed?33:10,windowDurationMins:300},
-      ...(managed?{planType:'SECRET-plan',credits:{balance:'SECRET-balance'}}:{})}});
-  } else if(method==='thread/start' || method==='thread/resume') {
-    if(method==='thread/resume' && params.threadId!=='thread-'+id) return error();
-    result({thread:{id:'thread-'+id}});
-  } else if(method==='thread/read') {
-    if(params.threadId !== 'thread-'+id) return error();
-    result({thread:{id:params.threadId,name:'named'}});
-  } else if(method==='thread/name/set' || method==='thread/delete' || method==='thread/archive') {
-    if(params.threadId !== 'thread-'+id) return error();
-    result({});
-  } else if(method==='turn/start') {
-    result({turn:{id:'turn'}});
-    if(mode==='hold') return;
-    tell('item/completed',{item:{type:'agentMessage',id:'output',text:'executed '+id}});
-    tell('turn/completed',{turn:{id:'turn',status:'completed'}});
-  }
+  return pending ? pending.then(afterRecord) : afterRecord();
+};
+rl.on('line', line => {
+  chain = chain ? chain.then(() => handleLine(line)) : handleLine(line);
 });
 `;
 
@@ -138,6 +204,27 @@ async function fixture(t: TestContext, ttl?: number) {
   await writeFile(command, '#!' + process.execPath + '\n' + server, { mode: 0o700 });
   await writeFile(join(dir, 'default-home'), process.env.HOME ?? '');
   await writeFile(join(dir, 'events'), '');
+  // Read-only bwrap confinement mounts the repo read-only; accept spy events over loopback when appendFileSync hits EROFS.
+  const eventSockets = new Set<Socket>();
+  const eventServer = createNetServer(socket => {
+    eventSockets.add(socket);
+    socket.on('close', () => eventSockets.delete(socket));
+    let buf = '';
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => {
+      buf += chunk;
+      let idx: number;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (line) appendFileSync(join(dir, 'events'), line + '\n');
+        socket.write('ok\n');
+      }
+    });
+  });
+  await new Promise<void>(resolve => eventServer.listen(0, '127.0.0.1', resolve));
+  const eventPort = (eventServer.address() as { port: number }).port;
+  await writeFile(join(dir, 'events-port'), String(eventPort));
   await mode('normal');
   const root = join(dir, 'codex-accounts');
   const events = async () => (await readFile(join(dir, 'events'), 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
@@ -154,6 +241,8 @@ async function fixture(t: TestContext, ttl?: number) {
   t.after(async () => {
     controller.abort();
     await manager.dispose();
+    for (const sock of eventSockets) sock.destroy();
+    await new Promise<void>(resolve => eventServer.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   });
   return { manager, route, command, adapter, mode, events, dir, root, controller, turn, exited };

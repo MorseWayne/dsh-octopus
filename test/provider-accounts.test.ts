@@ -416,6 +416,12 @@ test('protected stores block explicit reads, images, aliases and unsafe workspac
 test('AGY keeps an empty store inert, masks disabled records, and never widens delegated or read-only argv',
   { skip: process.platform !== 'linux' }, async t => {
     const { h, stateDir, router, command } = await fixture(t);
+    const previousDshHome = process.env.DSH_HOME;
+    process.env.DSH_HOME = join(h.directory, 'fake-dsh-home');
+    t.after(() => {
+      if (previousDshHome === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = previousDshHome;
+    });
     const workspaceRoot = join(h.directory, 'sibling');
     const root = join(stateDir, 'codex-accounts');
     await mkdir(workspaceRoot);

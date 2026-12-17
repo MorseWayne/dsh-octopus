@@ -369,10 +369,12 @@ test('failed v2 migration preserves the old index and canonical answers through 
   const fresh = new LocalAgentRunTracker({ storagePath });
   const [removed, retained] = ids;
   assert.equal(fresh.turnResult(removed, 1)?.response, removed);
-  assert.equal(fresh.delete(removed), true);
+  assert.throws(() => fresh.delete(removed), /Invalid run detail directory/);
+  assert.equal(fresh.turnResult(removed, 1)?.response, removed);
   assert.equal(readFileSync(storagePath, 'utf8'), legacy);
   assert.equal(new LocalAgentRunTracker({ storagePath }).turnResult(removed, 1)?.response, removed);
   rmSync(storagePath + '.runs');
+  assert.equal(fresh.delete(removed), true);
   fresh.flushToDisk();
   const restored = new LocalAgentRunTracker({ storagePath });
   assert.equal(restored.get(removed), undefined);

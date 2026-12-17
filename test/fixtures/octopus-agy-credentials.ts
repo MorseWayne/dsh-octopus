@@ -22,7 +22,6 @@ interface Receipt {
   threadId: string;
   continuationMode: string;
   accountId?: string;
-  usage: { totalTokens: number };
 }
 
 const peer = fileURLToPath(new URL('./octopus-agy-peer.mjs', import.meta.url));
@@ -167,17 +166,19 @@ exec "$@"
     assert.equal(result.response, [id, model, 'child'].join('/'));
     assert.equal(result.accountId, id);
     assert.match(result.threadId, new RegExp('^' + id));
-    assert.equal(result.usage.totalTokens, 7);
+    assert.equal('usage' in result, false);
+    assert.equal('telemetry' in result, false);
+    assert.equal(runtime.localAgents.tracker.turnTelemetry(result.runId, 1)?.total, 7);
     assert.equal(delegatedLease.mock.calls.at(-1)!.this, primaryPool);
     assert.equal(slotLease.mock.calls.at(-1)!.this, primarySlots);
     assert.equal(slotLease.mock.calls.at(-1)!.arguments[0], id);
     if (id === 'acct-b') {
-      const resumed = await delegate(model, { resume_run_id: result.runId, accountId: id });
+      const resumed = await delegate(model, { resume_run_id: result.runId, account_id: id });
       assert.equal(resumed.threadId, result.threadId);
       assert.equal(resumed.continuationMode, 'resumed_thread');
     }
   }
-  await assert.rejects(delegate('gemini-pro', { accountId: 'acct-a' }), /exhausted|unavailable/i);
+  await assert.rejects(delegate('gemini-pro', { account_id: 'acct-a' }), /exhausted|unavailable/i);
   assert.equal(engine.usageStore.getSnapshot().allTime.totals.requests, 5);
   writeFileSync(join(h.directory, 'sample'), 'ordinary data');
   symlinkSync(join(h.directory, '..', 'outside'), join(h.directory, 'escape'));
