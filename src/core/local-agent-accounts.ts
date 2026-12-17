@@ -48,8 +48,11 @@ export const CODEX_ACCOUNTS_PATH = 'api/octopus/accounts/codex';
 export const CODEX_ACCOUNT_LIMIT = 8;
 export const ACCOUNT_LABEL_LIMIT = 32;
 
+export type CodexLoginMethod = 'oauth' | 'deviceCode';
+
 export type CodexAccountAction = AccountAction
-  | { action: 'start'; target?: 'managed' | 'isolated' | undefined }
+  | { action: 'start'; target?: 'managed' | 'isolated' | undefined; method?: CodexLoginMethod | undefined }
+  | { action: 'completeCallback'; operationId: string; callbackUrl: string }
   | { action: 'status' | 'cancel'; operationId: string }
   | { action: 'isolatedStatus' }
   | { action: 'isolatedApiKey'; apiKey: string }
@@ -63,13 +66,54 @@ export interface CodexIsolatedAuthStatus {
 
 export interface CodexDeviceLogin {
   operationId: string;
+  method?: 'deviceCode';
   verificationUrl: string;
   userCode: string;
   expiresAt: number;
 }
 
+export interface CodexOAuthLogin {
+  operationId: string;
+  method: 'oauth';
+  authUrl: string;
+  redirectUri: string;
+  expiresAt: number;
+}
+
+export type CodexLoginStart = CodexDeviceLogin | CodexOAuthLogin;
+
 export type CodexLoginStatus = 'pending' | 'succeeded' | 'cancelled' | 'expired' | 'failed';
 
 export function isCodexVerificationUrl(value: unknown): value is string {
   return typeof value === 'string' && /^https:\/\/auth\.openai\.com\/codex\/device\/?$/.test(value);
+}
+
+/** Validates an official OpenAI OAuth authorize URL and extracts its loopback callback target and state. */
+export function parseCodexOAuthUrl(value: unknown): { authUrl: string; redirectUri: string; state: string } | undefined {
+  if (typeof value !== 'string' || value.length > 4096 || /[\r\n\0]/.test(value)) return undefined;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return undefined; }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'auth.openai.com' || parsed.pathname !== '/oauth/authorize') {
+    return undefined;
+  }
+  const rawRedirect = parsed.searchParams.get('redirect_uri');
+  const state = parsed.searchParams.get('state')?.trim() ?? '';
+  if (!rawRedirect || !state || state.length > 512) return undefined;
+  let redirect: URL;
+  try { redirect = new URL(rawRedirect); } catch { return undefined; }
+  const port = Number(redirect.port);
+  const isLoopbackHost = redirect.hostname === '127.0.0.1' || redirect.hostname === 'localhost' || redirect.hostname === '[::1]';
+  if (redirect.protocol !== 'http:' || !isLoopbackHost || redirect.username || redirect.password
+    || !Number.isInteger(port) || port < 1024 || port > 65535 || redirect.pathname !== '/auth/callback') {
+    return undefined;
+  }
+  return {
+    authUrl: parsed.href,
+    redirectUri: `${redirect.origin}${redirect.pathname}`,
+    state,
+  };
+}
+
+export function isCodexOAuthUrl(value: unknown): value is string {
+  return parseCodexOAuthUrl(value) !== undefined;
 }

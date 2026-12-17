@@ -276,7 +276,14 @@ test('default environment is unchanged, named credentials never fall back, and c
     for (const event of frames.filter(e => e.method === 'spawn')) {
       assert.equal(event.isolated, true);
       assert.equal(event.home, join(accountDir, 'home'));
-      assert.deepEqual(event.keys.sort(), ['CODEX_HOME', 'HOME', 'NO_PROXY', 'PATH', 'USERPROFILE', 'no_proxy']);
+      for (const required of ['CODEX_HOME', 'HOME', 'NO_PROXY', 'PATH', 'USERPROFILE', 'no_proxy']) {
+        assert.ok(event.keys.includes(required), `missing required env key ${required}`);
+      }
+      assert.ok(
+        event.keys.every((k: string) => !/^(?:OPENAI_|CHATGPT_|ANTHROPIC_|GEMINI_|CODEX_API_KEY|OPENCODE_)/i.test(k)
+          && !/(?:^|_)(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET_KEY|PASSWORD|CREDENTIALS?)$/i.test(k)),
+        `credential env leaked: ${event.keys.join(', ')}`,
+      );
     }
     assert.ok(frames.filter(e => e.method === 'account/read').every(e => e.refresh === false));
     const actual = frames.find(e => e.method === 'turn/start');

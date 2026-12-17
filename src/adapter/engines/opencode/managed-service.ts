@@ -8,6 +8,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OpenCodeFailure, supportedOpenCodeVersion, type ServiceDiagnosticReason } from '../../../core/opencode.ts';
 import { providerLimit } from '../../../core/opencode-providers.ts';
+import { buildIsolatedAgentEnv } from '../../agents/cli.ts';
 import { openNativeDirectory } from './native-directory.ts';
 import { prepareOpenCodeConfigHome } from './host-config.ts';
 import { serviceRows } from './service-catalog.ts';
@@ -180,14 +181,24 @@ export function createManagedService(command: () => string | undefined, options:
       const data = await dataDirectory(uid, signal, options);
       if (data.key !== slot.key) throw new OpenCodeFailure('opencode_data_directory');
       signal.throwIfAborted();
-      const env = { ...process.env };
-      if (options.nativeStorage === 'isolated') delete env.OPENCODE_DB;
+      const overrides: NodeJS.ProcessEnv = {
+        HOME: cwd, PWD: cwd, TMPDIR: cwd,
+        XDG_CONFIG_HOME: data.configHome ?? cwd,
+        XDG_CACHE_HOME: cwd,
+        XDG_STATE_HOME: cwd,
+        XDG_DATA_HOME: data.home,
+        OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+        OPENCODE_DISABLE_AUTOUPDATE: '1',
+        OPENCODE_DISABLE_CLAUDE_CODE: '1',
+        OPENCODE_DISABLE_MODELS_FETCH: '1',
+        OPENCODE_SERVER_PASSWORD: password,
+      };
+      const env = options.nativeStorage === 'isolated'
+        ? buildIsolatedAgentEnv(overrides)
+        : { ...process.env, ...overrides };
       const child = slot.child = spawn(slot.command, ['serve', '--stdio', '--hostname', host, '--port', '0'], {
         cwd, stdio: ['pipe', 'pipe', 'ignore'],
-        env: { ...env, HOME: cwd, PWD: cwd, TMPDIR: cwd, XDG_CONFIG_HOME: data.configHome ?? cwd, XDG_CACHE_HOME: cwd, XDG_STATE_HOME: cwd,
-          XDG_DATA_HOME: data.home, OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_AUTOUPDATE: '1',
-          OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
-          OPENCODE_SERVER_PASSWORD: password },
+        env,
       });
       child.stdin!.on('error', () => {});
       child.stdout!.on('error', () => stop(slot));

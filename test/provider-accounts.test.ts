@@ -419,7 +419,7 @@ test('AGY keeps an empty store inert, masks disabled records, and never widens d
     const root = join(stateDir, 'codex-accounts');
     await mkdir(workspaceRoot);
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const options = { stateDir, workspaceRoot, mode: 'danger-full-access' as const };
+    const options = { stateDir, hostHome: join(h.directory, 'fake-home'), workspaceRoot, mode: 'danger-full-access' as const };
     const raw = [command, 'acp'];
     assert.equal(maskCodexAccounts(raw, raw, options, false), raw);
     const { store } = router.codexAccounts;

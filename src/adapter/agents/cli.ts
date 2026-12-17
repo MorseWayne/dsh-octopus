@@ -84,6 +84,67 @@ function ensureLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
   env.no_proxy = combined;
 }
 
+const ISOLATED_STRIP_EXACT = new Set([
+  'CODEX_HOME',
+  'CODEX_API_KEY',
+  'OPENCODE_DB',
+  'OPENCODE_CONFIG',
+  'OPENCODE_CONFIG_DIR',
+  'OPENCODE_CONFIG_CONTENT',
+  'OPENCODE_API_KEY',
+  'OPENCODE_SERVER_PASSWORD',
+  'XDG_DATA_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_STATE_HOME',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GITLAB_TOKEN',
+  'NPM_TOKEN',
+]);
+
+const ISOLATED_STRIP_PREFIXES = [
+  'OPENAI_',
+  'CHATGPT_',
+  'ANTHROPIC_',
+  'GEMINI_',
+  'OPENROUTER_',
+  'DEEPSEEK_',
+  'AZURE_OPENAI_',
+] as const;
+
+const ISOLATED_STRIP_SECRET_RE = /(?:^|_)(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|PASSWORD|PASSWD|CREDENTIALS?)$/i;
+
+/**
+ * Builds a subprocess environment for an isolated or managed local agent.
+ * Inherits host runtime settings (proxies, CA bundles, PATH, locale, etc.)
+ * while blacklisting host credentials, provider overrides, and host XDG/CODEX pointers.
+ */
+export function buildIsolatedAgentEnv(
+  overrides: NodeJS.ProcessEnv = {},
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (ISOLATED_STRIP_EXACT.has(upper)) continue;
+    if (ISOLATED_STRIP_PREFIXES.some(prefix => upper.startsWith(prefix))) continue;
+    if (ISOLATED_STRIP_SECRET_RE.test(upper)) continue;
+    env[key] = value;
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  ensureLoopbackNoProxy(env);
+  return env;
+}
+
 export function envForLocalAgent(
   id: LocalAgentId,
   command: string,

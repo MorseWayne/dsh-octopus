@@ -2,6 +2,7 @@ import type { NativeStorage } from '../../../core/local-agents.ts';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { buildIsolatedAgentEnv } from '../../agents/cli.ts';
 import { prepareOpenCodeConfigHome } from './host-config.ts';
 import { loginModel } from '../../../core/opencode-login.ts';
 import {
@@ -26,6 +27,7 @@ import {
   type SessionNewResult,
   type SessionResumeResult,
 } from '../../acp/index.ts';
+import { StorageOverlap } from '../../sandbox/isolated-home.ts';
 import type { AgentConfinement, ConfinementMode } from '../../sandbox/types.ts';
 import { openNativeDirectory } from './native-directory.ts';
 
@@ -125,10 +127,7 @@ export function buildOpenCodeEnv(
   mode?: NativeStorage,
   configHome?: string,
 ): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  if (mode === 'isolated') delete env.OPENCODE_DB;
-  return {
-    ...env,
+  const overrides: NodeJS.ProcessEnv = {
     XDG_DATA_HOME: dirname(dataDir),
     XDG_CACHE_HOME: '/tmp/opencode-cache',
     XDG_STATE_HOME: '/tmp/opencode-state',
@@ -143,6 +142,9 @@ export function buildOpenCodeEnv(
     OPENCODE_DISABLE_LSP: '1',
     OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
   };
+  return mode === 'isolated'
+    ? buildIsolatedAgentEnv(overrides)
+    : { ...process.env, ...overrides };
 }
 
 function mapRpcError(error: AcpRpcError): OpenCodeCode {
@@ -169,13 +171,24 @@ export function mapOpenCodeError(error: unknown, signal?: AbortSignal): OpenCode
   if (error instanceof AcpTimeoutError) return new OpenCodeFailure('opencode_timeout');
   if (error instanceof AcpRpcError) return new OpenCodeFailure(mapRpcError(error));
   if (error instanceof AcpProcessExitError) return new OpenCodeFailure('opencode_disconnected');
+  if (error instanceof StorageOverlap) return new OpenCodeFailure('opencode_workspace');
   const message = error instanceof Error ? error.message : String(error);
+  const errCode = error instanceof Error && 'code' in error ? String((error as { code?: unknown }).code ?? '') : '';
+  if (errCode === 'unsafe_account_location' || /overlaps (?:isolated|protected)/i.test(message)) {
+    return new OpenCodeFailure('opencode_workspace');
+  }
+  if (/unsafe isolated|invalid isolated storage/i.test(message)) {
+    return new OpenCodeFailure('opencode_data_directory');
+  }
   if (/protocol version|below minimum|handshake/i.test(message)) return new OpenCodeFailure('opencode_handshake');
   if (/does not support session load|session.*missing/i.test(message)) return new OpenCodeFailure('opencode_resume');
   if (/completed without a final text/i.test(message)) return new OpenCodeFailure('opencode_incomplete');
   if (/cancelled/i.test(message)) return new OpenCodeFailure('opencode_peer_cancelled');
   if (/model|effort/i.test(message)) return new OpenCodeFailure('opencode_model');
-  return new OpenCodeFailure('opencode_sandbox');
+  if (/bwrap|bubblewrap|sandbox|confinement|user namespace|socat|EROFS/i.test(message)) {
+    return new OpenCodeFailure('opencode_sandbox');
+  }
+  return new OpenCodeFailure('opencode_probe_error');
 }
 
 export interface OpenCodeProbeResult {

@@ -1,13 +1,14 @@
 import { chmodSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { agentHomeLayout, ISOLATED_HOMES_DIRNAME, type IsolatedAgentId } from './agent-homes.ts';
 import { isWithinDirectory } from './paths.ts';
 import { resolveRealPath } from './path-policy.ts';
 
 export class StorageOverlap extends Error {}
 
 // A fresh home is deliberately empty of credentials. Never seed it from the interactive login.
-export function isolatedHome(stateDir: string | undefined, agent: 'codex' | 'opencode', workspace?: string) {
+export function isolatedHome(stateDir: string | undefined, agent: IsolatedAgentId, workspace?: string) {
   if (!stateDir || !isAbsolute(stateDir))
     throw new Error('Invalid isolated storage root');
   const resolvedState = resolve(stateDir);
@@ -16,8 +17,8 @@ export function isolatedHome(stateDir: string | undefined, agent: 'codex' | 'ope
   }
   const canonicalState = resolveRealPath(resolvedState);
   if (!canonicalState) throw new Error('Invalid isolated storage root');
-  const root = join(canonicalState, 'isolated-homes');
-  const parts = agent === 'codex' ? ['codex'] : ['opencode', 'data', 'opencode'];
+  const layout = agentHomeLayout(canonicalState, agent);
+  const root = layout.containerRoot;
   const shared = agent === 'codex' ? process.env.CODEX_HOME || join(homedir(), '.codex')
     : join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'opencode');
   for (const target of [shared, workspace]) {
@@ -31,7 +32,7 @@ export function isolatedHome(stateDir: string | undefined, agent: 'codex' | 'ope
       throw new StorageOverlap('Isolated storage overlaps workspace');
   }
   let dir = canonicalState;
-  for (const part of ['isolated-homes', ...parts]) {
+  for (const part of [ISOLATED_HOMES_DIRNAME, ...layout.dataSegments]) {
     dir = join(dir, part);
     const existing = lstatSync(dir, { throwIfNoEntry: false });
     if (!existing) {
@@ -47,7 +48,7 @@ export function isolatedHome(stateDir: string | undefined, agent: 'codex' | 'ope
     const st = lstatSync(dir);
     if (!st.isDirectory() || realpathSync.native(dir) !== dir) throw new Error('Unsafe isolated directory');
   }
-  for (const file of agent === 'codex' ? ['auth.json'] : ['opencode.db', 'opencode.db-wal', 'opencode.db-shm', 'auth.json']) {
+  for (const file of layout.protectedFiles) {
     const st = lstatSync(join(dir, file), { throwIfNoEntry: false });
     if (st && (!st.isFile() || st.nlink !== 1)) throw new Error('Unsafe isolated storage file');
   }

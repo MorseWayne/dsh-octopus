@@ -4,7 +4,7 @@ import { syncCodexHostConfig } from './codex-host-config.ts';
 import { spawn } from 'node:child_process';
 import { delimiter, isAbsolute } from 'node:path';
 import { dataUrlForImage, safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
-import { envForLocalAgent } from '../agents/cli.ts';
+import { buildIsolatedAgentEnv, envForLocalAgent } from '../agents/cli.ts';
 import { resolveSafeWorktreeGitWritableDirs } from '../sandbox/worktree-git.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from './local-agent-executor.ts';
@@ -86,7 +86,7 @@ export function codexCliLaunch(stateDir?: string, workspace?: string, inheritHos
   const home = isolatedHome(stateDir, 'codex', workspace);
   syncCodexHostConfig(home, inheritHostConfig);
   return {
-    env: { ...process.env, CODEX_HOME: home },
+    env: buildIsolatedAgentEnv({ CODEX_HOME: home }),
     args: ['app-server', '-c', 'cli_auth_credentials_store="file"'],
   };
 }
@@ -104,17 +104,24 @@ function checkManagedConfig(config: Fields) {
 }
 
 // A session owns one subprocess. Transport failures wake both the handshake and an idle active turn.
-export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir' | 'inheritHostConfig'> & { signal?: AbortSignal; maintenance?: boolean },
+export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir' | 'inheritHostConfig'> & { signal?: AbortSignal; maintenance?: boolean; enforceManagedConfig?: boolean },
   notify: (method: string, params: Fields) => void, home?: string) {
   // Start outside the project and user home. thread/start supplies the actual workspace.
   const inheritHost = req.inheritHostConfig !== false;
   if (home) syncCodexHostConfig(home, inheritHost);
   const isolated = !home && req.nativeStorage === 'isolated' ? codexCliLaunch(req.stateDir, req.maintenance ? undefined : req.cwd, inheritHost) : undefined;
-  const env = home ? {
-    HOME: home, CODEX_HOME: home, USERPROFILE: home,
-    PATH: (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter),
-  } : isolated?.env ?? process.env;
-  const args = home ? ['app-server', '-c', 'cli_auth_credentials_store="file"', '-c', 'model_provider="openai"'] : isolated?.args ?? ['app-server'];
+  const env = home
+    ? buildIsolatedAgentEnv({
+      HOME: home,
+      CODEX_HOME: home,
+      USERPROFILE: home,
+      PATH: (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter),
+    })
+    : isolated?.env ?? process.env;
+  const enforceManaged = home ? req.enforceManagedConfig !== false : false;
+  const args = home
+    ? ['app-server', '-c', 'cli_auth_credentials_store="file"', ...(enforceManaged ? ['-c', 'model_provider="openai"'] : [])]
+    : isolated?.args ?? ['app-server'];
   const launch = maskCodexTurn(req.command, args, req.maintenance ? undefined : req.stateDir, !!isolated);
   const child = spawn(launch.command, launch.args, {
     cwd: home ?? (req.maintenance ? isolated?.env.CODEX_HOME : undefined) ?? req.cwd,
@@ -201,7 +208,7 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
       send({ method: 'initialized', params: {} });
       const settings = await this.call('config/read', {});
       const config = fields(settings.config);
-      if (home) checkManagedConfig(config);
+      if (enforceManaged) checkManagedConfig(config);
       return config;
     },
     async call(method: string, params: Fields) {

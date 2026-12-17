@@ -37,7 +37,15 @@ export function canGrantZenBilling({ list, savedEnabled, live, expiresAt, status
     list?.canGrantPaid === true && trustedSettingsOrigin(origin);
 }
 
-const loginBlocks = ['unsafe_account_location', 'account_isolation_busy', 'account_isolation_unavailable'] as const;
+const loginBlocks = [
+  'unsafe_account_location',
+  'account_isolation_busy',
+  'account_isolation_unavailable',
+  'network_forbidden',
+  'network_error',
+  'config_rejected',
+  'invalid_callback',
+] as const;
 export type CodexLoginBlock = typeof loginBlocks[number];
 
 export function codexLoginHint(reason: CodexLoginBlock, zh: boolean) {
@@ -51,6 +59,18 @@ export function codexLoginHint(reason: CodexLoginBlock, zh: boolean) {
     case 'account_isolation_unavailable': return zh
       ? '请检查 AGY 的隔离环境，确认 Linux 用户命名空间、bubblewrap 和 DSH 沙箱可用后重试。'
       : 'Check AGY isolation. Verify Linux user namespaces, bubblewrap and the DSH sandbox, then retry.';
+    case 'network_forbidden': return zh
+      ? 'OpenAI 拒绝了登录请求（HTTP 403）。请检查 DSH 所在主机的代理设置，或改用 OAuth / API Key 登录。'
+      : 'OpenAI rejected the sign-in request (HTTP 403). Check proxy settings on the DSH host, or try OAuth / API key.';
+    case 'network_error': return zh
+      ? 'DSH 主机无法连接 OpenAI 认证服务。请检查主机网络或代理配置后重试。'
+      : 'The DSH host could not reach OpenAI authentication servers. Check host network or proxy settings and retry.';
+    case 'config_rejected': return zh
+      ? 'Codex 托管账号配置校验未通过，请检查 ~/.codex/config.toml 中是否重定向了 OpenAI 端点。'
+      : 'Managed Codex configuration check failed. Verify ~/.codex/config.toml does not redirect official OpenAI endpoints.';
+    case 'invalid_callback': return zh
+      ? '回调链接无效或与当前登录会话不匹配，请从浏览器地址栏复制完整的 127.0.0.1 回调 URL 后重试。'
+      : 'Invalid OAuth callback URL or state mismatch. Copy the full 127.0.0.1 callback URL from your browser address bar and retry.';
   }
 }
 
@@ -74,7 +94,7 @@ async function post(agent: ManagedExecutor, action: CodexAccountAction | OpenCod
   });
   const json = response.headers.get('content-type')?.split(';')[0]?.trim() === 'application/json';
   if (!response.ok || !json) {
-    if (json && agent === 'codex' && (action.action === 'start' || action.action === 'isolatedApiKey') && response.status === 409) {
+    if (json && agent === 'codex' && (action.action === 'start' || action.action === 'completeCallback' || action.action === 'isolatedApiKey') && response.status === 409) {
       const body = await response.json().catch(() => undefined);
       throw new AccountRequestError(409, loginBlocks.find(code => code === body?.error));
     }
@@ -89,7 +109,7 @@ export async function hasOpenCodeBindings(signal: AbortSignal) {
   return result.hasBindings as boolean;
 }
 
-export function deviceRequest(action: Extract<CodexAccountAction, { action: 'start' | 'status' | 'cancel' }>, signal?: AbortSignal) {
+export function deviceRequest(action: Extract<CodexAccountAction, { action: 'start' | 'completeCallback' | 'status' | 'cancel' }>, signal?: AbortSignal) {
   return post('codex', action, signal);
 }
 

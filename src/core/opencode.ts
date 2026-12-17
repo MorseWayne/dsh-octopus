@@ -267,6 +267,8 @@ const failures = {
     '会话已锁定。请检查正在运行的轮次，等待结束。'],
   opencode_protocol: ['upstream', 'OpenCode ACP response rejected. Check the CLI version and this turn before continuing.',
     'OpenCode ACP 响应无效。请核对程序版本并检查本轮记录。'],
+  opencode_probe_error: ['host', 'OpenCode probe failed unexpectedly. Check the CLI environment and DSH logs, then refresh detection.',
+    'OpenCode 探测出现异常。请检查命令行环境与 DSH 日志，再刷新检测。'],
   opencode_incomplete: ['upstream', 'OpenCode returned no final answer. Inspect the turn before continuing.',
     'OpenCode 未返回完整答复。请检查本轮记录再决定是否继续。'],
   opencode_upstream: ['upstream', 'OpenCode request failed. Check provider status and this turn before continuing.',

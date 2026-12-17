@@ -162,14 +162,10 @@ export function createOpenCodeAdapter(
         };
       } catch (err) {
         options?.signal?.throwIfAborted();
-        const code: OpenCodeCode = timeout.aborted
-          ? 'opencode_timeout'
-          : err instanceof OpenCodeFailure
-            ? err.code
-            : err instanceof Error && 'code' in err && err.code === 'unsafe_account_location'
-              ? 'opencode_workspace'
-              : 'opencode_sandbox';
-        return { ...unavailable(code), command };
+        const mapped = timeout.aborted
+          ? new OpenCodeFailure('opencode_timeout')
+          : mapOpenCodeError(err, probeSignal);
+        return { ...unavailable(mapped.code), command };
       }
     },
 

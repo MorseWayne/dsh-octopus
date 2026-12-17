@@ -8,6 +8,12 @@ import { Agent as HttpAgent } from 'node:http';
 import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig, inheritHostConfigFor, localDiscoveryKey, parseLocalAgentsConfig, sessionStorageFor } from '../src/core/local-agents.ts';
 import { deriveExecutorDiagnostics } from '../src/core/executor-diagnostics.ts';
 import { isolatedHome } from '../src/adapter/sandbox/isolated-home.ts';
+import { agentHomeLayout, resolveActiveIsolatedAgent, siblingIsolatedAgentRoots } from '../src/adapter/sandbox/agent-homes.ts';
+import { codexAccountMasks } from '../src/adapter/sandbox/bwrap-masks.ts';
+import { buildIsolatedAgentEnv } from '../src/adapter/agents/cli.ts';
+import { mapOpenCodeError } from '../src/adapter/engines/opencode/dialect.ts';
+import { connectCodex } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
+import { parseCodexOAuthUrl } from '../src/core/local-agent-accounts.ts';
 import { prepareOpenCodeConfigHome, sanitizeOpenCodeHostConfig } from '../src/adapter/engines/opencode/host-config.ts';
 import { sanitizeCodexConfigToml, syncCodexHostConfig } from '../src/adapter/dsh/codex-host-config.ts';
 import { sanitizeAgySettings, syncAgyHostConfig } from '../src/adapter/engines/agy/runtime/host-config.ts';
@@ -379,4 +385,227 @@ test('OpenCode ready probe with zero signed-in models reports empty-catalog inst
     },
   });
   assert.equal(diag.state, 'empty-catalog');
+});
+
+test('codexAccountMasks allows isolated OpenCode config root alongside data root while still masking isolated Codex home', t => {
+  const base = mkdtempSync(join(tmpdir(), 'octo-oc-mask-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const stateDir = join(base, 'state');
+  const workspace = join(base, 'ws');
+  mkdirSync(workspace, { recursive: true });
+  const ocData = isolatedHome(stateDir, 'opencode', workspace);
+  const cxHome = isolatedHome(stateDir, 'codex', workspace);
+  const ocConfig = prepareOpenCodeConfigHome({ stateDir, nativeStorage: 'isolated', inheritHostConfig: true });
+  assert.ok(ocConfig);
+
+  const masks = codexAccountMasks({
+    workspaceRoot: workspace,
+    mode: 'read-only',
+    stateDir,
+    activeAccountHome: ocData,
+    additionalReadRoots: [ocConfig!],
+  });
+  assert.ok(masks.includes(cxHome), 'expected sibling isolated codex home to be masked');
+  assert.ok(!masks.includes(ocConfig!), 'expected active OpenCode isolated config root to remain readable');
+
+  assert.throws(() => codexAccountMasks({
+    workspaceRoot: workspace,
+    mode: 'read-only',
+    stateDir,
+    activeAccountHome: ocData,
+    additionalReadRoots: [cxHome],
+  }), /overlaps isolated storage/);
+});
+
+test('connectCodex preserves proxy/TLS env vars while stripping OPENAI_API_KEY in isolated home mode', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'octo-cx-env-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const home = join(base, 'home');
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const script = join(base, 'fake-codex.mjs');
+  writeFileSync(script, `#!${process.execPath}
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.id == null) return;
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'config/read') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { config: {} } }) + '\\n');
+  } else if (msg.method === 'env/echo') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {
+      httpsProxy: process.env.HTTPS_PROXY ?? '',
+      apiKey: process.env.OPENAI_API_KEY ?? '',
+      codexHome: process.env.CODEX_HOME ?? '',
+    } }) + '\\n');
+  }
+});
+`, { mode: 0o755 });
+
+  const prevProxy = process.env.HTTPS_PROXY;
+  const prevKey = process.env.OPENAI_API_KEY;
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:10808';
+  process.env.OPENAI_API_KEY = 'sk-host-secret-must-not-leak';
+  t.after(() => {
+    if (prevProxy === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = prevProxy;
+    if (prevKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevKey;
+  });
+
+  const rpc = connectCodex({ command: script, cwd: home, timeoutMs: 8_000, inheritHostConfig: false }, () => {}, home);
+  rpc.failure.catch(() => {});
+  try {
+    await rpc.initialize();
+    const res = await rpc.call('env/echo', {});
+    assert.equal(res.httpsProxy, 'http://127.0.0.1:10808');
+    assert.equal(res.apiKey, '');
+    assert.equal(res.codexHome, home);
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('agent-homes layout, isolated env builder, and honest OpenCode error mapping', () => {
+  const layout = agentHomeLayout('/tmp/dsh-state', 'opencode');
+  assert.equal(layout.root, '/tmp/dsh-state/isolated-homes/opencode');
+  assert.equal(layout.dataDir, '/tmp/dsh-state/isolated-homes/opencode/data/opencode');
+  assert.equal(layout.configDir, '/tmp/dsh-state/isolated-homes/opencode/config');
+  assert.equal(resolveActiveIsolatedAgent(layout.containerRoot, layout.configDir)?.agent, 'opencode');
+  assert.deepEqual(siblingIsolatedAgentRoots(layout.containerRoot, 'opencode'), ['/tmp/dsh-state/isolated-homes/codex']);
+
+  const env = buildIsolatedAgentEnv({ CODEX_HOME: '/isolated/codex' }, {
+    PATH: '/usr/bin',
+    HTTPS_PROXY: 'http://127.0.0.1:10808',
+    CUSTOM_TOOLCHAIN: 'ok',
+    OPENAI_API_KEY: 'sk-leak',
+    ANTHROPIC_API_KEY: 'sk-ant-leak',
+    GH_TOKEN: 'ghp_leak',
+    AWS_SECRET_ACCESS_KEY: 'aws-leak',
+    OPENCODE_DB: '/host/opencode.db',
+    XDG_CONFIG_HOME: '/host/.config',
+  });
+  assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:10808');
+  assert.equal(env.CUSTOM_TOOLCHAIN, 'ok');
+  assert.equal(env.CODEX_HOME, '/isolated/codex');
+  assert.equal(env.OPENAI_API_KEY, undefined);
+  assert.equal(env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(env.GH_TOKEN, undefined);
+  assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(env.OPENCODE_DB, undefined);
+  assert.equal(env.XDG_CONFIG_HOME, undefined);
+
+  // Unknown internal errors must NOT be mislabeled as opencode_sandbox ("隔离不足").
+  assert.equal(mapOpenCodeError(new Error('unexpected JSON parse failure')).code, 'opencode_probe_error');
+  assert.equal(mapOpenCodeError(new Error('Agent launch path overlaps isolated storage')).code, 'opencode_workspace');
+  assert.equal(mapOpenCodeError(new Error('bwrap: setting up uid map failed')).code, 'opencode_sandbox');
+});
+
+test('Codex OAuth login supports remote callback paste-relay without SSRF', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'octo-cx-oauth-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const stateDir = join(base, 'state');
+
+  // Fake loopback callback server simulating codex app-server's local OAuth listener.
+  let receivedCode = '';
+  let receivedState = '';
+  let notifyDone: (() => void) | undefined;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (url.pathname === '/auth/callback') {
+      receivedCode = url.searchParams.get('code') ?? '';
+      receivedState = url.searchParams.get('state') ?? '';
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+      notifyDone?.();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const oauthState = 'state-xyz-987654';
+  const authUrl = `https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_test&redirect_uri=${encodeURIComponent(`http://127.0.0.1:${port}/auth/callback`)}&state=${oauthState}`;
+  assert.ok(parseCodexOAuthUrl(authUrl));
+
+  // Fake codex CLI that handles account/login/start { type: 'chatgpt' } and completes once callback fires.
+  const triggerFile = join(base, 'callback-fired');
+  notifyDone = () => writeFileSync(triggerFile, '1');
+  const fakeCodex = join(base, 'fake-codex-oauth.mjs');
+  writeFileSync(fakeCodex, `#!${process.execPath}
+import fs from 'node:fs';
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+let loginId = '';
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.id == null) return;
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'config/read') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { config: {} } }) + '\\n');
+  } else if (msg.method === 'account/login/start') {
+    loginId = 'login-oauth-1';
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { type: 'chatgpt', loginId, authUrl: ${JSON.stringify(authUrl)} } }) + '\\n');
+    const poll = setInterval(() => {
+      if (fs.existsSync(${JSON.stringify(triggerFile)})) {
+        clearInterval(poll);
+        process.stdout.write(JSON.stringify({ method: 'account/login/completed', params: { loginId, success: true, error: null } }) + '\\n');
+      }
+    }, 30);
+  } else if (msg.method === 'account/read') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { requiresOpenaiAuth: true, account: { type: 'chatgpt', email: 'user@example.com' }, userId: 'u-1' } }) + '\\n');
+  } else if (msg.method === 'account/login/cancel') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  }
+});
+`, { mode: 0o755 });
+
+  let changes = 0;
+  const manager = new CodexAccounts(stateDir, () => fakeCodex, () => { changes++; }, 30_000);
+  t.after(() => manager.dispose());
+  const route = codexAccountRoute(manager);
+  const origin = 'https://host.test';
+  const post = (body: object) => route.fetch(new Request(origin + route.path, {
+    method: 'POST',
+    headers: { origin, host: 'host.test', 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }));
+
+  const startRes = await post({ action: 'start', target: 'isolated', method: 'oauth' });
+  assert.equal(startRes.status, 200);
+  const started = await startRes.json();
+  assert.equal(started.method, 'oauth');
+  assert.equal(started.authUrl, authUrl);
+  assert.equal(started.redirectUri, `http://127.0.0.1:${port}/auth/callback`);
+
+  // State mismatch must be rejected with 409 invalid_callback without touching the callback listener.
+  const badState = await post({
+    action: 'completeCallback',
+    operationId: started.operationId,
+    callbackUrl: `http://127.0.0.1:${port}/auth/callback?code=abc&state=wrong-state`,
+  });
+  assert.equal(badState.status, 409);
+  assert.equal((await badState.json()).error, 'invalid_callback');
+  assert.equal(receivedCode, '');
+
+  // Even if pasted URL uses localhost or different host, relay strictly targets server-recorded 127.0.0.1:port/auth/callback!
+  const okCb = await post({
+    action: 'completeCallback',
+    operationId: started.operationId,
+    callbackUrl: `http://localhost:${port}/auth/callback?code=real-auth-code-123&state=${oauthState}`,
+  });
+  assert.equal(okCb.status, 200);
+  assert.equal(receivedCode, 'real-auth-code-123');
+  assert.equal(receivedState, oauthState);
+
+  // Poll until succeeded
+  let finalStatus = (await okCb.json()).status;
+  for (let i = 0; i < 20 && finalStatus === 'pending'; i++) {
+    await new Promise(r => setTimeout(r, 50));
+    finalStatus = (await (await post({ action: 'status', operationId: started.operationId })).json()).status;
+  }
+  assert.equal(finalStatus, 'succeeded');
+  assert.equal(changes, 1);
 });

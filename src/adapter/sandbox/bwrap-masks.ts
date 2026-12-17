@@ -4,11 +4,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  ISOLATED_HOMES_DIRNAME,
+  isolatedHomesContainer,
+  resolveActiveIsolatedAgent,
+  siblingIsolatedAgentRoots,
+} from './agent-homes.ts';
+import {
   canonicalIfExists,
   codexAccountRoots,
   codexStoreInUse,
   isSensitivePathSegment,
   isSubpath,
+  isWithinDirectory,
 } from './paths.ts';
 import type { DelegatedBwrapMaskOptions } from './types.ts';
 
@@ -111,16 +118,20 @@ export async function probeCodexIsolation(signal?: AbortSignal): Promise<void> {
  * storage from that server and all its children on a best-effort basis on Linux. */
 export function maskCodexTurn(command: string, args: string[], stateDir?: string, isolated = false) {
   if (!stateDir || process.platform !== 'linux') return { command, args };
-  const root = path.resolve(stateDir, 'isolated-homes');
-  const inactive = isolated ? path.join(root, 'opencode') : root;
-  if (!lstatSync(inactive, { throwIfNoEntry: false })?.isDirectory()) return { command, args };
-  const realInactive = canonicalIfExists(inactive);
-  if (!realInactive) return { command, args };
+  const root = isolatedHomesContainer(path.resolve(stateDir));
+  const targets = isolated ? siblingIsolatedAgentRoots(root, 'codex') : [root];
+  const maskArgs: string[] = [];
+  for (const target of targets) {
+    if (!lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) continue;
+    const realTarget = canonicalIfExists(target);
+    if (realTarget) maskArgs.push('--tmpfs', realTarget, '--remount-ro', realTarget);
+  }
+  if (!maskArgs.length) return { command, args };
   try {
     return {
       command: trustedBwrap(),
       args: ['--bind', '/', '/', '--unshare-pid', '--proc', '/proc', '--die-with-parent',
-        '--tmpfs', realInactive, '--remount-ro', realInactive, '--', command, ...args],
+        ...maskArgs, '--', command, ...args],
     };
   } catch {
     return { command, args };
@@ -142,19 +153,24 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
   const masks: string[] = [];
   const masked = new Set<string>();
   for (const root of codexAccountRoots(options.stateDir, options.hostHome)) {
-    const isIsolatedRoot = path.basename(root) === 'isolated-homes';
+    const isIsolatedRoot = path.basename(root) === ISOLATED_HOMES_DIRNAME;
     if (isIsolatedRoot ? !lstatSync(root, { throwIfNoEntry: false })?.isDirectory() : !codexStoreInUse(root)) continue;
     const store = canonicalIfExists(root);
     if (!store || masked.has(store)) continue;
     const active = canonicalIfExists(options.activeAccountHome);
-    if (isIsolatedRoot && active === path.join(store, 'opencode', 'data', 'opencode')) {
-      if (visible.some(p => p !== active && (p === store || isSubpath(p, store))))
+    const activeLayout = isIsolatedRoot ? resolveActiveIsolatedAgent(store, active) : undefined;
+    if (activeLayout) {
+      // Allow any path under the active isolated agent's own root (data, config, cache, etc.);
+      // only reject paths that cross into another agent's isolated root or the container itself.
+      if (visible.some(p => !isWithinDirectory(p, activeLayout.root) && isWithinDirectory(p, store))) {
         throw new Error('Agent launch path overlaps isolated storage');
-      const sibling = path.join(store, 'codex');
-      if (lstatSync(sibling, { throwIfNoEntry: false }) &&
-          !(tmp && isSubpath(sibling, tmp) && !visible.some(p => isSubpath(p, tmp) && isSubpath(sibling, p)))) {
-        const realSibling = canonicalIfExists(sibling);
-        if (realSibling) masks.push('--tmpfs', realSibling, '--remount-ro', realSibling);
+      }
+      for (const sibling of siblingIsolatedAgentRoots(store, activeLayout.agent)) {
+        if (lstatSync(sibling, { throwIfNoEntry: false }) &&
+            !(tmp && isSubpath(sibling, tmp) && !visible.some(p => isSubpath(p, tmp) && isSubpath(sibling, p)))) {
+          const realSibling = canonicalIfExists(sibling);
+          if (realSibling) masks.push('--tmpfs', realSibling, '--remount-ro', realSibling);
+        }
       }
       masked.add(store);
       continue;

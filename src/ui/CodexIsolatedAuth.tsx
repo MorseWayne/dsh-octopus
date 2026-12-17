@@ -24,7 +24,7 @@ export function CodexIsolatedAuth({
 }) {
   const text = (cn: string, en: string) => (zh ? cn : en);
   const [info, setInfo] = React.useState<CodexIsolatedAuthStatus>();
-  const [mode, setMode] = React.useState<'idle' | 'device' | 'apiKey'>('idle');
+  const [mode, setMode] = React.useState<'idle' | 'oauth' | 'device' | 'apiKey'>('idle');
   const [apiKey, setApiKey] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState('');
@@ -109,10 +109,13 @@ export function CodexIsolatedAuth({
       <span className="dtr-muted">{authLabel}</span>
     </div>
     {info?.home && <code className="dtr-muted" style={{ fontSize: '12px', wordBreak: 'break-all' }}>{info.home}</code>}
-    {mode === 'device' ? <CodexAccounts
+    {(mode === 'oauth' || mode === 'device') ? <CodexAccounts
+      key={mode}
       zh={zh}
       disabled={!canSignIn || busy}
       target="isolated"
+      method={mode === 'oauth' ? 'oauth' : 'deviceCode'}
+      autoStart={true}
       onFinish={(result, reason) => {
         setMode('idle');
         if (result === 'succeeded') {
@@ -124,7 +127,7 @@ export function CodexIsolatedAuth({
           setNotice(text('已取消登录。', 'Sign-in cancelled.'));
         } else {
           setError(reason ? codexLoginHint(reason, zh)
-            : result === 'expired' ? text('设备码已过期，请重试。', 'Device code expired. Try again.')
+            : result === 'expired' ? text('登录会话已过期，请重试。', 'Sign-in session expired. Try again.')
               : text('登录未完成，请重试。', 'Sign-in did not complete. Try again.'));
         }
       }}
@@ -141,8 +144,11 @@ export function CodexIsolatedAuth({
         </button>
       </div>
     </form> : <div className="dtr-controls">
-      <button type="button" className="dtr-primary" disabled={!canSignIn || busy} onClick={() => { setError(''); setNotice(''); setMode('device'); }}>
-        {text('OpenAI 网页登录（设备码）', 'Sign in with OpenAI (device code)')}
+      <button type="button" className="dtr-primary" disabled={!canSignIn || busy} onClick={() => { setError(''); setNotice(''); setMode('oauth'); }}>
+        {text('OpenAI 网页登录（OAuth）', 'Sign in with OpenAI (OAuth)')}
+      </button>
+      <button type="button" disabled={!canSignIn || busy} onClick={() => { setError(''); setNotice(''); setMode('device'); }}>
+        {text('设备码登录', 'Device code')}
       </button>
       <button type="button" disabled={!canSignIn || busy} onClick={() => { setError(''); setNotice(''); setMode('apiKey'); }}>
         {text('输入 API Key', 'Use API key')}

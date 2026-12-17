@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSy
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { NativeStorage } from '../../../core/local-agents.ts';
+import { agentHomeLayout } from '../../sandbox/agent-homes.ts';
 import { resolveRealPath } from '../../sandbox/path-policy.ts';
 
 const SYNC_MARKER = '.octopus-inherited-config';
@@ -116,7 +117,7 @@ export function prepareOpenCodeConfigHome(options: {
   const resolvedState = resolve(options.stateDir);
   mkdirSync(resolvedState, { recursive: true, mode: 0o700 });
   const canonicalState = resolveRealPath(resolvedState) ?? resolvedState;
-  const configRoot = join(canonicalState, 'isolated-homes', 'opencode', 'config');
+  const configRoot = agentHomeLayout(canonicalState, 'opencode').configDir;
   const targetDir = join(configRoot, 'opencode');
   const hostDir = join(hostRoot, 'opencode');
   mkdirSync(targetDir, { recursive: true, mode: 0o700 });

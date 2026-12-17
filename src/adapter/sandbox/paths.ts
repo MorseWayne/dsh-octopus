@@ -51,13 +51,28 @@ export function isWithinDirectory(child: string, parent: string): boolean {
   return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`));
 }
 
-/** Keep this per Host. A process may have multiple Octopus instances with different storage roots. */
-export function codexAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
+function octopusStateDirs(stateDir?: string, hostHome = os.homedir()): string[] {
   const custom = process.env.DSH_HOME?.trim();
   const states = [path.join(hostHome, '.dsh', 'storages', 'octopus')];
   if (custom) states.push(path.join(custom, 'storages', 'octopus'));
   if (stateDir) states.push(stateDir);
-  return [...new Set(states.flatMap(dir => [path.resolve(dir, 'codex-accounts'), path.resolve(dir, 'isolated-homes')]))];
+  return [...new Set(states.map(dir => path.resolve(dir)))];
+}
+
+export function managedCodexAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
+  return octopusStateDirs(stateDir, hostHome).map(dir => path.resolve(dir, 'codex-accounts'));
+}
+
+export function isolatedHomesRoots(stateDir?: string, hostHome = os.homedir()): string[] {
+  return octopusStateDirs(stateDir, hostHome).map(dir => path.resolve(dir, 'isolated-homes'));
+}
+
+/** Protected agent credential storage roots (both managed Codex accounts and per-agent isolated homes). */
+export function codexAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
+  return [...new Set([
+    ...managedCodexAccountRoots(stateDir, hostHome),
+    ...isolatedHomesRoots(stateDir, hostHome),
+  ])];
 }
 
 // Reservations, disabled identities and unfinished removals all have entries.

@@ -9,7 +9,16 @@ import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 const path = '/' + CODEX_ACCOUNTS_PATH;
 const actionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('list') }),
-  z.strictObject({ action: z.literal('start'), target: z.enum(['managed', 'isolated']).optional() }),
+  z.strictObject({
+    action: z.literal('start'),
+    target: z.enum(['managed', 'isolated']).optional(),
+    method: z.enum(['oauth', 'deviceCode']).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('completeCallback'),
+    operationId: z.string().regex(/^[0-9a-f]{32}$/),
+    callbackUrl: z.string().trim().min(1).max(4096),
+  }),
   z.strictObject({ action: z.enum(['status', 'cancel']), operationId: z.string().regex(/^[0-9a-f]{32}$/) }),
   z.strictObject({ action: z.literal('isolatedStatus') }),
   z.strictObject({ action: z.literal('isolatedApiKey'), apiKey: z.string().trim().min(1).max(512) }),
@@ -23,7 +32,13 @@ export function codexAccountRoute(manager: CodexAccounts) {
   return accountRoute<CodexAccountAction>(path, actionSchema, async (action, request) => {
     switch (action.action) {
       case 'start':
-        try { return await manager.start(request.signal, action.target ?? 'managed'); }
+        try { return await manager.start(request.signal, action.target ?? 'managed', action.method ?? 'deviceCode'); }
+        catch (error) {
+          if (error instanceof CodexLoginBlocked) return accountReply({ error: error.code, message: error.message }, 409);
+          throw error;
+        }
+      case 'completeCallback':
+        try { return await manager.completeCallback(action.operationId, action.callbackUrl, request.signal); }
         catch (error) {
           if (error instanceof CodexLoginBlocked) return accountReply({ error: error.code, message: error.message }, 409);
           throw error;
@@ -40,7 +55,7 @@ export function codexAccountRoute(manager: CodexAccounts) {
       case 'isolatedLogout': return manager.logoutIsolated(request.signal);
       default: return manager.manage(action);
     }
-  });
+  }, { limit: 6144, allow: action => action.action === 'completeCallback' });
 }
 
 export function installCodexAccounts(ctx: Context, manager: CodexAccounts) {
