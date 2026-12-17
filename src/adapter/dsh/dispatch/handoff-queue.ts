@@ -69,6 +69,7 @@ export interface PendingSteerEntry {
   effort?: string;
   images?: LocalAgentImageAttachment[];
   itemId?: string;
+  notify?: boolean;
   releaseImages?: () => void;
 }
 
@@ -92,6 +93,7 @@ export interface HandoffQueueHost {
     prompt: string,
     options?: LocalAgentResumeOptions,
     queuedItemId?: string,
+    notify?: boolean,
   ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   prepareContinuation(
     run: LocalAgentRunSnapshot,
@@ -160,7 +162,9 @@ export async function runQueueActionFromUi(
   host: HandoffQueueHost,
   runId: string,
   req: LocalAgentQueueRequest,
+  opts?: { notify?: boolean },
 ): Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }> {
+  const notify = opts?.notify === true;
   const existing = host.tracker.get(runId, false);
   if (!existing) return { ok: false, status: 404, error: 'Run not found' };
 
@@ -221,7 +225,7 @@ export async function runQueueActionFromUi(
       ...(next.images?.length ? { images: next.images } : {}),
       ...(next.model ? { model: next.model } : {}),
       ...(next.effort ? { effort: next.effort } : {}),
-    }, next.id);
+    }, next.id, next.notify);
     if (!started.ok) {
       const latest = host.tracker.get(runId, false);
       if (latest?.queuedPrompts?.some(item => item.id === next.id)) host.tracker.setQueuePaused(runId, true);
@@ -248,11 +252,11 @@ export async function runQueueActionFromUi(
 
   if (req.action === 'enqueue') {
     if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) {
-      const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt });
+      const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, undefined, notify);
       if (!started.ok) return started;
       return { ok: true, runId, turn: started.turn };
     }
-    const added = host.tracker.enqueuePrompt(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt });
+    const added = host.tracker.enqueuePrompt(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(notify ? { notify: true } : {}) });
     if (!added) return { ok: false, status: 409, error: 'Follow-up queue is full' };
     const latest = host.tracker.get(runId, false);
     return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
@@ -260,7 +264,7 @@ export async function runQueueActionFromUi(
 
   // action === 'steer'
   if (!isLocalAgentRunLive(existing.phase)) {
-    const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId);
+    const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId, notify || queued?.notify);
     if (!started.ok) return started;
     return { ok: true, runId, steered: true, turn: started.turn };
   }
@@ -301,13 +305,21 @@ export async function runQueueActionFromUi(
       const afterSteer = host.tracker.get(runId, false);
       if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
       if (!isLocalAgentRunLive(afterSteer.phase)) {
-        const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId);
+        const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId, notify || queued?.notify);
         if (!started.ok) return started;
         return { ok: true, runId, steered: true, turn: started.turn };
       }
     }
     const releaseImages = () => { for (const release of pins) release(); };
-    host.pendingSteers.set(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(req.itemId ? { itemId: req.itemId } : {}), releaseImages });
+    host.pendingSteers.set(runId, {
+      prompt: promptText,
+      ...modelOpt,
+      ...effortOpt,
+      ...imageOpt,
+      ...(req.itemId ? { itemId: req.itemId } : {}),
+      ...(notify || queued?.notify ? { notify: true } : {}),
+      releaseImages,
+    });
     transferred = true;
     if (host.tracker.cancel(runId, 'Steered by user', observedTurn) !== 'requested') {
       host.pendingSteers.delete(runId);

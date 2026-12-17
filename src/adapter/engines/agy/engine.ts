@@ -36,7 +36,7 @@ import { defineAgyAcpMirrorTool } from './provider/mirror-tool.ts'
 import { createReadHistoryGate } from './provider/read-history-gate.ts'
 import { defineReadHistoryTool } from './provider/read-history-tool.ts'
 import type { ReadPromptFile, ReadPromptImage } from './provider/prompt-builder.ts'
-import { AcpRunStore, decodeMirrorCallId } from './provider/run-store.ts'
+import { AcpRunStore } from './provider/run-store.ts'
 import { oauthRevision } from './runtime/account-credentials.ts'
 import { AccountLoginError, AccountLoginManager } from './runtime/account-login.ts'
 import { buildAccountEnv, MultiAccountPool } from './runtime/account-pool.ts'
@@ -421,18 +421,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   }
 
   const runs = new AcpRunStore()
-  // A concluded step has no next model request to deliver the MCP receipt.
-  // Forward the final host-rendered text before turn/end retires this recording.
-  // If a step is pending, keep normal continuation and its mid-turn messages.
-  ctx.on('tools/result', (exec, result) => {
-    if (exec.name !== 'local_agent_wait' || !result.concludesTurn || !exec.agent ||
-        exec.agent.inbox.nextStep.length || result.additionalContexts?.length) return
-    const wait = runs.localWait(exec.agent.id, exec.callId)
-    if (wait) wait.rec.resolveMcpCall(wait.index, {
-      content: result.content.flatMap(block => block.type === 'text' ? [{ type: 'text', text: block.text }] : []),
-      isError: false,
-    })
-  }, { global: true })
   const egressGuard = new EgressGuard({ log })
   const sessionIndex = new SessionIndex(storeOptions('sessions.json'))
   sessionIndex.load()
@@ -946,14 +934,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     }
   })
   return { pool, accounts: multiAccountPool, usageStore, accountStore, delegation,
-    waitBinding(owner: string, callId: string) {
-      if (!decodeMirrorCallId(callId)) return
-      const wait = runs.localWait(owner, callId)
-      return {
-        signal: wait?.rec.canResolveMcpCall(wait.index) ? wait.signal : AbortSignal.abort(),
-        hasPendingSibling: () => !!wait && wait.rec.hasPendingMcpSibling(wait.index),
-      }
-    },
     getConfig: () => cfg, resolveBin: () => resolveAgyBin(cfg.agyBin),
     canConfine: () => Boolean(ctx.get('sandbox') && ctx.get('sandboxPolicy') && ctx.get('workingDirectory')),
   }

@@ -4,17 +4,18 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { inspectRootMerge } from '../src/adapter/dsh/local-agent-worktree.ts';
+import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../src/core/local-agent-delivery.ts';
 import { fixture } from './fixtures/agent-merge.ts';
 
 function setup(t: TestContext) {
   const f = fixture(t);
   const owner = f.owner as unknown as Agent;
-  const review = (action: string, member: { runId: string; turn: number; snapshot?: string }, options = {}) =>
+  const review = (action: string, member: { runId: string; turn?: number; snapshot?: string }, options = {}) =>
     f.tools.reviewWorktrees(owner, action, [member], options);
   async function inspect(runId: string) {
     const result = await review('inspect', { runId, turn: 1 });
     assert.ok('diffGuide' in result);
-    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 5000);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= COORDINATOR_WORKTREE_PAGE_BYTES);
     assert.match(result.diffGuide, /file_diff/);
     assert.doesNotMatch(result.diffGuide, /git |sourceCheckout/);
     return { runId, turn: result.turn, snapshot: result.snapshot };
@@ -92,10 +93,10 @@ test('manifest and both patches use the pinned baseline, local main and private 
 test('all pages fit the serialized UTF-8 budget and reassemble paths and long lines without loss', async t => {
   const f = setup(t);
   const { id, wt } = await f.start();
-  const files = Array.from({ length: 80 }, (_, i) => '中文🙂"'.repeat(6) + i);
+  const files = Array.from({ length: 220 }, (_, i) => '中文🙂"'.repeat(8) + i);
   for (const name of files) writeFileSync(join(wt.path, name), 'text\n');
-  const text = '🌲漢字"\t\\'.repeat(850);
-  const target = '目标🌲'.repeat(720);
+  const text = '🌲漢字"\t\\'.repeat(2400);
+  const target = '目标🌲'.repeat(2400);
   writeFileSync(join(f.repo, 'fixture.txt'), target + '\n');
   f.git(f.repo, 'add', 'fixture.txt');
   f.git(f.repo, 'commit', '-qm', 'long target');
@@ -113,7 +114,7 @@ test('all pages fit the serialized UTF-8 budget and reassemble paths and long li
       assert.ok('offset' in page);
       assert.equal(page.snapshot, pin.snapshot);
       assert.equal(page.offset, offset);
-      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 5000);
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= COORDINATOR_WORKTREE_PAGE_BYTES);
       if ('files' in page) seen.push(...page.files.map(file => file.path));
       else {
         patch += page.workerDiff;
@@ -130,6 +131,43 @@ test('all pages fit the serialized UTF-8 budget and reassemble paths and long li
   assert.ok(patch.endsWith('+' + text + '\n'));
   for (const offset of [-1, 1.5, Number.MAX_SAFE_INTEGER, Buffer.byteLength(main + patch.slice(0, patch.indexOf('🌲'))) + 1])
     await assert.rejects(f.review('file_diff', pin, { offset, path: 'fixture.txt' }), /invalid_offset/);
+});
+
+test('inspect includes numstat files and auto-inlines small diffs, while file_diff supports batch paths', async t => {
+  const f = setup(t);
+  const { id, wt } = await f.start();
+  writeFileSync(join(wt.path, 'one.txt'), 'alpha\n');
+  writeFileSync(join(wt.path, 'two.txt'), 'beta\n');
+  f.finish(id);
+
+  // Optional turn defaults to latest; small diff (3 files <= 5, < 12 KiB) auto-inlines in inspect.
+  const inspected = await f.review('inspect', { runId: id }) as {
+    snapshot: string;
+    turn: number;
+    files?: { path: string; status: string }[];
+    inlineDiffs?: { path: string; workerDiff: string; targetDiff: string }[];
+  };
+  assert.equal(inspected.turn, 1);
+  assert.ok(Array.isArray(inspected.files) && inspected.files.some(file => file.path === 'one.txt'));
+  assert.ok(Array.isArray(inspected.inlineDiffs) && inspected.inlineDiffs.length === 3);
+  assert.match(inspected.inlineDiffs.find(d => d.path === 'one.txt')!.workerDiff, /\+alpha/);
+  assert.equal(inspected.inlineDiffs.find(d => d.path === 'one.txt')!.targetDiff, '');
+
+  // Opting out of inline diffs omits inlineDiffs while retaining numstat files.
+  const noInline = await f.review('inspect', { runId: id }, { includeDiff: false }) as { inlineDiffs?: unknown; files?: unknown[] };
+  assert.equal(noInline.inlineDiffs, undefined);
+  assert.ok(Array.isArray(noInline.files) && noInline.files.length === 3);
+
+  // Batch file_diff returns multiple files in one call and validates every path.
+  const batch = await f.review('file_diff', { runId: id, snapshot: inspected.snapshot }, { paths: ['one.txt', 'two.txt'] }) as {
+    fileDiffs: { path: string; workerDiff: string }[];
+    hasMore: boolean;
+  };
+  assert.equal(batch.hasMore, false);
+  assert.deepEqual(batch.fileDiffs.map(d => d.path), ['one.txt', 'two.txt']);
+  assert.match(batch.fileDiffs[0]!.workerDiff, /\+alpha/);
+  assert.match(batch.fileDiffs[1]!.workerDiff, /\+beta/);
+  await assert.rejects(f.review('file_diff', { runId: id, snapshot: inspected.snapshot }, { paths: ['one.txt', '../secret'] }), /invalid_diff_path/);
 });
 
 test('oversized and non-UTF-8 patches are explicitly flagged without disclosing partial bytes', async t => {

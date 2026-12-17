@@ -74,7 +74,7 @@ export function effectiveHostCapabilitiesConfig(cfg?: LocalAgentHostCapabilities
 // AGY main conversations can expose local_agent_* but never the retired tool family.
 const nativeControlTools = new Set([
   'subagent', 'smart_subagent', 'reviewed_subagent', 'list_agents', 'wait_agent', 'send_message',
-  'list_subagent_models', 'octopus_delegate', 'octopus_status', 'octopus_cancel', 'change_host', 'list_host',
+  'list_subagent_models', 'octopus_delegate', 'octopus_status', 'octopus_cancel', 'local_agent_wait', 'change_host', 'list_host',
 ]);
 export function isNativeControlTool(name: string): boolean {
   return nativeControlTools.has(name) || name.startsWith('team_task_') || name.startsWith('subagent_');
@@ -82,7 +82,7 @@ export function isNativeControlTool(name: string): boolean {
 
 const blockedTools = new Set<string>([
   'local_agent_delegate',
-  'local_agent_status', 'local_agent_result', 'local_agent_wait', 'local_agent_cancel', 'local_agent_worktree', 'workflow', 'ask_user_question', 'agy_acp_tool',
+  'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'workflow', 'ask_user_question', 'agy_acp_tool',
   'agy_read_history', 'run_code', 'create_skill', 'timeline_tree', 'timeline_tasks', 'timeline_reply', 'timeline_pull',
   'exit_plan_mode',
   'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'bash', 'pwsh', 'job_list', 'job_output', 'job_kill',

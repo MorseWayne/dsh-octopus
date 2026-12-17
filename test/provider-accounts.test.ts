@@ -236,10 +236,11 @@ test('unqualified account IDs cannot choose between executors by order, model or
     assert.throws(() => selectLocalAgentTarget(local, rows, { ...options, accountId }), /multiple local agents/);
     assert.equal(selectLocalAgentTarget(local, rows, options).agent, 'beta');
   }
-  assert.equal((await delegate({ accountId, model: 'alpha' })).response, 'alpha');
-  const target = { accountId, model: 'shared' };
+  assert.equal((await delegate({ account_id: accountId, model: 'alpha' })).response, 'alpha');
+  const target = { account_id: accountId, model: 'shared' };
   await assert.rejects(delegate(target), /multiple local agents/);
-  const preview = await fetch(target, 200, '/' + LOCAL_AGENT_PREVIEW_PATH);
+  await assert.rejects(delegate({ accountId, model: 'alpha' }), /canonical account_id/);
+  const preview = await fetch({ accountId, model: 'shared' }, 200, '/' + LOCAL_AGENT_PREVIEW_PATH);
   assert.match(preview.error, /multiple local agents/);
   const pinned = await delegate({ ...target, agent: 'alpha' });
   assert.equal(pinned.accountId, accountId);
@@ -261,7 +262,7 @@ test('retired OpenCode scenarios cannot dispatch to an unrelated executor', asyn
     },
     async executeTurn() { return { response: 'other', durationMs: 1 }; },
   });
-  assert.equal((await f.delegate({ agent: 'other', accountId })).response, 'other');
+  assert.equal((await f.delegate({ agent: 'other', account_id: accountId })).response, 'other');
   assert.equal(probe.mock.callCount(), 0);
   assert.equal(f.keyReads(), 0);
   updateVolatile(f.routing, createVolatile({ ...f.config, scenarioRoutes: {
@@ -327,7 +328,7 @@ test('custom Codex CLI stays available alongside managed inventory and cannot sw
   assert.equal(named.accountId, accountId);
   assert.equal((await delegate({ resume_run_id: before.runId })).response, 'cli');
   await assert.rejects(delegate({ resume_run_id: before.runId, model: 'managed' }), /does not advertise/);
-  await assert.rejects(delegate({ resume_run_id: before.runId, accountId }), /account/i);
+  await assert.rejects(delegate({ resume_run_id: before.runId, account_id: accountId }), /account/i);
   router.codexAccounts.manage({ action: 'setEnabled', enabled: false, accountId });
   await assert.rejects(delegate({ resume_run_id: named.runId }), /not available|unavailable/);
   assert.equal((await delegate({ resume_run_id: before.runId })).response, 'cli');
@@ -359,8 +360,8 @@ test('plugin reload retains Codex threads and does not restore retired OpenCode 
   const cli = await delegate({ agent: 'codex', model: 'shared' });
   await assert.rejects(delegate({ agent: 'opencode', model }));
   assert.equal(cli.response, 'cli');
-  await assert.rejects(delegate({ agent: 'opencode', model, accountId }));
-  const managed = await delegate({ agent: 'codex', model: 'shared', accountId: codexId });
+  await assert.rejects(delegate({ agent: 'opencode', model, account_id: accountId }));
+  const managed = await delegate({ agent: 'codex', model: 'shared', account_id: codexId });
   assert.equal(managed.response, codexId);
   await h.unloadRouter();
   await h.reloadRouter();

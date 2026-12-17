@@ -28,7 +28,13 @@ import { LocalAgentsPanel } from './LocalAgentsPanel.tsx';
 import { LocalAgentActivitySection, LocalAgentActivityBadge, observeLocalAgentActivity } from './LocalAgentActivitySection.tsx';
 import { LocalAgentSessionTabTitle, LocalAgentSessionView } from './LocalAgentSessionView.tsx';
 import { LocalAgentWorktreeDock } from './LocalAgentWorktreeDock.tsx';
-import { LocalAgentDelegateToolView, LocalAgentStatusToolView, LocalAgentWorktreeToolView } from './LocalAgentToolViews.tsx';
+import {
+  LocalAgentCancelToolView,
+  LocalAgentDelegateToolView,
+  LocalAgentResultToolView,
+  LocalAgentStatusToolView,
+  LocalAgentWorktreeToolView,
+} from './LocalAgentToolViews.tsx';
 import {
   LOCAL_AGENT_RUN_ADDRESS_PREFIX,
   LOCAL_AGENT_RUN_TAB_ID,
@@ -392,6 +398,16 @@ export function apply(ctx: Context): void {
     key: 'local_agent_status',
     locale: NS,
   }, LocalAgentStatusToolView)), 'octopus: local_agent_status toolview');
+  ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
+    name: 'tool.call.toolview',
+    key: 'local_agent_result',
+    locale: NS,
+  }, LocalAgentResultToolView)), 'octopus: local_agent_result toolview');
+  ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
+    name: 'tool.call.toolview',
+    key: 'local_agent_cancel',
+    locale: NS,
+  }, LocalAgentCancelToolView)), 'octopus: local_agent_cancel toolview');
 
   // Optional Session activity island source (keeps top status island synced with live local agent runs).
   (ctx as unknown as {

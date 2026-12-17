@@ -80,7 +80,6 @@ import {
   type LocalAgentStreamEvent,
 } from './local-agent-executor.ts';
 import { LocalAgentTurnDriver, resultPage, type CompletedLocalTurn, type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
-import { LOCAL_WAIT_MS, MAX_WAIT_TURNS, waitForLocalTurns } from './local-agent-wait.ts';
 import { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import type {
   LocalAgentHandoffRequest,
@@ -126,35 +125,45 @@ import {
   WORKTREE_BOUNDARY,
 } from './local-agent-inputs.ts';
 import {
+  presentLocalAgentCancelCall,
+  presentLocalAgentCancelResult,
   presentLocalAgentDelegateCall,
   presentLocalAgentDelegateResult,
+  presentLocalAgentResultCall,
+  presentLocalAgentResultResult,
   presentLocalAgentStatusCall,
   presentLocalAgentStatusResult,
+  presentLocalAgentWorktreeCall,
+  presentLocalAgentWorktreeResult,
 } from './local-agent-presenters.ts';
 import { LocalAgentWorktreeMaintenance } from './local-agent-worktree-maintenance.ts';
 import { buildLocalAgentRouteActions } from './dispatch/route-actions.ts';
-import { runHandoffFromUi, runQueueActionFromUi } from './dispatch/handoff-queue.ts';
+import { runHandoffFromUi, runQueueActionFromUi, type PendingSteerEntry } from './dispatch/handoff-queue.ts';
 import {
   installLocalAgentTools,
   LOCAL_AGENT_CANCEL_TOOL,
   LOCAL_AGENT_DELEGATE_TOOL,
   LOCAL_AGENT_RESULT_TOOL,
   LOCAL_AGENT_STATUS_TOOL,
-  LOCAL_AGENT_WAIT_TOOL,
   LOCAL_AGENT_WORKTREE_TOOL,
   LocalToolRegistry,
 } from './dispatch/tool-registration.ts';
 
 export {
   loadImagePathsAsAttachments,
+  presentLocalAgentCancelCall,
+  presentLocalAgentCancelResult,
   presentLocalAgentDelegateCall,
   presentLocalAgentDelegateResult,
+  presentLocalAgentResultCall,
+  presentLocalAgentResultResult,
   presentLocalAgentStatusCall,
   presentLocalAgentStatusResult,
+  presentLocalAgentWorktreeCall,
+  presentLocalAgentWorktreeResult,
   LOCAL_AGENT_DELEGATE_TOOL,
   LOCAL_AGENT_STATUS_TOOL,
   LOCAL_AGENT_RESULT_TOOL,
-  LOCAL_AGENT_WAIT_TOOL,
   LOCAL_AGENT_CANCEL_TOOL,
   LOCAL_AGENT_WORKTREE_TOOL,
 };
@@ -167,7 +176,7 @@ interface LocalAgentAccess {
   config(): RoutingConfig;
   root(agent: Agent): boolean;
   mode?(agent: Agent): ReturnType<typeof sessionMode>;
-  waitBinding?(owner: Agent, callId: string): { signal: AbortSignal; hasPendingSibling(): boolean } | undefined;
+  isAgy?(owner: Agent): boolean;
 }
 
 export class LocalAgentTools {
@@ -181,13 +190,12 @@ export class LocalAgentTools {
   private readonly stateDir: string | undefined;
   private readonly worktreeBaseDir: string | undefined;
   private readonly registry = new LocalToolRegistry();
-  private readonly waitOwners = new WeakMap<Agent, AbortController>();
   private readonly lifetime = new AbortController();
   private readonly pendingForks = new Set<string>();
   private readonly driver: LocalAgentTurnDriver;
   private readonly coverage: HostToolCoverage | undefined;
   private readonly pendingContexts = new Set<string>();
-  private readonly pendingSteers = new Map<string, { prompt: string; model?: string; effort?: string; images?: LocalAgentImageAttachment[]; itemId?: string; releaseImages?: () => void }>();
+  private readonly pendingSteers = new Map<string, PendingSteerEntry>();
   private readonly steeringRuns = new Set<string>();
   private readonly uiRootHandles = new Set<{ dispose(): Promise<void> }>();
   private readonly liveControls = new Map<string, CodexLiveTurnHandle>();
@@ -843,7 +851,7 @@ export class LocalAgentTools {
         ...(steer.images?.length ? { images: steer.images } : {}),
         ...(steer.model ? { model: steer.model } : {}),
         ...(steer.effort ? { effort: steer.effort } : {}),
-      }, steer.itemId).then(result => {
+      }, steer.itemId, steer.notify).then(result => {
         if (!result.ok) {
           if (!steer.itemId) this.tracker.enqueuePrompt(runId, steer);
           this.tracker.setQueuePaused(runId, true);
@@ -890,7 +898,7 @@ export class LocalAgentTools {
       ...(next.images?.length ? { images: next.images } : {}),
       ...(next.model ? { model: next.model } : {}),
       ...(next.effort ? { effort: next.effort } : {}),
-    }, next.id).then(result => {
+    }, next.id, next.notify).then(result => {
       if (!result.ok && this.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === next.id))
         this.tracker.setQueuePaused(runId, true);
     });
@@ -1269,12 +1277,13 @@ export class LocalAgentTools {
     return this.withWorktreeWrite(runId, start);
   }
 
-  /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer). */
+  /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer and queued drains). */
   async resumeRunFromUi(
     runId: string,
     prompt: string,
     options?: LocalAgentResumeOptions,
     queuedItemId?: string,
+    notify?: boolean,
   ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
     if (options && 'sharedContext' in options)
       return { ok: false, status: 409, error: 'Request shared context from the owning session’s original tool step.' };
@@ -1287,7 +1296,10 @@ export class LocalAgentTools {
       return { ok: false, status: 409, error: existing.agent === 'opencode' ? openCodeMessage('opencode_session_mismatch')
         : 'Cannot switch account on an in-place resume; use handoff instead' };
     const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
-    const started = await this.startResumedTurn(runId, owner, prompt, options, queuedItemId ? { queuedItemId } : {});
+    const started = await this.startResumedTurn(runId, owner, prompt, options, {
+      ...(queuedItemId ? { queuedItemId } : {}),
+      ...(notify ? { notify: true } : {}),
+    });
     return started.ok ? { ok: true, runId, turn: started.turn } : started;
   }
 
@@ -1307,8 +1319,8 @@ export class LocalAgentTools {
       config: () => this.access.config(),
       root: (agent: Agent) => this.access.root(agent),
       withWorktreeWrite: <T>(runId: string, fn: () => Promise<T>) => this.withWorktreeWrite(runId, fn),
-      resumeRunFromUi: (runId: string, prompt: string, options?: LocalAgentResumeOptions, queuedItemId?: string) =>
-        this.resumeRunFromUi(runId, prompt, options, queuedItemId),
+      resumeRunFromUi: (runId: string, prompt: string, options?: LocalAgentResumeOptions, queuedItemId?: string, notify?: boolean) =>
+        this.resumeRunFromUi(runId, prompt, options, queuedItemId, notify),
       prepareContinuation: (
         run: LocalAgentRunSnapshot,
         owner: Agent | undefined,
@@ -1367,6 +1379,14 @@ export class LocalAgentTools {
     req: LocalAgentQueueRequest,
   ): Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }> {
     return runQueueActionFromUi(this.handoffQueueHost(), runId, req);
+  }
+
+  async queueActionFromTool(
+    runId: string,
+    req: LocalAgentQueueRequest,
+    notify = true,
+  ): Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }> {
+    return runQueueActionFromUi(this.handoffQueueHost(), runId, req, { notify });
   }
 
   async handoffRunFromUi(
@@ -2102,8 +2122,12 @@ export class LocalAgentTools {
     return this.maintenance.manualHost(baseDir, signal);
   }
 
-  reviewWorktrees(owner: Agent, action: string, members: { runId: string; turn: number; snapshot?: string }[],
-    page: { offset?: number; path?: string } = {}) {
+  reviewWorktrees(
+    owner: Agent,
+    action: string,
+    members: { runId: string; turn?: number; snapshot?: string }[],
+    page: { offset?: number; path?: string; paths?: string[]; includeDiff?: boolean; budgetBytes?: number } = {},
+  ) {
     return this.maintenance.reviewWorktrees(owner, action, members, page);
   }
 
@@ -2128,7 +2152,6 @@ export class LocalAgentTools {
   }
 
   forget(agent: Agent): void {
-    this.waitOwners.get(agent)?.abort();
     this.registry.coordinators.delete(agent);
     this.driver.release(agent);
     this.registry.set(agent, []);
@@ -2155,7 +2178,6 @@ export class LocalAgentTools {
     const tools = (enabled ?? (this.activeAgents().length > 0)) ? [LOCAL_AGENT_DELEGATE_TOOL, LOCAL_AGENT_STATUS_TOOL] : [];
     if (tools.length || this.tracker.list(String(agent.id)).length) {
       tools.push(LOCAL_AGENT_RESULT_TOOL, LOCAL_AGENT_CANCEL_TOOL, LOCAL_AGENT_WORKTREE_TOOL);
-      if (this.registry.coordinators.has(agent)) tools.push(LOCAL_AGENT_WAIT_TOOL);
     }
     this.registry.set(agent, tools);
   }
@@ -2172,16 +2194,16 @@ export class LocalAgentTools {
       coverage: this.coverage,
       stateDir: this.stateDir,
       lifetime: this.lifetime,
-      waitOwners: this.waitOwners,
       uiRootHandles: this.uiRootHandles,
       config: () => this.access.config(),
       root: agent => this.access.root(agent),
       coordinator: owner => this.coordinator(owner),
-      ...(this.access.waitBinding ? { waitBinding: (owner, callId) => this.access.waitBinding!(owner, callId) } : {}),
+      isAgy: owner => Boolean(owner && this.access.isAgy?.(owner)),
       stopMaintenanceTimers: () => this.stopMaintenanceTimers(),
       refreshVisibility: reason => this.refreshVisibility(reason),
       matchesAccount: (run, requested) => this.matchesAccount(run, requested),
       reviewWorktrees: (owner, action, members, options) => this.reviewWorktrees(owner, action, members, options),
+      queueActionFromTool: (runId, req, notify) => this.queueActionFromTool(runId, req, notify),
       startResumedTurn: (runId, owner, prompt, options, delivery) =>
         this.startResumedTurn(runId, owner, prompt, options, delivery),
       startPreparedTurn: (source, args, caller, callId, runInBackground, signal, originatingStep, skill) =>

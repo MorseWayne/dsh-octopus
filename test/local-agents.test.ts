@@ -733,7 +733,7 @@ test('local CLI turns use one roster, route results to the owner and isolate fol
       : origGet(key as never);
 
     const gates = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
-    const long = '分'.repeat(12 * 1024 - 1) + '🚀后半段';
+    const long = '分'.repeat(24 * 1024 - 1) + '🚀后半段';
     const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: `${h.directory}/local-runs`,
       localAgentExecution: { maxConcurrentPerSession: 1, wakeOnResult: true } } as never, {
       localAgentDiscovery: discovery,

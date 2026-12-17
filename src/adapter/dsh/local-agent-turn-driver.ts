@@ -4,9 +4,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { DEFAULT_LOCAL_EXECUTION } from '../../core/local-agents.ts';
+import { DIRECT_RESULT_PAGE_BYTES, NOTICE_INLINE_BYTES } from '../../core/local-agent-delivery.ts';
 import { formatRunDuration, safeSlice, truncateRunText } from '../../core/local-agent-runs.ts';
+import { buildHeadTailPreview, resultPage } from './coordinator-delivery.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
+
+export { resultPage };
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -41,38 +45,10 @@ export interface CompletedLocalTurn extends Record<string, unknown> {
   threadId?: string; usage?: Record<string, unknown>;
 }
 
-const INLINE_BYTES = 4096;
-const RESULT_PAGE_CHARS = 12 * 1024;
 export const DEFAULT_FOREGROUND_DETACH_MS = 90_000;
 export const DEFAULT_MODEL_WAIT_STALL_MS = 3 * 60_000;
 export const DEFAULT_TOOL_QUIET_STALL_MS = 5 * 60_000;
-
-/** The continuation offset is a JS string offset, never the middle of a surrogate pair. */
-export function resultPage(result: LocalAgentTurnResult, offset: number) {
-  const field = result.response === undefined ? 'error' : 'response';
-  const body = result[field];
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset > (body?.length ?? 0)) {
-    throw new PreparationRefused('Invalid local result offset');
-  }
-  if (body === undefined) return { ...result };
-  if (offset > 0 && /[\uD800-\uDBFF]/.test(body[offset - 1]!) && /[\uDC00-\uDFFF]/.test(body[offset] ?? '')) {
-    throw new PreparationRefused('Invalid local result offset: use nextOffset from the previous page');
-  }
-  const text = safeSlice(body.slice(offset), RESULT_PAGE_CHARS);
-  const next = offset + text.length;
-  // Continuation pages carry only the slice and cursor; heavy metadata (taskReport,
-  // evidence, agentMerge, receipt) was already returned on page 0.
-  if (offset > 0) {
-    return {
-      runId: result.runId,
-      turn: result.turn,
-      status: result.status,
-      [field]: text,
-      ...(next < body.length ? { nextOffset: next } : {}),
-    };
-  }
-  return { ...result, [field]: text, ...(next < body.length ? { nextOffset: next } : {}) };
-}
+const MAX_NOTICE_CHANGED_FILES = 32;
 
 type ActiveTurn = {
   owner: Agent | undefined;
@@ -106,10 +82,14 @@ export class LocalAgentTurnDriver {
     this.warn = warn;
   }
 
+  get maxConcurrentPerSession(): number {
+    return this.policy.maxConcurrentPerSession ?? DEFAULT_LOCAL_EXECUTION.maxConcurrentPerSession;
+  }
+
   checkAdmission(owner: Agent | undefined, runId?: string): void {
     if (this.closed || (owner && !this.live(owner))) throw new PreparationRefused('Local agent owner is no longer available');
     if (runId && this.active.has(runId)) throw new PreparationRefused('Local agent run is currently active');
-    const limit = this.policy.maxConcurrentPerSession ?? DEFAULT_LOCAL_EXECUTION.maxConcurrentPerSession;
+    const limit = this.maxConcurrentPerSession;
     if ([...this.active.values()].filter(t => t.owner?.id === owner?.id).length >= limit) {
       throw new PreparationRefused(`Local agent limit reached for this session (${limit}); finish or cancel an active turn first`);
     }
@@ -189,12 +169,19 @@ export class LocalAgentTurnDriver {
       if (saved.taskReport) payload.taskReport = saved.taskReport;
       if (saved.receipt) payload.receipt = saved.receipt;
       if (saved.persistenceWarning) payload.persistenceWarning = saved.persistenceWarning;
-      // Cap inline foreground responses to one result page so huge replies cannot
-      // flood the parent LLM context window; callers read more via local_agent_result.
-      if (typeof payload.response === 'string' && payload.response.length > RESULT_PAGE_CHARS) {
-        const sliced = safeSlice(payload.response, RESULT_PAGE_CHARS);
-        payload.response = sliced;
-        payload.nextOffset = sliced.length;
+      // Cap inline foreground responses to the direct result page budget so huge replies
+      // cannot flood the parent LLM context window; callers read more via local_agent_result.
+      if (typeof payload.response === 'string' && Buffer.byteLength(payload.response, 'utf8') > DIRECT_RESULT_PAGE_BYTES) {
+        const sliced = safeSlice(payload.response, Math.min(payload.response.length, DIRECT_RESULT_PAGE_BYTES));
+        let clipped = sliced;
+        while (clipped.length > 0 && Buffer.byteLength(clipped, 'utf8') > DIRECT_RESULT_PAGE_BYTES) {
+          clipped = safeSlice(clipped, Math.max(1, Math.floor(clipped.length * 0.85)));
+        }
+        payload.totalChars = payload.response.length;
+        payload.totalBytes = Buffer.byteLength(payload.response, 'utf8');
+        payload.response = clipped;
+        payload.nextOffset = clipped.length;
+        payload.hasMore = clipped.length < (payload.totalChars as number);
       }
       return payload;
     }).finally(() => {
@@ -400,14 +387,36 @@ export class LocalAgentTurnDriver {
     if (this.closed || entry.released || !entry.owner || !this.live(entry.owner)) return;
     const { runId, turn, status, persistenceWarning } = result;
     const body = result.response ?? result.error ?? '';
-    const inline = Buffer.byteLength(body, 'utf8') <= INLINE_BYTES;
+    const totalChars = body.length;
+    const totalBytes = Buffer.byteLength(body, 'utf8');
+    const inline = totalBytes <= NOTICE_INLINE_BYTES;
+    const allFiles = result.evidence?.changedFiles;
+    const changedFiles = allFiles?.length ? allFiles.slice(0, MAX_NOTICE_CHANGED_FILES) : undefined;
+    const changedFilesCount = allFiles && allFiles.length > MAX_NOTICE_CHANGED_FILES ? allFiles.length : undefined;
     const summary = `Local agent ${runId}, turn ${turn}: ${status}${result.receipt ? `, delivery ${result.receipt.delivery}, acceptance ${result.receipt.acceptance}` : ''}`;
     const message = createUserMessage({
-      content: [{ type: 'text', text: JSON.stringify({ type: 'result', runId, turn, status,
-        ...(result.receipt ? { receipt: result.receipt } : {}),
-        ...(inline ? { body } : { preview: truncateRunText(body, 400), readWith: { tool: 'local_agent_result', run_id: runId, turn } }),
-        ...(persistenceWarning ? { persistenceWarning } : {}),
-      }) }],
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          type: 'result',
+          runId,
+          turn,
+          status,
+          ...(result.receipt ? { receipt: result.receipt } : {}),
+          ...(result.taskReport ? { taskReport: result.taskReport } : {}),
+          ...(changedFiles ? { changedFiles } : {}),
+          ...(changedFilesCount !== undefined ? { changedFilesCount } : {}),
+          ...(inline
+            ? { body }
+            : {
+                totalChars,
+                totalBytes,
+                preview: buildHeadTailPreview(body),
+                readWith: { tool: 'local_agent_result', run_id: runId, turn },
+              }),
+          ...(persistenceWarning ? { persistenceWarning } : {}),
+        }),
+      }],
       source: { kind: 'octopus-local-result', form: 'notice', summary, runId, turn },
     });
     try {

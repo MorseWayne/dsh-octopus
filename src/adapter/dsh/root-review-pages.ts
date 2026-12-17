@@ -1,8 +1,8 @@
+import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../../core/local-agent-delivery.ts';
 import { isMergeOid, syncInProgress, safeMergeReason, currentMergeProgress, safeChecks, type WorktreeAgentMerge, safeSlice, type FinalCheck, type LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
 import type { inspectRootMerge, rootReviewDiff } from './local-agent-worktree.ts';
 
 // Leave space for the tool envelope. Measure escaped JSON, including cursors.
-const budget = 4800;
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 function fit(max: number, fits: (end: number) => boolean) {
@@ -15,17 +15,88 @@ function fit(max: number, fits: (end: number) => boolean) {
   return min;
 }
 
-export function reviewPage(runId: string, turn: number, diff: Awaited<ReturnType<typeof rootReviewDiff>>, offset: number) {
+export function reviewPage(
+  runId: string,
+  turn: number,
+  diff: Awaited<ReturnType<typeof rootReviewDiff>>,
+  offset: number,
+  budgetBytes = COORDINATOR_WORKTREE_PAGE_BYTES,
+) {
   const header = { runId, turn, ...diff.pin, offset };
-  if (diff.files) {
+  if ('files' in diff && diff.files) {
     const { files } = diff;
     const totalFiles = files.length;
     if (offset > totalFiles) throw new Error('invalid_offset');
-    const page = (count: number) => ({ ...header, totalFiles, files: files.slice(offset, offset + count),
-      ...(offset + count < totalFiles && { nextOffset: offset + count }) });
-    const count = fit(Math.min(totalFiles - offset, budget), n => size(page(n)) <= budget);
+    const page = (count: number) => {
+      const next = offset + count;
+      const hasMore = next < totalFiles;
+      return {
+        ...header,
+        totalFiles,
+        remainingFiles: totalFiles - next,
+        hasMore,
+        files: files.slice(offset, next),
+        ...(hasMore && { nextOffset: next }),
+      };
+    };
+    const count = fit(Math.min(totalFiles - offset, budgetBytes), n => size(page(n)) <= budgetBytes);
     if (!count && offset < totalFiles) throw new Error('review_path_too_long');
     return page(count);
+  }
+
+  if ('fileDiffs' in diff && diff.fileDiffs) {
+    const { fileDiffs } = diff;
+    const totalFiles = fileDiffs.length;
+    if (offset > totalFiles) throw new Error('invalid_offset');
+    const renderEntry = (entry: (typeof fileDiffs)[number], compact: boolean) => compact
+      ? {
+          path: entry.path,
+          targetBinary: entry.target.binary,
+          workerBinary: entry.worker.binary,
+          targetTooLarge: entry.target.tooLarge,
+          workerTooLarge: entry.worker.tooLarge,
+          tooLargeForBatch: true,
+          targetBytes: entry.target.bytes.length,
+          workerBytes: entry.worker.bytes.length,
+          hint: 'Use file_diff with path to paginate this file.',
+        }
+      : {
+          path: entry.path,
+          targetBinary: entry.target.binary,
+          workerBinary: entry.worker.binary,
+          targetTooLarge: entry.target.tooLarge,
+          workerTooLarge: entry.worker.tooLarge,
+          targetDiff: entry.target.bytes.toString('utf8'),
+          workerDiff: entry.worker.bytes.toString('utf8'),
+        };
+    const batch: unknown[] = [];
+    const makeBatch = (entries: unknown[]) => {
+      const next = offset + entries.length;
+      const hasMore = next < totalFiles;
+      return {
+        ...header,
+        totalFiles,
+        remainingFiles: totalFiles - next,
+        hasMore,
+        fileDiffs: entries,
+        ...(hasMore && { nextOffset: next }),
+      };
+    };
+    for (const entry of fileDiffs.slice(offset)) {
+      const full = renderEntry(entry, false);
+      if (size(makeBatch([...batch, full])) <= budgetBytes) {
+        batch.push(full);
+        continue;
+      }
+      if (batch.length > 0) break;
+      const compact = renderEntry(entry, true);
+      if (size(makeBatch([compact])) <= budgetBytes) {
+        batch.push(compact);
+        break;
+      }
+      throw new Error('review_path_too_long');
+    }
+    return makeBatch(batch);
   }
 
   // One byte cursor covers target first, then worker. Each field can be
@@ -41,14 +112,25 @@ export function reviewPage(runId: string, turn: number, diff: Awaited<ReturnType
   function page(length: number) {
     let end = offset + length;
     while (continuation(end)) end--;
-    return { ...header, path, targetBinary: target.binary, workerBinary: worker.binary,
-      targetTooLarge: target.tooLarge, workerTooLarge: worker.tooLarge,
+    const hasMore = end < total;
+    return {
+      ...header,
+      path,
+      targetBinary: target.binary,
+      workerBinary: worker.binary,
+      targetTooLarge: target.tooLarge,
+      workerTooLarge: worker.tooLarge,
+      totalBytes: total,
+      returnedBytes: end - offset,
+      remainingBytes: total - end,
+      hasMore,
       targetDiff: target.bytes.toString('utf8', offset, Math.min(split, end)),
       workerDiff: worker.bytes.toString('utf8', Math.max(0, offset - split), Math.max(0, end - split)),
-      ...(end < total && { nextOffset: end }) };
+      ...(hasMore && { nextOffset: end }),
+    };
   }
-  const result = page(fit(Math.min(total - offset, budget), n => size(page(n)) <= budget));
-  if (result.nextOffset === offset || size(result) > budget) throw new Error('review_path_too_long');
+  const result = page(fit(Math.min(total - offset, budgetBytes), n => size(page(n)) <= budgetBytes));
+  if (result.nextOffset === offset || size(result) > budgetBytes) throw new Error('review_path_too_long');
   return result;
 }
 
@@ -57,26 +139,63 @@ function preview(text: string, bytes: number) {
   return safeSlice(text, length);
 }
 
-export function coordinatorInspection(run: LocalAgentRunSnapshot, pin: Awaited<ReturnType<typeof inspectRootMerge>>) {
+export function coordinatorInspection(
+  run: LocalAgentRunSnapshot,
+  pin: Awaited<ReturnType<typeof inspectRootMerge>>,
+  budgetBytes = COORDINATOR_WORKTREE_PAGE_BYTES,
+) {
   const prompt = run.transcript?.find(item => item.id === 'user-turn-1');
   const originalRequest = run.prompt ?? (prompt?.kind === 'user' ? prompt.text : run.description);
   const latestCorrection = run.latestDeliveredCorrection;
   const report = run.taskReport;
-  const { changedPaths, ...identity } = pin;
-  const header = { runId: run.runId, turn: run.turns ?? 1, ...identity,
+  const { changedPaths, files, inlineDiffs, ...identity } = pin;
+  const header = {
+    runId: run.runId,
+    turn: run.turns ?? 1,
+    ...identity,
     totalFiles: changedPaths.length,
-    diffGuide: 'Use diff for the manifest, then file_diff with an exact path. Pass runId, turn and snapshot on every page. Continue with nextOffset as offset. Reinspect after changes.' };
-  // Paths have their own paged manifest. Keep the request and report intact
-  // whenever they fit by themselves.
-  const full = { ...header, repo: run.worktree!.repoRoot, originalRequest, latestCorrection, report };
-  const compact = size({ ...full, truncated: true, changedPaths: [] }) <= budget ? full : {
-    ...header, originalRequest: preview(originalRequest, 1600), latestCorrection: latestCorrection && preview(latestCorrection, 800),
-    report: report && { outcome: report.outcome, summary: preview(report.summary, 600) },
+    diffGuide: inlineDiffs?.length
+      ? 'Small diff is already included in inlineDiffs. For larger or per-file views use diff or file_diff (path or paths) with run_id, turn and snapshot. Reinspect after changes.'
+      : 'Use diff for the full file manifest, or file_diff with path / paths for patches. Pass run_id, turn and snapshot on every page and continue with nextOffset as offset. Reinspect after changes.',
   };
-  const count = fit(Math.min(changedPaths.length, budget), n =>
-    size({ ...compact, truncated: true, changedPaths: changedPaths.slice(0, n) }) <= budget);
-  return { ...compact, changedPaths: changedPaths.slice(0, count),
-    ...((compact !== full || count < changedPaths.length) && { truncated: true }) };
+  // Keep request and report intact whenever they fit comfortably inside the budget.
+  const full = { ...header, repo: run.worktree!.repoRoot, originalRequest, latestCorrection, report };
+  const compact = size({ ...full, truncated: true, changedPaths: [] }) <= Math.floor(budgetBytes * 0.6) ? full : {
+    ...header,
+    originalRequest: preview(originalRequest, 2400),
+    latestCorrection: latestCorrection && preview(latestCorrection, 1000),
+    report: report && { outcome: report.outcome, summary: preview(report.summary, 1000) },
+  };
+
+  // Try including full changedPaths + numstat files + small inlineDiffs in one round-trip.
+  if (inlineDiffs?.length) {
+    const withInline = { ...compact, changedPaths, files, inlineDiffs };
+    if (size(withInline) <= budgetBytes) {
+      return { ...withInline, ...(compact !== full && { truncated: true }) };
+    }
+  }
+  const withFiles = { ...compact, changedPaths, files };
+  if (size(withFiles) <= budgetBytes) {
+    return { ...withFiles, ...(compact !== full && { truncated: true }) };
+  }
+  // Fall back to fitting as many file entries (with numstat) + changedPaths as possible.
+  const count = fit(Math.min(changedPaths.length, budgetBytes), n =>
+    size({ ...compact, truncated: true, changedPaths: changedPaths.slice(0, n), files: files.slice(0, n) }) <= budgetBytes);
+  if (count > 0 || changedPaths.length === 0) {
+    return {
+      ...compact,
+      changedPaths: changedPaths.slice(0, count),
+      files: files.slice(0, count),
+      ...((compact !== full || count < changedPaths.length) && { truncated: true }),
+    };
+  }
+  const pathCount = fit(Math.min(changedPaths.length, budgetBytes), n =>
+    size({ ...compact, truncated: true, changedPaths: changedPaths.slice(0, n) }) <= budgetBytes);
+  return {
+    ...compact,
+    changedPaths: changedPaths.slice(0, pathCount),
+    ...((compact !== full || pathCount < changedPaths.length) && { truncated: true }),
+  };
 }
 
 export function coordinatorChecks(raw: FinalCheck[]) {

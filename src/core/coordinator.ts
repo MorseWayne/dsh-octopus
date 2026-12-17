@@ -4,13 +4,13 @@ export const COORDINATOR_PRESET = 'octopus-coordinator';
 /** Concise deterministic identity text replacing `harness:identity` for live root coordinator sessions. */
 export const COORDINATOR_IDENTITY_TEXT = 'You are the Octopus Coordinator running on DeepSeek Harness.';
 
-export const COORDINATOR_WAIT_GUIDANCE =
-  'Do independent work first. Only when blocked solely on background turns, call local_agent_wait alone in a step with all turns [{run_id, turn}] from their receipts. ' +
-  'Prioritize user input and handle notices. For confirmation use the normal question flow and yield. Never poll or loop on waits. ' +
-  'Timeout or unknown results do not mean failure. Reassess before waiting again and stop waiting for terminal turns.';
+export const COORDINATOR_ASYNC_GUIDANCE =
+  'Do independent work first. When only waiting for background local agents remains, end your turn instead of polling; ' +
+  'completion and stall notices arrive automatically and resume the session. ' +
+  'Prioritize user input and handle notices. For confirmation use the normal question flow and yield.';
 
 const allowed = new Set([
-  'local_agent_delegate', 'local_agent_result', 'local_agent_wait', 'local_agent_status', 'local_agent_cancel', 'local_agent_worktree',
+  'local_agent_delegate', 'local_agent_result', 'local_agent_status', 'local_agent_cancel', 'local_agent_worktree',
   'bash', 'pwsh', 'read', 'read_image', 'skill', 'ask_user_question', 'todo_write', 'exit_plan_mode', 'present',
   'web_search', 'web_fetch', 'create_goal', 'get_goal', 'update_goal',
   'timeline_tree', 'timeline_tasks', 'timeline_read', 'timeline_reply', 'timeline_pull',

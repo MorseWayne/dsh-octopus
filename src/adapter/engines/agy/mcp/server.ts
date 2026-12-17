@@ -20,6 +20,13 @@ import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { BridgeToolResult, McpToolResult } from '../../../../core/agy-mcp-result.ts'
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 import {
+  AGY_MCP_DEFAULT_INLINE_BYTES,
+  AGY_MCP_READ_HISTORY_INLINE_BYTES,
+  AGY_MCP_READ_INLINE_BYTES,
+  LOCAL_AGENT_MCP_INLINE_BYTES,
+  LOCAL_AGENT_MCP_TOOLS,
+} from '../../../../core/local-agent-delivery.ts'
+import {
   compactToolsForAgyBudget,
   DEFAULT_MAX_EAGER_SCHEMA_BYTES,
   normalizeBridgeTool,
@@ -271,9 +278,6 @@ export class ReverseMcpBridge {
   private readonly maxEstimatedSchemaBytes: number
   private nextSpillCleanupAt = 0
   private readonly activeCallControllers = new Set<AbortController>()
-  // Request IDs belong to this authenticated ACP bridge only. Never guess
-  // which operation to cancel when the peer reuses an outstanding ID.
-  private readonly requests = new Map<unknown, { count: number; wait?: AbortController }>()
   private url: string | null = null
   private activeTransport: 'http' | 'stdio' = 'stdio'
   private publishedHistoryMode?: 'eager' | 'lazy' | undefined
@@ -468,23 +472,12 @@ export class ReverseMcpBridge {
 
     // Notification (no id)
     if (id === undefined || id === null) {
-      if (method === 'notifications/cancelled') {
-        this.requests.get(params.requestId)?.wait?.abort()
-      }
       res.writeHead(202)
       res.end()
       return
     }
 
     const ac = new AbortController()
-    const nested = params.name === DSH_CALL_TOOL_NAME && (params.arguments as { name?: unknown } | undefined)?.name
-    const wait = method === 'tools/call' && (typeof id === 'string' || Number.isSafeInteger(id)) && (params.name === 'local_agent_wait' ||
-      (typeof nested === 'string' && nested.trim() === 'local_agent_wait'))
-    const active = this.requests.get(id) ?? { count: 0 }
-    active.count++
-    if (active.count > 1) delete active.wait
-    else if (wait) active.wait = ac
-    this.requests.set(id, active)
     res.once('close', () => {
       if (!res.writableEnded) ac.abort()
     })
@@ -499,9 +492,6 @@ export class ReverseMcpBridge {
       const message = sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 240) || 'Internal error'
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }))
-    } finally {
-      active.count--
-      if (!active.count) this.requests.delete(id)
     }
   }
 
@@ -679,11 +669,17 @@ export class ReverseMcpBridge {
   }
 
   private async previewHostResult(name: string, result: McpToolResult, coordinator: boolean): Promise<McpToolResult> {
-    // A history page contains up to 4096 UTF-16 units plus its offset marker;
-    // coordinator single-file reads use DSH `read` pagination directly without native spill files.
-    const defaultLimit = coordinator
-      ? name === READ_HISTORY_TOOL_NAME ? 13_000 : name === 'read' ? 24_000 : 6_500
-      : 6_500
+    // Structured local_agent_* tools self-paginate under LOCAL_AGENT_MCP_INLINE_BYTES (32 KiB)
+    // so reverse-MCP never slices JSON mid-envelope or forces spill-file round-trips.
+    const defaultLimit = LOCAL_AGENT_MCP_TOOLS.has(name)
+      ? LOCAL_AGENT_MCP_INLINE_BYTES
+      : coordinator
+        ? name === READ_HISTORY_TOOL_NAME
+          ? AGY_MCP_READ_HISTORY_INLINE_BYTES
+          : name === 'read'
+            ? AGY_MCP_READ_INLINE_BYTES
+            : AGY_MCP_DEFAULT_INLINE_BYTES
+        : AGY_MCP_DEFAULT_INLINE_BYTES
     const limit = Math.floor(this.opts.maxInlineTextBytes ?? defaultLimit)
     if (!Number.isFinite(limit) || limit <= 0) return result
     const texts = result.content.flatMap(block => block.type === 'text' ? [block.text] : [])

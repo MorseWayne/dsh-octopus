@@ -848,11 +848,15 @@ test('local_agent_worktree allows only session-local read-only review', async t 
   writeFileSync(join(pending.path, 'review'), 'candidate');
   const pendingId = tracker.start({ ...baseRunInput, sessionId, worktree: pending });
   tracker.finish(pendingId, { phase: 'completed', response: 'Untrusted worker claim' });
-  const members = [{ runId: pendingId, turn: 1 }];
+  const members = [{ run_id: pendingId, turn: 1 }];
   const tool = (action: string) => h.tool(owner, 'local_agent_worktree', { members, action });
   await assert.rejects(h.tool(other, 'local_agent_worktree', { members, action: 'inspect' }));
-  const inspected = await tool('inspect') as { snapshot: string };
+  await assert.rejects(h.tool(owner, 'local_agent_worktree', { members: [{ runId: pendingId, turn: 1 }], action: 'inspect' }));
+  const inspected = await tool('inspect') as { snapshot: string; inlineDiffs?: { path: string }[] };
   assert.ok(inspected.snapshot);
+  assert.equal(inspected.inlineDiffs?.[0]?.path, 'review');
+  const shorthand = await h.tool(owner, 'local_agent_worktree', { action: 'inspect', run_id: pendingId }) as { snapshot: string };
+  assert.equal(shorthand.snapshot, inspected.snapshot);
   for (const action of ['merge', 'integrate', 'mark_merged', 'discard', 'retain', 'covered', 'repair', 'reconcile', 'request_review'])
     await assert.rejects(tool(action));
   assert.equal(tracker.get(pendingId)?.worktree?.agentMerge, undefined);

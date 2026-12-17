@@ -11,6 +11,11 @@ import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { createInterface } from "node:readline";
 import { PreparationRefused } from "../../../core/dispatch-receipt.ts";
+import {
+  MAX_WORKTREE_FILE_DIFF_BATCH,
+  WORKTREE_INLINE_DIFF_BYTES,
+  WORKTREE_INLINE_MAX_FILES,
+} from "../../../core/local-agent-delivery.ts";
 import { isMergeOid, pendingPublication, hasCheckoutBackups, type LocalAgentWorktreeInfo } from "../../../core/local-agent-runs.ts";
 import type { ManualProof } from "../../../core/manual-merge.ts";
 import { normalizeWorktreeRelativePath } from "../../../core/local-agents.ts";
@@ -213,46 +218,134 @@ async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOpt
   return { common, adminId: directoryIdentity(admin), git, destination, targetBranch: target.name, targetRef: target.ref, main, base, head, headTree, tree, index, paths, changedPaths, targetTree, hooks, snapshot };
 }
 
-export function inspectRootMerge(info: LocalAgentWorktreeInfo) {
+const REVIEW_DIFF_FLAGS = ['diff', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short'];
+
+export interface RootReviewPatch {
+  bytes: Buffer;
+  binary: boolean;
+  tooLarge: boolean;
+}
+
+export interface RootInlineFileDiff {
+  path: string;
+  targetBinary: boolean;
+  workerBinary: boolean;
+  targetDiff: string;
+  workerDiff: string;
+}
+
+function validateDiffPath(path: string, changedPaths: readonly string[]): void {
+  if (typeof path !== 'string' || !changedPaths.includes(path) || win32.isAbsolute(path) || /^[A-Za-z]:/.test(path) ||
+      path.split(/[\\/]/).some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
+    throw new InvalidDiffPath('invalid_diff_path');
+  }
+}
+
+async function readReviewPatch(
+  repoPath: string,
+  env: NodeJS.ProcessEnv,
+  base: string,
+  to: string,
+  filePath: string,
+): Promise<RootReviewPatch> {
+  if (base === to) return { bytes: Buffer.alloc(0), binary: false, tooLarge: false };
+  // A literal file path also matches descendants when one side is a directory.
+  const specs = [':(top,literal)' + filePath, ':(top,exclude,literal)' + filePath + '/'];
+  try {
+    const bytes = await runGitBuffer(repoPath, [...workspaceGitFlags, ...REVIEW_DIFF_FLAGS, '--full-index', base, to, '--', ...specs],
+      GIT_TIMEOUT_MS, env);
+    if (bytes.includes(0) || !isUtf8(bytes)) return { bytes: Buffer.alloc(0), binary: true, tooLarge: false };
+    return { bytes, binary: bytes.includes('\nBinary files '), tooLarge: false };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
+    return { bytes: Buffer.alloc(0), binary: false, tooLarge: true };
+  }
+}
+
+export function inspectRootMerge(info: LocalAgentWorktreeInfo, options?: { includeDiff?: boolean }) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
-    const { snapshot, targetBranch, targetRef, main, base, head, changedPaths } = await integrationSource(info, opts, 'inspect');
-    return { snapshot, ...(targetRef ? { targetBranch, targetRef, targetCommit: main } : { baselineOnly: true }),
-      base, workerHead: head, changedPaths };
+    const { snapshot, targetBranch, targetRef, main, base, head, tree, changedPaths, git } = await integrationSource(info, opts, 'inspect');
+    const fileMap = trackedChanges(await git(info.path, [...REVIEW_DIFF_FLAGS, '--name-status', '-z', base, tree]));
+    applyNumstat(fileMap, await git(info.path, [...REVIEW_DIFF_FLAGS, '--numstat', '-z', base, tree]));
+    const files = [...fileMap.values()];
+
+    let inlineDiffs: RootInlineFileDiff[] | undefined;
+    if (options?.includeDiff !== false && changedPaths.length > 0 && changedPaths.length <= WORKTREE_INLINE_MAX_FILES) {
+      const collected: RootInlineFileDiff[] = [];
+      let combinedBytes = 0;
+      let fitsInline = true;
+      for (const filePath of changedPaths) {
+        try {
+          validateDiffPath(filePath, changedPaths);
+        } catch {
+          fitsInline = false;
+          break;
+        }
+        const target = await readReviewPatch(info.path, opts.env, base, main, filePath);
+        const worker = await readReviewPatch(info.path, opts.env, base, tree, filePath);
+        if (target.tooLarge || worker.tooLarge) {
+          fitsInline = false;
+          break;
+        }
+        combinedBytes += target.bytes.length + worker.bytes.length;
+        if (combinedBytes > WORKTREE_INLINE_DIFF_BYTES) {
+          fitsInline = false;
+          break;
+        }
+        collected.push({
+          path: filePath,
+          targetBinary: target.binary,
+          workerBinary: worker.binary,
+          targetDiff: target.bytes.toString('utf8'),
+          workerDiff: worker.bytes.toString('utf8'),
+        });
+      }
+      if (fitsInline && collected.length > 0) inlineDiffs = collected;
+    }
+
+    return {
+      snapshot,
+      ...(targetRef ? { targetBranch, targetRef, targetCommit: main } : { baselineOnly: true }),
+      base,
+      workerHead: head,
+      changedPaths,
+      files,
+      ...(inlineDiffs ? { inlineDiffs } : {}),
+    };
   });
 }
 
 /** Read both sides from the very trees used to compute the pin, including
  * unstaged and untracked files that only exist in the private object store. */
-export function rootReviewDiff(info: LocalAgentWorktreeInfo, expected: string, path?: string) {
+export function rootReviewDiff(info: LocalAgentWorktreeInfo, expected: string, pathOrPaths?: string | readonly string[]) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
     const { snapshot, targetBranch, targetRef, main, base, head, tree, changedPaths, git } = await integrationSource(info, opts, 'inspect');
     if (snapshot !== expected) throw new Error('snapshot_changed');
     const pin = { snapshot, ...(targetRef ? { targetBranch, targetRef, targetCommit: main } : { baselineOnly: true }),
       base, workerHead: head };
-    const diff = ['diff', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short'];
-    if (path === undefined) {
-      const files = trackedChanges(await git(info.path, [...diff, '--name-status', '-z', base, tree]));
-      applyNumstat(files, await git(info.path, [...diff, '--numstat', '-z', base, tree]));
+    if (pathOrPaths === undefined) {
+      const files = trackedChanges(await git(info.path, [...REVIEW_DIFF_FLAGS, '--name-status', '-z', base, tree]));
+      applyNumstat(files, await git(info.path, [...REVIEW_DIFF_FLAGS, '--numstat', '-z', base, tree]));
       return { pin, files: [...files.values()] };
     }
-    if (typeof path !== 'string' || !changedPaths.includes(path) || win32.isAbsolute(path) || /^[A-Za-z]:/.test(path) ||
-        path.split(/[\\/]/).some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))
-      throw new InvalidDiffPath('invalid_diff_path');
-
-    // A literal file path also matches descendants when one side is a directory.
-    const specs = [':(top,literal)' + path, ':(top,exclude,literal)' + path + '/'];
-    async function patch(to: string) {
-      try {
-        const bytes = await runGitBuffer(info.path, [...workspaceGitFlags, ...diff, '--full-index', base, to, '--', ...specs],
-          GIT_TIMEOUT_MS, opts.env);
-        if (bytes.includes(0) || !isUtf8(bytes)) return { bytes: Buffer.alloc(0), binary: true, tooLarge: false };
-        return { bytes, binary: bytes.includes('\nBinary files '), tooLarge: false };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
-        return { bytes: Buffer.alloc(0), binary: false, tooLarge: true };
+    if (typeof pathOrPaths !== 'string') {
+      const list = pathOrPaths;
+      if (!list.length || list.length > MAX_WORKTREE_FILE_DIFF_BATCH || new Set(list).size !== list.length) {
+        throw new InvalidDiffPath('invalid_diff_path');
       }
+      for (const filePath of list) validateDiffPath(filePath, changedPaths);
+      const fileDiffs = [];
+      for (const filePath of list) {
+        const target = await readReviewPatch(info.path, opts.env, base, main, filePath);
+        const worker = await readReviewPatch(info.path, opts.env, base, tree, filePath);
+        fileDiffs.push({ path: filePath, target, worker });
+      }
+      return { pin, fileDiffs };
     }
-    return { pin, path, target: await patch(main), worker: await patch(tree) };
+    validateDiffPath(pathOrPaths, changedPaths);
+    const target = await readReviewPatch(info.path, opts.env, base, main, pathOrPaths);
+    const worker = await readReviewPatch(info.path, opts.env, base, tree, pathOrPaths);
+    return { pin, path: pathOrPaths, target, worker };
   });
 }
 

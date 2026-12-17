@@ -16,7 +16,7 @@ import { TeamRouter } from '../src/index.ts';
 import {
   COORDINATOR_IDENTITY_TEXT,
   COORDINATOR_PRESET,
-  COORDINATOR_WAIT_GUIDANCE,
+  COORDINATOR_ASYNC_GUIDANCE,
   WORKTREE_REVIEW_GUIDANCE,
 } from '../src/core/coordinator.ts';
 import { createDefaultLocalAgentsConfig, DEFAULT_LOCAL_EXECUTION } from '../src/core/local-agents.ts';
@@ -329,7 +329,7 @@ test('Invariant 4: single-source-of-truth rule count === 1 across real DSH assem
   assert.equal(count('Never modify code or bypass delegation via shell.'), 1, 'host shell edit prohibition must appear exactly once');
   assert.equal(count('Shell commands are disabled in plan mode.'), 1, 'plan-mode shell rule must appear exactly once');
   assert.equal(count(WORKTREE_REVIEW_GUIDANCE), 1, 'worktree review rule must appear exactly once');
-  assert.equal(count(COORDINATOR_WAIT_GUIDANCE), 1, 'wait rule must appear exactly once');
+  assert.equal(count(COORDINATOR_ASYNC_GUIDANCE), 1, 'async guidance rule must appear exactly once');
   assert.equal(count('[Octopus coordinator · AGY bridge]'), 1, 'AGY bridge addendum must appear exactly once');
   assert.equal(count('Prefer DSH ask_user_question via dsh-tools'), 1, 'question precedence must appear exactly once');
 });

@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
+import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../../core/local-agent-delivery.ts';
 import {
   DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
   effectiveLocalAgentsConfig,
@@ -748,10 +749,11 @@ export class LocalAgentWorktreeMaintenance {
   async reviewWorktrees(
     owner: Agent,
     action: string,
-    members: { runId: string; turn: number; snapshot?: string }[],
-    page: { offset?: number; path?: string } = {},
+    members: { runId: string; turn?: number; snapshot?: string }[],
+    page: { offset?: number; path?: string; paths?: string[]; includeDiff?: boolean; budgetBytes?: number } = {},
   ) {
     const offset = page.offset ?? 0;
+    const budgetBytes = page.budgetBytes ?? COORDINATOR_WORKTREE_PAGE_BYTES;
     const current = () => {
       if (
         !this.deps.isRoot(owner) ||
@@ -773,17 +775,19 @@ export class LocalAgentWorktreeMaintenance {
             !run.worktree.openCodeEdit &&
             !isLocalAgentRunLive(run.phase) &&
             !run.sessionArchived
-              ? [{ runId: run.runId, turn: run.turns, description: run.description }]
+              ? [{ runId: run.runId, turn: run.turns ?? 1, description: run.description }]
               : [],
           ),
         offset,
+        budgetBytes,
       );
     }
     if (!members.length || members.length > 40 || new Set(members.map(m => m.runId)).size !== members.length) {
-      throw new PreparationRefused('Select distinct runs by runId and turn.');
+      throw new PreparationRefused('Select distinct runs by run_id.');
     }
-    const selected = members.map(({ runId, turn }) => {
-      const run = this.deps.tracker.get(runId);
+    const selected = members.map(member => {
+      const run = this.deps.tracker.get(member.runId);
+      const turn = member.turn ?? (run?.turns ?? 1);
       if (
         !run?.worktree ||
         run.sessionId !== owner.id ||
@@ -793,28 +797,28 @@ export class LocalAgentWorktreeMaintenance {
       ) {
         throw new PreparationRefused('Review selection is stale or unavailable in this session.');
       }
-      return run;
+      return { run, turn, snapshot: member.snapshot };
     });
     if (action === 'status') {
       return pageItems(
-        selected.map((run, i) => {
-          const { runId, turn } = members[i]!;
-          const receipt = run.turns === turn ? run.worktree!.agentMerge : this.deps.tracker.turnResult(runId, turn)?.agentMerge;
+        selected.map(({ run, turn }) => {
+          const receipt = run.turns === turn ? run.worktree!.agentMerge : this.deps.tracker.turnResult(run.runId, turn)?.agentMerge;
           return {
-            runId,
+            runId: run.runId,
             turn,
             ...(receipt ? reviewStatus(receipt) : { status: run.turns === turn ? run.worktree!.status : 'unknown' }),
           };
         }),
         offset,
+        budgetBytes,
       );
     }
-    const run = selected[0]!;
+    const { run, turn, snapshot } = selected[0]!;
+    const runId = run.runId;
     const wt = run.worktree!;
     if (members.length !== 1 || wt.openCodeEdit || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) {
       throw new PreparationRefused('Select a single settled worktree.');
     }
-    const { runId, turn, snapshot } = members[0]!;
     const checkReview = () => {
       current();
       this.deps.checkParent(owner, 'read-only', wt.repoRoot);
@@ -843,12 +847,19 @@ export class LocalAgentWorktreeMaintenance {
       }
     };
     checkReview();
+    const diffTarget = action === 'file_diff'
+      ? (page.paths !== undefined ? page.paths : page.path ?? '')
+      : undefined;
     const result =
       action === 'inspect'
-        ? coordinatorInspection(run, await inspectRootMerge(wt))
-        : reviewPage(runId, turn, await rootReviewDiff(wt, snapshot ?? '', action === 'file_diff' ? page.path ?? '' : undefined), offset);
-    checkReview();
-    if ((await inspectRootMerge(wt)).snapshot !== result.snapshot) throw new Error('snapshot_changed');
+        ? coordinatorInspection(
+            run,
+            await inspectRootMerge(wt, page.includeDiff !== undefined ? { includeDiff: page.includeDiff } : undefined),
+            budgetBytes,
+          )
+        : reviewPage(runId, turn, await rootReviewDiff(wt, snapshot ?? '', diffTarget), offset, budgetBytes);
+    // Single consistent snapshot was computed from immutable Git tree objects inside
+    // `integrationSource`; re-verify run/session/worktree ownership without duplicating Git I/O.
     checkReview();
     return result;
   }

@@ -357,7 +357,7 @@ test('runtime owner route → discovery → common selection → real adapter �
   assert.deepEqual(autoArchived.map(e => e.threadId), ['thread-cli']);
   await login(route());
   const a = (await call(route(), { action: 'list' })).accounts[0].accountId;
-  const cli = { agent: 'codex', model: 'shared', accountId: 'codex-cli' };
+  const cli = { agent: 'codex', model: 'shared', account_id: 'codex-cli' };
   assert.equal((await delegate(cli)).accountId, undefined);
   const first = await delegate({ agent: 'codex', model: 'only-' + a });
   assert.equal(first.accountId, a);
@@ -370,10 +370,10 @@ test('runtime owner route → discovery → common selection → real adapter �
   assert.doesNotMatch(JSON.stringify(inventory), secret);
   assert.equal(inventory.accounts?.length, 3);
   assert.ok(inventory.manifest?.multiAccount);
-  await assert.rejects(delegate({ agent: 'codex', model: 'only-'+a, accountId: b }), /does not advertise|unavailable/);
-  const pinned = await delegate({ agent: 'codex', model: 'shared', accountId: b });
+  await assert.rejects(delegate({ agent: 'codex', model: 'only-'+a, account_id: b }), /does not advertise|unavailable/);
+  const pinned = await delegate({ agent: 'codex', model: 'shared', account_id: b });
   assert.equal(pinned.response, 'executed '+b);
-  await assert.rejects(delegate({ resume_run_id: first.runId, accountId: b }), /account/i);
+  await assert.rejects(delegate({ resume_run_id: first.runId, account_id: b }), /account/i);
   await call(route(), { action: 'rename', accountId: a, label: '工作' });
   assert.equal((await status()).accounts?.find(row => row.accountId === a)?.label, '工作');
   await h.unloadRouter();
@@ -398,7 +398,7 @@ test('runtime owner route → discovery → common selection → real adapter �
   assert.equal((await delegate({ resume_run_id: first.runId })).accountId, a);
   await call(route(), { action: 'remove', accountId: a });
   await assert.rejects(delegate({ resume_run_id: first.runId }));
-  await assert.rejects(delegate({ agent: 'codex', accountId: a, model: 'shared' }));
+  await assert.rejects(delegate({ agent: 'codex', account_id: a, model: 'shared' }));
   assert.equal((await delegate({ resume_run_id: pinned.runId })).accountId, b);
   const resumes = (await events()).filter(e => e.method === 'thread/resume');
   assert.equal(resumes.length, 6);
@@ -406,10 +406,10 @@ test('runtime owner route → discovery → common selection → real adapter �
   assert.doesNotMatch(JSON.stringify(h.ctx.logger.buffer.map(log => log.args.map(String))), secret);
   await call(route(), { action: 'setEnabled', accountId: b, enabled: false });
   assert.equal((await delegate(cli)).response, 'executed cli');
-  assert.equal((await delegate({ resume_run_id: before.runId, accountId: 'codex-cli' })).accountId, undefined);
+  assert.equal((await delegate({ resume_run_id: before.runId, account_id: 'codex-cli' })).accountId, undefined);
   await call(route(), { action: 'remove', accountId: b });
   assert.equal((await delegate(cli)).response, 'executed cli');
-  await assert.rejects(delegate({ resume_run_id: pinned.runId, accountId: 'codex-cli' }), /account/);
+  await assert.rejects(delegate({ resume_run_id: pinned.runId, account_id: 'codex-cli' }), /account/);
   assert.equal(h.adapter.requests.length, 0);
 });
 
@@ -467,7 +467,7 @@ test('image and priority eligibility come from the selected account and are rech
     assert.equal(auto.accountId, managed ? accountId : undefined);
     assert.equal(auto.fastApplied, true);
     assert.equal((await events()).findLast(e => e.method === 'turn/start').tier, 'priority');
-    const other = { accountId: managed ? 'codex-cli' : accountId };
+    const other = { account_id: managed ? 'codex-cli' : accountId };
     await assert.rejects(delegate({ ...images, ...other }), /image input/);
     const text = await delegate(other);
     assert.equal(text.fastApplied, name === 'managed-vision-unknown', 'legacy CLI without tier reporting retains its prior fast behavior');

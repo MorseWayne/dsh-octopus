@@ -2,38 +2,84 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { coordinatorResultPage } from '../src/adapter/dsh/coordinator-delivery.ts';
+import { COORDINATOR_RESULT_PAGE_BYTES } from '../src/core/local-agent-delivery.ts';
 import { canResumeLocalAgentRun } from '../src/core/local-agent-runs.ts';
 import { fixture } from './fixtures/agent-merge.ts';
 
-test('result pages fit the MCP envelope and preserve escaped Unicode and cursor boundaries', () => {
-  const response = 'a😀中文\n"\\'.repeat(1700);
-  const result = { runId: 'demo', turn: 1, status: 'completed' as const, response, routeSummary: 'x'.repeat(8000) };
+test('result pages fit the MCP envelope, preserve escaped Unicode, never drop taskReport/receipt, and reassemble losslessly', () => {
+  const response = 'a😀中文\n"\\'.repeat(7000);
+  const taskReport = {
+    outcome: 'done' as const,
+    summary: 'Implemented the fix and ran unit tests.',
+    checks: ['npm run typecheck'],
+    changedFiles: ['src/index.ts'],
+    remainingGaps: [],
+  };
+  const receipt = { source: 'worker' as const, delivery: 'report' as const, acceptance: 'pending_review' as const, sideEffects: 'observed' as const };
+  const result = {
+    runId: 'demo',
+    turn: 1,
+    status: 'completed' as const,
+    response,
+    taskReport,
+    receipt,
+    persistenceWarning: 'disk warning',
+    routeSummary: 'x'.repeat(16000),
+  };
   let joined = '';
+  let pages = 0;
   for (;;) {
     const page = coordinatorResultPage(result, joined.length);
-    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 5100);
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= COORDINATOR_RESULT_PAGE_BYTES);
     assert.equal(typeof page.response, 'string');
-    joined += page.response;
-    if (!('nextOffset' in page)) break;
+    assert.equal('metadataOmitted' in page, false, 'essential metadata must never be silently dropped');
+    assert.equal(page.totalChars, response.length);
+    assert.equal(page.totalBytes, Buffer.byteLength(response, 'utf8'));
+    if (pages === 0) {
+      assert.deepEqual(page.taskReport, taskReport);
+      assert.deepEqual(page.receipt, receipt);
+      assert.equal(page.persistenceWarning, 'disk warning');
+    }
+    joined += page.response as string;
+    pages++;
+    assert.equal(page.returnedChars, (page.response as string).length);
+    assert.equal(page.remainingChars, response.length - joined.length);
+    assert.equal(page.hasMore, joined.length < response.length);
+    if (!page.hasMore) break;
     assert.equal(joined.length, page.nextOffset);
     assert.ok(joined.isWellFormed());
   }
+  assert.ok(pages >= 2);
   assert.equal(joined, response);
   assert.throws(() => coordinatorResultPage(result, 2), /nextOffset/);
 });
 
-test('long result pages use the largest complete prefix within the escaped byte budget', () => {
+test('long result pages use the largest complete prefix within the escaped byte budget and support views', () => {
   for (const char of ['a', '界', '😀']) {
-    const result = { runId: 'demo', turn: 1, status: 'completed' as const, response: char.repeat(16000) };
+    const result = { runId: 'demo', turn: 1, status: 'completed' as const, response: char.repeat(32000) };
     const page = coordinatorResultPage(result, 0);
-    assert.ok('nextOffset' in page && page.nextOffset);
+    assert.ok('nextOffset' in page && typeof page.nextOffset === 'number' && page.nextOffset > 0);
     assert.equal(page.response, result.response.slice(0, page.nextOffset));
-    assert.ok(page.response.isWellFormed());
+    assert.ok((page.response as string).isWellFormed());
     const bytes = Buffer.byteLength(JSON.stringify(page));
-    assert.ok(bytes <= 5100 && bytes + Buffer.byteLength(char) > 5100);
+    assert.ok(bytes <= COORDINATOR_RESULT_PAGE_BYTES && bytes + Buffer.byteLength(char) > COORDINATOR_RESULT_PAGE_BYTES);
   }
+  const long = 'HEAD-' + 'x'.repeat(40000) + '-TAIL😀';
+  const summary = coordinatorResultPage({ runId: 'demo', turn: 1, status: 'completed', response: long }, 0, { view: 'summary' });
+  assert.equal(summary.view, 'summary');
+  assert.match(String(summary.preview), /^HEAD-.*chars omitted.*-TAIL😀$/s);
+  const tail = coordinatorResultPage({ runId: 'demo', turn: 1, status: 'completed', response: long }, 0, { view: 'tail', limit: 200 });
+  assert.equal(tail.view, 'tail');
+  assert.equal(tail.hasMore, false);
+  assert.ok(String(tail.response).endsWith('-TAIL😀'));
+  assert.ok(String(tail.response).isWellFormed());
+  const content = coordinatorResultPage({ runId: 'demo', turn: 1, status: 'completed', response: long, routeSummary: 'heavy' }, 0, { view: 'content', limit: 100 });
+  assert.equal(content.view, 'content');
+  assert.equal('routeSummary' in content, false);
+  assert.equal(content.returnedChars, 100);
+  assert.equal(content.hasMore, true);
   assert.throws(() => coordinatorResultPage({
-    runId: 'x'.repeat(5100), turn: 1, status: 'failed', error: '😀',
+    runId: 'x'.repeat(COORDINATOR_RESULT_PAGE_BYTES), turn: 1, status: 'failed', error: '😀',
   }, 0), /metadata exceeds/);
 });
 

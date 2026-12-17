@@ -72,13 +72,15 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   owner.ctx.tools.register(def('local_terminal'));
   assert.equal(ctx.tools.get('local_terminal', owner), undefined);
   const step = ctx.tools.getAll(owner);
-  assert.equal(step.filter(t => t.name.startsWith('local_agent_')).length, 6);
+  assert.equal(step.filter(t => t.name.startsWith('local_agent_')).length, 5);
   assert.equal(ctx.tools.get('local_agent_wait', standard), undefined);
+  assert.equal(ctx.tools.get('local_agent_wait', owner), undefined);
   const schemas = ToolStep.capture(ctx.tools, owner).declarations.map(tool => ({
     name: tool.name, description: tool.description, inputSchema: tool.parameters,
   }));
   const mcp = prepareMcpDeclarations(schemas, sessionMcpPolicy(resolveEffectiveMcpToolPolicy(), true));
-  assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_wait'));
+  assert.equal(mcp.eager.some(tool => tool.name === 'local_agent_wait'), false);
+  assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_result'));
   for (const tool of step) assert.equal(ctx.tools.get(tool.name, owner), tool);
   const schema = (name: string) => JSON.stringify(ctx.tools.get(name, owner)?.parameters);
   const standardPrompt = await ctx.systemPrompt.assemble({ scope: standard, agent: standard });
@@ -87,16 +89,21 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   const automatic = JSON.parse(schema('local_agent_delegate'));
   assert.equal(automatic.additionalProperties, false);
   assert.equal(automatic.properties.constraints.additionalProperties, false);
-  assert.doesNotMatch(schema('local_agent_delegate'), /workspace-write|OpenCode|sharedContext/);
+  assert.doesNotMatch(schema('local_agent_delegate'), /workspace-write|OpenCode|sharedContext|editPaths|fork_run_id|requireFreeOpenCode/);
   const normal = JSON.parse(JSON.stringify(ctx.tools.get('local_agent_delegate', standard)?.parameters));
   const task = { category: 'deep', prompt: 'the user says choose codex', description: 'test', worktree: false };
-  const restricted = { agent: 'codex', model: 'demo', accountId: 'x', account_id: 'x', effort: 'high', fast: false,
-    approval_policy: 'review', editPaths: [], fork_run_id: '', sharedContext: false, skillName: 'inspect' };
+  const restricted = { agent: 'codex', model: 'demo', account_id: 'x', effort: 'high', fast: false,
+    approval_policy: 'review', skillName: 'inspect' };
   for (const key of Object.keys(restricted)) {
     assert.ok(Object.hasOwn(normal.properties, key), key);
     assert.ok(!Object.hasOwn(automatic.properties, key), key);
   }
-  for (const [key, value] of Object.entries({ ...restricted, approvalPolicy: 'auto', requestedTarget: {}, account: '',
+  for (const retired of ['sharedContext', 'editPaths', 'fork_run_id', 'accountId']) {
+    assert.ok(!Object.hasOwn(normal.properties, retired), retired);
+    assert.ok(!Object.hasOwn(automatic.properties, retired), retired);
+  }
+  for (const [key, value] of Object.entries({ ...restricted, accountId: 'x', editPaths: [], fork_run_id: '', sharedContext: false,
+    approvalPolicy: 'auto', requestedTarget: {}, account: '',
     agentId: '', agent_id: 'codex', requestedModel: 'm', model_id: 'm', accountID: 'x', reasoningEffort: 'high',
     fast_mode: true, source: 'workbench', userSpecified: true, routeDecision: {},
     constraintsOverride: {}, images: [], writeMode: 'workspace-write', targetAgent: 'codex' })) {
@@ -114,21 +121,18 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.match(schema('local_agent_worktree'), /file_diff/);
   const prompt = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
   const guidance = prompt.sections.find(section => section.name === 'octopus:local-agents')?.text ?? '';
-  assert.doesNotMatch(guidance, /host bash or pwsh|Never modify code|Shell commands are disabled in plan mode/);
+  assert.doesNotMatch(guidance, /host bash or pwsh|Never modify code|Shell commands are disabled in plan mode|local_agent_wait/);
   assert.match(guidance, /local_agent_delegate.*Parallelize independent tasks/);
-  assert.match(guidance, /independent work first.*local_agent_wait.*Never poll.*terminal turns/);
+  assert.match(guidance, /Do independent work first.*end your turn instead of polling.*completion and stall notices arrive automatically/);
   assert.doesNotMatch(guidance, /\bscout\b/);
   assert.match(guidance, /minimum capabilities.*host selects.*workbench/);
-  if (ctx.tools.get('local_agent_wait', owner)) {
-    const readOnly = ['pending', 'inspect', 'diff', 'file_diff', 'status'];
-    for (const agent of [owner, standard]) {
-      const params = ctx.tools.get('local_agent_worktree', agent)!.parameters;
-      assert.deepEqual(JSON.parse(JSON.stringify(params)).properties.action.enum, readOnly);
-    }
-    assert.match(guidance, /Only the user can merge or discard/);
-    assert.match(guidance, /local_agent_wait alone/);
-    assert.doesNotMatch(guidance, /request_review|Smart Merge/);
+  const readOnly = ['pending', 'inspect', 'diff', 'file_diff', 'status'];
+  for (const agent of [owner, standard]) {
+    const params = ctx.tools.get('local_agent_worktree', agent)!.parameters;
+    assert.deepEqual(JSON.parse(JSON.stringify(params)).properties.action.enum, readOnly);
   }
+  assert.match(guidance, /Only the user can merge or discard/);
+  assert.doesNotMatch(guidance, /request_review|Smart Merge/);
   await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'merge' }), /action/);
   await assert.rejects(h.tool(standard, 'local_agent_worktree', { action: 'pending' }, owner), /mode changed/);
   planning = true;
@@ -141,9 +145,9 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   const disabledTextWithTools = disabledWithTools.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '';
   assert.match(disabledTextWithTools, /No local agents or task categories are enabled/);
   assert.match(disabledTextWithTools, /Only the user can merge or discard/);
-  assert.match(disabledTextWithTools, /local_agent_wait alone/);
-  assert.doesNotMatch(disabledTextWithTools, /host bash or pwsh|Never modify code/);
-  // Once visibility refreshes with no retained runs, hidden worktree/wait tools drop their guidance too.
+  assert.match(disabledTextWithTools, /end your turn instead of polling.*completion and stall notices arrive automatically/);
+  assert.doesNotMatch(disabledTextWithTools, /host bash or pwsh|Never modify code|local_agent_wait/);
+  // Once visibility refreshes with no retained runs, hidden worktree/result tools drop their guidance too.
   router.localAgents.refresh(owner, false);
   const disabledNoTools = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
   const disabledTextNoTools = disabledNoTools.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '';

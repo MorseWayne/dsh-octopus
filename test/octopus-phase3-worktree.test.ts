@@ -176,7 +176,7 @@ exec "$@"
     assert.deepEqual(first.evidence, evidence);
     assert.ok(first.threadId && first.worktree);
     const resume = { resume_run_id: first.runId };
-    await assert.rejects(invoke('next', { ...resume, accountId: id === 'acct-a' ? 'acct-b' : 'acct-a' }),
+    await assert.rejects(invoke('next', { ...resume, account_id: id === 'acct-a' ? 'acct-b' : 'acct-a' }),
       e => e instanceof PreparationRefused && /Cannot switch account/.test(e.message));
     for (const [i, approval] of ['review', 'file-only', undefined].entries()) {
       const next = await invoke('next', { ...resume, ...(approval ? { approval_policy: approval } : {}) });

@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { LocalAgentTurnDriver, resultPage } from '../src/adapter/dsh/local-agent-turn-driver.ts';
+import { DIRECT_RESULT_PAGE_BYTES, NOTICE_INLINE_BYTES } from '../src/core/local-agent-delivery.ts';
 
 test('route one attributed background result to a live owner without turning it into a human instruction', async () => {
   for (const [status, wakeOnResult, expected] of [
@@ -27,11 +28,47 @@ test('route one attributed background result to a live owner without turning it 
 });
 
 test('long failure diagnostics and successful text can be read without a split surrogate or an infinite cursor', () => {
-  const result = { runId: 'r', turn: 1, status: 'failed' as const, error: 'x'.repeat(12 * 1024 - 1) + '🚀end' };
+  const result = { runId: 'r', turn: 1, status: 'failed' as const, error: 'x'.repeat(DIRECT_RESULT_PAGE_BYTES) + '🚀end' };
   const page = resultPage(result, 0);
   assert.ok('nextOffset' in page && typeof page.nextOffset === 'number');
-  assert.equal(page.error! + resultPage(result, page.nextOffset).error!, result.error);
-  assert.throws(() => resultPage(result, page.nextOffset + 1), /offset/);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.totalChars, result.error.length);
+  assert.equal(String(page.error) + String(resultPage(result, page.nextOffset).error), result.error);
+  assert.throws(() => resultPage(result, result.error.indexOf('🚀') + 1), /offset/);
+});
+
+test('completion notices inline up to 16 KiB and deliver structured head+tail summaries on overflow', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const notices: Record<string, unknown>[] = [];
+  const owner = {
+    id: 'lead',
+    status: 'idle',
+    followup: (m: UserMessage) => notices.push(JSON.parse((m.content[0] as { text: string }).text)),
+    inject: (m: UserMessage) => notices.push(JSON.parse((m.content[0] as { text: string }).text)),
+  } as unknown as Agent;
+  const driver = new LocalAgentTurnDriver(tracker, a => a === owner, { wakeOnResult: true, modelWaitStallMs: 0 }, assert.fail);
+
+  // 12 KiB fits cleanly under NOTICE_INLINE_BYTES (16 KiB) -> delivered verbatim as `body`.
+  const mediumText = 'M'.repeat(12_000);
+  const run1 = tracker.start({ sessionId: 'lead', category: 'scout', description: 'medium', background: true, readOnly: true });
+  await driver.launch(owner, run1, 1, true, async () => ({ status: 'completed', runId: run1, turn: 1, response: mediumText, durationMs: 5 }));
+  assert.equal(notices[0]?.body, mediumText);
+  assert.equal(notices[0]?.readWith, undefined);
+
+  // >16 KiB overflows cleanly with head+tail preview, totalChars/totalBytes, changedFiles, and readWith.
+  const hugeText = 'BEGIN-SECTION ' + 'Z'.repeat(NOTICE_INLINE_BYTES + 4000) + ' END-CONCLUSION';
+  const run2 = tracker.start({
+    sessionId: 'lead', category: 'engineering', description: 'huge', background: true, readOnly: false,
+    evidence: { changedFiles: ['src/a.ts', 'src/b.ts'] },
+  });
+  await driver.launch(owner, run2, 1, true, async () => ({ status: 'completed', runId: run2, turn: 1, response: hugeText, durationMs: 5 }));
+  assert.equal(notices[1]?.body, undefined);
+  assert.equal(notices[1]?.totalChars, hugeText.length);
+  assert.equal(notices[1]?.totalBytes, Buffer.byteLength(hugeText, 'utf8'));
+  assert.deepEqual(notices[1]?.changedFiles, ['src/a.ts', 'src/b.ts']);
+  assert.match(String(notices[1]?.preview), /^BEGIN-SECTION.*chars omitted.*END-CONCLUSION$/s);
+  assert.deepEqual(notices[1]?.readWith, { tool: 'local_agent_result', run_id: run2, turn: 1 });
+  await driver.dispose();
 });
 
 test('waitOrDetach promotes slow foreground turns without cancelling when the foreground signal later aborts', async () => {

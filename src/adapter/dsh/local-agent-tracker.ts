@@ -1,7 +1,7 @@
 import { runTelemetry, turnTelemetry, type LocalAgentRunTelemetry } from '../../core/local-agent-telemetry.ts';
 import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
-import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason } from '../../core/agent-sessions.ts';
+import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason, type SessionSummary } from '../../core/agent-sessions.ts';
 import { openCodeMessage } from '../../core/opencode.ts';
 import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { randomUUID } from 'node:crypto';
@@ -1156,14 +1156,6 @@ export class LocalAgentRunTracker {
     return !!run && (run.turns ?? 1) === turn && isLocalAgentRunLive(run.phase);
   }
 
-  /** Exact current turn only. Never load a result body or infer a legacy result. */
-  backgroundTurnPhase(sessionId: string, runId: string, turn: number): LocalAgentRunPhase | undefined {
-    const rec = this.records.get(runId);
-    if (!rec || rec.snapshot.sessionId !== sessionId || !rec.snapshot.background || rec.snapshot.turns !== turn) return;
-    if (isLocalAgentRunLive(rec.snapshot.phase)) return rec.snapshot.phase;
-    return rec.history.index().find(ref => ref.turn === turn)?.status;
-  }
-
   turnTelemetry(runId: string, turn: number) {
     const rec = this.records.get(runId);
     if (!rec) return;
@@ -1174,6 +1166,85 @@ export class LocalAgentRunTracker {
   turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined {
     const result = this.records.get(runId)?.history.get(turn);
     return result && this.withIndexWarning(result);
+  }
+
+  /**
+   * Read-only lookup of a run owned by `sessionId`, falling back to cold-stored
+   * archived shards without mutating the hot `records` cache or evicting active runs.
+   */
+  getForSession(sessionId: string, runId: string, includeArchived = true): { snapshot: LocalAgentRunSnapshot; archived: boolean } | undefined {
+    const rec = this.records.get(runId);
+    if (rec) {
+      if (rec.snapshot.sessionId !== sessionId) return undefined;
+      return { snapshot: cloneSnapshot(rec, false), archived: Boolean(rec.snapshot.sessionArchived) };
+    }
+    if (!includeArchived || !this.store) return undefined;
+    const summary = this.store.saved.get(runId);
+    if (!summary || summary.owner !== sessionId) return undefined;
+    try {
+      const stored = this.store.readSession(runId);
+      if (!stored || stored.snapshot.sessionId !== sessionId) return undefined;
+      return { snapshot: stored.snapshot, archived: true };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Read-only lookup of a turn result owned by `sessionId` (hot cache first, then
+   * cold-stored shards). Defaults `turn` to the run's latest turn when omitted.
+   */
+  turnResultForSession(
+    sessionId: string,
+    runId: string,
+    turn?: number,
+    includeArchived = true,
+  ): { result: LocalAgentTurnResult; archived: boolean } | undefined {
+    const rec = this.records.get(runId);
+    if (rec) {
+      if (rec.snapshot.sessionId !== sessionId) return undefined;
+      const effectiveTurn = turn ?? (rec.snapshot.turns ?? 1);
+      const result = rec.history.get(effectiveTurn);
+      if (!result) return undefined;
+      return { result: this.withIndexWarning(result), archived: Boolean(rec.snapshot.sessionArchived) };
+    }
+    if (!includeArchived || !this.store) return undefined;
+    const summary = this.store.saved.get(runId);
+    if (!summary || summary.owner !== sessionId) return undefined;
+    try {
+      const stored = this.store.readSession(runId);
+      if (!stored || stored.snapshot.sessionId !== sessionId) return undefined;
+      const effectiveTurn = turn ?? (stored.snapshot.turns ?? 1);
+      const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
+      const result = history.get(effectiveTurn);
+      if (!result) return undefined;
+      return { result: this.withIndexWarning(result), archived: true };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Lists hot runs for `sessionId` plus optional cold archived session summaries owned by `sessionId`. */
+  listSessionRuns(sessionId: string, includeArchived = false): {
+    hot: LocalAgentRunSnapshot[];
+    archived: SessionSummary[];
+    archivedCount: number;
+  } {
+    const hot = this.list(sessionId);
+    const archivedAll: SessionSummary[] = [];
+    if (this.store) {
+      for (const row of this.store.saved.values()) {
+        if (row.owner === sessionId && !this.records.has(row.runId)) {
+          archivedAll.push({ ...row });
+        }
+      }
+      archivedAll.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    }
+    return {
+      hot,
+      archived: includeArchived ? archivedAll : [],
+      archivedCount: archivedAll.length,
+    };
   }
 
   admittedCall(sessionId: string, callId: string): { runId: string; turn: number } | undefined {
@@ -1188,7 +1259,7 @@ export class LocalAgentRunTracker {
 
   enqueuePrompt(
     runId: string,
-    item: { prompt: string; model?: string; effort?: string; images?: LocalAgentImageAttachment[] },
+    item: { prompt: string; model?: string; effort?: string; images?: LocalAgentImageAttachment[]; notify?: boolean },
   ): LocalAgentQueuedPrompt | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
@@ -1201,6 +1272,7 @@ export class LocalAgentRunTracker {
       createdAt: Date.now(),
       ...(item.model ? { model: item.model } : {}),
       ...(item.effort ? { effort: item.effort } : {}),
+      ...(item.notify ? { notify: true } : {}),
     };
     rec.snapshot.queuedPrompts = [...list, entry];
     rec.snapshot.updatedAt = Date.now();

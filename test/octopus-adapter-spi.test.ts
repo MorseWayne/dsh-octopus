@@ -145,7 +145,7 @@ test('registered tools execute a commandless adapter and retain route and accoun
   assert.equal(result.accountId, 'acct-b');
   assert.equal(tracker.get(first.runId, false)?.routeSummary, result.routeSummary);
   assert.equal(result.routeSummary, calls[1]?.routeSummary);
-  await assert.rejects(h.tool(lead, 'local_agent_delegate', { ...args, accountId: 'acct-a',
+  await assert.rejects(h.tool(lead, 'local_agent_delegate', { ...args, account_id: 'acct-a',
     model: 'claude-other', run_in_background: false }), /acct-a.*exhausted/);
   await assert.rejects(h.tool(lead, 'local_agent_delegate', { ...args, agent: claude.id,
     constraints: { requiresStrictReadOnly: true }, run_in_background: false }), /cannot satisfy task constraints/);
@@ -169,17 +169,17 @@ test('local empty overrides preserve auto-selection, account aliases and the ori
   await router.start();
   t.after(() => router.stop());
   const lead = await h.lead();
-  const blank = {agent:'',accountId:'',account_id:'',model:'',effort:''};
+  const blank = {agent:'',account_id:'',model:'',effort:''};
   const delegate = (extra:object) => h.tool<{agent:string;runId:string;accountId?:string}>(lead,'local_agent_delegate',
     {category:'code-review',description:'audit',prompt:'inspect',run_in_background:false,worktree:false,...extra});
   const first = await delegate({...blank,account_id:'acct-b',model:'claude-other'});
   assert.equal(first.accountId,'acct-b');
   const resume = {...blank,resume_run_id:first.runId};
-  await assert.rejects(delegate({...resume,accountId:'acct-a'}),/Cannot switch account/);
+  await assert.rejects(delegate({...resume,account_id:'acct-a'}),/Cannot switch account/);
   await assert.rejects(delegate({...resume,agent:'codex'}),/original agent/);
-  await assert.rejects(delegate({...resume,accountId:'acct-a',account_id:'acct-b'}),/Conflicting account IDs/);
+  await assert.rejects(delegate({...resume,accountId:'acct-a'}),/canonical account_id/);
   await assert.rejects(delegate({...resume,agent:'codex',approval_policy:'auto'}),/approval_policy requires/);
-  for (const key of ['model','effort','accountId','account_id']) {
+  for (const key of ['model','effort','account_id']) {
     await assert.rejects(delegate({...resume,[key]:' '}),new RegExp(`Invalid ${key}:`));
   }
   assert.equal(calls.length,1);
@@ -187,7 +187,7 @@ test('local empty overrides preserve auto-selection, account aliases and the ori
   assert.equal(second.runId,first.runId);
   assert.equal(calls[1]?.resumeThreadId,'mock-thread');
   assert.equal(calls[1]?.accountId,'acct-b');
-  const pinned = await delegate({...blank,accountId:'acct-b',model:'claude-other'});
+  const pinned = await delegate({...blank,account_id:'acct-b',model:'claude-other'});
   assert.equal(pinned.accountId,'acct-b');
   assert.equal((await delegate(blank)).agent,(await delegate({})).agent);
   assert.equal(calls.length,5);
@@ -464,7 +464,7 @@ test('fresh delegation retries only an unpinned pre-prompt rejection and records
   }
   assert.deepEqual(calls.splice(0), ['first', 'next']);
   assert.equal(tracker.get(handoff.runId)?.evidence?.accountId, 'next');
-  await assert.rejects(delegate({ accountId: 'first' }), /selection rejected/);
+  await assert.rejects(delegate({ account_id: 'first' }), /selection rejected/);
   assert.deepEqual(calls.splice(0), ['first']);
   await assert.rejects(delegate({ resume_run_id: result.runId }), /selection rejected/);
   assert.deepEqual(calls.splice(0), ['next']);

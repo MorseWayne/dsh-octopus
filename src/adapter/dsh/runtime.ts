@@ -42,7 +42,8 @@ import { effectiveLocalAgentsConfig, genericAcpConfigFingerprint, inheritHostCon
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
 import { promptString, CATEGORY_METADATA_BOUNDARY } from '../../core/prompt-metadata.ts';
 import { scenarioRule } from '../../core/scenario-routing.ts';
-import { COORDINATOR_WAIT_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } from '../../core/coordinator.ts';
+import { COORDINATOR_ASYNC_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } from '../../core/coordinator.ts';
+import { installGoalTurnHold } from './goal-turn-hold.ts';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
 export { Config } from './config.ts';
 
@@ -166,7 +167,7 @@ export class OctopusRouter {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
       mode: a => sessionMode(ctx, a),
-      waitBinding: (owner, callId) => this.agyEngine.active ? this.agyEngine.waitBinding(owner.id, callId) : undefined,
+      isAgy: a => a.model.current()?.provider === AGY_PROVIDER_ID,
     }, {
       adapterRegistry,
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
@@ -241,6 +242,10 @@ export class OctopusRouter {
   }
   async start(): Promise<void> {
     this.localAgents.install();
+    this.ctx.effect(
+      () => installGoalTurnHold(this.ctx, this.localAgents.tracker, a => this.isLiveRoot(a), this.providerLifetime.signal),
+      'octopus.goalTurnHold',
+    );
     const agyReady = () => this.agyEngine.active && this.agyEngine.getConfig().enabled && this.agyEngine.getConfig().mcpBridge;
     // A co-installed standalone AGY provider does not implement this session's
     // restricted role. Refuse before invoking it, not after its first action.
@@ -275,12 +280,14 @@ export class OctopusRouter {
             if (!coordinator) return '';
             const lines = ['No local agents or task categories are enabled for new delegation. Explain how to enable them.'];
             if (visibleTools?.has('local_agent_worktree')) lines.push(WORKTREE_REVIEW_GUIDANCE);
-            if (visibleTools?.has('local_agent_wait')) lines.push(COORDINATOR_WAIT_GUIDANCE);
+            if (visibleTools?.has('local_agent_delegate') || visibleTools?.has('local_agent_result')) {
+              lines.push(COORDINATOR_ASYNC_GUIDANCE);
+            }
             if (visibleTools?.has('local_agent_result')) {
-              lines.push('Use background notifications and local_agent_result with run_id and turn to inspect retained runs.');
+              lines.push('Use background notifications and local_agent_result (by run_id, batch runs, or empty args to list session runs) to inspect retained runs.');
             }
             if (visibleTools?.has('local_agent_cancel')) {
-              lines.push('Use local_agent_cancel only to stop a specific run and turn.');
+              lines.push('Use local_agent_cancel to stop specific active run(s).');
             }
             return lines.join('\n');
           }
@@ -296,12 +303,14 @@ export class OctopusRouter {
             );
           }
           if (visibleTools?.has('local_agent_worktree')) lines.push(WORKTREE_REVIEW_GUIDANCE);
-          if (visibleTools?.has('local_agent_wait')) lines.push(COORDINATOR_WAIT_GUIDANCE);
+          if (visibleTools?.has('local_agent_delegate') || visibleTools?.has('local_agent_result')) {
+            lines.push(COORDINATOR_ASYNC_GUIDANCE);
+          }
           if (visibleTools?.has('local_agent_result')) {
-            lines.push('Use background notifications and local_agent_result with run_id and turn for evidence.');
+            lines.push('Use background notifications and local_agent_result (by run_id, batch runs, or empty args to list session runs) for evidence.');
           }
           if (visibleTools?.has('local_agent_cancel')) {
-            lines.push('Use local_agent_cancel only to stop a specific run and turn.');
+            lines.push('Use local_agent_cancel to stop specific active run(s).');
           }
           if (visibleTools?.has('local_agent_status')) {
             lines.push('Use local_agent_status for routing or availability questions. Avoid polling.');

@@ -475,6 +475,8 @@ export interface LocalAgentQueuedPrompt {
   createdAt: number;
   model?: string;
   effort?: string;
+  /** True when queued via a parent agent tool call so completion notifies the owning session. */
+  notify?: boolean;
 }
 
 export interface LocalAgentDiffFile {

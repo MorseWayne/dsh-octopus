@@ -63,17 +63,24 @@ export function presentLocalAgentStatusResult(_args: unknown, result: ToolResult
     ? data.writePolicy
     : (data.allowWrite === true ? 'workspace-write' : 'read-only');
   const agents = Array.isArray(data.agents) ? data.agents as Record<string, unknown>[] : [];
-  const lines = [
-    `**Write policy:** \`${writePolicy}\``,
-    '',
-  ];
+  const sessionRuns = data.sessionRuns && typeof data.sessionRuns === 'object'
+    ? data.sessionRuns as { activeCount?: unknown; maxConcurrent?: unknown; totalCount?: unknown }
+    : undefined;
+  const headerParts = [`**Write policy:** \`${writePolicy}\``];
+  if (typeof sessionRuns?.activeCount === 'number' && typeof sessionRuns?.maxConcurrent === 'number') {
+    headerParts.push(`**Active runs:** ${sessionRuns.activeCount}/${sessionRuns.maxConcurrent}`);
+  }
+  const lines = [headerParts.join(' · '), ''];
   for (const agent of agents) {
     const label = typeof agent.label === 'string' ? agent.label : String(agent.id ?? 'agent');
     const available = agent.available === true;
     const enabled = agent.enabled !== false;
     const version = typeof agent.version === 'string' ? `v${agent.version}` : '';
-    const modelsCount = Array.isArray(agent.models) ? agent.models.length : 0;
-    const state = !enabled ? 'Disabled' : available ? `Ready (${modelsCount} models)` : 'Unavailable';
+    const modelsCount = typeof agent.modelCount === 'number'
+      ? agent.modelCount
+      : Array.isArray(agent.models) ? agent.models.length : undefined;
+    const readySuffix = modelsCount !== undefined ? ` (${modelsCount} models)` : '';
+    const state = !enabled ? 'Disabled' : available ? `Ready${readySuffix}` : 'Unavailable';
     const err = typeof agent.error === 'string' && agent.error ? ` — ${agent.error}` : '';
     const routing = enabled && typeof agent.autoParticipate === 'boolean'
       ? agent.autoParticipate ? ' · automatic routing' : ' · explicit routes only' : '';
@@ -81,7 +88,7 @@ export function presentLocalAgentStatusResult(_args: unknown, result: ToolResult
   }
   return {
     card: 'generic',
-    title: `Local CLI agents`,
+    title: 'Local CLI agents',
     content: [{ type: 'text', text: lines.join('\n') }],
   };
 }
@@ -91,11 +98,17 @@ export function presentLocalAgentDelegateCall(args: unknown): ToolCallView {
   const agent = typeof input.agent === 'string' && isLocalAgentId(input.agent)
     ? formatLocalAgentLabel(input.agent)
     : 'Local Agent';
-  const category = typeof input.category === 'string' && input.category.trim() ? input.category.trim() : 'task';
+  const resumeRunId = typeof input.resume_run_id === 'string' && input.resume_run_id.trim()
+    ? input.resume_run_id.trim()
+    : undefined;
+  const delivery = input.delivery === 'steer' || input.delivery === 'queue' ? input.delivery : undefined;
+  const category = typeof input.category === 'string' && input.category.trim()
+    ? input.category.trim()
+    : (resumeRunId ? (delivery ?? 'resume') : 'task');
   const description = typeof input.description === 'string' && input.description.trim()
     ? truncateRunText(input.description, 88)
-    : '';
-  const bg = input.run_in_background !== false ? ' [bg]' : '';
+    : (resumeRunId ? truncateRunText(String(input.prompt ?? ''), 88) : '');
+  const bg = !delivery && input.run_in_background !== false ? ' [bg]' : '';
   const title = description
     ? `${agent} · ${category}${bg}: ${description}`
     : `${agent} · ${category}${bg}`;
@@ -104,8 +117,8 @@ export function presentLocalAgentDelegateCall(args: unknown): ToolCallView {
     category,
     ...(typeof input.agent === 'string' ? { agent: input.agent } : {}),
     ...(typeof input.model === 'string' ? { model: input.model } : {}),
-    ...(input.sharedContext === true && { sharedContext: true }),
-    ...(typeof input.fork_run_id === 'string' && /^lar-[a-f0-9]{12}$/.test(input.fork_run_id) && { fork_run_id: input.fork_run_id }),
+    ...(resumeRunId ? { resume_run_id: resumeRunId } : {}),
+    ...(delivery ? { delivery } : {}),
     ...(isTurnSkillName(input.skillName) ? { skillName: input.skillName } : {}),
     ...(typeof input.effort === 'string' ? { effort: input.effort } : {}),
     ...(typeof input.fast === 'boolean' ? { fast: input.fast } : {}),
@@ -142,6 +155,20 @@ export function presentLocalAgentDelegateResult(args: unknown, result: ToolResul
     ? 'worktree'
     : readOnly ? 'read-only' : 'workspace-write';
   const reviewBadge = formatReviewBadge(data.review);
+
+  if (status === 'steered' || status === 'queued') {
+    const runId = typeof data.runId === 'string' ? data.runId : '';
+    const turn = typeof data.turn === 'number' ? data.turn : undefined;
+    const queued = typeof data.queuedPromptsCount === 'number' ? data.queuedPromptsCount : undefined;
+    const summary = status === 'steered'
+      ? `Steered local agent \`${runId}\`${turn ? ` (turn ${turn})` : ''}.`
+      : `Queued follow-up for local agent \`${runId}\`${queued !== undefined ? ` (${queued} queued)` : ''}.`;
+    return {
+      card: 'generic',
+      title: `Local Agent · ${status} (${runId})`,
+      content: [{ type: 'text', text: summary }],
+    };
+  }
 
   if (status === 'background') {
     const turn = typeof data.turn === 'number' ? data.turn : 1;
@@ -192,4 +219,128 @@ export function presentLocalAgentDelegateResult(args: unknown, result: ToolResul
   }
 
   return undefined;
+}
+
+export function presentLocalAgentResultCall(args: unknown): ToolCallView {
+  const input = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>;
+  const runId = typeof input.run_id === 'string' && input.run_id.trim() ? input.run_id.trim() : undefined;
+  const runs = Array.isArray(input.runs) ? input.runs : undefined;
+  const view = typeof input.view === 'string' ? input.view : undefined;
+  const turn = typeof input.turn === 'number' ? input.turn : undefined;
+  let title = 'List local agent runs';
+  if (runId) {
+    title = `Read local agent result · ${runId}${turn ? ` (turn ${turn})` : ''}${view && view !== 'full' ? ` [${view}]` : ''}`;
+  } else if (runs?.length) {
+    title = `Read ${runs.length} local agent results`;
+  }
+  return { card: 'generic', title, kind: 'read' };
+}
+
+export function presentLocalAgentResultResult(_args: unknown, result: ToolResult): ToolResultView | undefined {
+  if (result.isError) return undefined;
+  const data = parseToolResultJson(result);
+  if (!data) return undefined;
+  if (data.mode === 'list') {
+    const items = Array.isArray(data.items) ? data.items as Record<string, unknown>[] : [];
+    const active = typeof data.activeCount === 'number' ? data.activeCount : 0;
+    const max = typeof data.maxConcurrent === 'number' ? data.maxConcurrent : 0;
+    const lines = [`**Active:** ${active}/${max} · **Shown:** ${items.length}`];
+    for (const item of items.slice(0, 12)) {
+      lines.push(`- \`${String(item.runId ?? '')}\` (turn ${String(item.turn ?? 1)}) · ${String(item.phase ?? '')} · ${truncateRunText(String(item.description ?? ''), 80)}`);
+    }
+    return { card: 'generic', title: 'Local agent runs', content: [{ type: 'text', text: lines.join('\n') }] };
+  }
+  if (data.mode === 'batch') {
+    const results = Array.isArray(data.results) ? data.results as Record<string, unknown>[] : [];
+    const lines = results.map(row => `- \`${String(row.runId ?? '')}\`: ${String(row.status ?? (row.ok === false ? 'error' : ''))}`);
+    return { card: 'generic', title: `Batch local agent results (${results.length})`, content: [{ type: 'text', text: lines.join('\n') }] };
+  }
+  const runId = typeof data.runId === 'string' ? data.runId : '';
+  const turn = typeof data.turn === 'number' ? data.turn : 1;
+  const status = typeof data.status === 'string' ? data.status : '';
+  const hasMore = data.hasMore === true;
+  const totalChars = typeof data.totalChars === 'number' ? data.totalChars : undefined;
+  const returnedChars = typeof data.returnedChars === 'number' ? data.returnedChars : undefined;
+  const body = typeof data.response === 'string'
+    ? data.response
+    : typeof data.error === 'string'
+      ? data.error
+      : typeof data.preview === 'string'
+        ? data.preview
+        : '';
+  const summaryParts = [
+    `**Run:** \`${runId}\` (turn ${turn})`,
+    `**Status:** ${status}`,
+    ...(totalChars !== undefined && returnedChars !== undefined ? [`**Chars:** ${returnedChars}/${totalChars}${hasMore ? ' (more)' : ''}`] : []),
+  ];
+  const progress = data.progress && typeof data.progress === 'object'
+    ? data.progress as { phaseDetail?: unknown; silentSeconds?: unknown }
+    : undefined;
+  const lines = [summaryParts.join(' · ')];
+  if (typeof progress?.phaseDetail === 'string' && progress.phaseDetail) {
+    lines.push(`- ${progress.phaseDetail}${typeof progress.silentSeconds === 'number' ? ` (${progress.silentSeconds}s quiet)` : ''}`);
+  }
+  if (body) lines.push('', truncateRunText(body, 600));
+  return {
+    card: 'generic',
+    title: `Local agent result · ${runId} (${status})`,
+    content: [{ type: 'text', text: lines.join('\n') }],
+  };
+}
+
+export function presentLocalAgentCancelCall(args: unknown): ToolCallView {
+  const input = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>;
+  const runId = typeof input.run_id === 'string' && input.run_id.trim() ? input.run_id.trim() : undefined;
+  const runs = Array.isArray(input.runs) ? input.runs : undefined;
+  const title = runId
+    ? `Stop local agent · ${runId}`
+    : runs?.length
+      ? `Stop ${runs.length} local agents`
+      : 'Stop local agent';
+  return { card: 'generic', title, kind: 'execute' };
+}
+
+export function presentLocalAgentCancelResult(_args: unknown, result: ToolResult): ToolResultView | undefined {
+  if (result.isError) return undefined;
+  const data = parseToolResultJson(result);
+  if (!data) return undefined;
+  if (Array.isArray(data.results)) {
+    const rows = data.results as Record<string, unknown>[];
+    const lines = rows.map(row => `- \`${String(row.runId ?? '')}\`: ${String(row.status ?? '')}`);
+    return { card: 'generic', title: `Stopped ${rows.length} local agents`, content: [{ type: 'text', text: lines.join('\n') }] };
+  }
+  const runId = typeof data.runId === 'string' ? data.runId : '';
+  const status = typeof data.status === 'string' ? data.status : '';
+  return {
+    card: 'generic',
+    title: `Stop local agent · ${runId} (${status})`,
+    content: [{ type: 'text', text: `\`${runId}\`: ${status}` }],
+  };
+}
+
+export function presentLocalAgentWorktreeCall(args: unknown): ToolCallView {
+  const input = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>;
+  const action = typeof input.action === 'string' ? input.action : 'inspect';
+  const members = Array.isArray(input.members) ? input.members as Record<string, unknown>[] : [];
+  const runId = typeof input.run_id === 'string' && input.run_id.trim()
+    ? input.run_id.trim()
+    : typeof members[0]?.run_id === 'string' ? String(members[0].run_id) : undefined;
+  const title = runId ? `Review worktree (${action}) · ${runId}` : `Review worktree (${action})`;
+  return { card: 'generic', title, kind: 'read' };
+}
+
+export function presentLocalAgentWorktreeResult(_args: unknown, result: ToolResult): ToolResultView | undefined {
+  if (result.isError) return undefined;
+  const data = parseToolResultJson(result);
+  if (!data) return undefined;
+  const action = typeof data.action === 'string' ? data.action : 'review';
+  const totalFiles = typeof data.totalFiles === 'number' ? data.totalFiles : undefined;
+  const inlineCount = Array.isArray(data.inlineDiffs) ? data.inlineDiffs.length : 0;
+  const lines = [`**Action:** \`${action}\`${totalFiles !== undefined ? ` · **Files:** ${totalFiles}` : ''}${inlineCount ? ` · **Inline diffs:** ${inlineCount}` : ''}`];
+  if (typeof data.path === 'string') lines.push(`- **File:** \`${data.path}\``);
+  return {
+    card: 'generic',
+    title: `Worktree review · ${action}`,
+    content: [{ type: 'text', text: lines.join('\n') }],
+  };
 }

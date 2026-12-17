@@ -18,7 +18,9 @@ import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
 import { buildMidTurnPromptBlock } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
 import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
 
-const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_wait', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status']
+import { LOCAL_AGENT_MCP_INLINE_BYTES } from '../src/core/local-agent-delivery.ts'
+
+const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status']
 const coordinatorEager = [...local, 'read']
 const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command', 'write', 'edit', 'apply_patch', 'glob', 'grep',
   'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'unknown_plugin']
@@ -169,17 +171,17 @@ test('mid-turn messages follow the preview and stay out of native spills and pri
 })
 
 test('result and worktree pages retain UTF-8 and continuation fields without native spill-file guidance', async () => {
-  const page = JSON.stringify({ body: '界'.repeat(2100), nextOffset: 2100 })
+  const page = JSON.stringify({ body: '界'.repeat(9000), nextOffset: 9000 })
   let output = page
   const bridge = new ReverseMcpBridge({ listTools: () => all, toolPolicy: coordinator,
     callTool: async () => ({ content: [{ type: 'text', text: output }] }) })
   for (const name of ['local_agent_result', 'local_agent_worktree']) {
     output = page
     assert.equal(text(await call(bridge, name)), page)
-    output = '😀'.repeat(2500) + ' nextOffset=5000'
+    output = '😀'.repeat(9500) + ' nextOffset=19000'
     const preview = text(await call(bridge, 'dsh_call_tool', { name }))
-    assert.ok(Buffer.byteLength(preview) <= 6500)
-    assert.match(preview, /pagination.*\n.*nextOffset=5000/u)
+    assert.ok(Buffer.byteLength(preview) <= LOCAL_AGENT_MCP_INLINE_BYTES)
+    assert.match(preview, /pagination.*\n.*nextOffset=19000/u)
     assert.doesNotMatch(preview, /Read this file|\.txt|\uFFFD/)
   }
   output = '[More recorded output: nextOffset=4096]\n' + '界'.repeat(4096)
@@ -258,7 +260,7 @@ test('coordinator always uses default and the injected proxy, worker retains nat
     for (const name of shells) assert.equal(step.trace.prompt.includes(name), names.includes(name))
   }
   // Combined DSH system prompt + AGY bridge addendum must never emit coordinator rules more than once.
-  const { COORDINATOR_IDENTITY_TEXT, COORDINATOR_WAIT_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } = await import('../src/core/coordinator.ts')
+  const { COORDINATOR_IDENTITY_TEXT, COORDINATOR_ASYNC_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } = await import('../src/core/coordinator.ts')
   const { prepareSystemPrompt } = await import('../src/adapter/engines/agy/provider/prompt-builder.ts')
   const dshPrompt = [
     COORDINATOR_IDENTITY_TEXT,
@@ -266,7 +268,7 @@ test('coordinator always uses default and the injected proxy, worker retains nat
     [
       'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks.',
       WORKTREE_REVIEW_GUIDANCE,
-      COORDINATOR_WAIT_GUIDANCE,
+      COORDINATOR_ASYNC_GUIDANCE,
     ].join('\n'),
   ].join('\n\n')
   const combined = prepareSystemPrompt(dshPrompt, [], {
@@ -277,7 +279,7 @@ test('coordinator always uses default and the injected proxy, worker retains nat
   assert.equal(count('Never modify code or bypass delegation via shell.'), 1)
   assert.equal(count('Shell commands are disabled in plan mode.'), 1)
   assert.equal(count(WORKTREE_REVIEW_GUIDANCE), 1)
-  assert.equal(count(COORDINATOR_WAIT_GUIDANCE), 1)
+  assert.equal(count(COORDINATOR_ASYNC_GUIDANCE), 1)
   const worker = fixture({ root: false })
   await assert.rejects(worker.run(all, [{ role: 'system', content: [{ type: 'text', text: 'Host' }] }]), worker.stop)
   assert.equal(worker.trace.mode, 'auto')

@@ -153,9 +153,9 @@ dsh plugin --profile web add "link:$PWD"
 
 确实需要命令时再加 `requiresShell: true`。如需查看 Git 历史或用已安装的依赖运行测试，请明确说明并核对执行环境。仅在提示中提到 `git log` 或测试不会自动获得这些能力。
 
-用 `local_agent_status` 查看能力，用 `local_agent_result` 按 `runId` 和 `turn` 核对回执，停止任务用 `local_agent_cancel`。中断后先查看原任务状态。用 `resume_run_id` 续跑会沿用绑定的代理、账号和工作区。权限逐轮核验，需要 Shell、共享或额外的 `read_paths` 时请重新申请。用 `local_agent_worktree` 检查工作树和审阅快照。
+用 `local_agent_status` 查看能力与当前会话并发占用，用 `local_agent_result`（支持 `run_id`、批量 `runs`、空参数列出本会话任务、默认最新 `turn`、`view: full | summary | content | tail` 及冷存储回查）核对回执与正文，用 `local_agent_cancel`（支持单任务或批量 `runs`、默认当前轮次）停止任务。中断后先查看原任务状态。用 `resume_run_id` 续跑会沿用绑定的代理、账号和工作区（运行中可配合 `delivery: "steer" | "queue"` 原地改向或排队）。权限逐轮核验，需要 Shell、共享或额外的 `read_paths` 时请重新申请。用 `local_agent_worktree`（统一 `run_id`、小改动自动内联 diff、支持批量 `paths`）检查工作树和审阅快照。
 
-**Octopus 总控**先做完能独立推进的工作。只剩等待后台任务时，才调用 `local_agent_wait({"turns":[{"run_id":"<runId>","turn":1}]})`，按回执指定本会话最多 16 个任务的当前轮次。每步只发起一次等待，同批有其他调用时等待会直接返回。单次最多等 90 秒，任一轮完成、失败或取消即返回。用户输入优先，需要处理的通知也会打断等待。正文仍通过原通知送达。超时或结果未知不代表任务失败。重新判断下一步，避免循环等待或轮询，已结束的轮次不再等待。需要确认时正常向用户提问，留待用户答复。
+**Octopus 总控**采用纯事件驱动异步协同：并行派发独立后台任务并推进可独立完成的工作后直接结束本轮，不阻塞主会话，用户随时可以自然插话。后台任务完成或静默停滞时由宿主自动推送结构化通知并唤醒会话（`wakeOnResult`）；在 Goal 模式下由宿主在 `agent/turn-stopping` 边界零轮次消耗地等待后台任务或用户消息。
 
 </details>
 
