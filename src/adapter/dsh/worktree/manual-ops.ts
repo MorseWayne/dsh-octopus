@@ -317,7 +317,12 @@ export function inspectRootMerge(info: LocalAgentWorktreeInfo, options?: { inclu
 
 /** Read both sides from the very trees used to compute the pin, including
  * unstaged and untracked files that only exist in the private object store. */
-export function rootReviewDiff(info: LocalAgentWorktreeInfo, expected: string, pathOrPaths?: string | readonly string[]) {
+export function rootReviewDiff(
+  info: LocalAgentWorktreeInfo,
+  expected: string,
+  pathOrPaths?: string | readonly string[],
+  options?: { offset?: number },
+) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
     const { snapshot, targetBranch, targetRef, main, base, head, tree, changedPaths, git } = await integrationSource(info, opts, 'inspect');
     if (snapshot !== expected) throw new Error('snapshot_changed');
@@ -334,13 +339,15 @@ export function rootReviewDiff(info: LocalAgentWorktreeInfo, expected: string, p
         throw new InvalidDiffPath('invalid_diff_path');
       }
       for (const filePath of list) validateDiffPath(filePath, changedPaths);
+      const startOffset = options?.offset ?? 0;
+      if (!Number.isInteger(startOffset) || startOffset < 0 || startOffset > list.length) throw new Error('invalid_offset');
       const fileDiffs = [];
-      for (const filePath of list) {
+      for (const filePath of list.slice(startOffset)) {
         const target = await readReviewPatch(info.path, opts.env, base, main, filePath);
         const worker = await readReviewPatch(info.path, opts.env, base, tree, filePath);
         fileDiffs.push({ path: filePath, target, worker });
       }
-      return { pin, fileDiffs };
+      return { pin, fileDiffs, totalFiles: list.length, fileDiffsOffset: startOffset };
     }
     validateDiffPath(pathOrPaths, changedPaths);
     const target = await readReviewPatch(info.path, opts.env, base, main, pathOrPaths);

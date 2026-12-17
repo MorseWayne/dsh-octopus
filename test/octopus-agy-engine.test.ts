@@ -1,21 +1,23 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { ChildProcess, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ExactRouteSpec } from '../src/adapter/engines/agy/transport/sse.ts';
 import type { LocalAgentStatusResponse } from '../src/core/local-agents.ts';
 import { createEmbeddedAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
 import { modelCatalog } from '../src/adapter/engines/agy/runtime/model-catalog.ts';
+import type { FilePolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
 import type { AgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, test } from 'node:test';
+import { describe, test, type TestContext } from 'node:test';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import Commands from '@deepseek-ai/dsh-commands';
 import * as router from '../src/index.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { decideDelegatedPermission } from '../src/adapter/acp/delegated-policy.ts';
+import { AcpClient, AcpRpcError } from '../src/adapter/acp/client.ts';
 import { resolveDefaultBridgeScriptPath } from '../src/adapter/engines/agy/mcp/server.ts';
 import { NativeHarness, OfflineAdapter } from './helpers.ts';
 
@@ -142,18 +144,16 @@ test('read-only decideDelegatedPermission permits workspace inspection, rejects 
   assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'git push origin main', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'deny' });
 });
 
-test('confined read-only AGY delegation accepts default mode, downgrades auto mode, and surfaces sanitized failure details', async t => {
+async function readOnlyHarness(t: TestContext, storeEnv?: (home: string) => Record<string, string>) {
   const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
-  const stateDir = join(h.directory, 'mode-state');
+  // Keep managed state outside the delegated workspace and visible under a private /tmp.
+  const stateDir = mkdtempSync(join(process.cwd(), '.agy-read-only-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const storage = join(stateDir, 'agy-acp');
   const homeA = join(storage, 'accounts', 'acct-a');
   mkdirSync(join(homeA, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 });
   writeFileSync(join(homeA, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }), { mode: 0o600 });
-  writeFileSync(join(storage, 'accounts.json'), JSON.stringify({ version: 1, accounts: [
-    { id: 'acct-a', label: 'A', enabled: true, createdAt: 1, updatedAt: 1 },
-  ] }));
-  writeFileSync(join(storage, 'config.json'), JSON.stringify({ version: 1, config: { agyBin: peer, geoFenceMode: 'off' } }));
   const cwd = h.directory;
   const useRealBwrap = process.platform === 'linux' &&
     spawnSync('/usr/bin/bwrap', ['--ro-bind', '/', '/', '--', '/usr/bin/true'], { stdio: 'ignore' }).status === 0;
@@ -173,23 +173,37 @@ done
 exec "$@"
 `, { mode: 0o700 });
   }
-  h.ctx.provide('sandbox', { confine: async (argv: string[]) => ({
-    argv: process.platform === 'linux' && argv.includes('--settings')
-      ? (useRealBwrap
-          ? [bwrapBin, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--', ...argv]
-          : [bwrapBin, '--ro-bind', '/', '/', '--tmpfs', '/tmp', '--', ...argv])
-      : argv,
-    enforcement: 'full',
-  }) });
+  const prepared: { argv: string[]; policy: FilePolicy }[] = [];
+  h.ctx.provide('sandbox', { confine: async (argv: string[], policy: FilePolicy) => {
+    prepared.push({ argv, policy });
+    return {
+      argv: process.platform === 'linux' && argv.includes('--settings')
+        ? [bwrapBin, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--', ...argv]
+        : argv,
+      enforcement: 'full',
+    };
+  } });
   h.ctx.provide('sandboxPolicy', { resolve: ({ session }: { session: { id: string } }) => ({
-    sessionId: session.id, workspaceRoot: cwd, mode: 'read-only',
+    sessionId: session.id, workspaceRoot: cwd, mode: 'read-only', additionalWritableRoots: ['/configured'],
   }) });
   h.ctx.provide('approval', { overrideOf: () => 'never' });
   h.ctx.provide('permissionPresets', { current: () => 'custom' });
   const testRouting = structuredClone(routing);
   testRouting.localAgents!.agents.agy.command = peer;
-  h.routerFiber = await h.ctx.plugin(router, { routing: testRouting, stateDir, agyAcp: { agyBin: peer, geoFenceMode: 'off' } });
+  let runtime!: router.TeamRouter;
+  h.routerFiber = await h.ctx.plugin({ ...router, apply: async (ctx: Context, cfg: router.Config) => {
+    runtime = new router.TeamRouter(ctx, cfg);
+    await runtime.start();
+  } }, { routing: testRouting, stateDir, agyAcp: {
+    accounts: [{ id: 'acct-a', homeDir: homeA, env: { SSH_CONNECTION: 'fixture', ...storeEnv?.(homeA) } }],
+    credentialSlotDir: join(stateDir, 'slots'), agyBin: peer, geoFenceMode: 'off',
+  } });
   const root = await h.lead();
+  return { h, cwd, root, homeA, storage, bwrapBin, prepared, engine: runtime.agyEngine };
+}
+
+test('confined read-only AGY delegation accepts default mode, downgrades auto mode, and surfaces sanitized failure details', async t => {
+  const { h, cwd, root } = await readOnlyHarness(t);
   const origStartup = process.env.OCTOPUS_MOCK_STARTUP_MODE;
   const origRefuse = process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE;
   t.after(() => {
@@ -223,6 +237,116 @@ exec "$@"
     }),
     /Confined ACP delegation failed during session creation: ACP did not confirm a safe read-only startup mode \(auto\)/,
   );
+});
+
+async function checkReadOnlyMounts(t: TestContext, customStores: boolean) {
+  const { h, cwd, root, homeA, storage, bwrapBin, prepared } = await readOnlyHarness(t, customStores ? home => ({
+    ANTIGRAVITY_APP_DATA_DIR: join(home, '.gemini', 'antigravity-cli', 'cache'),
+    GEMINI_HOME: join(home, '.gemini', 'config'),
+  }) : undefined);
+  const accounts = join(storage, 'accounts');
+  const sibling = join(accounts, 'acct-b');
+  mkdirSync(sibling);
+  writeFileSync(join(cwd, 'tracked'), 'read only');
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
+  await h.tool<Receipt>(root, 'local_agent_delegate', {
+    agent: 'agy', model: 'claude-opus', category: 'scout', cwd,
+    description: 'Inspect read-only mounts', prompt: 'Report identity', run_in_background: false,
+  });
+  const launch = prepared.find(call => call.argv.includes('--settings'));
+  assert.ok(launch);
+  const turn = prepared.filter(call => call.policy.sessionId === launch.policy.sessionId);
+  assert.ok(turn.some(call => call.argv.includes('--version')));
+  for (const { argv, policy } of turn) {
+    assert.equal(policy.mode, 'read-only');
+    assert.ok(!('additionalWritableRoots' in policy), `Unexpected writable roots for ${argv[1]}`);
+  }
+  const argv = spawn.mock.calls.map(c => c.arguments[0].args as string[])
+    .find(args => args[0] === bwrapBin && args.includes('--settings'));
+  assert.ok(argv);
+  const mounts = argv.slice(1, argv.indexOf('--'));
+  assert.deepEqual(mounts.slice(0, 3), ['--ro-bind', '/', '/']);
+  if (cwd.startsWith('/tmp/')) {
+    const index = mounts.indexOf(cwd);
+    assert.deepEqual(mounts.slice(index - 1, index + 2), ['--ro-bind', cwd, cwd]);
+  }
+  const cli = join(homeA, '.gemini', 'antigravity-cli');
+  const roots = ['brain', 'conversations', 'daemon', 'log', 'cache', 'mcp', 'implicit', 'annotations']
+    .filter(name => !customStores || name !== 'cache').map(name => join(cli, name));
+  if (!customStores) roots.push(join(homeA, '.gemini', 'config'));
+  const writable = mounts.flatMap((flag, i) => flag === '--bind' ? [mounts.slice(i + 1, i + 3)] : []);
+  assert.ok(writable.every(([src, dest]) => src === dest && roots.includes(src!)));
+  assert.deepEqual(new Set(writable.map(pair => pair[0])), new Set(roots));
+  assert.ok(!mounts.includes(sibling));
+  // When the checkout itself is under /tmp, private tmpfs already hides the container.
+  if (!accounts.startsWith('/tmp/')) {
+    const start = mounts.indexOf(accounts) - 1;
+    const scoped = ['--tmpfs', accounts, '--ro-bind', homeA, homeA,
+      ...roots.flatMap(root => ['--bind', root, root]), '--remount-ro', accounts];
+    assert.deepEqual(mounts.slice(start, start + scoped.length), scoped);
+  } else {
+    assert.deepEqual(mounts.slice(mounts.indexOf(homeA) - 1, mounts.indexOf(homeA) + 2), ['--ro-bind', homeA, homeA]);
+  }
+}
+
+test('Linux read-only delegation drops inherited writable roots and binds only managed AGY state writable',
+  { skip: process.platform !== 'linux' }, t => checkReadOnlyMounts(t, false));
+test('Linux read-only delegation never binds custom credential stores writable',
+  { skip: process.platform !== 'linux' }, t => checkReadOnlyMounts(t, true));
+
+test('AGY replaces only missing native sessions with an authorized history prompt', async t => {
+  const { engine, root, cwd, homeA } = await readOnlyHarness(t);
+  assert.ok(engine.active && engine.delegation);
+  const adapter = createEmbeddedAgyAdapter(engine);
+  await adapter.probe({ enabled: true });
+  const initial = {
+    agent: 'agy' as const, parentAgent: root, accountId: 'acct-a', command: peer, cliModel: 'claude-opus',
+    cwd, allowWrite: false, timeoutMs: 10000, signal: new AbortController().signal,
+    systemInstructions: 'System rules', prompt: 'Current task',
+  };
+  const first = await adapter.executeTurn(initial);
+  assert.equal(first.continuationMode, 'new_thread');
+  assert.ok(first.threadId);
+  const trajectory = join(homeA, '.gemini', 'antigravity-cli', 'conversations', first.threadId);
+  assert.equal(readFileSync(trajectory, 'utf8'), cwd);
+  const request = { ...initial, resumeThreadId: first.threadId };
+  const withHistory = { ...request, fallbackHistoryContext: 'Prior report' };
+  const run = t.mock.method(engine.delegation, 'runReadOnly');
+  const create = t.mock.method(AcpClient.prototype, 'sessionNew');
+  const send = t.mock.method(AcpClient.prototype, 'sessionPrompt');
+  const native = await adapter.executeTurn(withHistory);
+  assert.equal(native.threadId, first.threadId);
+  assert.equal(native.continuationMode, 'resumed_thread');
+  assert.equal(native.resumedVia, 'load');
+  assert.equal(send.mock.calls[0]!.arguments[0].prompt[0].text, 'System rules\n\nCurrent task');
+  assert.equal(create.mock.callCount(), 0);
+
+  rmSync(trajectory);
+  const load = t.mock.method(AcpClient.prototype, 'sessionLoad');
+  const restarted = await adapter.executeTurn(withHistory);
+  assert.equal(load.mock.callCount(), 1);
+  assert.equal(create.mock.callCount(), 1);
+  const receipt = await run.mock.calls[1]!.result;
+  assert.equal(receipt.restartedWithHistory, true);
+  assert.ok(!('resumedVia' in receipt));
+  assert.equal(restarted.continuationMode, 'restarted_with_history');
+  assert.ok(!('resumedVia' in restarted));
+  assert.notEqual(restarted.threadId, request.resumeThreadId);
+  assert.equal(send.mock.calls[1]!.arguments[0].sessionId, restarted.threadId);
+  assert.equal(send.mock.calls[1]!.arguments[0].prompt[0].text, 'System rules\n\nPrior report\n\nCurrent task');
+
+  await assert.rejects(adapter.executeTurn({ ...withHistory, requireOriginalThread: true }), /-32002.*Session not found/);
+  await assert.rejects(adapter.executeTurn(request), /-32002.*Session not found/);
+  load.mock.mockImplementation(async () => { throw new AcpRpcError(-32603, 'EROFS: read-only file system'); });
+  await assert.rejects(adapter.executeTurn(withHistory), /-32603.*EROFS/);
+  load.mock.mockImplementation(async () => { throw new AcpRpcError(-32002, 'Authentication required'); });
+  await assert.rejects(adapter.executeTurn(withHistory), /-32002.*Authentication required/);
+  assert.equal(create.mock.callCount(), 1);
+  assert.equal(send.mock.callCount(), 2);
+
+  load.mock.mockImplementation(async () => { throw new AcpRpcError(-32601, 'Method not found'); });
+  assert.equal((await adapter.executeTurn(withHistory)).continuationMode, 'restarted_with_history');
+  assert.equal(create.mock.callCount(), 2);
 });
 
 test('embedded probe applies strict routes across observed and unprobed accounts', async () => {

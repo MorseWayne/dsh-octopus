@@ -15,10 +15,13 @@ function fit(max: number, fits: (end: number) => boolean) {
   return min;
 }
 
+type ReviewDiff = Awaited<ReturnType<typeof rootReviewDiff>>;
+type BatchDiff = Extract<ReviewDiff, { fileDiffs: unknown[] }>;
+
 export function reviewPage(
   runId: string,
   turn: number,
-  diff: Awaited<ReturnType<typeof rootReviewDiff>>,
+  diff: ReviewDiff | (Pick<BatchDiff, 'pin' | 'fileDiffs'> & { totalFiles?: number; fileDiffsOffset?: number }),
   offset: number,
   budgetBytes = COORDINATOR_WORKTREE_PAGE_BYTES,
 ) {
@@ -46,8 +49,9 @@ export function reviewPage(
 
   if ('fileDiffs' in diff && diff.fileDiffs) {
     const { fileDiffs } = diff;
-    const totalFiles = fileDiffs.length;
-    if (offset > totalFiles) throw new Error('invalid_offset');
+    const startOffset = diff.fileDiffsOffset ?? 0;
+    const totalFiles = diff.totalFiles ?? (startOffset + fileDiffs.length);
+    if (offset < startOffset || offset > totalFiles) throw new Error('invalid_offset');
     const renderEntry = (entry: (typeof fileDiffs)[number], compact: boolean) => compact
       ? {
           path: entry.path,
@@ -82,7 +86,7 @@ export function reviewPage(
         ...(hasMore && { nextOffset: next }),
       };
     };
-    for (const entry of fileDiffs.slice(offset)) {
+    for (const entry of fileDiffs.slice(offset - startOffset)) {
       const full = renderEntry(entry, false);
       if (size(makeBatch([...batch, full])) <= budgetBytes) {
         batch.push(full);

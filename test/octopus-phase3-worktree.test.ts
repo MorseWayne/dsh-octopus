@@ -362,12 +362,61 @@ test('read-only bridge grants bind both server and tool, and reviews run after b
   }
 });
 
+test('runtime state mounts refuse relative credential overrides before creating state directories', t => {
+  const dir = mkdtempSync(join(process.cwd(), '.phase3-mounts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home'), workspace = join(dir, 'work');
+  mkdirSync(home);
+  mkdirSync(workspace);
+  symlinkSync(home, join(workspace, 'alias'));
+  for (const key of ['ANTIGRAVITY_APP_DATA_DIR', 'GEMINI_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_GEMINI_DIR']) {
+    const relative = join('alias', '.gemini', 'antigravity-cli', 'cache');
+    assert.deepEqual(delegatedStateRoots(home, workspace, { [key]: relative }), [], key);
+    assert.deepEqual(delegatedStateRoots(home, workspace, { [key]: '  ./store  ' }), [], key);
+  }
+  assert.equal(existsSync(join(home, '.gemini')), false);
+  assert.equal(delegatedStateRoots(home, workspace, { GEMINI_HOME: '  ', ANTIGRAVITY_APP_DATA_DIR: '' }).length, 9);
+});
+
+test('runtime state mounts exclude credential stores before creating any overlapping directories', t => {
+  const dir = mkdtempSync(join(process.cwd(), '.phase3-mounts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home'), workspace = join(dir, 'work');
+  const gemini = join(home, '.gemini'), cli = join(gemini, 'antigravity-cli');
+  const config = join(gemini, 'config'), cache = join(cli, 'cache');
+  const custom = join(home, 'custom');
+  mkdirSync(custom, { recursive: true });
+  mkdirSync(join(cli, 'log'), { recursive: true });
+  mkdirSync(join(cli, 'daemon'));
+  symlinkSync(join(cli, 'log'), join(custom, 'antigravity-acp'));
+  symlinkSync(join(cli, 'daemon'), join(custom, 'antigravity-cli'));
+  symlinkSync(cli, join(home, 'alias'));
+  const roots = delegatedStateRoots(home, workspace, {
+    ANTIGRAVITY_APP_DATA_DIR: join(cache, 'tokens'),
+    GEMINI_HOME: config,
+    GEMINI_CLI_HOME: join(home, 'alias', 'brain', 'missing', 'store'),
+    ANTIGRAVITY_GEMINI_DIR: custom,
+  });
+  assert.deepEqual(roots, ['conversations', 'mcp', 'implicit', 'annotations'].map(name => join(cli, name)));
+  for (const excluded of [cache, config, join(cli, 'brain')]) assert.equal(existsSync(excluded), false);
+
+  const standard = { GEMINI_HOME: gemini, ANTIGRAVITY_APP_DATA_DIR: cli };
+  const expected = [...stateDirs.map(name => join(cli, name)), config];
+  assert.deepEqual(delegatedStateRoots(home, workspace, standard), expected);
+  assert.deepEqual(delegatedStateRoots(home, workspace), expected);
+  assert.deepEqual(delegatedStateRoots(home, workspace, { ANTIGRAVITY_APP_DATA_DIR: cache, GEMINI_HOME: config }),
+    expected.filter(root => root !== cache && root !== config));
+});
+
 test('runtime state mounts skip symlinks at every level', () => {
   const dir = mkdtempSync(join(process.cwd(), '.phase3-mounts-'));
   try {
     const home = join(dir, 'home'), outside = join(dir, 'other'), cli = join(home, '.gemini', 'antigravity-cli');
     mkdirSync(cli, { recursive: true });
     mkdirSync(outside);
+    for (const workspace of [dir, home, cli]) {
+      assert.throws(() => delegatedStateRoots(home, workspace), /workspace overlaps account HOME/);
+    }
     symlinkSync(outside, join(cli, 'daemon'));
     const roots = delegatedStateRoots(home, join(dir, 'work'));
     assert.deepEqual(roots, [...stateDirs.filter(n => n !== 'daemon').map(n => join(cli, n)), join(home, '.gemini', 'config')]);

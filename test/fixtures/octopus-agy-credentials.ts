@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { TestContext } from 'node:test';
@@ -36,8 +36,11 @@ export async function verifyNativeCredentialRouting(t: TestContext, source: 'hos
   const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
   h.fibers.push(await h.ctx.plugin(Commands));
-  const stateDir = source === 'host' ? join(h.directory, 'state') : undefined;
-  const storage = join(stateDir ?? join(h.directory, '.dsh'), 'agy-acp');
+  // The delegated workspace must be disjoint from either layout's account homes.
+  const home = mkdtempSync(join(process.cwd(), '.agy-credentials-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const stateDir = source === 'host' ? join(home, 'state') : undefined;
+  const storage = join(stateDir ?? join(home, '.dsh'), 'agy-acp');
   if (!stateDir) {
     const original = new Map<string, string | undefined>();
     for (const key of ['HOME', 'USERPROFILE', 'DSH_HOME', ...files.map(file =>
@@ -45,8 +48,8 @@ export async function verifyNativeCredentialRouting(t: TestContext, source: 'hos
       original.set(key, process.env[key]);
       delete process.env[key];
     }
-    process.env.HOME = process.env.USERPROFILE = h.directory;
-    process.env.DSH_HOME = join(h.directory, '.dsh');
+    process.env.HOME = process.env.USERPROFILE = home;
+    process.env.DSH_HOME = join(home, '.dsh');
     t.after(() => {
       for (const [key, value] of original) {
         if (value === undefined) delete process.env[key];
@@ -144,7 +147,7 @@ exec "$@"
     [['acct-a', true, 'exhausted', 'ok'], ['acct-b', true, 'ok', 'exhausted']]);
   const engine = runtime.agyEngine;
   assert.ok(engine.active);
-  const expectedStorage = stateDir ? storage : join(h.directory, '.dsh', 'storages', 'octopus', 'agy-acp');
+  const expectedStorage = stateDir ? storage : join(home, '.dsh', 'storages', 'octopus', 'agy-acp');
   assert.equal(engine.accountStore.filePath, join(expectedStorage, 'accounts.json'));
   assert.equal(engine.usageStore.getSnapshot().allTime.totals.outputTokens, 11);
 

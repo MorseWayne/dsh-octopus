@@ -857,7 +857,9 @@ export class LocalAgentWorktreeMaintenance {
             await inspectRootMerge(wt, page.includeDiff !== undefined ? { includeDiff: page.includeDiff } : undefined),
             budgetBytes,
           )
-        : reviewPage(runId, turn, await rootReviewDiff(wt, snapshot ?? '', diffTarget), offset, budgetBytes);
+        : reviewPage(runId, turn, await rootReviewDiff(
+            wt, snapshot ?? '', diffTarget, Array.isArray(diffTarget) ? { offset } : undefined,
+          ), offset, budgetBytes);
     // Single consistent snapshot was computed from immutable Git tree objects inside
     // `integrationSource`; re-verify run/session/worktree ownership without duplicating Git I/O.
     checkReview();

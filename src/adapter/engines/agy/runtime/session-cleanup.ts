@@ -30,8 +30,32 @@ export function detectLinuxCaBundle(baseEnv: NodeJS.ProcessEnv): string | undefi
   return undefined
 }
 
+function credentialStorePaths(env: NodeJS.ProcessEnv): string[] {
+  const stores = new Set<string>()
+  for (const key of ['GEMINI_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_APP_DATA_DIR']) {
+    const dir = env[key]?.trim()
+    if (!dir) continue
+    // The child resolves relative paths from the workspace, which can contain symlinks.
+    if (!path.isAbsolute(dir)) throw new Error('Credential store path must be absolute')
+    stores.add(dir)
+    if (key === 'ANTIGRAVITY_APP_DATA_DIR') continue
+    stores.add(path.join(dir, 'antigravity-acp'))
+    stores.add(path.join(dir, 'antigravity-cli'))
+  }
+
+  // A store may not exist yet. Resolve symlinks in its existing prefix before comparing paths.
+  return Array.from(stores, dir => {
+    const resolved = path.resolve(dir)
+    let ancestor = resolved
+    while (ancestor !== path.dirname(ancestor) && !lstatSync(ancestor, { throwIfNoEntry: false })) {
+      ancestor = path.dirname(ancestor)
+    }
+    return path.join(realpathSync.native(ancestor), path.relative(ancestor, resolved))
+  })
+}
+
 // Only a named, lease-verified account home may contribute AGY state mounts.
-export function delegatedStateRoots(home: string, workspace: string): string[] {
+export function delegatedStateRoots(home: string, workspace: string, env?: NodeJS.ProcessEnv): string[] {
   const within = (p: string, root: string) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep)
   let realHome: string
   try {
@@ -43,6 +67,12 @@ export function delegatedStateRoots(home: string, workspace: string): string[] {
   const realWorkspace = (() => { try { return realpathSync.native(workspace) } catch { return path.resolve(workspace) } })()
   if (within(realHome, realWorkspace) || within(realWorkspace, realHome)) {
     throw new Error('Delegated workspace overlaps account HOME')
+  }
+  let stores: string[]
+  try {
+    stores = env ? credentialStorePaths(env) : []
+  } catch {
+    return [] // Ambiguous or unreadable store paths cannot establish credential isolation.
   }
   const geminiDir = path.join(realHome, '.gemini')
   const geminiStat = lstatSync(geminiDir, { throwIfNoEntry: false })
@@ -58,6 +88,7 @@ export function delegatedStateRoots(home: string, workspace: string): string[] {
     path.join(geminiDir, 'config'),
   ]
   for (const dir of targets) {
+    if (stores.some(store => within(store, dir))) continue
     try {
       const existing = lstatSync(dir, { throwIfNoEntry: false })
       if (existing) {

@@ -150,6 +150,10 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         ...(request.capabilityBridge ? { bridgeServerName: request.capabilityBridge.serverName, bridgeTools: request.capabilityBridge.toolNames } : {}),
         ...(request.cliEffort ? { effort: request.cliEffort } : {}),
         ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
+        ...(request.requireOriginalThread !== undefined ? { requireOriginalThread: request.requireOriginalThread } : {}),
+        ...(request.fallbackHistoryContext ? {
+          fallbackPrompt: [request.systemInstructions, request.fallbackHistoryContext, request.prompt].filter(Boolean).join('\n\n'),
+        } : {}),
         ...(request.capabilityBridge ? { mcpServers: http => [request.capabilityBridge!.toAcpMcpServer({ preferHttp: http })] } : {}),
         onUsage: usage => request.onEvent?.({ kind: 'meta', summary: 'AGY token usage', usageOnly: true, usage }),
         onUpdate: update => events.update({ ...update }),
@@ -167,8 +171,8 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         : await delegation.runReadOnly(childRequest, opts);
       events.finishText();
       return { response: receipt.text, ...(receipt.policyDenials ? { policyDenials: receipt.policyDenials } : {}), durationMs: Date.now() - start, threadId: receipt.acpSessionId,
-        ...(receipt.resumedVia ? { resumedVia: receipt.resumedVia } : {}),
-        continuationMode: request.resumeThreadId ? 'resumed_thread' : 'new_thread',
+        ...(!receipt.restartedWithHistory && receipt.resumedVia ? { resumedVia: receipt.resumedVia } : {}),
+        continuationMode: receipt.restartedWithHistory ? 'restarted_with_history' : request.resumeThreadId ? 'resumed_thread' : 'new_thread',
         ...(receipt.usage ? { usage: { ...receipt.usage } } : {}) };
     },
   };

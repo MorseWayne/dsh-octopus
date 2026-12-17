@@ -54,6 +54,8 @@ export interface DelegatedTurnOptions extends DelegatedPermissions {
   validate?(): void
   effort?: string
   resumeThreadId?: string
+  requireOriginalThread?: boolean
+  fallbackPrompt?: string
   mcpServers?: (http: boolean) => AcpMcpServerSpec[]
   onUpdate?: (update: SessionUpdatePayload) => void
 }

@@ -1026,10 +1026,18 @@ export class AcpSessionPool extends EventEmitter {
       ? [bin, '--settings', JSON.stringify({ toolPermission: 'strict', ...(policy.mode === 'read-only' ? { agentMode: 'plan' } : {}) }),
         'acp', ...(inheritHost ? [] : ['--include-default-customizations=false'])]
       : coordinator?.command ?? [bin, 'acp']
-    const home = typeof account === 'string' && delegation && policy.mode === 'workspace-write'
+    const home = typeof account === 'string' && delegation && policy.mode !== 'danger-full-access'
       ? this.accountProvider.getProfile?.(account)?.homeDir : undefined
-    const filePolicy = home && env?.HOME === resolve(home)
-      ? { ...policy, additionalWritableRoots: delegatedStateRoots(env.HOME, policy.workspaceRoot) } : policy
+    const engineWritableRoots = home && env?.HOME === resolve(home)
+      ? delegatedStateRoots(env.HOME, policy.workspaceRoot, env) : undefined
+    // Read-only sessions persist trajectories through bwrap's scoped account mounts only.
+    let filePolicy = policy
+    if (delegation && policy.mode === 'read-only') {
+      const { additionalWritableRoots: _omitted, ...readOnlyPolicy } = policy
+      filePolicy = readOnlyPolicy
+    } else if (policy.mode === 'workspace-write' && engineWritableRoots) {
+      filePolicy = { ...policy, additionalWritableRoots: engineWritableRoots }
+    }
     let argv = await this.deps.prepareArgv(coordinator ? [...command] : command, filePolicy, signal)
     // DSH's Linux Landlock fallback grants the host /tmp. Delegated writes require bwrap's private tmpfs,
     // and all delegated Linux bwrap launches receive mount-namespace masks for host credentials, sibling
@@ -1043,7 +1051,7 @@ export class AcpSessionPool extends EventEmitter {
     const mounts = {
       stateDir: this.deps.stateDir, workspaceRoot: policy.workspaceRoot, mode: policy.mode,
       activeAccountHome, executablePath: bin,
-      additionalWritableRoots: filePolicy.additionalWritableRoots, additionalReadRoots: delegation?.additionalReadRoots,
+      additionalWritableRoots: engineWritableRoots, additionalReadRoots: delegation?.additionalReadRoots,
     }
     if (!delegation || separator < 0) {
       argv = maskCodexAccounts(argv, command, { ...mounts, ...(hasTmp && { privateTmpRoot: '/tmp' }) }, !!delegation)
@@ -1060,7 +1068,7 @@ export class AcpSessionPool extends EventEmitter {
         stateDir: this.deps.stateDir,
         activeAccountHome,
         executablePath: bin,
-        engineWritableRoots: filePolicy.additionalWritableRoots,
+        engineWritableRoots,
         additionalReadRoots: delegation.additionalReadRoots,
         gitWritePolicy: 'safe-commit',
       })

@@ -125,7 +125,8 @@ export async function runAgyDelegatedPrompt(
     if (lease.accountId !== accountId) throw new Error('Account lease mismatch')
     await host.assertEgressAllowed(lease.accountId, lease.env, signal)
     if (lease.requiresFileCredentialMode) {
-      const versionArgv = await host.prepareArgv([bin, '--version'], { ...validate(), mode: 'read-only' }, signal)
+      const { additionalWritableRoots: _ignored, ...versionPolicy } = validate()
+      const versionArgv = await host.prepareArgv([bin, '--version'], { ...versionPolicy, mode: 'read-only' }, signal)
       await requireFileCredentialMode(versionArgv, lease.env, validate().workspaceRoot, signal)
     }
 
@@ -184,22 +185,30 @@ export async function runAgyDelegatedPrompt(
     const params = { cwd: validate().workspaceRoot, mcpServers: options.mcpServers?.(launched.initResult.agentCapabilities?.mcpCapabilities?.http === true) ?? [] }
     let setup: SessionNewResult | undefined
     let resumedVia: 'resume' | 'load' | undefined
+    let restartPrompt: string | undefined
     if (options.resumeThreadId) {
       const restore = { ...params, sessionId: options.resumeThreadId }
       const canLoad = supportsSessionLoad(launched.initResult)
-      if (supportsSessionResume(launched.initResult)) {
-        try {
-          setup = restoredSessionResult(await client.sessionResume(restore), restore.sessionId)
-          resumedVia = 'resume'
-        } catch (err) {
-          signal.throwIfAborted()
-          if (!canLoad || !(canReplaceUnrestorableSession(err) || canFallbackFromResumeToLoad(err))) throw err
+      try {
+        if (supportsSessionResume(launched.initResult)) {
+          try {
+            setup = restoredSessionResult(await client.sessionResume(restore), restore.sessionId)
+            resumedVia = 'resume'
+          } catch (err) {
+            signal.throwIfAborted()
+            if (!canLoad || !(canReplaceUnrestorableSession(err) || canFallbackFromResumeToLoad(err))) throw err
+          }
         }
-      }
-      if (!setup) {
-        if (!canLoad) throw new Error('Account peer cannot restore this session')
-        setup = restoredSessionResult(await client.sessionLoad(restore), restore.sessionId)
-        resumedVia = 'load'
+        if (!setup) {
+          if (!canLoad) throw new Error('Account peer cannot restore this session')
+          setup = restoredSessionResult(await client.sessionLoad(restore), restore.sessionId)
+          resumedVia = 'load'
+        }
+      } catch (err) {
+        if (options.requireOriginalThread || !options.fallbackPrompt || !canReplaceUnrestorableSession(err)) throw err
+        validate()
+        setup = await client.sessionNew(params)
+        restartPrompt = options.fallbackPrompt
       }
     } else setup = await client.sessionNew(params)
     if (typeof setup.sessionId !== 'string' || !/^[\w-]{1,160}$/.test(setup.sessionId)) throw new Error('Invalid ACP session identity')
@@ -276,7 +285,7 @@ export async function runAgyDelegatedPrompt(
     const promptStartedAt = Date.now()
     const watcher = createTurnOutcomeWatcher(sessionId, lease.env)
     options.onPhase?.('execution')
-    const result = await client.sessionPrompt({ sessionId, prompt: acpPromptInput(prompt, options.images) }, timeoutMs)
+    const result = await client.sessionPrompt({ sessionId, prompt: acpPromptInput(restartPrompt ?? prompt, options.images) }, timeoutMs)
     const cwd = actualCwd()
     const failure =
       watcher.check(result) ??
@@ -347,6 +356,7 @@ export async function runAgyDelegatedPrompt(
       text: redactCredentials(answer),
       ...(policyDenials ? { policyDenials } : {}),
       acpSessionId: sessionId,
+      ...(restartPrompt ? { restartedWithHistory: true } : {}),
       ...(resumedVia ? { resumedVia } : {}),
       ...(usage ? { usage } : {}),
     }

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { ChildProcess } from 'node:child_process';
 import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { inspectRootMerge } from '../src/adapter/dsh/local-agent-worktree.ts';
+import { inspectRootMerge, rootReviewDiff } from '../src/adapter/dsh/local-agent-worktree.ts';
+import { reviewPage } from '../src/adapter/dsh/root-review-pages.ts';
 import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../src/core/local-agent-delivery.ts';
 import { fixture } from './fixtures/agent-merge.ts';
 
@@ -168,6 +170,57 @@ test('inspect includes numstat files and auto-inlines small diffs, while file_di
   assert.match(batch.fileDiffs[0]!.workerDiff, /\+alpha/);
   assert.match(batch.fileDiffs[1]!.workerDiff, /\+beta/);
   await assert.rejects(f.review('file_diff', { runId: id, snapshot: inspected.snapshot }, { paths: ['one.txt', '../secret'] }), /invalid_diff_path/);
+});
+
+test('batch file_diff validates the full list and reads patches only from the requested offset', async t => {
+  const f = setup(t);
+  const { id, wt } = await f.start();
+  const paths = ['fixture.txt', 'two.txt', 'three.txt'];
+  for (const file of paths.slice(1)) writeFileSync(join(wt.path, file), file.repeat(200) + '\n');
+  f.finish(id);
+  const pin = await f.inspect(id);
+  const full = await rootReviewDiff(wt, pin.snapshot, paths);
+  assert.ok(full.fileDiffs);
+  const legacy = { pin: full.pin, fileDiffs: full.fileDiffs };
+  const budgetBytes = 2500;
+  const expected = reviewPage(id, pin.turn, legacy, 1, budgetBytes);
+  assert.ok('fileDiffs' in expected);
+  assert.equal(expected.totalFiles, 3);
+  assert.equal(expected.offset, 1);
+  assert.equal(expected.remainingFiles, 1);
+  assert.equal(expected.hasMore, true);
+  assert.equal(expected.nextOffset, 2);
+  const suffix = await rootReviewDiff(wt, pin.snapshot, paths, { offset: 1 });
+  assert.equal(suffix.totalFiles, 3);
+  assert.equal(suffix.fileDiffsOffset, 1);
+  assert.deepEqual(suffix.fileDiffs, full.fileDiffs.slice(1));
+  assert.throws(() => reviewPage(id, pin.turn, suffix, 0), /invalid_offset/);
+  assert.throws(() => reviewPage(id, pin.turn, suffix, 4), /invalid_offset/);
+  assert.deepEqual(reviewPage(id, pin.turn, suffix, 2), reviewPage(id, pin.turn, legacy, 2));
+
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
+  const patchPaths = () => spawn.mock.calls.flatMap(call => {
+    const args = call.arguments[0].args as string[];
+    return args.includes('diff') && args.includes('--full-index') ? args.filter(arg => arg.startsWith(':(top,literal)')) : [];
+  });
+  assert.deepEqual(await f.review('file_diff', pin, { paths, offset: 1, budgetBytes }), expected);
+  assert.deepEqual(patchPaths(), [':(top,literal)two.txt', ':(top,literal)three.txt']);
+  spawn.mock.resetCalls();
+  const end = await f.review('file_diff', pin, { paths, offset: paths.length });
+  assert.deepEqual(end, reviewPage(id, pin.turn, legacy, paths.length));
+  assert.ok('fileDiffs' in end);
+  assert.deepEqual(end.fileDiffs, []);
+  assert.equal(end.hasMore, false);
+  assert.equal(end.remainingFiles, 0);
+  assert.ok(!('nextOffset' in end));
+  for (const invalid of [['../secret', 'two.txt'], ['missing.txt', 'two.txt'], ['two.txt', 'two.txt']]) {
+    await assert.rejects(f.review('file_diff', pin, { paths: invalid, offset: 1 }), /invalid_diff_path/);
+  }
+  await assert.rejects(f.review('file_diff', pin, { paths, offset: 4 }), /invalid_offset/);
+  for (const offset of [-1, 0.5, 4]) {
+    await assert.rejects(rootReviewDiff(wt, pin.snapshot, paths, { offset }), /invalid_offset/);
+  }
+  assert.deepEqual(patchPaths(), []);
 });
 
 test('oversized and non-UTF-8 patches are explicitly flagged without disclosing partial bytes', async t => {

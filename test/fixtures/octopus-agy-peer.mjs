@@ -84,9 +84,13 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
     servers = params.mcpServers;
     sid = params.sessionId ?? account + '-' + randomUUID();
     assert.ok(sid.startsWith(account + '-'));
-    if (confinedWrite) {
+    if (strict) {
       if (method === 'session/new') writeFileSync(sessionFile(), process.cwd(), { flag: 'wx' });
       else {
+        if (!existsSync(sessionFile())) {
+          send({ id, error: { code: -32002, message: 'Session not found' } });
+          continue;
+        }
         assert.equal(readFileSync(sessionFile(), 'utf8'), process.cwd());
         if (method === 'session/resume' && existsSync(join(process.cwd(), 'load-only'))) {
           send({ id, error: { code: -32601, message: 'Unsupported method' } });
