@@ -1,6 +1,6 @@
 import { installOctopusCommand } from './octopus-command.ts';
 import { coordinatorEntry, isLiveRoot, sessionMode } from './coordinator-preset.ts';
-import { PROVIDER_ID as AGY_PROVIDER_ID } from '../../core/agy-types.ts';
+import { PROVIDER_ID as AGY_PROVIDER_ID, type StatusSnapshot } from '../../core/agy-types.ts';
 import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-migration.ts';
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
@@ -50,6 +50,23 @@ export { Config } from './config.ts';
 
 export const name = 'octopus';
 export const inject = ['agents', 'tools', 'llm'];
+
+function agyHealthFingerprint(status: StatusSnapshot): string {
+  return JSON.stringify({
+    enabled: status.enabled,
+    lastError: status.lastError,
+    models: status.models.map(m => m.value),
+    accounts: status.accounts.map(a => ({
+      id: a.id,
+      enabled: a.enabled,
+      authStatus: a.authStatus ?? null,
+      authVerification: a.authVerification ?? null,
+      tosBlocked: Boolean(a.tosBlocked),
+      verificationRequired: Boolean(a.verificationRequired),
+      egressStatus: a.egress?.status ?? null,
+    })),
+  });
+}
 
 export class OctopusRouter {
   readonly agyEngine: AgyAcpEngine;
@@ -133,8 +150,39 @@ export class OctopusRouter {
     login.checkSettings();
     this.providerLifetime.signal.addEventListener('abort', login.dispose, { once: true });
     ctx.on('loader/volatile-update', login.checkSettings);
+    let probingAgy = 0;
+    let lastAgyHealth = this.agyEngine.active ? agyHealthFingerprint(this.agyEngine.pool.getStatus()) : '';
+    const baseAgyAdapter = createEmbeddedAgyAdapter(this.agyEngine);
+    const agyAdapter: AgentAdapter = this.agyEngine.active
+      ? {
+          ...baseAgyAdapter,
+          get requiresParent() { return baseAgyAdapter.requiresParent === true; },
+          get manifest() { return baseAgyAdapter.manifest; },
+          probe: async (entry, options) => {
+            probingAgy++;
+            try {
+              const result = await baseAgyAdapter.probe(entry, options);
+              if (this.agyEngine.active) {
+                lastAgyHealth = agyHealthFingerprint(this.agyEngine.pool.getStatus());
+              }
+              return result;
+            } catch (err) {
+              if (probingAgy === 1 && this.agyEngine.active && !this.stopped) {
+                const next = agyHealthFingerprint(this.agyEngine.pool.getStatus());
+                if (next !== lastAgyHealth) {
+                  lastAgyHealth = next;
+                  this.localAgents?.discovery.invalidateAgent('agy');
+                }
+              }
+              throw err;
+            } finally {
+              probingAgy--;
+            }
+          },
+        }
+      : baseAgyAdapter;
     const adapterRegistry = dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
-      createAccountCodexAdapter(this.codexAccounts, stateDir, checkIsolated, inheritHostConfig('codex'), confinement), createEmbeddedAgyAdapter(this.agyEngine),
+      createAccountCodexAdapter(this.codexAccounts, stateDir, checkIsolated, inheritHostConfig('codex'), confinement), agyAdapter,
       signedInOpenCodeAdapter(stateDir, login, confinement, checkIsolated, inheritHostConfig('opencode'), openCodeCooldown),
     ]);
     this.syncCustomAcpAdapters = () => {
@@ -179,6 +227,21 @@ export class OctopusRouter {
       ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
       ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
     });
+    if (this.agyEngine.active) {
+      const agyPool = this.agyEngine.pool;
+      lastAgyHealth = agyHealthFingerprint(agyPool.getStatus());
+      const onAgyStatusDirty = () => {
+        if (this.stopped || probingAgy > 0) return;
+        const next = agyHealthFingerprint(agyPool.getStatus());
+        if (next === lastAgyHealth) return;
+        lastAgyHealth = next;
+        this.localAgents?.discovery.invalidateAgent('agy');
+      };
+      agyPool.on('statusDirty', onAgyStatusDirty);
+      this.providerLifetime.signal.addEventListener('abort', () => {
+        agyPool.off('statusDirty', onAgyStatusDirty);
+      }, { once: true });
+    }
     installOpenCodeProviders(ctx, this.providerLifetime.signal, () => {
       // The volatile reference returns a stable immutable snapshot until a save.
       // A disable/re-enable cycle must not revive a previous text confirmation.

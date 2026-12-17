@@ -216,6 +216,7 @@ export interface AgyConsoleSlotOptions {
   pendingTarget: { seq: number; target: AgyEntryTarget } | undefined;
   onTargetHandled: (seq: number) => void;
   onDirtyChange: (dirty: boolean) => void;
+  onAccountsChanged: () => void;
 }
 
 interface LocalAgentsPanelProps {
@@ -897,6 +898,9 @@ export function LocalAgentsPanel({
                   pendingTarget: pendingAgyTarget,
                   onTargetHandled: handleAgyTargetHandled,
                   onDirtyChange: setAgyDirty,
+                  onAccountsChanged: () => {
+                    void store.refreshAfterChange('agy');
+                  },
                 })}
             </div>}
 

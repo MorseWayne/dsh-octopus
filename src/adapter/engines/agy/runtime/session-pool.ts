@@ -425,6 +425,9 @@ export class AcpSessionPool extends EventEmitter {
 
   reportAccountSuccess(accountId: string, model: string): void {
     this.accountProvider.reportSuccess?.(accountId, model)
+    if (this.lastError !== null) {
+      this.lastError = null
+    }
     this.emitStatus()
   }
 
@@ -2197,6 +2200,9 @@ export class AcpSessionPool extends EventEmitter {
       if (models.length) status = 'verified'
     } catch { /* Local credentials remain intact even when an older CLI rejects authenticate. */ }
     if (this.disposed || generation !== this.generation(accountId) || !this.accountStates().some(a => a.enabled && a.id === accountId)) return 'local_only'
+    if (status === 'verified' && this.lastError !== null) {
+      this.lastError = null
+    }
     this.deps.onAccountVerification?.(accountId,status); this.emitStatus(); return status
   }
 

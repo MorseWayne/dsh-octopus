@@ -1,7 +1,7 @@
 import type { AgyAcpEngine } from '../engines/agy/engine.ts';
 import type { DelegatedTurnOptions } from '../engines/agy/runtime/session-pool.ts';
 import { mapQuotaGroupsToFamilies } from '../engines/agy/runtime/account-quota.ts';
-import { classifyModelFamily, resolveModelAccountRoute } from '../../core/agy-account-routing.ts';
+import { classifyModelFamily, isAgyAccountAuthenticated, resolveModelAccountRoute } from '../../core/agy-account-routing.ts';
 import type { AccountHealthSnapshot } from '../../core/agy-types.ts';
 import type { AgentAccountStatus, AgentQuotaHealth } from '../../core/agent-adapter.ts';
 import type { LocalAgentQuotaWindow } from '../../core/local-agents.ts';
@@ -34,7 +34,7 @@ function accountStatus(account: AccountHealthSnapshot, now: number): AgentAccoun
   const quotaState = reported.length === 0 ? 'unknown' : reported.every(q => q === 'exhausted') ? 'exhausted'
     : reported.some(q => q !== 'ok') ? 'warning' : 'ok';
   return { accountId: account.id, label: account.label, preferred: account.isPreferred === true,
-    signedIn: account.enabled && (account.authStatus === 'logged_in' || (account.authStatus === 'unknown' && !!account.quota)) && !account.tosBlocked && !account.verificationRequired,
+    signedIn: account.enabled && isAgyAccountAuthenticated(account) && !account.tosBlocked && !account.verificationRequired,
     modelGroupQuotas, quotaState, ...(quotaState !== 'unknown' ? { quota: { windows, status: quotaState, probedAt: account.quota?.sampledAt ?? now } } : {}) };
 }
 

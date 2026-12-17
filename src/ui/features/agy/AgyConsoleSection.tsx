@@ -44,6 +44,7 @@ export interface AgyAcpSettingsSectionProps {
   onTargetHandled?: ((seq: number) => void) | undefined;
   onDirtyChange?: ((dirty: boolean) => void) | undefined;
   onOpenDelegationSharedTools?: (() => void) | undefined;
+  onAccountsChanged?: (() => void) | undefined;
 }
 
 export function AgyAcpSettingsSection({
@@ -56,6 +57,7 @@ export function AgyAcpSettingsSection({
   onTargetHandled,
   onDirtyChange,
   onOpenDelegationSharedTools,
+  onAccountsChanged,
 }: AgyAcpSettingsSectionProps) {
   useDesignSystem();
   const zh = locale === 'zh';
@@ -162,6 +164,7 @@ export function AgyAcpSettingsSection({
           locale={locale}
           focusHint={focusHint}
           onStatusUpdate={next => store.applyStatus(next)}
+          onAccountsChanged={onAccountsChanged}
         />
       ) : null}
 

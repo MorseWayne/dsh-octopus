@@ -13,6 +13,7 @@ import {
   type LocalAgentStatus,
   type LocalAgentsConfig,
 } from './local-agents.ts';
+import { isAgyAccountAuthenticated } from './agy-account-routing.ts';
 import type { AccountHealthSnapshot, GeoFenceMode, StatusSnapshot } from './agy-types.ts';
 import type { ScenarioRouteRule } from './scenario-routing.ts';
 
@@ -180,7 +181,7 @@ function isAgyAccountUsable(
   if (!account.enabled) return false;
   if (account.tosBlocked || account.verificationRequired) return false;
   if (geoFenceMode !== 'off' && account.egress?.status === 'unsupported') return false;
-  return account.authStatus === 'logged_in' || (account.authStatus === 'unknown' && Boolean(account.quota));
+  return isAgyAccountAuthenticated(account);
 }
 
 function summarizeAgyAccountsFromSnapshot(
@@ -215,7 +216,7 @@ function summarizeAgyAccountsFromSnapshot(
       attention++;
       continue;
     }
-    if (acc.authStatus === 'unknown' && !acc.quota) {
+    if (!isAgyAccountAuthenticated(acc)) {
       unknown++;
       attention++;
       continue;

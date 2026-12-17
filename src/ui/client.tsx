@@ -236,7 +236,7 @@ export function apply(ctx: Context): void {
       agyGuardRef={effectiveAgyGuardRef}
       initialToolTab={panel === 'agents' ? rememberedToolTab : undefined}
       onToolTabChange={panel === 'agents' ? (next => { rememberedToolTab = next; }) : undefined}
-      renderAgyConsole={panel === 'agents' ? ({ onOpenDelegationSharedTools, pendingTarget, onTargetHandled, onDirtyChange }) => (
+      renderAgyConsole={panel === 'agents' ? ({ onOpenDelegationSharedTools, pendingTarget, onTargetHandled, onDirtyChange, onAccountsChanged }) => (
         <AgyAcpSettingsSection
           embedded
           locale={locale}
@@ -245,6 +245,7 @@ export function apply(ctx: Context): void {
           pendingTarget={pendingTarget}
           onTargetHandled={onTargetHandled}
           onDirtyChange={onDirtyChange}
+          onAccountsChanged={onAccountsChanged}
         />
       ) : undefined}
       onOpenRouting={() => {

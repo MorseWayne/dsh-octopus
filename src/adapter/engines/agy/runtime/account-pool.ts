@@ -157,6 +157,7 @@ interface AccountBlock {
 
 interface InternalAccountState {
   profile: AccountProfileConfig
+  observedAuthVerification?: 'verified' | 'unverified' | undefined
   activeLeases: number
   families: Map<ModelFamily, FamilyQuotaState>
   geoBlockedUntil?: number | undefined
@@ -409,7 +410,14 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
       this.quotaRestrictions.set(profile.id, profile.authMethod === 'oauth-business' ? BUSINESS_QUOTA_UNAVAILABLE : unavailable)
       const existing = prevMap.get(profile.id)
       if (existing) {
+        const prevVerification = existing.profile.authVerification
         existing.profile = profile
+        if (profile.authVerification !== prevVerification) {
+          existing.observedAuthVerification =
+            profile.authVerification === 'verified' || profile.authVerification === 'unverified'
+              ? profile.authVerification
+              : undefined
+        }
         this.accounts.set(profile.id, existing)
       } else {
         this.accounts.set(profile.id, {
@@ -693,15 +701,19 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
   markAuthVerified(accountId: string): void {
     const acc = this.accounts.get(accountId)
     if (!acc) return
-    const clearedVerification = acc.verificationBlockedAt !== undefined
-    if (clearedVerification) {
-      acc.verificationBlockedAt = undefined
-      acc.verificationKind = undefined
-      acc.verificationReason = undefined
-      acc.lastError = null
-    }
+    const changed =
+      acc.verificationBlockedAt !== undefined ||
+      acc.verificationKind !== undefined ||
+      acc.verificationReason !== undefined ||
+      acc.lastError !== null ||
+      acc.observedAuthVerification !== 'verified'
+    acc.verificationBlockedAt = undefined
+    acc.verificationKind = undefined
+    acc.verificationReason = undefined
+    acc.lastError = null
+    acc.observedAuthVerification = 'verified'
     this.opts.onAuthObserved?.(accountId, 'verified')
-    if (clearedVerification) {
+    if (changed) {
       this.emit('change')
     }
   }
@@ -717,6 +729,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     acc.verificationKind = undefined
     acc.verificationReason = undefined
     acc.lastError = null
+    acc.observedAuthVerification = 'verified'
     this.opts.onAuthObserved?.(accountId, 'verified')
     this.emit('change')
   }
@@ -768,6 +781,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     } else if (category === 'geo') {
       acc.geoBlockedUntil = Math.max(acc.geoBlockedUntil ?? 0, this.now() + 60_000)
     } else if (isAuthFailureError(error)) {
+      acc.observedAuthVerification = 'unverified'
       this.opts.onAuthObserved?.(accountId, 'failed')
     }
     this.emit('change')
@@ -820,11 +834,15 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
         acc.profile.env?.all_proxy
       const proxyDisplay = maskProxyUrlForDisplay(rawProxy)
       const authStatus = this.opts.inspectAuthStatus?.(acc.profile)
+      const authVerification = authStatus === 'not_logged_in'
+        ? 'unverified'
+        : (acc.observedAuthVerification ?? acc.profile.authVerification)
       list.push({
         id: acc.profile.id,
         label: acc.profile.label ?? acc.profile.id,
         ...(acc.profile.email ? { email: acc.profile.email } : {}),
-        authMethod:acc.profile.authMethod, authVerification:acc.profile.authVerification,
+        authMethod: acc.profile.authMethod,
+        authVerification,
         gcpProjectId:acc.profile.gcpProjectId, gcpLocation:acc.profile.gcpLocation, userTier:acc.profile.userTier, tierDisplayName:acc.profile.tierDisplayName,
         isPreferred: this.preferredAccountId === acc.profile.id,
         isEffectiveActive: effectiveActiveId === acc.profile.id,

@@ -816,3 +816,227 @@ test('OpenCode quota exhaustion surfaces sanitized upstream detail in delegate c
   const diag = deriveExecutorDiagnostics({ id: 'opencode', status: exhaustedStatus, savedConfig: saved });
   assert.equal(diag.state, 'quota-exhausted');
 });
+
+test('AGY diagnostics use orthogonal isAgyAccountAuthenticated instead of quota presence', () => {
+  const saved = createDefaultLocalAgentsConfig();
+  saved.agents.agy = { enabled: true };
+  const sampleQuota = {
+    sampledAt: 1_700_000_000_000,
+    groups: [{ name: 'Gemini Models', fiveHour: { remainingFraction: 0.8 } }],
+  };
+
+  const unknownUnverified = deriveExecutorDiagnostics({
+    id: 'agy',
+    savedConfig: saved,
+    agySnapshot: makeAgySnapshot({
+      accounts: [
+        makeAgyAccount({
+          id: 'host-default',
+          label: 'Host',
+          source: 'host',
+          hasSandboxHome: false,
+          authStatus: 'unknown',
+          authVerification: 'unverified',
+          quota: sampleQuota,
+        }),
+      ],
+      models: [{ value: 'gemini-3', name: 'Gemini 3', efforts: ['high'] }],
+    }),
+  });
+  assert.equal(unknownUnverified.state, 'identity-unknown');
+  assert.equal(unknownUnverified.detailKind, 'agy-identity-unknown');
+  assert.equal(unknownUnverified.accountSummary.usable, 0);
+  assert.equal(unknownUnverified.accountSummary.unknown, 1);
+
+  const unknownVerified = deriveExecutorDiagnostics({
+    id: 'agy',
+    savedConfig: saved,
+    agySnapshot: makeAgySnapshot({
+      accounts: [
+        makeAgyAccount({
+          id: 'host-default',
+          label: 'Host',
+          source: 'host',
+          hasSandboxHome: false,
+          authStatus: 'unknown',
+          authVerification: 'verified',
+        }),
+      ],
+      models: [{ value: 'gemini-3', name: 'Gemini 3', efforts: ['high'] }],
+    }),
+  });
+  assert.equal(unknownVerified.state, 'ready');
+  assert.equal(unknownVerified.accountSummary.usable, 1);
+  assert.equal(unknownVerified.accountSummary.unknown, 0);
+});
+
+test('AgyAccountsTab SSR renders quota groups, reset times, expired buckets, small-quota warn tone, and refresh quota button without duplication', async () => {
+  const accMod = await loadNativeUiModule('src/ui/features/agy/AgyAccountsTab.tsx');
+  const AgyAccountsTab = accMod.exports.AgyAccountsTab as React.ComponentType<Record<string, unknown>>;
+
+  const now = Date.now();
+  const inTwoHours = now + 2 * 60 * 60_000;
+  const inThreeDays = now + 3 * 24 * 60 * 60_000;
+  const expiredAt = now - 60_000;
+  const sampledAt = now - 30_000;
+
+  const snapshot = makeAgySnapshot({
+    accounts: [
+      makeAgyAccount({
+        id: 'host-verified',
+        label: 'Host Verified',
+        source: 'host',
+        hasSandboxHome: false,
+        authStatus: 'unknown',
+        authVerification: 'verified',
+        families: {
+          'gemini-pro': {
+            fiveHour: { remainingFraction: 0.5, resetAt: inTwoHours },
+            consecutiveFailures: 0,
+          },
+        },
+        quota: {
+          sampledAt,
+          groups: [
+            {
+              name: 'Gemini Models',
+              fiveHour: { remainingFraction: 0.8, resetAt: inTwoHours },
+              sevenDay: { remainingFraction: 0.004, resetAt: inThreeDays },
+            },
+            {
+              name: 'Claude & GPT',
+              fiveHour: { remainingFraction: 0.25, resetAt: expiredAt },
+              sevenDay: { remainingFraction: 1 },
+            },
+          ],
+        },
+      }),
+      makeAgyAccount({
+        id: 'biz-disabled',
+        label: 'Enterprise',
+        authStatus: 'logged_in',
+        quotaRefreshUnavailable: '企业号暂不支持查询配额',
+      }),
+    ],
+  });
+
+  const zhHtml = accMod.render(React.createElement(AgyAccountsTab, {
+    status: snapshot,
+    locale: 'zh',
+    onStatusUpdate: () => {},
+  }));
+
+  // Prefers acc.quota.groups over acc.families
+  assert.match(zhHtml, /Gemini Models \(5h\)/);
+  assert.match(zhHtml, /Gemini Models \(7d\)/);
+  assert.match(zhHtml, /Claude &amp; GPT \(5h\)/);
+  assert.doesNotMatch(zhHtml, /gemini-pro \(5h\)/);
+
+  // Eliminates 80% · 80% duplication and renders reset time with title
+  assert.doesNotMatch(zhHtml, /80% · 80%/);
+  assert.match(zhHtml, /80% · <span title="[^"]+">\d{2}:\d{2} 重置<\/span>/);
+  assert.match(zhHtml, /0\.4% · <span title="[^"]+">\d{2}\/\d{2} \d{2}:\d{2} 重置<\/span>/);
+  // Small positive remainingPercent (0.4%) must use warn tone, never danger
+  assert.match(zhHtml, /data-tone="warn" style="width:0\.4%"/);
+
+  // Keeps expired bucket with dash and single expired hint (no duplicate text)
+  assert.match(zhHtml, /— · <span title="[^"]+">已过期，待刷新<\/span>/);
+  assert.doesNotMatch(zhHtml, /已过期，待刷新 · 已过期，待刷新/);
+
+  // Full bucket without resetAt renders cleanly with no trailing separator
+  assert.match(zhHtml, />100%<\/span>/);
+
+  // Displays last sampled time, verified host auth state, and refresh quota button
+  assert.match(zhHtml, /上次采样/);
+  assert.match(zhHtml, /已登录/);
+  assert.match(zhHtml, /重新登录/);
+  assert.match(zhHtml, />刷新配额<\/button>/);
+  assert.match(zhHtml, /disabled="" title="企业号暂不支持查询配额"[^>]*>刷新配额<\/button>/);
+
+  const enHtml = accMod.render(React.createElement(AgyAccountsTab, {
+    status: snapshot,
+    locale: 'en',
+    onStatusUpdate: () => {},
+  }));
+  assert.match(enHtml, /80% · <span title="[^"]+">Resets \d{2}:\d{2}<\/span>/);
+  assert.match(enHtml, /— · <span title="[^"]+">Expired · refresh<\/span>/);
+  assert.match(enHtml, /Last sampled/);
+  assert.match(enHtml, />Refresh quota<\/button>/);
+  assert.match(enHtml, /Signed in/);
+  assert.match(enHtml, /Re-login/);
+});
+
+test('AgyAccountsTab SSR isolates single host verified account, families fallback, and disabled refresh-auth button', async () => {
+  const accMod = await loadNativeUiModule('src/ui/features/agy/AgyAccountsTab.tsx');
+  const AgyAccountsTab = accMod.exports.AgyAccountsTab as React.ComponentType<Record<string, unknown>>;
+
+  const now = Date.now();
+  const inTwoHours = now + 2 * 60 * 60_000;
+  const expiredAt = now - 60_000;
+
+  // 1. Single host account with authStatus='unknown' & authVerification='verified' (no other logged_in account to mask it)
+  //    and no acc.quota -> exercises families fallback rendering.
+  const hostOnlySnapshot = makeAgySnapshot({
+    accounts: [
+      makeAgyAccount({
+        id: 'host-only',
+        label: 'Host Only',
+        source: 'host',
+        hasSandboxHome: false,
+        authStatus: 'unknown',
+        authVerification: 'verified',
+        families: {
+          'gemini-pro': {
+            fiveHour: { remainingFraction: 0.65, resetAt: inTwoHours },
+            sevenDay: { remainingFraction: 0.3, resetAt: expiredAt },
+            consecutiveFailures: 0,
+          },
+        },
+      }),
+    ],
+  });
+
+  const hostZhHtml = accMod.render(React.createElement(AgyAccountsTab, {
+    status: hostOnlySnapshot,
+    locale: 'zh',
+    onStatusUpdate: () => {},
+  }));
+  assert.match(hostZhHtml, /data-tone="ok"/);
+  assert.match(hostZhHtml, /已登录/);
+  assert.doesNotMatch(hostZhHtml, /状态未知/);
+  assert.match(hostZhHtml, />重新登录<\/button>/);
+  assert.match(hostZhHtml, /gemini-pro \(5h\)/);
+  assert.match(hostZhHtml, /65% · <span title="[^"]+">\d{2}:\d{2} 重置<\/span>/);
+  assert.match(hostZhHtml, /gemini-pro \(7d\)/);
+  assert.match(hostZhHtml, /— · <span title="[^"]+">已过期，待刷新<\/span>/);
+
+  const hostEnHtml = accMod.render(React.createElement(AgyAccountsTab, {
+    status: hostOnlySnapshot,
+    locale: 'en',
+    onStatusUpdate: () => {},
+  }));
+  assert.match(hostEnHtml, /Signed in/);
+  assert.doesNotMatch(hostEnHtml, /Unknown/);
+  assert.match(hostEnHtml, />Re-login<\/button>/);
+  assert.match(hostEnHtml, /65% · <span title="[^"]+">Resets \d{2}:\d{2}<\/span>/);
+  assert.match(hostEnHtml, /— · <span title="[^"]+">Expired · refresh<\/span>/);
+
+  // 2. Disabled account disables both "刷新配额" and "刷新状态".
+  const disabledSnapshot = makeAgySnapshot({
+    accounts: [
+      makeAgyAccount({
+        id: 'disabled-acc',
+        label: 'Disabled',
+        enabled: false,
+        authStatus: 'logged_in',
+      }),
+    ],
+  });
+  const disabledHtml = accMod.render(React.createElement(AgyAccountsTab, {
+    status: disabledSnapshot,
+    locale: 'zh',
+    onStatusUpdate: () => {},
+  }));
+  assert.match(disabledHtml, /disabled=""[^>]*>刷新配额<\/button>/);
+  assert.match(disabledHtml, /disabled=""[^>]*>刷新状态<\/button>/);
+});

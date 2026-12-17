@@ -35,12 +35,58 @@ export function bucketDisplay(bucket: QuotaBucketState | undefined, now: number)
   return `${Number((fraction * 100).toFixed(1))}%`
 }
 
+const DAY_MS = 24 * 60 * 60_000
+
+export function formatBucketResetAt(
+  resetAt: number | undefined,
+  now: number,
+  locale: 'zh' | 'en',
+): { text: string; title: string } | undefined {
+  if (resetAt == null || !Number.isFinite(resetAt) || resetAt <= 0) return undefined
+  const tag = locale === 'zh' ? 'zh-CN' : 'en-US'
+  const date = new Date(resetAt)
+  const title = new Intl.DateTimeFormat(tag, { dateStyle: 'medium', timeStyle: 'short' }).format(date)
+  if (resetAt <= now) {
+    return {
+      text: locale === 'zh' ? '已过期，待刷新' : 'Expired · refresh',
+      title,
+    }
+  }
+  if (resetAt - now < DAY_MS) {
+    const hm = new Intl.DateTimeFormat(tag, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date)
+    return {
+      text: locale === 'zh' ? `${hm} 重置` : `Resets ${hm}`,
+      title,
+    }
+  }
+  const mdhm = new Intl.DateTimeFormat(
+    tag,
+    locale === 'zh'
+      ? { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+      : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' },
+  ).format(date)
+  return {
+    text: locale === 'zh' ? `${mdhm} 重置` : `Resets ${mdhm}`,
+    title,
+  }
+}
+
 /** Only local rendering wakes at expiry; timers never request upstream data. */
 export function nextAccountExpiry(account: AccountHealthSnapshot, now: number): number | undefined {
   const deadlines = activeCooldowns(account.families, now).map(item => item.until)
-  for (const group of account.quota?.groups ?? []) {
-    for (const bucket of [group.fiveHour, group.sevenDay]) {
-      if (bucket?.resetAt != null && Number.isFinite(bucket.resetAt) && bucket.resetAt > now) deadlines.push(bucket.resetAt)
+  const groups = account.quota?.groups
+  if (groups && groups.length > 0) {
+    for (const group of groups) {
+      for (const bucket of [group.fiveHour, group.sevenDay]) {
+        if (bucket?.resetAt != null && Number.isFinite(bucket.resetAt) && bucket.resetAt > now) deadlines.push(bucket.resetAt)
+      }
+    }
+  } else {
+    for (const state of Object.values(account.families ?? {})) {
+      if (!state) continue
+      for (const bucket of [state.fiveHour, state.sevenDay]) {
+        if (bucket?.resetAt != null && Number.isFinite(bucket.resetAt) && bucket.resetAt > now) deadlines.push(bucket.resetAt)
+      }
     }
   }
   return deadlines.length ? Math.min(...deadlines) : undefined

@@ -359,6 +359,11 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     modelRouting: cfg.modelAccountRouting,
     slotManager,
     inspectAuthStatus: inspectAccountAuthStatus,
+    onAuthObserved: (id, state) => {
+      if (accountStore.setAuthVerification(id, state === 'verified' ? 'verified' : 'unverified')) {
+        syncManagedAccounts()
+      }
+    },
     log,
   })
   const syncManagedAccounts = ({ prewarmIfFirst = false } = {}): void => {
@@ -443,7 +448,9 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     getMcpToolCatalog: collectMcpToolCatalog,
     getEnvironmentSnapshot: collectEnvironmentSnapshot,
     getActiveLoginSnapshot: () => loginManager.getPublicSnapshot(),
-    onAccountVerification: (id,status) => { accountStore.setAuthVerification(id,status); syncManagedAccounts() },
+    onAccountVerification: (id, status) => {
+      if (accountStore.setAuthVerification(id, status)) syncManagedAccounts()
+    },
     listReviewProviders,
     hasPersistedConfig: () => configStore.hasPersistedOverrides,
     onConfigPatch: patch => {
@@ -849,7 +856,12 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
         syncManagedAccounts(); return result
       },
       refreshAuth: async (id, source) => {
-        if (requireLoginProfile(id).source !== 'managed') throw new AccountLoginError('仅可接管托管账号')
+        const profile = requireLoginProfile(id)
+        if (profile.source !== 'managed') {
+          await pool.verifyAccountAuthAndRefreshCatalog(id)
+          pool.notifyStatusChange()
+          return
+        }
         if (source !== 'current' && accountStore.hasManualPendingLogin(id)) {
           await verifyManualEnterpriseLogin(id)
           pool.notifyStatusChange()

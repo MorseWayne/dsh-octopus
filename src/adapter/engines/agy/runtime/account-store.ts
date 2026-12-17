@@ -749,9 +749,11 @@ export class AccountStore {
     ]
   }
 
-  setAuthVerification(id: string, authVerification: AccountVerificationStatus): void {
+  setAuthVerification(id: string, authVerification: AccountVerificationStatus): boolean {
     const a = this.listManaged().find(a => a.id === id)
-    if (a && a.authVerification !== authVerification) this.persist(this.accounts.map(a => a.id === id ? {...a,authVerification} : a))
+    if (!a || a.authVerification === authVerification) return false
+    this.persist(this.accounts.map(acc => acc.id === id ? { ...acc, authVerification } : acc))
+    return true
   }
 
   prepareManualEnterpriseLogin(opts: { accountId?: string | undefined; label?: string | undefined; proxyUrl?: string | undefined; gcpProjectId?: string | undefined; gcpLocation?: string | undefined; bin?: string; reservedHostIds?: ReadonlySet<string> }): {accountId:string; manualCommand:string} {

@@ -1,7 +1,16 @@
 import { ACCOUNT_ID_RE } from './agy-account-validation.ts'
-import type { AccountRouteRule, ModelAccountRoutingConfig, ModelFamily } from './agy-types.ts'
+import type { AccountHealthSnapshot, AccountRouteRule, ModelAccountRoutingConfig, ModelFamily } from './agy-types.ts'
 
 export type { AccountRouteFallback, AccountRouteRule, ModelAccountRoutingConfig, ModelFamily } from './agy-types.ts'
+
+export function isAgyAccountAuthenticated(
+  account: Pick<AccountHealthSnapshot, 'authStatus' | 'authVerification'>,
+): boolean {
+  return (
+    account.authStatus === 'logged_in' ||
+    (account.authStatus === 'unknown' && account.authVerification === 'verified')
+  )
+}
 
 export const AUTO_ACCOUNT_ID = 'auto'
 export const MODEL_FAMILY_ORDER: readonly ModelFamily[] = ['gemini-pro', 'gemini-flash', 'claude', 'gpt', 'other']

@@ -117,24 +117,35 @@ export function NoticeBanner({
 export function QuotaBar({
   label,
   remainingPercent,
+  valueText,
   detail,
+  detailTitle,
 }: {
   label: string;
   remainingPercent: number;
+  valueText?: string | undefined;
   detail?: string | undefined;
+  detailTitle?: string | undefined;
 }) {
-  const clamped = Math.max(0, Math.min(100, Math.round(remainingPercent)));
-  const tone: Tone = clamped <= 0 ? 'danger' : clamped <= 20 ? 'warn' : 'ok';
+  const safePercent = Number.isFinite(remainingPercent) ? Math.max(0, Math.min(100, remainingPercent)) : 0;
+  const clamped = Math.round(safePercent);
+  const tone: Tone = safePercent <= 0 ? 'danger' : safePercent <= 20 ? 'warn' : 'ok';
   return (
     <div className="oct-ds-stack" style={{ gap: 4 }}>
       <div className="oct-ds-row">
         <span className="oct-ds-hint">{label}</span>
         <span className="oct-ds-hint oct-ds-num">
-          {clamped}%{detail ? ` · ${detail}` : ''}
+          {valueText ?? `${clamped}%`}
+          {detail ? (
+            <>
+              {' · '}
+              <span title={detailTitle}>{detail}</span>
+            </>
+          ) : null}
         </span>
       </div>
       <div className="oct-ds-bar-track">
-        <div className="oct-ds-bar-fill" data-tone={tone} style={{ width: `${clamped}%` }} />
+        <div className="oct-ds-bar-fill" data-tone={tone} style={{ width: `${safePercent}%` }} />
       </div>
     </div>
   );

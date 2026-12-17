@@ -1,6 +1,7 @@
 import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import ReactDOM from 'react-dom';
+import { isAgyAccountAuthenticated } from '../../../core/agy-account-routing.ts';
 import { MIRROR_TOOL_NAME } from '../../../core/agy-types.ts';
 import { effortLabel } from '../../../core/agy-effort.ts';
 import { DisclosureRow, StateDot, TerminalBlock } from '../../dsh-primitives.tsx';
@@ -59,7 +60,7 @@ function AgyHeaderWidget({ sessionId }: SlotOwnerProps) {
     ? 'danger'
     : attentionText
       ? 'warn'
-      : current || activeAcc?.authStatus === 'logged_in'
+      : current || (activeAcc ? isAgyAccountAuthenticated(activeAcc) : false)
         ? 'ok'
         : 'neutral';
 
