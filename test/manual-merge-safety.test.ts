@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { closeSync, openSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fixture } from './fixtures/agent-merge.ts';
@@ -161,18 +161,26 @@ for (const automatic of [false, true]) test('same-path worker edit does not prov
   assert.ok(existsSync(wt.path));
 });
 
-test('safe cleanup uses the batch proof even for dirty accepted snapshots and persists the receipt', async t => {
+test('safe cleanup retains non-setup links, skips ignored output and persists the receipt for a dirty accepted snapshot', async t => {
   const f = await task(t);
+  writeFileSync(join(f.wt.path, '.gitignore'), 'private\nlib/\n');
   const result = await f.publish(f.members);
   writeFileSync(join(f.wt.path, 'private'), 'ignored');
+  mkdirSync(join(f.wt.path, 'lib'));
+  writeFileSync(join(f.wt.path, 'lib/index.js'), 'generated');
+  const link = join(f.wt.path, 'local-link');
+  symlinkSync('private', link);
+  assert.equal((await f.clean(result)).items[0].reason, 'source_changed');
   assert.deepEqual((await f.tools.cleanupWorktreesAction({ mode: 'safe' })).cleaned, []);
-  unlinkSync(join(f.wt.path, 'private'));
+  assert.equal(readFileSync(link, 'utf8'), 'ignored');
+  unlinkSync(link);
   const state = cold(f);
   state.mode = 'read-only';
   assert.deepEqual((await f.tools.cleanupWorktreesAction({ mode: 'safe' })).cleaned, []);
   state.mode = 'workspace-write';
   const cleaned = await f.tools.cleanupWorktreesAction({ mode: 'safe' });
   assert.deepEqual(cleaned.cleaned, ['test'], JSON.stringify(cleaned.skipped));
+  assert.ok(!existsSync(f.wt.path));
   const saved = f.build().tracker.get(f.id)?.worktree;
   assert.ok(saved?.directoryRemovedAt);
   assert.equal(saved.agentMerge?.cleanup, 'removed');

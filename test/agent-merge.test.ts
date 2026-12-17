@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parseLocalAgentsConfig } from '../src/core/local-agents.ts';
@@ -63,7 +63,7 @@ test('legacy switches have no effects, cross-session members squash once with no
   assert.deepEqual(f.notices, []);
 });
 
-test('cleanup verifies the batch, ignored files, head, index and working tree per member and can be retried', async t => {
+test('cleanup skips ignored files but rechecks the batch, working tree and index per member on retry', async t => {
   const f = fixture(t);
   const a = await f.start('first', 'one'), b = await f.start('second', 'two');
   f.finish(a.id); f.finish(b.id);
@@ -73,41 +73,59 @@ test('cleanup verifies the batch, ignored files, head, index and working tree pe
   const clean = (extra = {}) => f.request({ action: 'cleanup', members, commit, batchId, ...extra });
   assert.deepEqual((await clean({ commit: f.base })).items.map(i => i.status), ['retained', 'retained']);
   writeFileSync(join(b.wt.path, 'private'), 'ignored');
+  writeFileSync(join(b.wt.path, 'after'), 'untracked');
   const result = await clean();
   assert.deepEqual(result.items.map(i => i.status), ['removed', 'retained'], JSON.stringify(result));
+  assert.equal(result.items[1].reason, 'source_changed');
   assert.ok(!existsSync(a.wt.path));
   assert.throws(() => f.git(f.repo, 'rev-parse', 'refs/heads/' + a.wt.branch));
-  unlinkSync(join(b.wt.path, 'private'));
+  unlinkSync(join(b.wt.path, 'after'));
+  writeFileSync(join(b.wt.path, '.gitignore'), 'private\nmore\n');
+  assert.equal((await clean()).items[1].reason, 'source_changed');
+  f.git(b.wt.path, 'restore', '.gitignore');
   writeFileSync(join(b.wt.path, 'two'), 'new');
-  assert.equal((await clean()).items[1].status, 'retained');
+  assert.equal((await clean()).items[1].reason, 'source_changed');
   writeFileSync(join(b.wt.path, 'two'), 'fixture text\n');
   f.git(b.wt.path, 'add', 'two');
-  assert.equal((await clean()).items[1].status, 'retained');
+  assert.equal((await clean()).items[1].reason, 'source_changed');
   f.git(b.wt.path, 'restore', '--staged', 'two');
   const restarted = f.build();
   const retried = await f.request({ action: 'cleanup', members, commit, batchId }, restarted);
   assert.deepEqual(retried.items.map(i => i.status), ['removed', 'removed'], JSON.stringify(retried));
+  assert.ok(!existsSync(b.wt.path));
   assert.equal(restarted.tracker.turnResult(b.id, 1)?.agentMerge?.commit, commit);
   assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), commit);
 });
 
-test('isolated opt-in survives restart, cleanup failure does not undo the commit or delete a different run', async t => {
+test('automatic cleanup after restart retains late files and removes ignored build output only for the right run', async t => {
   const f = fixture(t);
+  writeFileSync(join(f.repo, '.gitignore'), 'private\nlib/\n');
+  f.git(f.repo, 'commit', '-qam', 'ignore build output');
   const a = await f.start('first', 'one'), b = await f.start('second', 'two');
+  writeFileSync(join(b.wt.path, 'private'), 'ignored');
+  mkdirSync(join(b.wt.path, 'lib'));
+  writeFileSync(join(b.wt.path, 'lib/index.js'), 'generated');
   f.finish(a.id); f.finish(b.id);
-  writeFileSync(join(a.wt.path, 'private'), 'keep');
   assert.equal((await f.request({ action: 'settings', autoCleanup: true })).autoCleanup, true);
   const host = f.build();
   assert.equal((await f.request({ action: 'settings' }, host)).autoCleanup, true);
+  const update = host.tracker.updateWorktrees.bind(host.tracker);
+  t.mock.method(host.tracker, 'updateWorktrees', (changes: Parameters<typeof update>[0]) => {
+    update(changes);
+    if (changes[0]?.runId === a.id && changes[0].worktree.agentMerge?.verified)
+      writeFileSync(join(a.wt.path, 'after'), 'keep');
+  });
   const failed = await f.publish([a.member], 'main', host);
   assert.equal(failed.ok, true);
   assert.equal(failed.items[0].status, 'retained');
+  assert.equal(failed.items[0].reason, 'source_changed');
   assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), failed.commit);
-  assert.equal(readFileSync(join(a.wt.path, 'private'), 'utf8'), 'keep');
+  assert.equal(readFileSync(join(a.wt.path, 'after'), 'utf8'), 'keep');
   const other = await f.publish([b.member], 'main', host);
   assert.equal(other.items[0].status, 'removed', JSON.stringify(other));
   assert.ok(!existsSync(b.wt.path));
-  unlinkSync(join(a.wt.path, 'private'));
+  assert.equal(f.git(f.repo, 'ls-tree', 'HEAD', 'private', 'lib'), '');
+  unlinkSync(join(a.wt.path, 'after'));
   const clean = (batchId: string) => f.request({ action: 'cleanup', members: [a.member], commit: failed.commit, batchId }, host);
   assert.equal((await clean(other.batchId)).items[0].reason, 'invalid_receipt');
   assert.equal((await clean(failed.batchId)).items[0].reason, 'target_changed');

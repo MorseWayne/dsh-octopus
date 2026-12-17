@@ -339,13 +339,16 @@ export async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOpt
   return { main, worker: head, tree, index, mergedTree, external };
 }
 
-async function assertOrdinaryIndex(cwd: string, env = process.env, includeOthers = false) {
-  const files = await workspaceGit(cwd, ['ls-files', '-v', '--stage', '-z', ...(includeOthers ? ['--others'] : [])], env);
+async function assertOrdinaryIndex(cwd: string, env = process.env, untracked: 'none' | 'all' | 'non-ignored' = 'none') {
+  const args = ['ls-files', '-v', '--stage', '-z'];
+  if (untracked !== 'none') args.push('--others');
+  if (untracked === 'non-ignored') args.push('--exclude-standard');
+  const files = await workspaceGit(cwd, args, env);
   const unmerged = files.stdout.split('\0').filter(row => /^. [0-7]{6} [a-f0-9]+ [123]\t/.test(row));
   if (unmerged.length) throw new CheckoutConflict([...new Set(unmerged.map(row => row.slice(row.indexOf('\t') + 1)))]);
   const others: string[] = [];
   for (const row of files.stdout.split('\0')) {
-    if (includeOthers && row.startsWith('? ')) others.push(row.slice(2));
+    if (untracked !== 'none' && row.startsWith('? ')) others.push(row.slice(2));
     else if (row && (!row.startsWith('H ') || row.startsWith('H 160000'))) throw new Error('unsupported_index');
   }
   return others;
@@ -650,7 +653,7 @@ export async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, ba
   await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path, info.openCodeNative);
   const targetRef = info.agentMerge && (info.mergedVia === 'agent' || info.agentMerge.manual || info.agentMerge.targetBranch) ? (await reviewTarget(info)).oid
     : info.baseBranch && info.baseBranch !== 'HEAD' ? 'refs/heads/' + info.baseBranch : 'HEAD';
-  const extra = await assertOrdinaryIndex(info.path, process.env, true);
+  const extra = await assertOrdinaryIndex(info.path, process.env, 'all');
   const ref = 'refs/heads/' + info.branch;
   const [worker, main] = await checkoutFields(info.repoRoot, [[ref], [targetRef]]);
   if (!main) throw new Error('checkout_changed');
@@ -689,11 +692,11 @@ export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualPro
     if (!cleanup) return;
     await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path, info.openCodeNative);
     await assertPublishedBaseline(info, source.head, commit);
-    // Reconstruct the accepted file set without writing the source index. Any
-    // unaccounted file (including ignored files) prevents deletion.
+    // Compare non-ignored extras against the accepted tree without writing the source index.
+    // Directory-only ignore rules can still expose setup symlinks such as node_modules.
     const env = { ...opts.env, GIT_INDEX_FILE: join(opts.dir, 'accepted') };
     await workspaceGit(info.path, ['read-tree', proof.tree], env);
-    const extra = await assertOrdinaryIndex(info.path, env, true);
+    const extra = await assertOrdinaryIndex(info.path, env, 'non-ignored');
     if (extra.some(path => !isSetupLink(info, path))) throw new Error('checkout_has_local_files');
   });
 }
