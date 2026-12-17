@@ -24,7 +24,7 @@ DSH 0.3.0-rc.4 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 ## 本机 CLI Agent 协同（Codex / AGY / OpenCode / Generic ACP）
 
-`local_agent_status`、`local_agent_delegate`、`local_agent_result`、`local_agent_cancel` 与 `local_agent_worktree` 共用本机调度与任务记录，独立于 DSH 原生子助手及 `jobs`。已彻底移除阻塞式 `local_agent_wait`：普通对话派单后自然结束本轮进入 `idle`，允许用户随时插话，后台结果通过完成通知与 `wakeOnResult` 自动唤醒会话；Goal 模式通过 [goal-turn-hold.ts](../src/adapter/dsh/goal-turn-hold.ts) 挂接 DSH `agent/turn-stopping`，仅在存在激活 Goal 且有运行中后台任务时保持轮次边界，不消耗 Goal 轮次，并在后台结算或任何用户/系统消息进入收件箱时立即放行。所有投递、分页与 AGY 反向 MCP 内联预算统一收敛于 [local-agent-delivery.ts](../src/core/local-agent-delivery.ts)（通知内联 16 KiB、AGY 反向 MCP 32 KiB、总控分页 28 KiB、直连分页 64 KiB）。
+`local_agent_status`、`local_agent_delegate`、`local_agent_result`、`local_agent_cancel` 与 `local_agent_worktree` 共用本机调度与任务记录，独立于 DSH 原生子助手及 `jobs`。已彻底移除阻塞式 `local_agent_wait`：普通对话派单后自然结束本轮进入 `idle`，允许用户随时插话，后台结果通过完成通知与 `wakeOnResult` 自动唤醒会话；Goal 模式通过 [goal-turn-hold.ts](../src/adapter/dsh/goal-turn-hold.ts) 挂接 DSH `agent/turn-stopping`，仅在存在激活 Goal 且有运行中后台任务时保持轮次边界，不消耗 Goal 轮次，并在后台结算或任何用户/系统消息进入收件箱时立即放行。所有投递、分页与 AGY 反向 MCP 内联预算统一收敛于 [local-agent-delivery.ts](../src/core/local-agent-delivery.ts)（通知内联 16 KiB、AGY 反向 MCP 9,600 B 与分页 8 KiB、非 AGY 总控分页 28 KiB、直连分页 64 KiB）。
 
 - [检测](../src/adapter/dsh/local-agent-discovery.ts)读取已保存的配置。[诊断](../src/core/executor-diagnostics.ts)区分草稿、实际路径、身份和额度。Codex、OpenCode 使用通用命令路径。内置 [AGY 引擎](../src/adapter/engines/agy/engine.ts)只读取自身的 `agyBin`，按模型组检查额度。
 - [场景路由](../src/ui/ScenarioRoutes.tsx)统一编辑内置代理的 `autoParticipate`。Codex、AGY 缺省为真，OpenCode 缺省为假。派单探测、自动排序、例外规则和推荐填表都按参与范围过滤。点名和场景主备仍可选已退出的代理。手动检测保留完整目录，宿主返回状态时按当前配置补充参与设置，改变参与范围无需清空模型缓存。第三方适配器仍遵循清单。

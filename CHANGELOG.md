@@ -4,6 +4,20 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-18
+
+### Added
+- **Workbench on-demand full-output loading**: Added `GET /api/octopus/runs?runId=...&turn=...&include=result` backed by `tracker.turnResult(runId, turn, includeArchived)`, progressive expansion for huge outputs (`>200,000` chars, initial `64,000` shown), expired/error retry states, paged char/offset UI badges, and full-output preference in `commitHandoff`.
+- **Byte-bounded `local_agent_brief(read)` pagination & snapshot fitting**: Added `formatBriefPage` for exact UTF-8 byte-bounded brief reads, `capForegroundReply` for metadata-preserving foreground reply capping, and progressive in-flight snapshot budget fitting in `formatLiveResult`.
+
+### Changed
+- **DSH `0.3.0-rc.4` host compatibility**: Updated `engines.dsh`, `peerDependencies`, `devDependencies`, `VERIFIED_DSH`, `cordis` (`~4.2.1`), `schemastery` (`~3.20.1`), and `cosmokit` (`1.10.1`) for DSH `0.3.0-rc.4`, and excluded the `computer-use` skill and `cua` / `cua_run_code` tools from Octopus Coordinator presets and prompt governance.
+- **Linux-only platform declaration**: Declared `"os": ["linux"]` in `package.json` and documented Linux-only host support (native Windows and macOS unsupported; Windows users should run DSH in WSL2) across package metadata, marketplace locales, detail pages, and bilingual READMEs.
+- **AGY reverse-MCP budget alignment**: Lowered AGY reverse-MCP inline and pagination budgets below the AGY CLI ~10 KiB spill threshold (`LOCAL_AGENT_MCP_INLINE_BYTES = 9,600 B`, `AGY_RESULT_PAGE_BYTES = 8,192 B`, `AGY_WORKTREE_PAGE_BYTES = 8,192 B`, `AGY_MCP_READ_INLINE_BYTES = 9,000 B`, `AGY_MCP_READ_HISTORY_INLINE_BYTES = 9,000 B`).
+
+### Security
+- **ACP answer cap & linear-time URL redaction**: Enforced a 1 MiB answer truncation cap (`MAX_ANSWER_CHARS`) in the ACP turn runner and replaced regex userinfo matching with linear-time O(N) RFC 3986 URL credential redaction (`redactUrlCredentials`).
+
 ## [3.2.0] - 2026-12-17
 
 ### Breaking / Tool Contract Changes
@@ -29,4 +43,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.3.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.1.0...v3.2.0

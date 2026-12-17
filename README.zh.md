@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[![Version 3.0.2](https://img.shields.io/badge/version-3.0.2-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.0.2) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
+[![Version 3.3.0](https://img.shields.io/badge/version-3.3.0-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.3.0) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) ![Linux only](https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
 
 **在 DeepSeek Harness（DSH）里把任务交给 Codex CLI、内置 Antigravity（AGY）或 OpenCode，直接在网页里看进度、审差异、合入代码。**
 
@@ -10,16 +10,16 @@
 
 [快速上手](#快速上手) · [选择会话模式](#选择会话模式) · [并行改代码](#并行改代码) · [接入代理](#接入代理) · [常见问题](#常见问题)
 
-> **3.0.2 使用变化**：标准模式按你的要求派单，**Octopus 总控**主动拆分任务并验收。在 **工作方式** 切换新会话默认模式，在 **会话管理** 找回之前的任务。OpenCode 现在可以在只读任务中列文件、搜代码，无需开放 Shell。
+> **3.3.0 使用变化**：适配 **DSH `0.3.0-rc.4`** 并明确**仅支持 Linux 主机**；任务工作台支持按需加载完整输出与超长输出渐进展开，同时对齐 AGY 反向 MCP 内联与分页预算及简要上下文分页。
 
 ## 快速上手
 
 ### 1. 安装并接入一个 Agent
 
-本版适配 **DSH `0.3.0-rc.4`** 和 **Node.js 24 或更高版本**。已安装 3.0.2 可以跳过命令。要安装与本文一致的版本，在运行 DSH 的机器上执行：
+本版适配 **DSH `0.3.0-rc.4`** 和 **Node.js 24 或更高版本**，且**仅支持 Linux 主机**（不支持原生 Windows 和 macOS；Windows 用户请在 WSL2 中运行 DSH）。已安装 3.3.0 可以跳过命令。要安装与本文一致的版本，在运行 DSH 的 Linux 主机上执行：
 
 ```bash
-git clone --depth 1 --branch v3.0.2 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.3.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus
 npm ci
 npm run build
@@ -56,7 +56,7 @@ dsh plugin --profile web add "link:$PWD"
 | 平时让主助手直接做，必要时找帮手 | **标准模式** | 主助手保留开发工具。你明确要求派单时，它才委派给本地 Agent。 |
 | 把一个目标交给主助手，由它拆分、跟进和验收 | **Octopus 总控** | 总控负责规划、抽查和审阅，把代码实现和大范围调研委派给本地 Agent。总控不能直接编辑文件、批量检索、启动原生子代理或工作流，也不能调用 `job_*` 工具。 |
 
-**总控的 Shell 权限**。DSH 默认在非 Windows 主机提供 `bash`，在 Windows 提供 `pwsh`。总控仅可在主工作区进行轻量检查、Git 操作（查看状态、提交、推送、打标）、构建和发布。总控指令明确禁止借 Shell 修改业务代码或绕过委派。命令仍受 DSH 宿主的沙箱和审批设置约束。
+**总控的 Shell 权限**。DSH 在 Linux 主机提供 `bash`。总控仅可在主工作区进行轻量检查、Git 操作（查看状态、提交、推送、打标）、构建和发布。总控指令明确禁止借 Shell 修改业务代码或绕过委派。命令仍受 DSH 宿主的沙箱和审批设置约束。
 
 打开 **调度中心 → 工作方式 → 新会话默认模式**：
 
@@ -171,10 +171,10 @@ dsh plugin --profile web add "link:$PWD"
 
 ## 安装与升级
 
-在插件市场搜索 **DSH Octopus**，安装前核对版本和宿主要求。如果 [npm](https://www.npmjs.com/package/dsh-octopus) 已提供目标版本，也可以在 **插件 → 添加插件** 输入 `dsh-octopus@3.2.0`，或使用以下命令。若提示版本不存在，请按[快速上手](#快速上手)从 Git 标签安装，不要用旧版 `latest` 代替。
+在插件市场搜索 **DSH Octopus**，安装前核对版本和宿主要求。如果 [npm](https://www.npmjs.com/package/dsh-octopus) 已提供目标版本，也可以在 **插件 → 添加插件** 输入 `dsh-octopus@3.3.0`，或使用以下命令。若提示版本不存在，请按[快速上手](#快速上手)从 Git 标签安装，不要用旧版 `latest` 代替。
 
 ```bash
-dsh plugin --profile web add dsh-octopus@3.2.0
+dsh plugin --profile web add dsh-octopus@3.3.0
 ```
 
 **升级说明**：从 2.x 升级时请核对暂停的旧 DSH 目标和 OpenCode 绑定，重新选择本地模型。旧 V3 委派偏好仍保留，但不决定主助手角色。旧包名为 `dsh-team-router`，当前包名为 `dsh-octopus`。默认数据目录为 `~/.dsh/storages/octopus/`，内置 AGY 使用其下的 `agy-acp/`。在目标目录尚不存在等条件满足时，插件会尝试一次性迁移旧目录，不会合并两份现有数据。切换到内置 AGY 前先停用独立的 `@morsewayne/dsh-agy-acp`，避免由独立插件继续接管入口。

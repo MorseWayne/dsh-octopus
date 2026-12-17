@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh.md)
 
-[![Version 3.0.2](https://img.shields.io/badge/version-3.0.2-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.0.2) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
+[![Version 3.3.0](https://img.shields.io/badge/version-3.3.0-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.3.0) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) ![Linux only](https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
 
 **Delegate to Codex CLI, embedded Antigravity (AGY), or OpenCode from DeepSeek Harness (DSH). Follow each task, review diffs, and merge changes in the same web interface.**
 
@@ -10,16 +10,16 @@ Suppose a page keeps retrying requests after a login expires. Send one agent to 
 
 [Quick start](#quick-start) · [Choose a session mode](#choose-a-session-mode) · [Parallel edits](#parallel-edits) · [Connect an agent](#connect-an-agent) · [Troubleshooting](#troubleshooting)
 
-> **What's new in 3.0.2:** Standard delegates on request. **Octopus Coordinator** splits tasks and reviews the results. Choose a default for new sessions in **Work style**, find past tasks in **Sessions**, and let OpenCode list files and search code without granting shell access.
+> **What's new in 3.3.0:** Targets **DSH `0.3.0-rc.4`** on **Linux hosts only**, adds Workbench on-demand full-output loading with progressive expansion for huge outputs, and aligns AGY reverse-MCP inline and pagination budgets alongside brief pagination.
 
 ## Quick start
 
 ### 1. Install and connect one agent
 
-This version targets **DSH `0.3.0-rc.4`** and **Node.js 24 or later**. Already on 3.0.2? Skip the commands. Otherwise, run these on the machine hosting DSH to install the version described here:
+This version targets **DSH `0.3.0-rc.4`**, **Node.js 24 or later**, and **Linux hosts only** (native Windows and macOS are not supported; Windows users should run DSH in WSL2). Already on 3.3.0? Skip the commands. Otherwise, run these on the Linux machine hosting DSH to install the version described here:
 
 ```bash
-git clone --depth 1 --branch v3.0.2 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.3.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus
 npm ci
 npm run build
@@ -56,7 +56,7 @@ Open **Dispatch Center → Workbench** to see which agent and model took the tas
 | Work directly with your assistant and bring in help when needed | **Standard** | The assistant keeps its development tools and delegates only when you ask. |
 | Give the assistant a goal and let it split, assign, and review the work | **Octopus Coordinator** | The coordinator plans, spot-checks, and reviews. It delegates implementation and broad research to local agents. Direct file editing, bulk search, native subagents, workflows and `job_*` controls are unavailable. |
 
-**Coordinator shell access.** DSH provides `bash` by default on non-Windows hosts and `pwsh` on Windows. The coordinator may use it only for light checks, Git operations (status, commit, push, tag), builds and releases in the main workspace. It must never use shell commands to change code or bypass delegation. This usage rule is part of the coordinator instructions. DSH applies its usual sandbox and approval settings to commands.
+**Coordinator shell access.** DSH provides `bash` on Linux hosts. The coordinator may use it only for light checks, Git operations (status, commit, push, tag), builds and releases in the main workspace. It must never use shell commands to change code or bypass delegation. This usage rule is part of the coordinator instructions. DSH applies its usual sandbox and approval settings to commands.
 
 Open **Dispatch Center → Work style → Default mode for new sessions**:
 
@@ -173,10 +173,10 @@ Use `local_agent_status` to inspect capabilities and active session concurrency,
 
 ## Installation and upgrades
 
-Search for **DSH Octopus** in the plugin market and check the version and host requirements. If the target version is available on [npm](https://www.npmjs.com/package/dsh-octopus), enter `dsh-octopus@3.2.0` in **Plugins → Add plugin**, or use the command below. If the version isn't available, follow the [quick start](#quick-start) to install the Git tag rather than substituting an older `latest` release.
+Search for **DSH Octopus** in the plugin market and check the version and host requirements. If the target version is available on [npm](https://www.npmjs.com/package/dsh-octopus), enter `dsh-octopus@3.3.0` in **Plugins → Add plugin**, or use the command below. If the version isn't available, follow the [quick start](#quick-start) to install the Git tag rather than substituting an older `latest` release.
 
 ```bash
-dsh plugin --profile web add dsh-octopus@3.2.0
+dsh plugin --profile web add dsh-octopus@3.3.0
 ```
 
 **Upgrading:** From 2.x, check paused DSH-native routes and replace legacy OpenCode bindings with signed-in local models. Older V3 preferences are retained but no longer select the assistant's role. The former package was `dsh-team-router`; the current package is `dsh-octopus`. State defaults to `~/.dsh/storages/octopus/`, with embedded AGY under `agy-acp/`. Eligible legacy directories migrate once if the destination doesn't exist. Octopus won't merge two existing stores. To use embedded AGY, disable standalone `@morsewayne/dsh-agy-acp` first; otherwise the standalone plugin can retain control of the integration.
