@@ -1,5 +1,8 @@
-/** Public capabilities of a coordinator, shared by the DSH and ACP tool catalogs. */
+/** Public capabilities and canonical prompt constants of an Octopus Coordinator. */
 export const COORDINATOR_PRESET = 'octopus-coordinator';
+
+/** Concise deterministic identity text replacing `harness:identity` for live root coordinator sessions. */
+export const COORDINATOR_IDENTITY_TEXT = 'You are the Octopus Coordinator running on DeepSeek Harness.';
 
 export const COORDINATOR_WAIT_GUIDANCE =
   'Do independent work first. Only when blocked solely on background turns, call local_agent_wait alone in a step with all turns [{run_id, turn}] from their receipts. ' +

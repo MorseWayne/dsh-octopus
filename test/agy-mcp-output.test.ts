@@ -104,9 +104,32 @@ test('inline budget boundaries, disabled limits and expiry cleanup', async t => 
 test('shell_jobs routes ordinary local commands to run_command and host-dependent operations to DSH', () => {
   const policy = resolveEffectiveMcpToolPolicy();
   assert.equal(policy.replace.shell_jobs, 'replace');
-  const [guidance] = buildActiveReplacementGuidance(policy, new Set(['bash']));
-  assert.match(guidance!, /run_command.*ordinary local or read-only/);
-  assert.match(guidance!, /Git commits or pushes.*authenticated remote.*HOME credentials.*runtime environment variables.*mcp_dsh-tools_bash.*project working directory/);
-  assert.match(guidance!, /mcp_dsh-tools_job_.*DSH-managed background jobs/);
-  assert.match(guidance!, /isolated account HOME/);
+  const [withJobs] = buildActiveReplacementGuidance(policy, new Set(['bash', 'job_output', 'job_list', 'job_kill']));
+  assert.match(withJobs!, /run_command.*ordinary local or read-only/);
+  assert.match(withJobs!, /Git commits or pushes.*authenticated remote.*HOME credentials.*runtime environment variables.*mcp_dsh-tools_bash.*project working directory/);
+  assert.match(withJobs!, /mcp_dsh-tools_job_.*DSH-managed background jobs/);
+  assert.match(withJobs!, /isolated account HOME/);
+
+  const [bashOnly] = buildActiveReplacementGuidance(policy, new Set(['bash']));
+  assert.match(bashOnly!, /run_command.*ordinary local or read-only/);
+  assert.match(bashOnly!, /mcp_dsh-tools_bash.*project working directory/);
+  assert.doesNotMatch(bashOnly!, /mcp_dsh-tools_job_/);
+  assert.match(bashOnly!, /isolated account HOME/);
+
+  const [pwshOnly] = buildActiveReplacementGuidance(policy, new Set(['pwsh']));
+  assert.match(pwshOnly!, /mcp_dsh-tools_pwsh.*project working directory/);
+  assert.doesNotMatch(pwshOnly!, /mcp_dsh-tools_bash|mcp_dsh-tools_job_/);
+
+  const filePolicy = resolveEffectiveMcpToolPolicy({
+    replace: { file_ops: 'replace', planning_schedule: 'replace', shell_jobs: 'native', subagents: 'native' },
+  });
+  const fileReadOnly = buildActiveReplacementGuidance(filePolicy, new Set(['read']));
+  assert.equal(fileReadOnly.length, 1);
+  assert.match(fileReadOnly[0]!, /mcp_dsh-tools_read.*read_file/);
+  assert.doesNotMatch(fileReadOnly[0]!, /write|edit|glob|grep|ops_/);
+
+  const planPartial = buildActiveReplacementGuidance(filePolicy, new Set(['todo_write']));
+  assert.equal(planPartial.length, 1);
+  assert.match(planPartial[0]!, /mcp_dsh-tools_todo_write.*update_steps/);
+  assert.doesNotMatch(planPartial[0]!, /ask_user_question|schedule/);
 });

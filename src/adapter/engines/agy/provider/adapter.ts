@@ -511,19 +511,30 @@ export class AcpAdapter extends LlmAdapter {
       })
       let pendingSystemHash: string | null = null
       let pendingSystemText: string | null = null
+      let pendingSystemSectionHashes: Readonly<Record<string, string>> | null = null
       let promptBlocks = baseBlocks
       if (preparedSystem) {
         if (created || session.appliedSystemHash === null) {
           promptBlocks = [buildSystemPromptBlock(preparedSystem.append, false), ...baseBlocks]
           pendingSystemHash = preparedSystem.hash
           pendingSystemText = preparedSystem.append
+          pendingSystemSectionHashes = preparedSystem.sectionHashes ?? null
         } else if (session.appliedSystemHash !== preparedSystem.hash) {
           promptBlocks = [
-            buildSystemPromptUpdateBlock(session.appliedSystemText, preparedSystem.append, session.appliedSystemBlockHashes),
+            buildSystemPromptUpdateBlock(
+              session.appliedSystemText,
+              preparedSystem.append,
+              session.appliedSystemBlockHashes,
+              {
+                previousSectionHashes: session.appliedSystemSectionHashes,
+                next: preparedSystem,
+              },
+            ),
             ...baseBlocks,
           ]
           pendingSystemHash = preparedSystem.hash
           pendingSystemText = preparedSystem.append
+          pendingSystemSectionHashes = preparedSystem.sectionHashes ?? null
         }
       }
 
@@ -532,7 +543,7 @@ export class AcpAdapter extends LlmAdapter {
       checkCoordinator(session)
       const launch = { client, session, policy, targetModel, targetMode }
       const { rec, turn } = this.startRecording(launch, promptBlocks, driveMode, options.signal, pendingSystemHash,
-        !crashRetried && !cfg.mcpBridge, pendingSystemText)
+        !crashRetried && !cfg.mcpBridge, pendingSystemText, pendingSystemSectionHashes)
 
       // Peek first item before yielding so quota/429/geo failover and pre-output crash recovery stay seamless.
       // Never fail over on TOS_VIOLATION to avoid cascading bans across backup accounts.
@@ -584,6 +595,7 @@ export class AcpAdapter extends LlmAdapter {
     pendingSystemHash?: string | null,
     canRecoverApproval = false,
     pendingSystemText?: string | null,
+    pendingSystemSectionHashes?: Readonly<Record<string, string>> | null,
   ) {
       const { client, session, policy, targetModel, targetMode } = launch
       const sessionKey = session.dshSessionKey
@@ -716,7 +728,9 @@ export class AcpAdapter extends LlmAdapter {
             rec.fail(err, noAccountFailover)
             return
           }
-          if (pendingSystemHash) this.deps.pool.recordAppliedSystemHash(session, pendingSystemHash, pendingSystemText)
+          if (pendingSystemHash) {
+            this.deps.pool.recordAppliedSystemHash(session, pendingSystemHash, pendingSystemText, pendingSystemSectionHashes)
+          }
           if (reason.kind === 'stop') this.deps.pool.reportAccountSuccess(session.accountId, targetModel)
           this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: !cancelled })
           // Release active turn slot synchronously BEFORE waking consumers to prevent next-turn race.

@@ -107,6 +107,7 @@ export interface ManagedAcpSession {
   appliedSystemHash?: string | null | undefined
   appliedSystemText?: string | null | undefined
   appliedSystemBlockHashes?: string[] | null | undefined
+  appliedSystemSectionHashes?: Record<string, string> | null | undefined
   appliedCompactionId?: string | null | undefined
   contextUsed: number | null
   contextSize: number

@@ -247,7 +247,7 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
     description: '用 DSH 的 bash 与 job_* 执行命令和管理后台任务。Git 需要 DSH 运行用户的作者信息或凭据助手时，选「DSH 替代」',
     nativeLabel: 'run_command / manage_task',
     defaultMode: 'replace',
-    tools: ['bash', 'job_output', 'job_list', 'job_kill'],
+    tools: ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill'],
     defaultLazyTools: ['job_output', 'job_list', 'job_kill'],
     replacementGuidance:
       'Use Antigravity’s native `run_command` for ordinary local or read-only commands that need no host credentials or DSH runtime environment variables. For Git commits or pushes, authenticated remote operations, or commands that depend on host HOME credentials or DSH runtime environment variables, use `mcp_dsh-tools_bash` in the project working directory. Use `mcp_dsh-tools_job_*` for DSH-managed background jobs. The native terminal may use an isolated account HOME.',
@@ -518,6 +518,186 @@ export function validateMcpToolPolicyInput(
   return { ok: true, value: compactMcpToolPolicy(out) ?? {} }
 }
 
+function joinNaturalList(items: readonly string[], conjunction: 'and' | 'or'): string {
+  if (items.length <= 1) return items[0] ?? ''
+  if (items.length === 2) return `${items[0]} ${conjunction} ${items[1]}`
+  return `${items.slice(0, -1).join(', ')}, ${conjunction} ${items[items.length - 1]}`
+}
+
+const FILE_OPS_CLASSIC_TOOLS = ['read', 'write', 'edit', 'glob', 'grep'] as const
+const SHELL_TOOLS = ['bash', 'pwsh'] as const
+const JOB_TOOLS = ['job_output', 'job_list', 'job_kill'] as const
+const SCHEDULE_TOOLS = ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'] as const
+
+function buildFileOpsReplacementGuidance(
+  group: ReplaceGroupMeta,
+  eagerTools: readonly string[],
+): string {
+  const eagerSet = new Set(eagerTools)
+  const opsTools = eagerTools.filter((t) => t.startsWith('ops_'))
+  const classicTools = FILE_OPS_CLASSIC_TOOLS.filter((t) => eagerSet.has(t))
+
+  if (opsTools.length > 0 && classicTools.length === FILE_OPS_CLASSIC_TOOLS.length) {
+    return group.replacementGuidance
+  }
+
+  const actions: string[] = []
+  const canRead = eagerSet.has('read') || opsTools.includes('ops_inspect_local_file') || opsTools.includes('ops_read_files')
+  const canSearch = eagerSet.has('glob') || eagerSet.has('grep') || opsTools.includes('ops_glob') || opsTools.includes('ops_grep')
+  const canWrite = eagerSet.has('write') || opsTools.includes('ops_write_file')
+  const canEdit = eagerSet.has('edit') || opsTools.includes('ops_edit_file') || opsTools.includes('ops_replace')
+  const canManage = opsTools.some((t) =>
+    t === 'ops_diff' || t === 'ops_stat' || t === 'ops_copy' || t === 'ops_move' || t === 'ops_remove' || t === 'ops_result' || t === 'ops_discover_tools',
+  )
+
+  if (canRead) actions.push('reading')
+  if (canSearch) actions.push('searching')
+  if (canWrite || canEdit) actions.push('editing')
+  if (canManage) actions.push('managing')
+
+  const bridged: string[] = []
+  if (opsTools.length >= 3) {
+    bridged.push('`mcp_dsh-tools_ops_*`')
+  } else {
+    for (const tool of opsTools) bridged.push(`\`mcp_dsh-tools_${tool}\``)
+  }
+  for (const tool of classicTools) bridged.push(`\`mcp_dsh-tools_${tool}\``)
+
+  const nativeTools: string[] = []
+  if (canRead) nativeTools.push('`read_file`')
+  if (canWrite) nativeTools.push('`write_file`')
+  if (canEdit) nativeTools.push('`edit_file`')
+
+  const actionClause = actions.length > 0 ? joinNaturalList(actions, 'or') : 'accessing'
+  const toolNoun = bridged.length === 1 && opsTools.length < 3 ? 'the bridged DSH file tool' : 'the bridged DSH file tools'
+  const nativeClause = nativeTools.length > 0 ? ` instead of Antigravity's native ${joinNaturalList(nativeTools, 'or')}` : ''
+  return `When ${actionClause} workspace files, prefer ${toolNoun} (${bridged.join(', ')})${nativeClause}.`
+}
+
+function buildShellJobsReplacementGuidance(
+  group: ReplaceGroupMeta,
+  eagerTools: readonly string[],
+  exposedTools: readonly string[],
+  unrestrictedUniverse: boolean,
+): string {
+  const eagerSet = new Set(eagerTools)
+  const exposedSet = new Set(exposedTools)
+  const eagerShells = SHELL_TOOLS.filter((t) => eagerSet.has(t))
+  const exposedJobs = JOB_TOOLS.filter((t) => exposedSet.has(t))
+
+  if (
+    exposedJobs.length === JOB_TOOLS.length &&
+    ((unrestrictedUniverse && eagerShells.includes('bash')) ||
+      (eagerShells.length === 1 && eagerShells[0] === 'bash'))
+  ) {
+    return group.replacementGuidance
+  }
+
+  const sentences: string[] = []
+  if (eagerShells.length > 0) {
+    const shellNames = unrestrictedUniverse && eagerShells.includes('bash')
+      ? '`mcp_dsh-tools_bash`'
+      : joinNaturalList(eagerShells.map((t) => `\`mcp_dsh-tools_${t}\``), 'or')
+    sentences.push(
+      'Use Antigravity’s native `run_command` for ordinary local or read-only commands that need no host credentials or DSH runtime environment variables.',
+      `For Git commits or pushes, authenticated remote operations, or commands that depend on host HOME credentials or DSH runtime environment variables, use ${shellNames} in the project working directory.`,
+    )
+  }
+
+  if (exposedJobs.length > 0) {
+    const jobLabel =
+      exposedJobs.length === JOB_TOOLS.length
+        ? '`mcp_dsh-tools_job_*`'
+        : joinNaturalList(exposedJobs.map((t) => `\`mcp_dsh-tools_${t}\``), 'or')
+    sentences.push(`Use ${jobLabel} for DSH-managed background jobs.`)
+  }
+
+  if (eagerShells.length > 0) {
+    sentences.push('The native terminal may use an isolated account HOME.')
+  }
+
+  return sentences.join(' ')
+}
+
+function buildPlanningScheduleReplacementGuidance(
+  group: ReplaceGroupMeta,
+  eagerTools: readonly string[],
+): string {
+  const eagerSet = new Set(eagerTools)
+  const hasTodo = eagerSet.has('todo_write')
+  const hasAsk = eagerSet.has('ask_user_question')
+  const scheduleTools = SCHEDULE_TOOLS.filter((t) => eagerSet.has(t))
+
+  if (hasTodo && hasAsk && scheduleTools.length === SCHEDULE_TOOLS.length) {
+    return group.replacementGuidance
+  }
+
+  const actions: string[] = []
+  const bridged: string[] = []
+  const nativeTools: string[] = []
+
+  if (hasTodo) {
+    actions.push('updating task checklists')
+    bridged.push('`mcp_dsh-tools_todo_write`')
+    nativeTools.push('`update_steps`')
+  }
+  if (hasAsk) {
+    actions.push('asking multiple-choice user questions')
+    bridged.push('`mcp_dsh-tools_ask_user_question`')
+    nativeTools.push('`ask_question`')
+  }
+  if (scheduleTools.length > 0) {
+    actions.push('creating/managing scheduled tasks')
+    if (scheduleTools.length === SCHEDULE_TOOLS.length) {
+      bridged.push('`mcp_dsh-tools_schedule_*`')
+    } else {
+      for (const tool of scheduleTools) bridged.push(`\`mcp_dsh-tools_${tool}\``)
+    }
+    nativeTools.push('`schedule`')
+  }
+
+  const toolNoun = bridged.length === 1 && scheduleTools.length < SCHEDULE_TOOLS.length
+    ? 'the bridged DSH tool'
+    : 'the bridged DSH tools'
+  return `When ${joinNaturalList(actions, 'or')}, prefer ${toolNoun} (${bridged.join(', ')}) instead of Antigravity's native ${joinNaturalList(nativeTools, 'or')}.`
+}
+
+/** Builds member-accurate replacement guidance for a single active `'replace'` group, or `null` when inactive. */
+export function buildReplaceGroupGuidance(
+  group: ReplaceGroupMeta,
+  effective: EffectiveMcpToolPolicy,
+  availableToolNames?: ReadonlySet<string> | null,
+): string | null {
+  if (effective.coordinatorTool || effective.replace[group.id] !== 'replace') return null
+
+  const exposedTools: string[] = []
+  const eagerTools: string[] = []
+  for (const toolName of group.tools) {
+    if (availableToolNames && !availableToolNames.has(toolName)) continue
+    const mode = resolveToolExposure(toolName, effective).mode
+    if (mode === 'off') continue
+    exposedTools.push(toolName)
+    if (mode === 'eager') eagerTools.push(toolName)
+  }
+  if (eagerTools.length === 0) return null
+
+  switch (group.id) {
+    case 'subagents':
+      if (exposedTools.includes('local_agent_delegate')) {
+        return SUBAGENT_REPLACEMENT_GUIDANCE
+      }
+      return `Use ${joinNaturalList(eagerTools.map((t) => `\`mcp_dsh-tools_${t}\``), 'or')} for bridged local-agent operations.`
+    case 'web_search':
+      return group.replacementGuidance
+    case 'file_ops':
+      return buildFileOpsReplacementGuidance(group, eagerTools)
+    case 'shell_jobs':
+      return buildShellJobsReplacementGuidance(group, eagerTools, exposedTools, !availableToolNames)
+    case 'planning_schedule':
+      return buildPlanningScheduleReplacementGuidance(group, eagerTools)
+  }
+}
+
 /** Collects replacement prompt guidance lines for active `'replace'` groups that have available DSH tools. */
 export function buildActiveReplacementGuidance(
   effective: EffectiveMcpToolPolicy,
@@ -526,14 +706,8 @@ export function buildActiveReplacementGuidance(
   if (effective.coordinatorTool) return []
   const lines: string[] = []
   for (const group of REPLACE_GROUPS) {
-    if (effective.replace[group.id] !== 'replace') continue
-    const hasEagerMember = group.tools.some((toolName) => {
-      if (availableToolNames && !availableToolNames.has(toolName)) return false
-      return resolveToolExposure(toolName, effective).mode === 'eager'
-    })
-    if (hasEagerMember) {
-      lines.push(group.replacementGuidance)
-    }
+    const line = buildReplaceGroupGuidance(group, effective, availableToolNames)
+    if (line) lines.push(line)
   }
   return lines
 }

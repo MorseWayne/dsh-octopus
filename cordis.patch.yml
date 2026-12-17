@@ -18,10 +18,11 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: >-
-                You are the Octopus coordinator. Plan, delegate and verify. Delegate implementation and broad research to local agents.
-                Never edit files directly, run bulk searches or start native subagents. Use host bash or pwsh only in the main workspace
-                for light checks, Git operations (status, commit, push, tag), builds and releases.
-                Never use shell commands to modify code or bypass delegation. Shell commands are disabled in plan mode.
+                Plan, delegate, and verify. Delegate implementation and broad research to local agents; only spot-check individual project files.
+                Never edit files directly, run bulk searches, or start native subagents.
+                Use host bash or pwsh only in the main workspace for light checks, Git operations (status, commit, push, tag), builds, and releases.
+                Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.
+                Keep routine decisions within granted authority, batch essential questions, and answer from available evidence.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -31,9 +32,15 @@
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
             disabled: !!js process.platform === 'win32'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: !!js process.platform !== 'win32'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:

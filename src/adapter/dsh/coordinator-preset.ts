@@ -1,10 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type {} from '@deepseek-ai/dsh-system-prompt';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME } from '../../core/agy-types.ts';
 import { COORDINATOR_PRESET, isCoordinatorTool } from '../../core/coordinator.ts';
 import { isPhysicalWorkspaceFile } from '../sandbox/path-policy.ts';
+import { installCoordinatorPromptGovernance } from './coordinator-prompt-governance.ts';
 
 export const name = 'octopus-coordinator-tools';
 export const inject = ['agents', 'tools', 'workingDirectory'];
@@ -81,10 +83,35 @@ function guard(ctx: Context, exec: ToolExecution) {
   }
 }
 
+const COORDINATOR_DENIED_INHERITED_TOOLS = [
+  // File writes, edits, and bulk search
+  'write', 'edit', 'apply_patch', 'str_replace_editor', 'glob', 'grep',
+  // Native subagents, subagent control, workflows, and ralph
+  'subagent', 'subagent_fork', 'list_subagent_models',
+  'list_agents', 'wait_agent', 'send_message', 'interrupt_agent',
+  'workflow', 'ralph',
+  // Background jobs
+  'job_output', 'job_list', 'job_kill',
+  // Interactive PTY terminals and user terminal panel
+  'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
+  'user_terminal_list', 'user_terminal_read',
+  // Session query and control
+  'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
+  'session_send_message',
+  // Schedules, shared agent teams, worktree tools, exec hosts, MCP resources, and cordis inspect
+  'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
+  'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
+  'enter_worktree', 'exit_worktree', 'list_host', 'cordis_inspect', 'load_workspace_dependencies',
+  'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
+] as const;
+
 export function apply(ctx: Context) {
   // Restrict inherited guidance as well as declarations. The root and guard
   // enforce the positive list, even if another plugin registers a new tool.
-  ctx.tools.restrict({ deny: ['write', 'edit', 'apply_patch', 'glob', 'grep', 'subagent', 'subagent_fork', 'workflow'] });
+  ctx.tools.restrict({ deny: COORDINATOR_DENIED_INHERITED_TOOLS });
   ctx.tools.guard(exec => guard(ctx, exec));
   ctx.tools.setRoot(new CoordinatorRegistry());
+  ctx.inject(['systemPrompt', 'agents', 'tools', 'workingDirectory'], scopedCtx => {
+    installCoordinatorPromptGovernance(scopedCtx, { isLiveRoot, sessionMode });
+  });
 }

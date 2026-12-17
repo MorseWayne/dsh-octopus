@@ -581,9 +581,14 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
           break;
         }
       }
-      if (continuationMode !== 'restarted_with_history') continuationMode = 'resumed';
-      const notice = rewriteBridgeLabel(req.policyUpdateNotice ?? req.developerInstructionsOnResume);
-      if (notice) prompt = `[Execution Policy Update]\n${notice}\n\n${prompt}`;
+      if (continuationMode !== 'restarted_with_history') {
+        continuationMode = 'resumed';
+        const rawNotices = [req.policyUpdateNotice, req.developerInstructionsOnResume]
+          .map(part => rewriteBridgeLabel(part)?.trim())
+          .filter((part): part is string => Boolean(part));
+        const notice = [...new Set(rawNotices)].join('\n\n');
+        if (notice) prompt = `[Execution Policy Update]\n${notice}\n\n${prompt}`;
+      }
     } else opened = await start();
 
     threadId = requiredId(opened.thread, 'thread');

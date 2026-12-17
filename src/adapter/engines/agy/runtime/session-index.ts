@@ -21,6 +21,7 @@ export interface PersistedSessionBinding {
   policyFingerprint: string
   appliedSystemHash?: string | null | undefined
   appliedSystemBlockHashes?: string[] | null | undefined
+  appliedSystemSectionHashes?: Record<string, string> | null | undefined
   appliedCompactionId?: string | null | undefined
   title?: string | undefined
   updatedAt: number
@@ -87,6 +88,21 @@ function sanitizeBinding(raw: unknown, keyFallback: string): PersistedSessionBin
     if (validHashes.length > 0) out.appliedSystemBlockHashes = validHashes
   } else if (rec.appliedSystemBlockHashes === null) {
     out.appliedSystemBlockHashes = null
+  }
+  if (rec.appliedSystemSectionHashes && typeof rec.appliedSystemSectionHashes === 'object' && !Array.isArray(rec.appliedSystemSectionHashes)) {
+    const validSections: Record<string, string> = {}
+    let count = 0
+    for (const [k, v] of Object.entries(rec.appliedSystemSectionHashes as Record<string, unknown>)) {
+      if (count >= 256) break
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+      if (isSafeString(k, 128) && typeof v === 'string' && /^[0-9a-f]{8,64}$/.test(v)) {
+        validSections[k] = v
+        count++
+      }
+    }
+    if (count > 0) out.appliedSystemSectionHashes = validSections
+  } else if (rec.appliedSystemSectionHashes === null) {
+    out.appliedSystemSectionHashes = null
   }
   if (typeof rec.appliedCompactionId === 'string' && isSafeString(rec.appliedCompactionId, 256)) {
     out.appliedCompactionId = rec.appliedCompactionId
@@ -218,6 +234,7 @@ export class SessionIndex {
     patch: {
       appliedSystemHash?: string | null | undefined
       appliedSystemBlockHashes?: string[] | null | undefined
+      appliedSystemSectionHashes?: Record<string, string> | null | undefined
       appliedCompactionId?: string | null | undefined
       title?: string | undefined
       touch?: boolean
@@ -231,6 +248,9 @@ export class SessionIndex {
       ...(patch.appliedSystemHash !== undefined ? { appliedSystemHash: patch.appliedSystemHash } : {}),
       ...(patch.appliedSystemBlockHashes !== undefined
         ? { appliedSystemBlockHashes: patch.appliedSystemBlockHashes }
+        : {}),
+      ...(patch.appliedSystemSectionHashes !== undefined
+        ? { appliedSystemSectionHashes: patch.appliedSystemSectionHashes }
         : {}),
       ...(patch.appliedCompactionId !== undefined ? { appliedCompactionId: patch.appliedCompactionId } : {}),
       ...(patch.title !== undefined

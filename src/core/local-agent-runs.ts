@@ -1,3 +1,4 @@
+import { sha256 } from './sha256.ts';
 import type { LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
 export type { LocalAgentTokens, LocalAgentTurnTelemetry, LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
 import type { RouteDecision } from './route-decision.ts';
@@ -589,9 +590,18 @@ export interface LocalAgentRunReviewInfo {
   reason?: string;
 }
 
+export interface LocalAgentPolicySnapshot {
+  readonly writeBoundary: LocalAgentWritePolicy;
+  readonly approvalPolicy: DelegatedApprovalPolicy;
+  readonly cwd: string;
+  readonly additionalReadRoots: readonly string[];
+  readonly systemInstructionsHash: string;
+}
+
 export interface LocalAgentRunSnapshot {
   telemetry?: LocalAgentRunTelemetry;
   latestDeliveredCorrection?: string; // Detail only, retained beyond transcript eviction.
+  appliedPolicy?: LocalAgentPolicySnapshot;
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
   requireTaskReport?: boolean;
@@ -761,4 +771,103 @@ export interface LocalAgentDetailPatch {
   textDeltas?: { id: string; offset: number; text: string; updatedAt: number }[];
   eventsDrop?: number;
   eventsUpserts?: LocalAgentRunEvent[];
+}
+
+function hashPolicyText(text: string | undefined): string {
+  const normalized = text?.trim() ?? '';
+  if (!normalized) return '';
+  return sha256(normalized).slice(0, 32);
+}
+
+function normalizeReadRoots(roots?: readonly string[]): string[] {
+  if (!roots?.length) return [];
+  return [...new Set(roots.map(r => r.trim()).filter(Boolean))].sort();
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function createLocalAgentPolicySnapshot(input: {
+  writeBoundary: LocalAgentWritePolicy;
+  approvalPolicy: DelegatedApprovalPolicy;
+  cwd: string;
+  additionalReadRoots?: readonly string[] | undefined;
+  systemInstructions?: string | undefined;
+}): LocalAgentPolicySnapshot {
+  return {
+    writeBoundary: input.writeBoundary,
+    approvalPolicy: input.approvalPolicy,
+    cwd: input.cwd,
+    additionalReadRoots: normalizeReadRoots(input.additionalReadRoots),
+    systemInstructionsHash: hashPolicyText(input.systemInstructions),
+  };
+}
+
+function describeWriteBoundary(boundary: LocalAgentWritePolicy): string {
+  switch (boundary) {
+    case 'worktree':
+      return 'Execution policy: ISOLATED GIT WORKTREE. You are working inside a dedicated Git worktree branch; you may safely edit files and run checks here. Do not push to remotes or modify files outside this worktree directory.';
+    case 'workspace-write':
+      return 'Execution policy: WORKSPACE-WRITE. You may modify files and run checks inside the workspace directory.';
+    case 'read-only':
+      return 'Execution policy: READ-ONLY. Do not modify, create, or delete workspace files or run mutating commands; inspect and report findings only.';
+  }
+}
+
+/**
+ * Compute a concise, deterministic execution policy update notice for a resumed Codex thread.
+ * Returns `undefined` when effective boundary, read paths, approval, cwd, and developer/bridge
+ * instructions are unchanged since the prior turn.
+ */
+export function buildCodexResumePolicyNotice(
+  previous: LocalAgentPolicySnapshot | undefined,
+  current: LocalAgentPolicySnapshot,
+  currentSystemInstructions: string | undefined,
+  fallbackLegacy?: {
+    writeBoundary?: LocalAgentWritePolicy | undefined;
+    approvalPolicy?: DelegatedApprovalPolicy | undefined;
+    cwd?: string | undefined;
+    readPaths?: readonly string[] | undefined;
+  },
+): string | undefined {
+  const prevBoundary = previous?.writeBoundary ?? fallbackLegacy?.writeBoundary;
+  const prevApproval = previous?.approvalPolicy ?? fallbackLegacy?.approvalPolicy;
+  const prevCwd = previous?.cwd ?? fallbackLegacy?.cwd;
+  const prevRoots = previous
+    ? normalizeReadRoots(previous.additionalReadRoots)
+    : normalizeReadRoots(fallbackLegacy?.readPaths);
+  const currRoots = normalizeReadRoots(current.additionalReadRoots);
+
+  const lines: string[] = [];
+  if (prevBoundary !== undefined && prevBoundary !== current.writeBoundary) {
+    lines.push(describeWriteBoundary(current.writeBoundary));
+  }
+  if (prevApproval !== undefined && prevApproval !== current.approvalPolicy) {
+    lines.push(`Approval policy updated to: ${current.approvalPolicy}.`);
+  }
+  if (prevCwd !== undefined && prevCwd !== current.cwd) {
+    lines.push(`Working directory updated to: ${current.cwd}.`);
+  }
+  if (!sameStringList(prevRoots, currRoots)) {
+    if (currRoots.length > 0) {
+      lines.push(`Additional permitted read-only paths outside the workspace: ${currRoots.join(', ')}.`);
+    } else if (prevRoots.length > 0) {
+      lines.push('Earlier additional read-only paths outside the workspace are no longer permitted.');
+    }
+  }
+  if (previous !== undefined && previous.systemInstructionsHash !== current.systemInstructionsHash) {
+    const trimmed = currentSystemInstructions?.trim();
+    if (trimmed) {
+      lines.push(trimmed);
+    } else {
+      lines.push('Earlier DSH capability bridge and developer supplement instructions no longer apply for this turn.');
+    }
+  }
+
+  return lines.length > 0 ? lines.join('\n\n') : undefined;
 }

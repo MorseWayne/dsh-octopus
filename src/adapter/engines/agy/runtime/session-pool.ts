@@ -859,7 +859,12 @@ export class AcpSessionPool extends EventEmitter {
     this.invalidate(key, new SessionPolicyChangedError())
   }
 
-  recordAppliedSystemHash(session: ManagedAcpSession, hash: string, text?: string | null): void {
+  recordAppliedSystemHash(
+    session: ManagedAcpSession,
+    hash: string,
+    text?: string | null,
+    sectionHashes?: Readonly<Record<string, string>> | null,
+  ): void {
     if (!this.owns(session)) return
     session.appliedSystemHash = hash
     let blockHashes: string[] | undefined
@@ -872,9 +877,15 @@ export class AcpSessionPool extends EventEmitter {
         session.appliedSystemBlockHashes = null
       }
     }
+    let normalizedSectionHashes: Record<string, string> | null | undefined
+    if (sectionHashes !== undefined) {
+      normalizedSectionHashes = sectionHashes ? { ...sectionHashes } : null
+      session.appliedSystemSectionHashes = normalizedSectionHashes
+    }
     this.deps.sessionIndex?.updateMeta(session.dshSessionKey, {
       appliedSystemHash: hash,
       ...(blockHashes !== undefined ? { appliedSystemBlockHashes: blockHashes } : {}),
+      ...(normalizedSectionHashes !== undefined ? { appliedSystemSectionHashes: normalizedSectionHashes } : {}),
     })
   }
 
@@ -1412,6 +1423,7 @@ export class AcpSessionPool extends EventEmitter {
       const configOptions = selected?.configOptions ?? sessionResult.configOptions ?? []
       const appliedSystemHash = resumedFromDisk ? (persisted?.appliedSystemHash ?? null) : null
       const appliedSystemBlockHashes = resumedFromDisk ? (persisted?.appliedSystemBlockHashes ?? null) : null
+      const appliedSystemSectionHashes = resumedFromDisk ? (persisted?.appliedSystemSectionHashes ?? null) : null
       const appliedCompactionId = resumedFromDisk
         ? (persisted?.appliedCompactionId ?? compactionId ?? null)
         : (compactionId ?? null)
@@ -1444,6 +1456,7 @@ export class AcpSessionPool extends EventEmitter {
         supportsSystemPromptAppend,
         appliedSystemHash,
         appliedSystemBlockHashes,
+        appliedSystemSectionHashes,
         appliedCompactionId,
         contextUsed: null,
         contextSize: 0,
@@ -1473,6 +1486,7 @@ export class AcpSessionPool extends EventEmitter {
         policyFingerprint: fingerprint,
         appliedSystemHash: session.appliedSystemHash,
         appliedSystemBlockHashes: session.appliedSystemBlockHashes,
+        appliedSystemSectionHashes: session.appliedSystemSectionHashes,
         appliedCompactionId: session.appliedCompactionId,
         ...(session.title ? { title: session.title } : {}),
       })

@@ -4,7 +4,6 @@ import { copyBoundedText } from '../../../acp/payload-bounds.ts'
 import type { PromptContentBlock } from '../../../acp/protocol.ts'
 import { systemPromptBlockHash, systemPromptBlocks } from '../runtime/prompt-hashes.ts'
 import { SUBAGENT_REPLACEMENT_GUIDANCE } from '../../../../core/agy-mcp-tool-policy.ts'
-import { COORDINATOR_WAIT_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } from '../../../../core/coordinator.ts'
 import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
@@ -12,7 +11,14 @@ export interface PromptMessage {
   readonly role: string
   readonly source?: {
     readonly kind?: string; readonly provider?: string; readonly form?: string; readonly compactionId?: string
-    readonly sections?: readonly { name: string; contentIndex?: number; noticeIndex?: readonly number[] }[]
+    readonly reset?: boolean; readonly complete?: boolean
+    readonly sections?: readonly {
+      readonly name: string
+      readonly state?: 'active' | 'retired'
+      readonly order?: number
+      readonly contentIndex?: number
+      readonly noticeIndex?: readonly number[]
+    }[]
   }
   readonly toolCallId?: unknown
   readonly isError?: boolean
@@ -28,9 +34,27 @@ export type ReadPromptFile = (ref: FileRef, signal?: AbortSignal) => AsyncIterab
 type ImageRef = HostImageBlock['attachment']
 export type ReadPromptImage = (ref: ImageRef, signal?: AbortSignal) => Promise<{ data: Uint8Array; ref: ImageRef }>
 
+export interface PreparedSystemSectionSnapshot {
+  readonly name: string
+  readonly order: number
+  readonly text: string
+}
+
 export interface PreparedSystemPrompt {
   append: string
   hash: string
+  /** Active structured DSH sections folded by section name (present when `source.sections` was supplied). */
+  sections?: readonly PreparedSystemSectionSnapshot[]
+  /** Stable per-section hashes (plus `__unattributed__` / `__agy_addendum__`) for structured delta sync. */
+  sectionHashes?: Readonly<Record<string, string>>
+  /** Latest DSH withdrawal or retirement notices keyed by section name. */
+  withdrawals?: Readonly<Record<string, string>>
+  /** Latest custom DSH replacement notices keyed by section name. */
+  replacements?: Readonly<Record<string, string>>
+  /** Plain/unattributed host instructions outside structured `source.sections`. */
+  unattributed?: string
+  /** Trailing AGY bridge/replacement/catalog addendum appended after DSH system prompt. */
+  addendum?: string
 }
 
 const DEFAULT_DIGEST_BUDGET_CHARS = 24_000
@@ -127,56 +151,169 @@ export function coordinatorPromptMessages(messages: readonly PromptMessage[], to
 function coordinatorGuidance(names: ReadonlySet<string>): string {
   const shells = ['bash', 'pwsh'].filter(name => names.has(name))
   return [
-    '[Octopus coordinator · AGY main role]',
-    'You are the user-facing coordinator. Answer from available evidence, scope tasks, delegate execution and verify results. Follow host rules and the user’s language.',
-    'Use the injected call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. Never use AGY native file tools, commands, direct edits, other MCP servers or native subagents. Delegate implementation and broad research to local agents.',
+    '[Octopus coordinator · AGY bridge]',
+    'Invoke bridged DSH tools via call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. Never use AGY native file tools, commands, direct edits, other MCP servers or native subagents.',
     names.has('read') && 'For one project file inside the workspace, call ToolName="read" via dsh-tools with the exact path supplied by the user or confirmed by evidence. For files outside the workspace, hidden paths, or broad inspection, delegate via local_agent_delegate (with read_paths when reading outside the workspace). Never guess or batch-probe filenames.',
-    shells.length > 0 && `For light checks, Git operations, builds and releases in the main workspace only, use dsh-tools to discover host ${shells.join(' or ')} with dsh_discover_tools and invoke it with dsh_call_tool. Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.`,
-    names.has('ask_user_question') && 'For essential user decisions, discover and call ask_user_question via dsh-tools. Do not ask for routine tool approvals.',
-    'Dispatch with ToolName="local_agent_delegate" using category, prompt and description. Give workers clear boundaries and checks. Parallelize independent tasks when authorized. Reuse resume_run_id for follow-ups.',
-    names.has('local_agent_wait') && COORDINATOR_WAIT_GUIDANCE,
-    'Use background notifications and local_agent_result with run_id and turn for evidence. For long output follow the returned pagination fields, passing nextOffset as offset where supported. Never infer missing text or repeat a mutation to fetch output.',
-    names.has('local_agent_worktree') && WORKTREE_REVIEW_GUIDANCE,
-    names.has('local_agent_cancel') && 'Use local_agent_cancel only to stop a specific run and turn.',
-    names.has('local_agent_status') && 'Use local_agent_status for routing or availability questions. Avoid polling.',
-    'Keep routine decisions within granted authority. Batch essential questions. If permission is denied or a required tool is unavailable, stop that action, report the blocker once, and answer what existing evidence supports. Never retry through another route or ask for repeated approval.',
+    shells.length > 0 && `When host ${shells.join(' or ')} is authorized by the host rules above, discover it via dsh_discover_tools and invoke it via dsh_call_tool on dsh-tools.`,
+    names.has('ask_user_question') && 'Prefer DSH ask_user_question via dsh-tools (dsh_discover_tools / dsh_call_tool) over native ask_question for essential user decisions. Do not ask for routine tool approvals.',
+    names.has('local_agent_result') && 'For long bounded MCP responses, follow the returned pagination fields, passing nextOffset as offset where supported. Never infer missing text or repeat a mutation to fetch output.',
+    'If permission is denied or a required tool is unavailable, stop that action, report the blocker once, and answer what existing evidence supports. Never retry through another route or ask for repeated approval.',
   ].filter(Boolean).join('\n')
 }
 
 const SECTION_REPLACEMENT_HEADER_RE = /^The following replaces the earlier instructions from ([^\n.]+)\./
+const SECTION_WITHDRAWAL_HEADER_RE = /^The earlier instructions from ([^\n.]+?) no longer apply\./
+const DSH_SUPERSESSION_HEADER_RE = /^From this point onward, (?:none of the earlier|the following)/
+const UNATTRIBUTED_SECTION_KEY = '__unattributed__'
+const AGY_ADDENDUM_SECTION_KEY = '__agy_addendum__'
+
+interface FoldedSystemPrompt {
+  readonly text: string
+  readonly structured: boolean
+  readonly sections: PreparedSystemSectionSnapshot[]
+  readonly withdrawals: Record<string, string>
+  readonly replacements: Record<string, string>
+  readonly unattributed: string
+}
+
+function compareSectionOrder(a: PreparedSystemSectionSnapshot, b: PreparedSystemSectionSnapshot): number {
+  return (a.order - b.order) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+}
+
+function foldSystemPrompt(
+  system: string | undefined,
+  messages?: readonly PromptMessage[],
+): FoldedSystemPrompt {
+  const unattributed: string[] = []
+  const replacementIndexBySection = new Map<string, number>()
+  const sections = new Map<string, PreparedSystemSectionSnapshot>()
+  const withdrawals = new Map<string, string>()
+  const replacements = new Map<string, string>()
+  let sawStructured = false
+
+  const base = typeof system === 'string' ? system.trim() : ''
+  if (base) unattributed.push(base)
+
+  if (messages) {
+    for (const msg of messages) {
+      if (!msg || msg.role !== 'system') continue
+
+      if (msg.source?.kind === 'system-prompt' && Array.isArray(msg.source.sections)) {
+        const secList = msg.source.sections
+        if (!msg.source.reset && secList.length === 0) continue
+        sawStructured = true
+
+        if (msg.source.reset === true) {
+          const nextNames = new Set(secList.map(s => s.name))
+          for (const prevName of sections.keys()) {
+            if (!nextNames.has(prevName) && !withdrawals.has(prevName)) {
+              withdrawals.set(prevName, `The earlier instructions from ${prevName} no longer apply.`)
+            }
+          }
+          sections.clear()
+          replacements.clear()
+          unattributed.length = 0
+          replacementIndexBySection.clear()
+        }
+
+        const indexedBlocks = new Set<number>()
+        for (const sec of secList) {
+          if (typeof sec.contentIndex === 'number') indexedBlocks.add(sec.contentIndex)
+          for (const idx of sec.noticeIndex ?? []) indexedBlocks.add(idx)
+        }
+
+        for (let i = 0; i < msg.content.length; i++) {
+          if (indexedBlocks.has(i)) continue
+          const block = msg.content[i]
+          if (block?.type !== 'text') continue
+          const trimmed = block.text.trim()
+          if (!trimmed || DSH_SUPERSESSION_HEADER_RE.test(trimmed)) continue
+          if (!unattributed.includes(trimmed)) unattributed.push(trimmed)
+        }
+
+        for (const sec of secList) {
+          const noticeText = (sec.noticeIndex ?? [])
+            .map((idx: number) => {
+              const block = msg.content[idx]
+              return block?.type === 'text' ? block.text.trim() : ''
+            })
+            .filter(Boolean)
+            .join('\n')
+
+          if (sec.state === 'retired') {
+            sections.delete(sec.name)
+            replacements.delete(sec.name)
+            withdrawals.set(sec.name, noticeText || `The earlier instructions from ${sec.name} no longer apply.`)
+            continue
+          }
+
+          const contentBlock = typeof sec.contentIndex === 'number' ? msg.content[sec.contentIndex] : undefined
+          const contentText = contentBlock?.type === 'text' ? contentBlock.text.trim() : ''
+          const order = typeof sec.order === 'number' && Number.isFinite(sec.order)
+            ? sec.order
+            : (sections.get(sec.name)?.order ?? 0)
+
+          if (!contentText) {
+            sections.delete(sec.name)
+            replacements.delete(sec.name)
+            withdrawals.set(sec.name, noticeText || `The earlier instructions from ${sec.name} no longer apply.`)
+            continue
+          }
+
+          sections.set(sec.name, { name: sec.name, order, text: contentText })
+          withdrawals.delete(sec.name)
+          if (noticeText) {
+            replacements.set(sec.name, noticeText)
+          } else {
+            replacements.delete(sec.name)
+          }
+        }
+        continue
+      }
+
+      // Plain/legacy system message without structured `source.sections`: deterministic fallback.
+      const text = extractBlocksPlainText(msg.content).trim()
+      if (!text) continue
+      const match = SECTION_REPLACEMENT_HEADER_RE.exec(text) ?? SECTION_WITHDRAWAL_HEADER_RE.exec(text)
+      if (match) {
+        const sectionKey = match[1]!.trim()
+        const prevIdx = replacementIndexBySection.get(sectionKey)
+        if (prevIdx !== undefined) {
+          // Keep only the latest replacement/withdrawal for the same section so updates do not stack.
+          unattributed[prevIdx] = text
+          continue
+        }
+        replacementIndexBySection.set(sectionKey, unattributed.length)
+        unattributed.push(text)
+        continue
+      }
+      if (!unattributed.includes(text)) {
+        unattributed.push(text)
+      }
+    }
+  }
+
+  const orderedSections = [...sections.values()].sort(compareSectionOrder)
+  const unattributedText = unattributed.join('\n\n')
+  const parts: string[] = []
+  if (unattributedText) parts.push(unattributedText)
+  for (const sec of orderedSections) parts.push(sec.text)
+
+  return {
+    text: parts.join('\n\n'),
+    structured: sawStructured,
+    sections: orderedSections,
+    withdrawals: Object.fromEntries(withdrawals),
+    replacements: Object.fromEntries(replacements),
+    unattributed: unattributedText,
+  }
+}
 
 export function extractSystemPrompt(
   system: string | undefined,
   messages?: readonly PromptMessage[],
 ): string {
-  const parts: string[] = []
-  const replacementIndexBySection = new Map<string, number>()
-  const base = typeof system === 'string' ? system.trim() : ''
-  if (base) parts.push(base)
-  if (messages) {
-    for (const msg of messages) {
-      if (!msg || msg.role !== 'system') continue
-      const text = extractBlocksPlainText(msg.content).trim()
-      if (!text) continue
-      const match = SECTION_REPLACEMENT_HEADER_RE.exec(text)
-      if (match) {
-        const sectionKey = match[1]!.trim()
-        const prevIdx = replacementIndexBySection.get(sectionKey)
-        if (prevIdx !== undefined) {
-          // Keep only the latest replacement for the same section so updates do not stack.
-          parts[prevIdx] = text
-          continue
-        }
-        replacementIndexBySection.set(sectionKey, parts.length)
-        parts.push(text)
-        continue
-      }
-      if (!parts.includes(text)) {
-        parts.push(text)
-      }
-    }
-  }
-  return parts.join('\n\n')
+  return foldSystemPrompt(system, messages).text
 }
 
 export function prepareSystemPrompt(
@@ -184,8 +321,9 @@ export function prepareSystemPrompt(
   messages?: readonly PromptMessage[],
   opts?: PrepareSystemPromptOptions,
 ): PreparedSystemPrompt | null {
-  const merged = extractSystemPrompt(system, messages)
-  if (!merged && !opts?.coordinatorTools) return null
+  const folded = foldSystemPrompt(system, messages)
+  const merged = folded.text
+  if (!merged && !opts?.coordinatorTools && !folded.structured) return null
   const extraLines: string[] = []
   if (opts?.coordinatorTools) {
     extraLines.push(coordinatorGuidance(opts.coordinatorTools))
@@ -204,7 +342,29 @@ export function prepareSystemPrompt(
   const guidance = extraLines.join('\n')
   const append = merged ? `${merged}\n\n${guidance}` : guidance
   const hash = createHash('sha256').update(append).digest('hex')
-  return { append, hash }
+  if (!folded.structured) {
+    return { append, hash }
+  }
+  const sectionHashes: Record<string, string> = {}
+  for (const sec of folded.sections) {
+    sectionHashes[sec.name] = systemPromptBlockHash(sec.text)
+  }
+  if (folded.unattributed) {
+    sectionHashes[UNATTRIBUTED_SECTION_KEY] = systemPromptBlockHash(folded.unattributed)
+  }
+  if (guidance) {
+    sectionHashes[AGY_ADDENDUM_SECTION_KEY] = systemPromptBlockHash(guidance)
+  }
+  return {
+    append,
+    hash,
+    sections: folded.sections,
+    sectionHashes,
+    withdrawals: folded.withdrawals,
+    replacements: folded.replacements,
+    ...(folded.unattributed ? { unattributed: folded.unattributed } : {}),
+    ...(guidance ? { addendum: guidance } : {}),
+  }
 }
 
 export function buildSystemPromptBlock(append: string, updated: boolean): PromptContentBlock {
@@ -214,16 +374,80 @@ export function buildSystemPromptBlock(append: string, updated: boolean): Prompt
 
 export { computeSystemPromptBlockHashes } from '../runtime/prompt-hashes.ts'
 
+export interface StructuredSystemPromptUpdateContext {
+  readonly previousSectionHashes?: Readonly<Record<string, string>> | null | undefined
+  readonly next?: PreparedSystemPrompt | null | undefined
+}
+
 /**
- * Send only the changed paragraph blocks when a mid-session host system prompt update is small,
- * avoiding re-sending ~20 KiB of unchanged instructions on every minor section change (including
- * across process restarts when only paragraph fingerprints were persisted).
+ * Send only the changed/withdrawn sections or paragraph blocks when a mid-session host system
+ * prompt update is small, avoiding re-sending ~20 KiB of unchanged instructions on every minor
+ * section change (including across process restarts when only fingerprints were persisted).
  */
 export function buildSystemPromptUpdateBlock(
   previousAppend: string | null | undefined,
   nextAppend: string,
   previousBlockHashes?: readonly string[] | null,
+  structured?: StructuredSystemPromptUpdateContext,
 ): PromptContentBlock {
+  const prevSectionHashes = structured?.previousSectionHashes
+  const nextStructured = structured?.next
+  if (prevSectionHashes && Object.keys(prevSectionHashes).length > 0 && nextStructured?.sections !== undefined) {
+    const nextByName = new Map(nextStructured.sections.map(sec => [sec.name, sec]))
+    const nextHashes = nextStructured.sectionHashes ?? {}
+    const withdrawals: string[] = []
+    const updates: string[] = []
+
+    for (const prevName of Object.keys(prevSectionHashes)) {
+      if (prevName === UNATTRIBUTED_SECTION_KEY || prevName === AGY_ADDENDUM_SECTION_KEY) continue
+      if (!nextByName.has(prevName)) {
+        const notice = nextStructured.withdrawals?.[prevName]
+          ?? `The earlier instructions from ${prevName} no longer apply.`
+        withdrawals.push(notice)
+      }
+    }
+
+    for (const sec of nextStructured.sections) {
+      const prevHash = prevSectionHashes[sec.name]
+      const nextHash = nextHashes[sec.name] ?? systemPromptBlockHash(sec.text)
+      if (prevHash === undefined) {
+        updates.push(sec.text)
+      } else if (prevHash !== nextHash) {
+        const notice = nextStructured.replacements?.[sec.name]
+          || `The following replaces the earlier instructions from ${sec.name}.`
+        updates.push(`${notice}\n${sec.text}`)
+      }
+    }
+
+    if (prevSectionHashes[UNATTRIBUTED_SECTION_KEY] !== nextHashes[UNATTRIBUTED_SECTION_KEY]) {
+      if (nextStructured.unattributed) {
+        updates.push(nextStructured.unattributed)
+      } else if (prevSectionHashes[UNATTRIBUTED_SECTION_KEY] !== undefined) {
+        withdrawals.push('The earlier unattributed host instructions no longer apply.')
+      }
+    }
+
+    if (prevSectionHashes[AGY_ADDENDUM_SECTION_KEY] !== nextHashes[AGY_ADDENDUM_SECTION_KEY]) {
+      if (nextStructured.addendum) {
+        updates.push(nextStructured.addendum)
+      } else if (prevSectionHashes[AGY_ADDENDUM_SECTION_KEY] !== undefined) {
+        withdrawals.push('The earlier host bridge instructions no longer apply.')
+      }
+    }
+
+    const deltaItems = [...withdrawals, ...updates]
+    if (deltaItems.length > 0) {
+      const header = withdrawals.length > 0
+        ? 'Only the host instruction updates and withdrawals below supersede their earlier versions; all other prior host instructions remain in effect.'
+        : 'Only the updated host instruction blocks below supersede their earlier versions; all other prior host instructions remain in effect.'
+      const deltaBody = `${header}\n\n${deltaItems.join('\n\n')}`
+      if (withdrawals.length > 0 || deltaBody.length < Math.floor(nextAppend.length * 0.45)) {
+        return buildSystemPromptBlock(deltaBody, true)
+      }
+      return buildSystemPromptBlock(nextAppend, true)
+    }
+  }
+
   const nextBlocks = systemPromptBlocks(nextAppend)
   let changed: string[]
   if (previousAppend) {
@@ -236,7 +460,10 @@ export function buildSystemPromptUpdateBlock(
     return buildSystemPromptBlock(nextAppend, true)
   }
   if (changed.length === 0) {
-    return buildSystemPromptBlock(nextAppend, true)
+    return buildSystemPromptBlock(
+      `From this point onward, the following host system instructions replace all earlier host system instructions.\n\n${nextAppend}`,
+      true,
+    )
   }
   const deltaBody =
     'Only the updated host instruction blocks below supersede their earlier versions; all other prior host instructions remain in effect.\n\n'

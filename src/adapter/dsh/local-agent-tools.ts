@@ -25,12 +25,15 @@ import { buildHandoffPrompt } from '../../core/diff-annotations.ts';
 import { DEFAULT_EFFORT_PROFILE, IncompatibleEffortProfile, scenarioRule } from '../../core/scenario-routing.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
+  buildCodexResumePolicyNotice,
   canResumeLocalAgentRun,
+  createLocalAgentPolicySnapshot,
   isWorktreeClosedForResume,
   pendingPublication,
   isEmptyCleanedWorktree,
   isLocalAgentRunLive,
   truncateRunText,
+  type LocalAgentPolicySnapshot,
   type LocalAgentRunEvidence,
   type LocalAgentPreviewRequest, type LocalAgentStartRequest, type LocalAgentPreviewSelection, type LocalAgentRunSnapshot,
   type LocalAgentWorktreeInfo,
@@ -1038,7 +1041,12 @@ export class LocalAgentTools {
   private async executeResumedTurn(
     existing: LocalAgentRunSnapshot, prompt: string, turn: number, runSignal: AbortSignal,
     options: LocalAgentResumeOptions, plan: Awaited<ReturnType<LocalAgentTools['prepareContinuation']>>,
-    capabilities: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>, turnSkill?: TurnRequest['turnSkill'],
+    capabilities: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>,
+    resumeBaseline: {
+      previousPolicy: LocalAgentPolicySnapshot | undefined;
+      fallbackLegacy: Parameters<typeof buildCodexResumePolicyNotice>[3];
+    },
+    turnSkill?: TurnRequest['turnSkill'],
   ): Promise<CompletedLocalTurn> {
     const { runId } = existing;
     const { owner, agent, localCfg, status: chosenStatus, displayModel, displayEffort, cliModel, cliEffort,
@@ -1070,6 +1078,21 @@ export class LocalAgentTools {
     runSignal.throwIfAborted();
     const sysParts = [existing.worktree?.status === 'active' ? WORKTREE_BOUNDARY : undefined, supplement]
       .filter((s): s is string => Boolean(s));
+    const currentPolicy = createLocalAgentPolicySnapshot({
+      writeBoundary: plan.boundary,
+      approvalPolicy: resumeApprovalPolicy,
+      cwd: effectiveCwd,
+      additionalReadRoots,
+      systemInstructions: supplement,
+    });
+    const policyUpdateNotice = agent === 'codex' && !cold
+      ? buildCodexResumePolicyNotice(
+        resumeBaseline.previousPolicy,
+        currentPolicy,
+        supplement,
+        resumeBaseline.fallbackLegacy,
+      )
+      : undefined;
     const execution = await this.runTurn(runId, existing.worktree, {
       ...plan.billing,
       ...plan.login,
@@ -1090,6 +1113,7 @@ export class LocalAgentTools {
       ...(turnSkill && { turnSkill }),
       ...(options?.images?.length ? { images: options.images } : {}),
       ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
+      ...(policyUpdateNotice ? { policyUpdateNotice } : {}),
       ...(fallbackHistoryContext ? { fallbackHistoryContext } : {}),
       cwd: effectiveCwd,
       allowWrite: effectiveAllowWrite,
@@ -1103,13 +1127,12 @@ export class LocalAgentTools {
       ...(bridge ? { capabilityBridge: bridge } : {}),
     }, cold);
 
-    if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
-      this.tracker.updateMeta(runId, {
-        ...(execution.threadId ? { threadId: execution.threadId } : {}),
-        ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
-        ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
-      });
-    }
+    this.tracker.updateMeta(runId, {
+      appliedPolicy: currentPolicy,
+      ...(execution.threadId ? { threadId: execution.threadId } : {}),
+      ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
+      ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
+    });
 
     const latest = this.tracker.get(runId, false);
     return {
@@ -1210,6 +1233,16 @@ export class LocalAgentTools {
         const refs = options?.images?.length ? this.tracker.storeImages(runId, options.images) : [];
         const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, run.agent !== 'codex') : undefined;
         const notify = launch.notify ?? false;
+        const resumeBaseline = {
+          previousPolicy: run.appliedPolicy,
+          fallbackLegacy: {
+            writeBoundary: run.evidence?.writeBoundary
+              ?? (run.worktree?.status === 'active' ? 'worktree' : run.readOnly ? 'read-only' : 'workspace-write'),
+            approvalPolicy: run.evidence?.approvalPolicy,
+            cwd: run.worktree?.path ?? run.cwd,
+            readPaths: run.readPaths ? [...run.readPaths] : undefined,
+          },
+        };
         const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId, images: refs, callId: launch.callId,
           turnMeta: { evidence: plan.evidence, readOnly: plan.boundary === 'read-only',
             background: notify,
@@ -1222,7 +1255,7 @@ export class LocalAgentTools {
         recreated = undefined; // The tracker now owns the new checkout.
         const done = this.launchManagedTurn(owner, runId, prepared.turn, notify,
           signal => this.executeResumedTurn(prepared.snapshot, executionPrompt, prepared.turn, signal,
-            executionOptions, plan, capabilities, turnSkill), foreground);
+            executionOptions, plan, capabilities, resumeBaseline, turnSkill), foreground);
         if (launch.skill) void done.then(launch.skill.dispose, launch.skill.dispose);
         const dispose = () => capabilities.bridge?.dispose().catch(() => {});
         void done.then(dispose, dispose);
@@ -1875,17 +1908,26 @@ export class LocalAgentTools {
       this.driver.noteActivity(runId, { kind: 'phase', summary: runningLabel });
 
       runSignal.throwIfAborted();
+      let appliedPolicy: LocalAgentPolicySnapshot | undefined;
       const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, explicitReadPaths, async (bridge, supplement, additionalReadRoots) => {
         const check = () => {
           assertPolicy();
           this.checkParent(caller, admittedBoundary, worktreeInfo?.repoRoot ?? baseCwd);
           this.checkExecutor(finalAgent, localCfg, chosenStatus, admittedBoundary, constraints);
         };
+        const effectiveApprovalPolicy = finalAgent === 'agy' ? approvalPolicy : 'auto';
+        appliedPolicy = createLocalAgentPolicySnapshot({
+          writeBoundary: useWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only',
+          approvalPolicy: effectiveApprovalPolicy,
+          cwd: effectiveCwd,
+          additionalReadRoots,
+          systemInstructions: supplement,
+        });
         const sysParts = [supplement].filter((s): s is string => Boolean(s));
         const run = () => this.runFreshTurn(runId, worktreeInfo, chosenStatus, selection, { check, decision }, route, {
           ...billing,
           ...login,
-          approvalPolicy: finalAgent === 'agy' ? approvalPolicy : 'auto',
+          approvalPolicy: effectiveApprovalPolicy,
           ...(native && { checkOpenCodeTurn: () => {
             assertPolicy();
             this.checkNativeParent(caller, localCfg, worktreeInfo!.repoRoot);
@@ -1922,8 +1964,9 @@ export class LocalAgentTools {
         return this.withWorktreeWrites([baseCwd, 'git:' + common], run);
       }, approvalPolicy, constraints.requiresMcpBridge, originatingStep, opened);
 
-      if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
+      if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
         this.tracker.updateMeta(runId, {
+          ...(appliedPolicy ? { appliedPolicy } : {}),
           ...(execution.threadId ? { threadId: execution.threadId } : {}),
           ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
           ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),

@@ -836,7 +836,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'requireTaskReport' | 'evidence' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'requireTaskReport' | 'evidence' | 'appliedPolicy' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);
@@ -850,6 +850,7 @@ export class LocalAgentRunTracker {
     Object.assign(rec.snapshot, patch);
     if (patch.usage && isLocalAgentRunLive(rec.snapshot.phase)) recordUsage(rec, patch.usage);
     if (patch.routeDecision) rec.snapshot.routeDecision = structuredClone(patch.routeDecision);
+    if (patch.appliedPolicy) rec.snapshot.appliedPolicy = { ...patch.appliedPolicy, additionalReadRoots: [...patch.appliedPolicy.additionalReadRoots] };
     if (patch.worktree) rec.snapshot.worktree = { ...patch.worktree };
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
     rec.snapshot.updatedAt = Date.now();
@@ -1631,6 +1632,13 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     ...(snapshot.telemetry && { telemetry: structuredClone(snapshot.telemetry) }),
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
     ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
+    ...(snapshot.readPaths ? { readPaths: [...snapshot.readPaths] } : {}),
+    ...(snapshot.appliedPolicy ? {
+      appliedPolicy: {
+        ...snapshot.appliedPolicy,
+        additionalReadRoots: [...snapshot.appliedPolicy.additionalReadRoots],
+      },
+    } : {}),
     ...(snapshot.queuedPrompts?.length ? { queuedPrompts: snapshot.queuedPrompts.map(item => ({ ...item })) } : {}),
     canResume: !snapshot.sessionArchived && canResumeLocalAgentRun(snapshot),
     events: snapshot.events.map(e => ({ ...e })),

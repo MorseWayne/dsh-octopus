@@ -114,7 +114,8 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.match(schema('local_agent_worktree'), /file_diff/);
   const prompt = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
   const guidance = prompt.sections.find(section => section.name === 'octopus:local-agents')?.text ?? '';
-  assert.match(guidance, /Octopus Coordinator.*host bash or pwsh.*Never modify code.*disabled in plan mode/);
+  assert.doesNotMatch(guidance, /host bash or pwsh|Never modify code|Shell commands are disabled in plan mode/);
+  assert.match(guidance, /local_agent_delegate.*Parallelize independent tasks/);
   assert.match(guidance, /independent work first.*local_agent_wait.*Never poll.*terminal turns/);
   assert.doesNotMatch(guidance, /\bscout\b/);
   assert.match(guidance, /minimum capabilities.*host selects.*workbench/);
@@ -135,10 +136,21 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   await assert.rejects(h.tool(owner, 'local_agent_delegate', { category: 'deep', prompt: 'test', description: 'test', worktree: true }), /read-only/);
   assert.equal(router.localAgents.tracker.list().length, 0);
   const discovery = t.mock.method(router.localAgents.discovery, 'detectActiveAgents', () => []);
-  const disabled = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
-  assert.match(disabled.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '',
-    /no local agents.*host bash or pwsh.*Never modify code.*disabled in plan mode/);
+  // While retained-run tools remain visible, disabled delegation still keeps their rules aligned.
+  const disabledWithTools = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
+  const disabledTextWithTools = disabledWithTools.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '';
+  assert.match(disabledTextWithTools, /No local agents or task categories are enabled/);
+  assert.match(disabledTextWithTools, /Only the user can merge or discard/);
+  assert.match(disabledTextWithTools, /local_agent_wait alone/);
+  assert.doesNotMatch(disabledTextWithTools, /host bash or pwsh|Never modify code/);
+  // Once visibility refreshes with no retained runs, hidden worktree/wait tools drop their guidance too.
+  router.localAgents.refresh(owner, false);
+  const disabledNoTools = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
+  const disabledTextNoTools = disabledNoTools.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '';
+  assert.match(disabledTextNoTools, /No local agents or task categories are enabled/);
+  assert.doesNotMatch(disabledTextNoTools, /local_agent_worktree|local_agent_wait|local_agent_result|local_agent_cancel/);
   discovery.mock.restore();
+  router.localAgents.refresh(owner, true);
   const { agyEngine } = router;
   assert.ok(agyEngine.active);
   assert.equal(agyEngine.pool.policy(owner.id).coordinator, true);
@@ -157,6 +169,13 @@ test('the shipped preset mounts only the platform shell and read-only file tools
     const names = plugins.map(row => row.name);
     assert.deepEqual(names.filter(name => /dsh-tool-(bash|pwsh|jobs)$/.test(name)),
       ['@deepseek-ai/dsh-tool-' + (platform === 'win32' ? 'pwsh' : 'bash')]);
+    const personaPrefix = String(plugins.find(row => row.name === '@deepseek-ai/dsh-persona')?.config?.prefix ?? '');
+    assert.match(personaPrefix, /Delegate implementation and broad research to local agents/);
+    assert.match(personaPrefix, /host bash or pwsh only in the main workspace.*Never modify code or bypass delegation via shell\. Shell commands are disabled in plan mode/);
+    const shellPlugin = plugins.find(row => /dsh-tool-(bash|pwsh)$/.test(row.name));
+    assert.ok(shellPlugin?.config);
+    assert.equal(shellPlugin.config.enableRunInBackground, false);
+    assert.equal(shellPlugin.config.promoteOnTimeout, false);
     const fs = plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs')?.config;
     assert.ok(fs);
     assert.deepEqual([fs.write, fs.edit, fs.applyPatch], [false, false, false]);
@@ -336,4 +355,141 @@ test('coordinator DSH read guard enforces physical workspace files without abort
   writeFileSync(join(accountWorkspace, 'secret.json'), 'secret');
   assert.equal(isPhysicalWorkspaceFile(accountWorkspace, join(accountWorkspace, 'secret.json')), false);
   assert.equal(isPhysicalWorkspaceFile(accountWorkspace, 'secret.json'), false);
+});
+
+test('coordinator system-prompt governance scopes identity, tool visibility, withdrawal, and DSH dev context', async t => {
+  const { bindScopeParent, createScope } = await import('@deepseek-ai/dsh-scope');
+  const { renderContextSections } = await import('@deepseek-ai/dsh-system-prompt');
+  const { COORDINATOR_IDENTITY_TEXT, governCoordinatorPresentation, isPathInsideRoot } =
+    await import('../src/adapter/dsh/coordinator-prompt-governance.ts');
+
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+
+  const dshCheckout = join(h.directory, 'dsh');
+  const siblingProject = join(h.directory, 'dsh-team-router');
+  const dshSubdir = join(dshCheckout, 'packages', 'core');
+  mkdirSync(dshSubdir, { recursive: true });
+  mkdirSync(siblingProject, { recursive: true });
+
+  assert.equal(isPathInsideRoot(siblingProject, dshCheckout), false);
+  assert.equal(isPathInsideRoot(dshCheckout, dshCheckout), true);
+  assert.equal(isPathInsideRoot(dshSubdir, dshCheckout), true);
+
+  // Mount coordinator-preset inside an isolated preset scope (matching AgentPresetRegistry).
+  const presetKey = {};
+  const presetScope = createScope(ctx, presetKey);
+  t.after(() => presetScope.dispose());
+  await presetScope.ctx.plugin(coordinatorPreset);
+
+  const composed = new WeakMap<object, string>();
+  const recorded = new WeakMap<object, string | null>();
+  ctx.provide('agentPresets', {
+    composedPreset: (view: object) => composed.get(view),
+    presetForSession: (session: object) => recorded.get(session) ?? null,
+  });
+
+  const def = (name: string) => defineTool({
+    name, description: name, parameters: {},
+    output: { schema: { type: 'boolean' }, render: () => [] },
+    execute: async () => true,
+  });
+
+  // Register both coordinator-visible tools and hidden built-in tools + independent sections.
+  for (const name of ['get_goal', 'create_goal', 'update_goal', 'job_output', 'job_list', 'job_kill',
+    'terminal_open', 'user_terminal_list', 'session_search', 'workflow', 'ralph']) {
+    ctx.tools.register(def(name));
+  }
+  ctx.systemPrompt.section({
+    name: 'tool:goal', order: ctx.systemPrompt.getSectionOrder('TOOL_GOAL'),
+    text: 'create_goal may infer goal intent from a direct human request in any language. After session resume or fork, use update_goal action resume to rearm it.',
+  });
+  ctx.systemPrompt.section({ name: 'tool:jobs', order: ctx.systemPrompt.getSectionOrder('TOOL_JOBS'), text: 'Track background jobs with job_output and job_kill.' });
+  ctx.systemPrompt.section({ name: 'tool:pty', order: ctx.systemPrompt.getSectionOrder('TOOL_PTY'), text: 'Use terminal_open for persistent PTY sessions.' });
+  ctx.systemPrompt.section({ name: 'tool:pty-panel', order: ctx.systemPrompt.getSectionOrder('TOOL_PTY_PANEL'), text: 'Use user_terminal_list to inspect user terminals.' });
+  ctx.systemPrompt.section({ name: 'tool:session-query', order: ctx.systemPrompt.getSectionOrder('TOOL_SESSION_QUERY'), text: 'Use session_search to inspect sessions.' });
+  ctx.systemPrompt.section({ name: 'harness:source', order: ctx.systemPrompt.getSectionOrder('HARNESS_SOURCE'), interpolate: false, text: 'DSH implementation checkout instructions.' });
+  ctx.systemPrompt.section({ name: 'app:web-surface', order: ctx.systemPrompt.getSectionOrder('WEB_SURFACE'), interpolate: false, text: 'DSH Web GUI instructions.' });
+  ctx.systemPrompt.context({ name: 'harness:source', order: ctx.systemPrompt.getContextOrder('HARNESS_SOURCE'), interpolate: false, text: `Current DeepSeek Harness implementation checkout: ${JSON.stringify(dshCheckout)}.` });
+  ctx.systemPrompt.context({ name: 'app:web-surface', order: ctx.systemPrompt.getContextOrder('WEB_SURFACE'), interpolate: false, text: 'Current DeepSeek Harness Web GUI URL: "http://127.0.0.1:4310/".' });
+
+  const makeAgent = async (id: string, cwd: string, opts: { preset?: string; recordedPreset?: string; origin?: 'user' | 'subagent'; attachPresetScope?: boolean }) => {
+    const handle = await ctx.agents.create({
+      sessionId: SessionId(id),
+      meta: { cwd, ...(opts.recordedPreset ? { agentPreset: opts.recordedPreset } : {}), ...(opts.origin ? { origin: opts.origin } : {}) },
+      agentOptions: { provider: 'offline', model: 'demo' },
+      setup: (view, agent) => {
+        if (opts.attachPresetScope) bindScopeParent(agent, presetKey);
+        if (opts.preset) composed.set(view, opts.preset);
+        if (opts.recordedPreset !== undefined) recorded.set(agent.session, opts.recordedPreset);
+      },
+    });
+    h.handles.push(handle);
+    return handle.agent;
+  };
+
+  const coordOutside = await makeAgent('coord-outside', siblingProject, { preset: COORDINATOR_PRESET, recordedPreset: COORDINATOR_PRESET, attachPresetScope: true });
+  const coordInside = await makeAgent('coord-inside', dshSubdir, { preset: COORDINATOR_PRESET, recordedPreset: COORDINATOR_PRESET, attachPresetScope: true });
+  const standard = await makeAgent('standard-root', siblingProject, { preset: 'standard', recordedPreset: 'standard' });
+  const subagent = await makeAgent('coord-subagent', siblingProject, { preset: COORDINATOR_PRESET, recordedPreset: COORDINATOR_PRESET, origin: 'subagent', attachPresetScope: true });
+  const mismatch = await makeAgent('coord-mismatch', siblingProject, { preset: COORDINATOR_PRESET, recordedPreset: 'standard', attachPresetScope: true });
+
+  // 1. Live root coordinator outside DSH checkout (sibling /dsh-team-router must NOT match /dsh).
+  const outAsm = await ctx.systemPrompt.assemble({ scope: coordOutside, agent: coordOutside, session: coordOutside.session });
+  const outIdentity = outAsm.sections.find(s => s.name === 'harness:identity');
+  assert.equal(outIdentity?.text, COORDINATOR_IDENTITY_TEXT);
+  assert.equal(outIdentity?.order, ctx.systemPrompt.getSectionOrder('HARNESS_IDENTITY'));
+  assert.match(outAsm.sections.find(s => s.name === 'tool:goal')?.text ?? '', /create_goal/);
+  for (const hidden of ['tool:jobs', 'tool:pty', 'tool:pty-panel', 'tool:session-query', 'harness:source', 'app:web-surface']) {
+    const sec = outAsm.sections.find(s => s.name === hidden);
+    assert.ok(sec, `${hidden} must stay present with empty text for cache-safe withdrawal`);
+    assert.equal(sec.text, '', `${hidden} must be withdrawn with empty text`);
+  }
+  assert.equal(outAsm.contexts.some(c => c.name === 'harness:source' || c.name === 'app:web-surface'), false);
+  // refreshContext() must NOT restore removed optional contexts.
+  const refreshed = ctx.systemPrompt.refreshContext(outAsm, { scope: coordOutside, agent: coordOutside, session: coordOutside.session });
+  assert.equal(renderContextSections(refreshed).some(c => c.name === 'harness:source' || c.name === 'app:web-surface'), false);
+  // Fresh admission skips empty withdrawn sections cleanly.
+  const initialUpdates = outAsm.systemUpdates(false);
+  assert.equal(initialUpdates[0]!.message.source.sections?.some(s => s.name === 'tool:jobs' || s.name === 'harness:source'), false);
+
+  // 2. Live root coordinator INSIDE DSH checkout retains harness:source and app:web-surface.
+  const inAsm = await ctx.systemPrompt.assemble({ scope: coordInside, agent: coordInside, session: coordInside.session });
+  assert.equal(inAsm.sections.find(s => s.name === 'harness:identity')?.text, COORDINATOR_IDENTITY_TEXT);
+  assert.match(inAsm.sections.find(s => s.name === 'harness:source')?.text ?? '', /DSH implementation checkout/);
+  assert.match(inAsm.sections.find(s => s.name === 'app:web-surface')?.text ?? '', /DSH Web GUI/);
+  assert.equal(inAsm.contexts.some(c => c.name === 'harness:source'), true);
+  assert.equal(inAsm.contexts.some(c => c.name === 'app:web-surface'), true);
+
+  // 3. Standard, subagent, and preset-mismatch sessions pass through completely untouched.
+  for (const untouched of [standard, subagent, mismatch]) {
+    const asm = await ctx.systemPrompt.assemble({ scope: untouched, agent: untouched, session: untouched.session });
+    assert.equal(asm.sections.find(s => s.name === 'harness:identity')?.text, 'You are an AI agent powered by DeepSeek Harness.');
+    assert.match(asm.sections.find(s => s.name === 'tool:jobs')?.text ?? '', /job_output/);
+    assert.match(asm.sections.find(s => s.name === 'harness:source')?.text ?? '', /DSH implementation checkout/);
+    assert.equal(asm.contexts.some(c => c.name === 'harness:source'), true);
+  }
+
+  // 4. toolStep.declarations takes precedence over ctx.tools.getAll(scope), and retired/partial sections stay accurate.
+  const captured = ToolStep.capture({ getAll: () => [def('create_goal')] }, coordOutside);
+  const stepAsm = await ctx.systemPrompt.assemble({ scope: coordOutside, agent: coordOutside, session: coordOutside.session, toolStep: captured });
+  const partialGoal = stepAsm.sections.find(s => s.name === 'tool:goal')?.text ?? '';
+  assert.match(partialGoal, /create_goal/);
+  assert.doesNotMatch(partialGoal, /update_goal/);
+
+  const retiredPres = governCoordinatorPresentation({
+    sections: [
+      { name: 'harness:identity', order: -1000, text: '', interpolate: false },
+      { name: 'tool:jobs', order: 1600, text: 'The background-job tools are no longer available.', retire: true, interpolate: false },
+      { name: 'tool:goal', order: 2400, text: 'create_goal ... update_goal ...', replacement: 'Goal updated.' },
+    ],
+    contexts: [],
+    variables: {},
+  }, { visibleTools: [def('get_goal')], cwd: siblingProject, dshCheckoutRoot: dshCheckout });
+  assert.equal(retiredPres.sections[0]!.text, '', 'empty harness:identity must never be decorated');
+  assert.equal(retiredPres.sections[1]!.retire, true);
+  assert.equal(retiredPres.sections[1]!.text, 'The background-job tools are no longer available.');
+  assert.equal(retiredPres.sections[2]!.text, '');
+  assert.equal(retiredPres.sections[2]!.replacement, 'Goal updated.');
 });

@@ -187,7 +187,7 @@ for (const mode of ['archived','missing','busy']) test('resume recovery: ' + mod
   assert.equal(calls[0].params.developerInstructions, undefined);
   if (mode === 'archived') assert.deepEqual(calls[1].params,{threadId:'old'});
   if (mode === 'missing') assert.equal(calls[1].params.developerInstructions, 'rules');
-  if (mode !== 'busy') assert.equal(calls.at(-1).params.input[0].text, mode === 'missing' ? '[Execution Policy Update]\npolicy\n\nhistory plus hello' : '[Execution Policy Update]\npolicy\n\nhello');
+  if (mode !== 'busy') assert.equal(calls.at(-1).params.input[0].text, mode === 'missing' ? 'history plus hello' : '[Execution Policy Update]\npolicy\n\nhello');
 });
 
 test('required bridge failure prevents turn/start', async t => {
@@ -578,4 +578,282 @@ test('a silent or disconnected archive RPC never discards successful output', as
     assert.equal((await server.frames()).at(-1)?.method, 'thread/archive');
     await server.assertExited();
   }
+});
+
+test('Step 3: Codex resume policy delta sync emits notices only when policy/boundary/instructions change without mutating thread/resume RPC', async t => {
+  const { buildCodexResumePolicyNotice, createLocalAgentPolicySnapshot } = await import('../src/core/local-agent-runs.ts');
+
+  const base = createLocalAgentPolicySnapshot({
+    writeBoundary: 'worktree',
+    approvalPolicy: 'auto',
+    cwd: '/repo/wt-1',
+    additionalReadRoots: ['/docs/a', '/docs/b'],
+    systemInstructions: 'DSH capabilities on dsh: mnemon_document_search.',
+  });
+
+  // Unchanged resume (even with reordered/duplicated read paths): ZERO notice.
+  const unchanged = createLocalAgentPolicySnapshot({
+    writeBoundary: 'worktree',
+    approvalPolicy: 'auto',
+    cwd: '/repo/wt-1',
+    additionalReadRoots: ['/docs/b', '/docs/a', '/docs/b'],
+    systemInstructions: '  DSH capabilities on dsh: mnemon_document_search.  ',
+  });
+  assert.equal(buildCodexResumePolicyNotice(base, unchanged, 'DSH capabilities on dsh: mnemon_document_search.'), undefined);
+
+  // Changed developer/bridge supplement + added read_paths + writeBoundary change -> full delta delivered.
+  const changed = createLocalAgentPolicySnapshot({
+    writeBoundary: 'read-only',
+    approvalPolicy: 'file-only',
+    cwd: '/repo/wt-2',
+    additionalReadRoots: ['/docs/a', '/docs/c'],
+    systemInstructions: 'DSH capabilities on dsh: mnemon_document_search, web_fetch.',
+  });
+  const delta = buildCodexResumePolicyNotice(base, changed, 'DSH capabilities on dsh: mnemon_document_search, web_fetch.')!;
+  assert.match(delta, /Execution policy: READ-ONLY/);
+  assert.match(delta, /Approval policy updated to: file-only/);
+  assert.match(delta, /Working directory updated to: \/repo\/wt-2/);
+  assert.match(delta, /Additional permitted read-only paths outside the workspace: \/docs\/a, \/docs\/c/);
+  assert.match(delta, /DSH capabilities on dsh: mnemon_document_search, web_fetch\./);
+
+  // Revoked read_paths and cleared bridge supplement emit explicit withdrawal lines.
+  const revoked = createLocalAgentPolicySnapshot({
+    writeBoundary: 'worktree',
+    approvalPolicy: 'auto',
+    cwd: '/repo/wt-1',
+    additionalReadRoots: [],
+    systemInstructions: '',
+  });
+  const revokedNotice = buildCodexResumePolicyNotice(base, revoked, '')!;
+  assert.match(revokedNotice, /Earlier additional read-only paths outside the workspace are no longer permitted\./);
+  assert.match(revokedNotice, /Earlier DSH capability bridge and developer supplement instructions no longer apply/);
+
+  // RPC layer: unchanged resume sends plain prompt and omits developerInstructions from thread/resume.
+  const f1 = await fixture(t);
+  await f1.run({ resumeThreadId: 'old', developerInstructions: 'ignored on resume' });
+  const frames1 = await f1.frames();
+  assert.equal(frames1.find(x => x.method === 'thread/resume').params.developerInstructions, undefined);
+  assert.equal(frames1.find(x => x.method === 'turn/start').params.input[0].text, 'hello');
+
+  // RPC layer: policyUpdateNotice + bridge collision rewrite + deduplicated developerInstructionsOnResume.
+  const f2 = await fixture(t);
+  await f2.run({
+    resumeThreadId: 'old',
+    bridgeServerName: 'dsh',
+    bridgeServerConfig: { command: 'bridge', args: ['run'] },
+    policyUpdateNotice: 'DSH capabilities on dsh: web_fetch.',
+    developerInstructionsOnResume: 'Additional resumed note.',
+  });
+  const frames2 = await f2.frames();
+  assert.equal(frames2.find(x => x.method === 'thread/resume').params.developerInstructions, undefined);
+  assert.equal(
+    frames2.find(x => x.method === 'turn/start').params.input[0].text,
+    '[Execution Policy Update]\nDSH capabilities on dsh_3: web_fetch.\n\nAdditional resumed note.\n\nhello',
+  );
+});
+
+test('Review fixes: restarted_with_history omits [Execution Policy Update], cloneSnapshot isolates appliedPolicy, and legacy Codex resume preserves pre-resume baseline', async t => {
+  const { mkdirSync } = await import('node:fs');
+  const { createVolatile } = await import('@deepseek-ai/cosmokit');
+  const { createDefaultRoutingConfig } = await import('../src/core/routing-policy.ts');
+  const { createLocalAgentPolicySnapshot } = await import('../src/core/local-agent-runs.ts');
+  const { LocalAgentRunTracker } = await import('../src/adapter/dsh/local-agent-tracker.ts');
+  const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
+  const { NativeHarness } = await import('./helpers.ts');
+
+  // 1) High #2: restarted_with_history fallback already passes full developerInstructions to thread/start,
+  //    so it must NOT prepend [Execution Policy Update] even when policyUpdateNotice / developerInstructionsOnResume are supplied.
+  const missingFixture = await fixture(t, 'missing');
+  const fallbackResult = await missingFixture.run({
+    resumeThreadId: 'old',
+    developerInstructions: 'Fresh thread full developer instructions.',
+    policyUpdateNotice: 'Earlier additional read-only paths outside the workspace are no longer permitted.',
+    developerInstructionsOnResume: 'Resumed-only addendum.',
+    fallbackHistoryPrompt: 'Recovered history prompt',
+  });
+  assert.equal(fallbackResult.continuationMode, 'restarted_with_history');
+  const missingFrames = await missingFixture.frames();
+  assert.equal(missingFrames.find(m => m.method === 'thread/start')?.params.developerInstructions, 'Fresh thread full developer instructions.');
+  assert.equal(missingFrames.find(m => m.method === 'turn/start')?.params.input[0].text, 'Recovered history prompt');
+
+  // 2) Medium #4: cloneSnapshot deep-clones appliedPolicy (including additionalReadRoots) and readPaths.
+  const tracker = new LocalAgentRunTracker();
+  const clonedRunId = tracker.start({
+    background: false,
+    category: 'scout',
+    description: 'clone check',
+    agent: 'codex',
+    readOnly: true,
+    readPaths: ['/docs/initial'],
+    cwd: '/workspace',
+  });
+  tracker.updateMeta(clonedRunId, {
+    appliedPolicy: createLocalAgentPolicySnapshot({
+      writeBoundary: 'read-only',
+      approvalPolicy: 'auto',
+      cwd: '/workspace',
+      additionalReadRoots: ['/docs/initial'],
+      systemInstructions: 'initial',
+    }),
+  });
+  const snap1 = tracker.get(clonedRunId, false)!;
+  snap1.appliedPolicy!.additionalReadRoots.push('/docs/tampered');
+  snap1.readPaths!.push('/docs/tampered');
+  const snap2 = tracker.get(clonedRunId, false)!;
+  assert.deepEqual(snap2.appliedPolicy!.additionalReadRoots, ['/docs/initial']);
+  assert.deepEqual(snap2.readPaths, ['/docs/initial']);
+
+  // 3) High #1: End-to-end LocalAgentTools.startResumedTurn with legacy persisted Codex runs
+  //    (`appliedPolicy: undefined`) must detect drift in writeBoundary / approvalPolicy / readPaths / recreated worktree cwd
+  //    before prepareResume mutates the snapshot.
+  const { execFileSync } = await import('node:child_process');
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const stateDir = await mkdtemp(join(tmpdir(), 'dtr-legacy-codex-state-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true, maxRetries: 5 }));
+  const extraDocsDir = join(h.directory, 'extra-docs');
+  const oldCwd = join(h.directory, 'old-cwd');
+  mkdirSync(extraDocsDir, { recursive: true });
+  mkdirSync(oldCwd, { recursive: true });
+
+  // Initialize h.directory as a real git repo for the recreated-worktree cwd drift test.
+  execFileSync('git', ['init', '-b', 'main'], { cwd: h.directory });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: h.directory });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: h.directory });
+  await writeFile(join(h.directory, 'README.md'), '# test\n');
+  execFileSync('git', ['add', '.'], { cwd: h.directory });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: h.directory });
+  const baseCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: h.directory, encoding: 'utf8' }).trim();
+
+  const storagePath = join(stateDir, 'local-agent-runs.json');
+  const root = await h.lead('legacy-codex-resume');
+  const seedTracker = new LocalAgentRunTracker({ storagePath });
+
+  // Case 3a: legacy run with writeBoundary / approvalPolicy / readPaths drift.
+  const legacyRunId = seedTracker.start({
+    sessionId: String(root.id),
+    background: false,
+    category: 'deep',
+    description: 'legacy codex run',
+    agent: 'codex',
+    readOnly: true,
+    readPaths: [extraDocsDir],
+    cwd: oldCwd,
+    evidence: {
+      writeBoundary: 'workspace-write',
+      approvalPolicy: 'file-only',
+      threadId: 'legacy-thread-1',
+    },
+  });
+  seedTracker.finish(legacyRunId, {
+    phase: 'completed',
+    threadId: 'legacy-thread-1',
+    response: 'prior turn answer',
+  });
+  assert.equal(seedTracker.get(legacyRunId, false)?.appliedPolicy, undefined);
+
+  // Case 3b: legacy run with empty-cleaned worktree whose recreation changes cwd.
+  const oldWtPath = join(stateDir, 'worktrees', 'legacy-old-wt');
+  const legacyWtRunId = seedTracker.start({
+    sessionId: String(root.id),
+    background: false,
+    category: 'deep',
+    description: 'legacy codex empty-cleaned worktree run',
+    agent: 'codex',
+    readOnly: false,
+    cwd: oldWtPath,
+    worktree: {
+      repoRoot: h.directory,
+      path: oldWtPath,
+      branch: 'octopus/legacy-old-wt',
+      baseBranch: 'main',
+      baseCommit,
+      status: 'discarded',
+      reconcileState: 'empty',
+    },
+    evidence: {
+      writeBoundary: 'worktree',
+      approvalPolicy: 'auto',
+      threadId: 'legacy-thread-wt',
+    },
+  });
+  seedTracker.finish(legacyWtRunId, {
+    phase: 'completed',
+    threadId: 'legacy-thread-wt',
+    response: 'prior worktree answer',
+  });
+  assert.equal(seedTracker.get(legacyWtRunId, false)?.appliedPolicy, undefined);
+
+  const cfg = createDefaultRoutingConfig();
+  cfg.localAgents = createDefaultLocalAgentsConfig();
+  cfg.localAgents.agents.codex.enabled = true;
+  cfg.localAgents.agents.agy.enabled = false;
+  if (cfg.localAgents.agents.opencode) cfg.localAgents.agents.opencode.enabled = false;
+  cfg.localAgents.allowWrite = true;
+  cfg.localAgents.writePolicy = 'worktree';
+  cfg.behavior.delegationMode = 'orchestrator';
+  cfg.candidatePool = [];
+
+  const discovery = new LocalAgentDiscovery({
+    probeFn: async id => ({
+      id,
+      label: id,
+      available: id === 'codex',
+      enabled: id === 'codex',
+      probedAt: Date.now(),
+      ...(id === 'codex'
+        ? { command: process.execPath, models: [{ id: 'gpt-5.4', label: 'gpt-5.4', efforts: [] }] }
+        : { unavailableReason: 'disabled' as const, models: [] }),
+    }),
+  });
+  await discovery.probeAll(cfg.localAgents);
+
+  const capturedRequests: Array<{ resumeThreadId?: string; policyUpdateNotice?: string; cwd: string; allowWrite: boolean }> = [];
+  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir } as never, {
+    localAgentDiscovery: discovery,
+    localAgentRunner: async req => {
+      capturedRequests.push({
+        ...(req.resumeThreadId ? { resumeThreadId: req.resumeThreadId } : {}),
+        ...(req.policyUpdateNotice ? { policyUpdateNotice: req.policyUpdateNotice } : {}),
+        cwd: req.cwd,
+        allowWrite: req.allowWrite,
+      });
+      return { response: 'resumed ok', durationMs: 1, threadId: req.resumeThreadId ?? 'legacy-thread', continuationMode: 'resumed' };
+    },
+  });
+  await router.start();
+  t.after(() => router.stop());
+
+  await h.tool(root, 'local_agent_delegate', {
+    category: 'deep',
+    description: 'legacy codex resume',
+    resume_run_id: legacyRunId,
+    prompt: 'Continue read-only inspection',
+    run_in_background: false,
+  });
+
+  await h.tool(root, 'local_agent_delegate', {
+    category: 'deep',
+    description: 'legacy codex worktree resume',
+    resume_run_id: legacyWtRunId,
+    prompt: 'Continue in recreated worktree',
+    run_in_background: false,
+  });
+
+  assert.equal(capturedRequests.length, 2);
+  const reqA = capturedRequests[0]!;
+  assert.equal(reqA.resumeThreadId, 'legacy-thread-1');
+  assert.equal(reqA.allowWrite, false);
+  assert.ok(reqA.policyUpdateNotice, 'legacy persisted Codex run resume must receive policyUpdateNotice on boundary/approval/readPaths drift');
+  assert.match(reqA.policyUpdateNotice!, /Execution policy: READ-ONLY/);
+  assert.match(reqA.policyUpdateNotice!, /Approval policy updated to: auto\./);
+  assert.match(reqA.policyUpdateNotice!, /Earlier additional read-only paths outside the workspace are no longer permitted\./);
+
+  const reqB = capturedRequests[1]!;
+  assert.equal(reqB.resumeThreadId, 'legacy-thread-wt');
+  assert.equal(reqB.allowWrite, true);
+  assert.notEqual(reqB.cwd, oldWtPath);
+  assert.ok(reqB.policyUpdateNotice, 'legacy persisted Codex run with recreated worktree must receive cwd drift notice');
+  assert.match(reqB.policyUpdateNotice!, new RegExp(`Working directory updated to: ${reqB.cwd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.`));
+  router.stop();
 });

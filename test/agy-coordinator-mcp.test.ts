@@ -238,21 +238,46 @@ test('coordinator always uses default and the injected proxy, worker retains nat
   assert.equal(root.trace.mode, 'default')
   assert.equal(root.trace.mirror, true)
   assert.deepEqual(root.trace.tools, [...coordinatorEager, ...shells, READ_HISTORY_TOOL_NAME])
-  assert.match(root.trace.prompt, /Octopus coordinator.*call_mcp_tool.*dsh-tools.*local_agent_delegate.*nextOffset.*local_agent_worktree/)
-  assert.match(root.trace.prompt, /local_agent_wait.*Never poll/)
+  assert.match(root.trace.prompt, /Octopus coordinator · AGY bridge.*call_mcp_tool.*dsh-tools.*nextOffset/)
+  assert.doesNotMatch(root.trace.prompt, /Only the user can merge or discard|Do independent work first|Never modify code or bypass delegation via shell|Shell commands are disabled in plan mode/)
   assert.doesNotMatch(root.trace.prompt, /mcp_dsh-tools_|run_command|run_code|unknown_plugin|agy_acp_tool|read_file/)
   assert.match(root.trace.prompt, /AGY native file tools, commands, direct edits, other MCP servers or native subagents/)
   assert.match(root.trace.prompt, /call ToolName=\\"read\\" via dsh-tools with the exact path supplied by the user or confirmed by evidence/)
   assert.match(root.trace.prompt, /outside the workspace.*local_agent_delegate.*read_paths.*Never guess or batch-probe filenames/)
   assert.match(root.trace.prompt, /permission is denied.*stop that action, report the blocker once, and answer what existing evidence supports. Never retry through another route or ask for repeated approval/)
-  assert.match(root.trace.prompt, /host bash or pwsh.*dsh_discover_tools.*dsh_call_tool.*Never modify code.*disabled in plan mode/)
+  assert.match(root.trace.prompt, /When host bash or pwsh is authorized by the host rules above, discover it via dsh_discover_tools and invoke it via dsh_call_tool on dsh-tools\./)
+  const withQuestion = fixture()
+  await assert.rejects(withQuestion.run([...local, 'ask_user_question'].map(schema)), withQuestion.stop)
+  assert.match(withQuestion.trace.prompt, /Prefer DSH ask_user_question via dsh-tools \(dsh_discover_tools \/ dsh_call_tool\) over native ask_question/)
   for (const names of [[], ['bash'], ['pwsh']]) {
     const step = fixture()
     await assert.rejects(step.run([...local, ...names].map(schema)), step.stop)
     assert.equal(step.trace.prompt.includes('dsh_discover_tools'), names.length > 0)
     assert.equal(step.trace.prompt.includes('ToolName=\\"read\\"'), false)
+    assert.equal(step.trace.prompt.includes('ask_user_question'), false)
     for (const name of shells) assert.equal(step.trace.prompt.includes(name), names.includes(name))
   }
+  // Combined DSH system prompt + AGY bridge addendum must never emit coordinator rules more than once.
+  const { COORDINATOR_IDENTITY_TEXT, COORDINATOR_WAIT_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } = await import('../src/core/coordinator.ts')
+  const { prepareSystemPrompt } = await import('../src/adapter/engines/agy/provider/prompt-builder.ts')
+  const dshPrompt = [
+    COORDINATOR_IDENTITY_TEXT,
+    'Plan, delegate, and verify. Delegate implementation and broad research to local agents; only spot-check individual project files. Never edit files directly, run bulk searches, or start native subagents. Use host bash or pwsh only in the main workspace for light checks, Git operations (status, commit, push, tag), builds, and releases. Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.',
+    [
+      'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks.',
+      WORKTREE_REVIEW_GUIDANCE,
+      COORDINATOR_WAIT_GUIDANCE,
+    ].join('\n'),
+  ].join('\n\n')
+  const combined = prepareSystemPrompt(dshPrompt, [], {
+    coordinatorTools: new Set([...coordinatorEager, ...shells, 'ask_user_question']),
+  })!.append
+  const count = (needle: string) => combined.split(needle).length - 1
+  assert.equal(count(COORDINATOR_IDENTITY_TEXT), 1)
+  assert.equal(count('Never modify code or bypass delegation via shell.'), 1)
+  assert.equal(count('Shell commands are disabled in plan mode.'), 1)
+  assert.equal(count(WORKTREE_REVIEW_GUIDANCE), 1)
+  assert.equal(count(COORDINATOR_WAIT_GUIDANCE), 1)
   const worker = fixture({ root: false })
   await assert.rejects(worker.run(all, [{ role: 'system', content: [{ type: 'text', text: 'Host' }] }]), worker.stop)
   assert.equal(worker.trace.mode, 'auto')

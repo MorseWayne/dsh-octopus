@@ -7,6 +7,7 @@ import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
 import { buildHandoffPrompt } from '../../../core/diff-annotations.ts';
 import {
   canResumeLocalAgentRun,
+  createLocalAgentPolicySnapshot,
   isLocalAgentRunLive,
   isWorktreeClosedForResume,
   LOCAL_AGENT_HANDOFF_PATH,
@@ -14,6 +15,7 @@ import {
   truncateRunText,
   validateLocalAgentImages,
   type LocalAgentImageAttachment,
+  type LocalAgentPolicySnapshot,
   type LocalAgentRunSnapshot,
   type LocalAgentWorktreeInfo,
 } from '../../../core/local-agent-runs.ts';
@@ -520,6 +522,7 @@ function commitHandoff(
       `${formatLocalAgentLabel(req.targetAgent)} · ${chosenModel}${chosenEffort ? ` (${chosenEffort})` : ''} running…`,
     );
     runSignal.throwIfAborted();
+    let appliedPolicy: LocalAgentPolicySnapshot | undefined;
     const execution = await host.withTurnCapabilityBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, undefined, async (bridge, supplement, additionalReadRoots) => {
       const check = () => {
         if (routingConfigFingerprint(host.config()) !== fingerprint)
@@ -527,6 +530,13 @@ function commitHandoff(
         host.checkParent(owner, writeBoundary, worktree?.repoRoot ?? effectiveCwd);
         host.checkExecutor(req.targetAgent, localCfg, targetStatus, writeBoundary);
       };
+      appliedPolicy = createLocalAgentPolicySnapshot({
+        writeBoundary: transferredWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only',
+        approvalPolicy,
+        cwd: effectiveCwd,
+        additionalReadRoots,
+        systemInstructions: supplement,
+      });
       const sysParts = [supplement].filter((s): s is string => Boolean(s));
       return await host.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection, { check, decision }, route, {
         ...billing, ...login,
@@ -551,8 +561,9 @@ function commitHandoff(
         ...(bridge ? { capabilityBridge: bridge } : {}),
       });
     }, approvalPolicy);
-    if (execution.continuationMode || execution.fastApplied !== undefined) {
+    if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined) {
       host.tracker.updateMeta(newRunId, {
+        ...(appliedPolicy ? { appliedPolicy } : {}),
         ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
         ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
       });

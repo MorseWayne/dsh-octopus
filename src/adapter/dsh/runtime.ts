@@ -49,9 +49,6 @@ export { Config } from './config.ts';
 export const name = 'octopus';
 export const inject = ['agents', 'tools', 'llm'];
 
-const coordinatorGuidance = 'Delegate implementation and broad research to local agents. Only spot-check individual project files. Never edit files directly, run bulk searches or start native subagents. ' +
-  'Use host bash or pwsh only in the main workspace for light checks, Git operations, builds and releases. Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.';
-
 export class OctopusRouter {
   readonly agyEngine: AgyAcpEngine;
   private stopped = false;
@@ -227,6 +224,21 @@ export class OctopusRouter {
   private isLiveRoot(agent: Agent): boolean {
     return !this.stopped && isLiveRoot(this.ctx, agent);
   }
+  private visibleCoordinatorToolNames(
+    agent: Agent,
+    scope: unknown,
+    toolStep: { readonly agent: Agent; readonly declarations: readonly { readonly name: string }[] } | undefined,
+  ): Set<string> {
+    const targetScope = (scope ?? agent) as object;
+    try {
+      const declarations = toolStep !== undefined && toolStep.agent === targetScope
+        ? toolStep.declarations
+        : this.ctx.tools.getAll(targetScope);
+      return new Set(declarations.map(tool => tool.name));
+    } catch {
+      return new Set();
+    }
+  }
   async start(): Promise<void> {
     this.localAgents.install();
     const agyReady = () => this.agyEngine.active && this.agyEngine.getConfig().enabled && this.agyEngine.getConfig().mcpBridge;
@@ -249,7 +261,7 @@ export class OctopusRouter {
       child.effect(() => child.systemPrompt.section({
         name: 'octopus:local-agents', order: child.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX') - 1,
         interpolate: false,
-        text: ({agent}) => {
+        text: ({ agent, scope, toolStep }) => {
           if (!agent || !this.isLiveRoot(agent)) return '';
           const config = readRoutingConfig(this.configuration);
           const mode = sessionMode(this.ctx, agent);
@@ -258,24 +270,55 @@ export class OctopusRouter {
           const registry = resolveActiveRegistry(config);
           const local = effectiveLocalAgentsConfig(config.localAgents);
           const enabled = this.localAgents.discovery.detectActiveAgents(local);
-          if (!enabled.length || !registry.entries.length) return coordinator
-            ? 'Octopus Coordinator: no local agents or task categories enabled. Explain how to enable them. ' + coordinatorGuidance : '';
+          const visibleTools = coordinator ? this.visibleCoordinatorToolNames(agent, scope, toolStep) : undefined;
+          if (!enabled.length || !registry.entries.length) {
+            if (!coordinator) return '';
+            const lines = ['No local agents or task categories are enabled for new delegation. Explain how to enable them.'];
+            if (visibleTools?.has('local_agent_worktree')) lines.push(WORKTREE_REVIEW_GUIDANCE);
+            if (visibleTools?.has('local_agent_wait')) lines.push(COORDINATOR_WAIT_GUIDANCE);
+            if (visibleTools?.has('local_agent_result')) {
+              lines.push('Use background notifications and local_agent_result with run_id and turn to inspect retained runs.');
+            }
+            if (visibleTools?.has('local_agent_cancel')) {
+              lines.push('Use local_agent_cancel only to stop a specific run and turn.');
+            }
+            return lines.join('\n');
+          }
           const active = registry.entries.filter(entry => !scenarioRule(config.scenarioRoutes, entry.id)?.needsLocalTarget);
           const custom = active.filter(entry => entry.origin === 'custom');
           const categories = 'Automatic routing categories: ' + (active.map(row => row.id).join(', ') || 'none') + '.';
           if (!coordinator) return 'Delegate only when requested by the user. Use local_agent_delegate.' +
             (config.behavior.guidance ? ' ' + WORKTREE_REVIEW_GUIDANCE + ' ' + localAgentWritePolicySummary(local.writePolicy) + ' ' + categories : '');
-          return [
-            'Octopus Coordinator: plan, delegate and verify. ' + coordinatorGuidance,
-            'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
-            WORKTREE_REVIEW_GUIDANCE,
-            COORDINATOR_WAIT_GUIDANCE,
-            categories,
-            ...(active.length < registry.entries.length ? ['Other enabled categories require an explicit local target until reconfigured.'] : []),
-            ...(config.behavior.guidance && custom.length ? [CATEGORY_METADATA_BOUNDARY, ...custom.map(row =>
-              JSON.stringify(row.id) + ' ' + promptString(row.purposeEn))] : []),
-            'Describe the task and difficulty accurately. Request only the minimum capabilities required. Never add constraints to steer executor, model, account or effort. The host selects the route. For a one-time explicit choice use the workbench. Resume via resume_run_id. Do not poll.',
-          ].join('\n');
+          const lines: string[] = [];
+          if (visibleTools?.has('local_agent_delegate')) {
+            lines.push(
+              'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
+            );
+          }
+          if (visibleTools?.has('local_agent_worktree')) lines.push(WORKTREE_REVIEW_GUIDANCE);
+          if (visibleTools?.has('local_agent_wait')) lines.push(COORDINATOR_WAIT_GUIDANCE);
+          if (visibleTools?.has('local_agent_result')) {
+            lines.push('Use background notifications and local_agent_result with run_id and turn for evidence.');
+          }
+          if (visibleTools?.has('local_agent_cancel')) {
+            lines.push('Use local_agent_cancel only to stop a specific run and turn.');
+          }
+          if (visibleTools?.has('local_agent_status')) {
+            lines.push('Use local_agent_status for routing or availability questions. Avoid polling.');
+          }
+          lines.push(categories);
+          if (active.length < registry.entries.length) {
+            lines.push('Other enabled categories require an explicit local target until reconfigured.');
+          }
+          if (config.behavior.guidance && custom.length) {
+            lines.push(CATEGORY_METADATA_BOUNDARY, ...custom.map(row => JSON.stringify(row.id) + ' ' + promptString(row.purposeEn)));
+          }
+          if (visibleTools?.has('local_agent_delegate')) {
+            lines.push(
+              'Describe the task and difficulty accurately. Request only the minimum capabilities required. Never add constraints to steer executor, model, account or effort. The host selects the route. For a one-time explicit choice use the workbench. Resume via resume_run_id. Do not poll.',
+            );
+          }
+          return lines.join('\n');
         },
       }), 'octopus.localAgentsPrompt');
     });

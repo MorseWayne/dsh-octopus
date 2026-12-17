@@ -16,7 +16,10 @@ import {
   buildSystemPromptUpdateBlock,
   computeSystemPromptBlockHashes,
   extractSystemPrompt,
+  prepareSystemPrompt,
+  type PromptMessage,
 } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
+import { SessionIndex } from '../src/adapter/engines/agy/runtime/session-index.ts'
 import {
   DSH_CALL_TOOL_NAME,
   DSH_DISCOVER_TOOLS_NAME,
@@ -191,4 +194,198 @@ test('Phase 2: LazyToolRegistry folds low-frequency tools for direct models, dis
     await projFiber.dispose()
     await dataFiber.dispose()
   }
+})
+
+test('Step 3: AGY structured source.sections folding preserves multi-section updates and propagates withdrawals across turns and restarts', async (t) => {
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const baseLong = 'Core host policy paragraph.\n\n'.repeat(25).trim()
+  const msg0: PromptMessage = {
+    role: 'system',
+    content: [
+      { type: 'text', text: baseLong },
+      { type: 'text', text: 'Section A v1' },
+      { type: 'text', text: 'Section B v1' },
+    ],
+    source: {
+      kind: 'system-prompt',
+      sections: [
+        { name: 'harness:core', state: 'active', order: 0, contentIndex: 0 },
+        { name: 'tool:alpha', state: 'active', order: 100, contentIndex: 1 },
+        { name: 'tool:beta', state: 'active', order: 200, contentIndex: 2 },
+      ],
+    },
+  }
+  // Turn 2 updates BOTH tool:alpha and tool:beta in one structured system/message.
+  const msg1: PromptMessage = {
+    role: 'system',
+    content: [
+      { type: 'text', text: 'The following replaces the earlier instructions from tool:alpha.' },
+      { type: 'text', text: 'Section A v2' },
+      { type: 'text', text: 'The following replaces the earlier instructions from tool:beta.' },
+      { type: 'text', text: 'Section B v2' },
+    ],
+    source: {
+      kind: 'system-prompt',
+      sections: [
+        { name: 'tool:alpha', state: 'active', order: 100, contentIndex: 1, noticeIndex: [0] },
+        { name: 'tool:beta', state: 'active', order: 200, contentIndex: 3, noticeIndex: [2] },
+      ],
+    },
+  }
+  // Turn 3 updates ONLY tool:alpha; tool:beta v2 MUST remain intact (multi-section overwrite regression).
+  const msg2: PromptMessage = {
+    role: 'system',
+    content: [
+      { type: 'text', text: 'The following replaces the earlier instructions from tool:alpha.' },
+      { type: 'text', text: 'Section A v3' },
+    ],
+    source: {
+      kind: 'system-prompt',
+      sections: [
+        { name: 'tool:alpha', state: 'active', order: 100, contentIndex: 1, noticeIndex: [0] },
+      ],
+    },
+  }
+  // Turn 4 withdraws tool:beta with empty text '' and retires tool:alpha with a custom retirement notice.
+  const msg3: PromptMessage = {
+    role: 'system',
+    content: [
+      { type: 'text', text: 'The earlier instructions from tool:beta no longer apply.' },
+      { type: 'text', text: '' },
+      { type: 'text', text: 'The alpha tool is no longer available. Its guidance no longer applies.' },
+    ],
+    source: {
+      kind: 'system-prompt',
+      sections: [
+        { name: 'tool:beta', state: 'active', order: 200, contentIndex: 1, noticeIndex: [0] },
+        { name: 'tool:alpha', state: 'retired', noticeIndex: [2] },
+      ],
+    },
+  }
+  // Turn 5 adds tool:gamma; already-withdrawn tool:alpha / tool:beta must NOT be re-emitted.
+  const msg4: PromptMessage = {
+    role: 'system',
+    content: [{ type: 'text', text: 'Section G v1' }],
+    source: {
+      kind: 'system-prompt',
+      sections: [{ name: 'tool:gamma', state: 'active', order: 300, contentIndex: 0 }],
+    },
+  }
+
+  const p1 = prepareSystemPrompt(undefined, [msg0, msg1])!
+  const p2 = prepareSystemPrompt(undefined, [msg0, msg1, msg2])!
+  assert.ok(p2.append.includes('Section A v3'))
+  assert.ok(p2.append.includes('Section B v2'), 'updating only A must not overwrite B from earlier multi-section message')
+  assert.ok(!p2.append.includes('Section A v1') && !p2.append.includes('Section A v2'))
+  assert.ok(!p2.append.includes('Section B v1'))
+
+  // Delta from Turn 2 -> Turn 3 contains ONLY tool:alpha v3 (not unchanged harness:core or tool:beta).
+  const delta23 = buildSystemPromptUpdateBlock(p1.append, p2.append, computeSystemPromptBlockHashes(p1.append), {
+    previousSectionHashes: p1.sectionHashes,
+    next: p2,
+  })
+  assert.equal(delta23.type, 'text')
+  assert.match(delta23.text, /replaces the earlier instructions from tool:alpha\.\nSection A v3/)
+  assert.doesNotMatch(delta23.text, /Section B v2|Core host policy paragraph/)
+
+  // Delta from Turn 3 -> Turn 4 propagates BOTH empty-text withdrawal and retirement notices,
+  // even after restart when previousAppend is null and only persisted sectionHashes exist.
+  const p3 = prepareSystemPrompt(undefined, [msg0, msg1, msg2, msg3])!
+  assert.notEqual(p3.hash, p2.hash)
+  assert.doesNotMatch(p3.append, /Section A v3|Section B v2/)
+  const delta34 = buildSystemPromptUpdateBlock(null, p3.append, null, {
+    previousSectionHashes: p2.sectionHashes,
+    next: p3,
+  })
+  assert.equal(delta34.type, 'text')
+  assert.match(delta34.text, /updates and withdrawals below supersede/)
+  assert.match(delta34.text, /The earlier instructions from tool:beta no longer apply\./)
+  assert.match(delta34.text, /The alpha tool is no longer available\. Its guidance no longer applies\./)
+  assert.doesNotMatch(delta34.text, /Core host policy paragraph/)
+
+  // Unchanged subsequent turn produces identical hash (no duplicate re-sending).
+  const p3Repeat = prepareSystemPrompt(undefined, [msg0, msg1, msg2, msg3])!
+  assert.equal(p3Repeat.hash, p3.hash)
+
+  // Turn 5 adds tool:gamma without re-emitting already-delivered withdrawals.
+  const p4 = prepareSystemPrompt(undefined, [msg0, msg1, msg2, msg3, msg4])!
+  const delta45 = buildSystemPromptUpdateBlock(p3.append, p4.append, computeSystemPromptBlockHashes(p3.append), {
+    previousSectionHashes: p3.sectionHashes,
+    next: p4,
+  })
+  assert.equal(delta45.type, 'text')
+  assert.match(delta45.text, /Section G v1/)
+  assert.doesNotMatch(delta45.text, /tool:beta|alpha tool is no longer available/)
+
+  // SessionIndex persists and sanitizes appliedSystemSectionHashes across reload.
+  const dir = await mkdtemp(join(tmpdir(), 'agy-section-index-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const indexPath = join(dir, 'sessions.json')
+  const index1 = new SessionIndex({ filePath: indexPath })
+  index1.upsert({
+    dshSessionKey: 's1',
+    acpSessionId: 'acp-1',
+    accountId: 'acc-1',
+    cwd: dir,
+    policyFingerprint: 'fp-1',
+    appliedSystemHash: p2.hash,
+    appliedSystemSectionHashes: { ...p2.sectionHashes },
+    updatedAt: Date.now(),
+  })
+  const index2 = new SessionIndex({ filePath: indexPath })
+  const reloaded = index2.get('s1')
+  assert.deepEqual(reloaded?.appliedSystemSectionHashes, p2.sectionHashes)
+
+  // Low #5: SessionIndex retains >64 and up to 256 appliedSystemSectionHashes so __agy_addendum__ is not truncated.
+  const manySections: Record<string, string> = {}
+  for (let i = 0; i < 120; i++) {
+    manySections[`tool:section_${i}`] = `${i.toString(16).padStart(16, '0')}`
+  }
+  manySections['__agy_addendum__'] = 'abcdef0123456789'
+  index1.upsert({
+    dshSessionKey: 's-many',
+    acpSessionId: 'acp-many',
+    accountId: 'acc-1',
+    cwd: dir,
+    policyFingerprint: 'fp-many',
+    appliedSystemHash: p2.hash,
+    appliedSystemSectionHashes: manySections,
+    updatedAt: Date.now(),
+  })
+  const reloadedMany = new SessionIndex({ filePath: indexPath }).get('s-many')
+  assert.equal(Object.keys(reloadedMany?.appliedSystemSectionHashes ?? {}).length, 121)
+  assert.equal(reloadedMany?.appliedSystemSectionHashes?.['__agy_addendum__'], 'abcdef0123456789')
+
+  // Low #6: incremental section update omitting `order` preserves original order,
+  // and custom replacement notice via `noticeIndex` is preserved in buildSystemPromptUpdateBlock.
+  const customNoticeMsg: PromptMessage = {
+    role: 'system',
+    content: [
+      { type: 'text', text: 'Custom replacement notice for tool:beta:' },
+      { type: 'text', text: 'Section B v3' },
+    ],
+    source: {
+      kind: 'system-prompt',
+      sections: [
+        { name: 'tool:beta', state: 'active', contentIndex: 1, noticeIndex: [0] },
+      ],
+    },
+  }
+  const pCustom = prepareSystemPrompt(undefined, [msg0, msg1, customNoticeMsg])!
+  const betaSnap = pCustom.sections?.find(s => s.name === 'tool:beta')
+  assert.equal(betaSnap?.order, 200, 'omitted order on incremental update must preserve prior order')
+  assert.ok(
+    pCustom.append.indexOf('Section A v2') < pCustom.append.indexOf('Section B v3'),
+    'tool:beta must remain sorted after tool:alpha (order 100 < 200)',
+  )
+  const deltaCustom = buildSystemPromptUpdateBlock(p1.append, pCustom.append, computeSystemPromptBlockHashes(p1.append), {
+    previousSectionHashes: p1.sectionHashes,
+    next: pCustom,
+  })
+  assert.equal(deltaCustom.type, 'text')
+  assert.match(deltaCustom.text, /Custom replacement notice for tool:beta:\nSection B v3/)
+  assert.doesNotMatch(deltaCustom.text, /The following replaces the earlier instructions from tool:beta\./)
 })
