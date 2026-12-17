@@ -349,7 +349,11 @@ async function checkReadOnlyMounts(t: TestContext, customStores: boolean) {
     assert.equal(policy.mode, 'read-only');
     assert.ok(!('additionalWritableRoots' in policy), `Unexpected writable roots for ${argv[1]}`);
   }
-  const argv = spawn.mock.calls.map(c => c.arguments[0].args as string[])
+  const argv = spawn.mock.calls
+    .map(c => {
+      const args = c.arguments[0].args as string[];
+      return args[0] === '/bin/sh' && args[1] === '-c' && args[3] === 'acp-launch' ? args.slice(4) : args;
+    })
     .find(args => args[0] === bwrapBin && args.includes('--settings'));
   assert.ok(argv);
   const mounts = argv.slice(1, argv.indexOf('--'));
