@@ -128,7 +128,7 @@ async function login(route: Route, expected = 'succeeded') {
   assert.deepEqual(Object.keys(start).sort(), ['expiresAt', 'operationId', 'userCode', 'verificationUrl']);
   assert.equal(start.userCode, 'DEVICE-77');
   const value = await until(() => call(route, { action: 'status', operationId: start.operationId }), v => v.status !== 'pending');
-  assert.deepEqual(value, { status: expected });
+  assert.deepEqual(value, { status: expected, phase: 'completed' });
 }
 
 async function fixture(t: TestContext, ttl?: number) {
@@ -178,13 +178,20 @@ test('owner actions validate exact route, Host bridge, bounded body and operatio
     { action: 'rename', accountId: 'cx-' + 'a'.repeat(32), label: 'bad\nname' }, { name: 'x'.repeat(1025) }])
     await call(route, body, 400);
   assert.deepEqual(await events(), []);
+  assert.deepEqual(await call(route, { action: 'active' }), { active: null });
   await mode('wait');
-  const { operationId } = await call(route, { action: 'start' });
+  const { operationId, expiresAt } = await call(route, { action: 'start' });
   await call(route, { action: 'start' }, 409);
+  const activeSnap = await call(route, { action: 'active' });
+  assert.deepEqual(activeSnap, {
+    active: { operationId, target: 'managed', method: 'deviceCode', phase: 'awaiting_auth', expiresAt },
+  });
+  assert.ok(!('userCode' in activeSnap.active));
   for (const action of ['cancel', 'status']) await call(route, { action, operationId: '1'.repeat(32) }, 409);
   assert.deepEqual(await call(route, list), { accounts: [], limit: CODEX_ACCOUNT_LIMIT });
-  assert.deepEqual(await call(route, { action: 'status', operationId }), { status: 'pending' });
-  assert.deepEqual(await call(route, { action: 'cancel', operationId }), { status: 'cancelled' });
+  assert.deepEqual(await call(route, { action: 'status', operationId }), { status: 'pending', phase: 'awaiting_auth' });
+  assert.deepEqual(await call(route, { action: 'cancel', operationId }), { status: 'cancelled', phase: 'completed' });
+  assert.deepEqual(await call(route, { action: 'active' }), { active: null });
   await call(route, { action: 'cancel', operationId }, 409);
   assert.ok((await events()).some(e => e.method === 'account/login/cancel' && e.correct));
   assert.deepEqual(await readdir(root), []);
@@ -220,7 +227,7 @@ test('login expires and cleans up without a poller', async t => {
   await mode('wait');
   const { operationId } = await call(route, { action: 'start' });
   await until(() => readdir(root), files => !files.length);
-  assert.deepEqual(await call(route, { action: 'status', operationId }), { status: 'expired' });
+  assert.deepEqual(await call(route, { action: 'status', operationId }), { status: 'expired', phase: 'completed' });
   await exited();
 });
 
@@ -542,4 +549,160 @@ test('managed session operations recheck the original identity and never fall ba
   const operations = (await events()).filter(e => e.method?.startsWith('thread/'));
   assert.deepEqual(operations.map(e => e.method), ['thread/read', 'thread/read', 'thread/name/set', 'thread/delete']);
   assert.ok(operations.every(e => e.id === accountId && e.threadId === request.threadId));
+});
+
+test('CodexAccounts state machine: verifying phase, idempotent completeCallback, active() privacy, errorCode propagation, and non-cancel on start disconnect', async t => {
+  const { createServer } = await import('node:http');
+  const dir = await mkdtemp(join(process.cwd(), '.test-codex-state-machine-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let callbackHits = 0;
+  let failNextCallback = true;
+  const triggerFile = join(dir, 'trigger-complete');
+  const modeFile = join(dir, 'mode');
+  await writeFile(modeFile, 'oauth-ok');
+  const callbackServer = createServer((req, res) => {
+    callbackHits++;
+    if (failNextCallback) {
+      failNextCallback = false;
+      req.socket.destroy();
+      return;
+    }
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    }, 60);
+  });
+  await new Promise<void>(resolve => callbackServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => callbackServer.close(() => resolve())));
+  const port = (callbackServer.address() as { port: number }).port;
+  const oauthState = 'state-verify-123';
+  const authUrl = `https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_test&redirect_uri=${encodeURIComponent(`http://127.0.0.1:${port}/auth/callback`)}&state=${oauthState}`;
+
+  const fakeCodex = join(dir, 'fake-codex.mjs');
+  await writeFile(fakeCodex, `#!${process.execPath}
+import fs from 'node:fs';
+import readline from 'node:readline';
+const mode = () => fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.id == null) return;
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'config/read') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { config: {} } }) + '\\n');
+  } else if (msg.method === 'account/login/start') {
+    if (msg.params?.type === 'chatgpt') {
+      process.stdout.write(JSON.stringify({ id: msg.id, result: { type: 'chatgpt', loginId: 'login-o1', authUrl: ${JSON.stringify(authUrl)} } }) + '\\n');
+      const poll = setInterval(() => {
+        if (fs.existsSync(${JSON.stringify(triggerFile)})) {
+          clearInterval(poll);
+          const m = mode();
+          if (m === 'oauth-403') {
+            process.stdout.write(JSON.stringify({ method: 'account/login/completed', params: { loginId: 'login-o1', success: false, error: 'HTTP 403 Cloudflare SECRET' } }) + '\\n');
+          } else {
+            process.stdout.write(JSON.stringify({ method: 'account/login/completed', params: { loginId: 'login-o1', success: true, error: null } }) + '\\n');
+          }
+        }
+      }, 25);
+    } else {
+      process.stdout.write(JSON.stringify({ id: msg.id, result: { type: 'chatgptDeviceCode', loginId: 'login-d1', userCode: 'DEVICE-77', verificationUrl: 'https://auth.openai.com/codex/device' } }) + '\\n');
+    }
+  } else if (msg.method === 'account/read') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { requiresOpenaiAuth: true, account: { type: 'chatgpt', email: 'u@example.invalid' }, userId: 'u-1' } }) + '\\n');
+  } else if (msg.method === 'account/login/cancel') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  }
+});
+`, { mode: 0o755 });
+
+  let changedCalls = 0;
+  const manager = new CodexAccounts(dir, () => fakeCodex, () => { changedCalls++; }, 30_000);
+  t.after(() => manager.dispose());
+  const route = codexAccountRoute(manager);
+
+  // 1. OAuth start -> disconnect start signal does not cancel -> active() returns oauth metadata.
+  const startAbort = new AbortController();
+  const started = await manager.start(startAbort.signal, 'isolated', 'oauth');
+  assert.equal(started.method, 'oauth');
+  startAbort.abort();
+  await delay(40);
+  assert.deepEqual(await call(route, { action: 'status', operationId: started.operationId }), {
+    status: 'pending',
+    phase: 'awaiting_auth',
+  });
+  const activeBeforeCb = await call(route, { action: 'active' });
+  assert.deepEqual(activeBeforeCb, {
+    active: {
+      operationId: started.operationId,
+      target: 'isolated',
+      method: 'oauth',
+      phase: 'awaiting_auth',
+      expiresAt: started.expiresAt,
+      authUrl,
+      redirectUri: `http://127.0.0.1:${port}/auth/callback`,
+    },
+  });
+
+  // 2. Failed loopback relay leaves callbackReceived=false so retry succeeds, and concurrent double-submit relays only once.
+  const cbUrl = `http://localhost:${port}/auth/callback?code=code-1&state=${oauthState}`;
+  const failedRelay = await call(route, { action: 'completeCallback', operationId: started.operationId, callbackUrl: cbUrl }, 409);
+  assert.equal(failedRelay.error, 'network_error');
+  assert.deepEqual(await call(route, { action: 'status', operationId: started.operationId }), {
+    status: 'pending',
+    phase: 'awaiting_auth',
+  });
+  const [firstCb, concurrentCb] = await Promise.all([
+    call(route, { action: 'completeCallback', operationId: started.operationId, callbackUrl: cbUrl }),
+    call(route, { action: 'completeCallback', operationId: started.operationId, callbackUrl: cbUrl }),
+  ]);
+  assert.deepEqual(firstCb, { status: 'pending', phase: 'verifying', callbackReceived: true });
+  assert.deepEqual(concurrentCb, { status: 'pending', phase: 'verifying', callbackReceived: true });
+  assert.equal(callbackHits, 2, 'One failed relay + one coalesced concurrent relay');
+
+  const activeVerifying = await call(route, { action: 'active' });
+  assert.equal(activeVerifying.active.phase, 'verifying');
+  assert.equal(activeVerifying.active.callbackReceived, true);
+
+  const secondCb = await call(route, { action: 'completeCallback', operationId: started.operationId, callbackUrl: cbUrl });
+  assert.deepEqual(secondCb, { status: 'pending', phase: 'verifying', callbackReceived: true });
+  assert.equal(callbackHits, 2, 'Idempotent completeCallback must not re-send loopback GET');
+
+  // 3. Completing OAuth transitions cleanly to succeeded/completed and clears active().
+  await writeFile(triggerFile, 'go');
+  const finished = await until(
+    () => call(route, { action: 'status', operationId: started.operationId }),
+    v => v.status !== 'pending',
+  );
+  assert.deepEqual(finished, { status: 'succeeded', phase: 'completed', callbackReceived: true });
+  assert.deepEqual(await call(route, { action: 'active' }), { active: null });
+  assert.equal(changedCalls, 1);
+
+  // 4. Async failure propagates structured errorCode without leaking raw error text.
+  await rm(triggerFile, { force: true });
+  await writeFile(modeFile, 'oauth-403');
+  const startedFail = await call(route, { action: 'start', target: 'isolated', method: 'oauth' });
+  await writeFile(triggerFile, 'go');
+  const failed = await until(
+    () => call(route, { action: 'status', operationId: startedFail.operationId }),
+    v => v.status !== 'pending',
+  );
+  assert.deepEqual(failed, { status: 'failed', phase: 'completed', errorCode: 'network_forbidden' });
+
+  // 5. Device code active() never stores or replays userCode.
+  const deviceStarted = await call(route, { action: 'start', target: 'isolated', method: 'deviceCode' });
+  assert.equal(deviceStarted.userCode, 'DEVICE-77');
+  const activeDevice = await call(route, { action: 'active' });
+  assert.deepEqual(activeDevice, {
+    active: {
+      operationId: deviceStarted.operationId,
+      target: 'isolated',
+      method: 'deviceCode',
+      phase: 'awaiting_auth',
+      expiresAt: deviceStarted.expiresAt,
+    },
+  });
+  assert.ok(!('userCode' in activeDevice.active));
+  await call(route, { action: 'cancel', operationId: deviceStarted.operationId });
 });

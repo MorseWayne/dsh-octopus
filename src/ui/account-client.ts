@@ -1,8 +1,10 @@
 import { publicProvider } from '../core/opencode-local.ts';
 import { isOpenCodeModelId, liveZenGrant, openCodeReady, paidZenCandidates } from '../core/opencode.ts';
 import {
-  CODEX_ACCOUNTS_PATH, OPENCODE_ACCOUNTS_PATH, OPENCODE_PAID_MODEL_LIMIT,
-  type AccountAction, type CodexIsolatedAuthStatus, type ZenPaidGrant,
+  CODEX_ACCOUNTS_PATH, CODEX_LOGIN_BLOCKS, OPENCODE_ACCOUNTS_PATH, OPENCODE_PAID_MODEL_LIMIT,
+  isCodexLoginBlock, isCodexOAuthUrl,
+  type AccountAction, type CodexActiveLogin, type CodexIsolatedAuthStatus, type CodexLoginBlock,
+  type CodexLoginPhase, type CodexLoginStatus, type CodexLoginStatusResponse, type ZenPaidGrant,
   type CodexAccountAction, type OpenCodeAccountAction, type OpenCodeAccountList,
 } from '../core/local-agent-accounts.ts';
 import type { LocalAgentStatus } from '../core/local-agents.ts';
@@ -37,16 +39,8 @@ export function canGrantZenBilling({ list, savedEnabled, live, expiresAt, status
     list?.canGrantPaid === true && trustedSettingsOrigin(origin);
 }
 
-const loginBlocks = [
-  'unsafe_account_location',
-  'account_isolation_busy',
-  'account_isolation_unavailable',
-  'network_forbidden',
-  'network_error',
-  'config_rejected',
-  'invalid_callback',
-] as const;
-export type CodexLoginBlock = typeof loginBlocks[number];
+export type { CodexLoginBlock };
+const loginBlocks = CODEX_LOGIN_BLOCKS;
 
 export function codexLoginHint(reason: CodexLoginBlock, zh: boolean) {
   switch (reason) {
@@ -109,8 +103,83 @@ export async function hasOpenCodeBindings(signal: AbortSignal) {
   return result.hasBindings as boolean;
 }
 
-export function deviceRequest(action: Extract<CodexAccountAction, { action: 'start' | 'completeCallback' | 'status' | 'cancel' }>, signal?: AbortSignal) {
+const codexLoginStatuses = new Set<CodexLoginStatus>(['pending', 'succeeded', 'cancelled', 'expired', 'failed']);
+const codexLoginPhases = new Set<CodexLoginPhase>(['awaiting_auth', 'verifying', 'completed']);
+
+export function parseCodexLoginStatus(raw: unknown): CodexLoginStatusResponse {
+  if (!raw || typeof raw !== 'object') throw new AccountRequestError(502);
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.status !== 'string' || !codexLoginStatuses.has(obj.status as CodexLoginStatus)) {
+    throw new AccountRequestError(502);
+  }
+  const status = obj.status as CodexLoginStatus;
+  let phase: CodexLoginPhase;
+  if (obj.phase === undefined) {
+    phase = status === 'pending' ? 'awaiting_auth' : 'completed';
+  } else if (typeof obj.phase === 'string' && codexLoginPhases.has(obj.phase as CodexLoginPhase)) {
+    phase = obj.phase as CodexLoginPhase;
+  } else {
+    throw new AccountRequestError(502);
+  }
+  const callbackReceived = obj.callbackReceived === true ? true : undefined;
+  const errorCode = isCodexLoginBlock(obj.errorCode) ? obj.errorCode : undefined;
+  return {
+    status,
+    phase,
+    ...(callbackReceived ? { callbackReceived: true } : {}),
+    ...(errorCode ? { errorCode } : {}),
+  };
+}
+
+export function parseCodexActiveLogin(raw: unknown): CodexActiveLogin | null {
+  if (!raw || typeof raw !== 'object') throw new AccountRequestError(502);
+  const obj = raw as Record<string, unknown>;
+  if (obj.active === null) return null;
+  if (!obj.active || typeof obj.active !== 'object') throw new AccountRequestError(502);
+  const active = obj.active as Record<string, unknown>;
+  if (
+    typeof active.operationId !== 'string' || !/^[0-9a-f]{32}$/.test(active.operationId) ||
+    (active.target !== 'managed' && active.target !== 'isolated') ||
+    (active.method !== 'oauth' && active.method !== 'deviceCode') ||
+    (active.phase !== 'awaiting_auth' && active.phase !== 'verifying') ||
+    typeof active.expiresAt !== 'number' || !Number.isFinite(active.expiresAt)
+  ) {
+    throw new AccountRequestError(502);
+  }
+  const base = {
+    operationId: active.operationId,
+    target: active.target,
+    phase: active.phase,
+    expiresAt: active.expiresAt,
+    ...(active.callbackReceived === true ? { callbackReceived: true } : {}),
+  } as const;
+  if (active.method === 'oauth') {
+    if (!isCodexOAuthUrl(active.authUrl) || typeof active.redirectUri !== 'string' || !active.redirectUri) {
+      throw new AccountRequestError(502);
+    }
+    return { ...base, method: 'oauth', authUrl: active.authUrl, redirectUri: active.redirectUri };
+  }
+  return { ...base, method: 'deviceCode' };
+}
+
+export function deviceRequest(action: Extract<CodexAccountAction, { action: 'active' | 'start' | 'completeCallback' | 'status' | 'cancel' }>, signal?: AbortSignal) {
   return post('codex', action, signal);
+}
+
+export async function codexActiveLogin(signal?: AbortSignal): Promise<CodexActiveLogin | null> {
+  return parseCodexActiveLogin(await post('codex', { action: 'active' }, signal));
+}
+
+export async function codexLoginStatus(operationId: string, signal?: AbortSignal): Promise<CodexLoginStatusResponse> {
+  return parseCodexLoginStatus(await post('codex', { action: 'status', operationId }, signal));
+}
+
+export async function codexCancelLogin(operationId: string, signal?: AbortSignal): Promise<CodexLoginStatusResponse> {
+  return parseCodexLoginStatus(await post('codex', { action: 'cancel', operationId }, signal));
+}
+
+export async function codexCompleteCallback(operationId: string, callbackUrl: string, signal?: AbortSignal): Promise<CodexLoginStatusResponse> {
+  return parseCodexLoginStatus(await post('codex', { action: 'completeCallback', operationId, callbackUrl }, signal));
 }
 
 export async function codexIsolatedStatus(signal?: AbortSignal): Promise<CodexIsolatedAuthStatus> {

@@ -48,10 +48,28 @@ export const CODEX_ACCOUNTS_PATH = 'api/octopus/accounts/codex';
 export const CODEX_ACCOUNT_LIMIT = 8;
 export const ACCOUNT_LABEL_LIMIT = 32;
 
+export type CodexLoginTarget = 'managed' | 'isolated';
 export type CodexLoginMethod = 'oauth' | 'deviceCode';
+export type CodexLoginPhase = 'awaiting_auth' | 'verifying' | 'completed';
+
+export const CODEX_LOGIN_BLOCKS = [
+  'unsafe_account_location',
+  'account_isolation_busy',
+  'account_isolation_unavailable',
+  'network_forbidden',
+  'network_error',
+  'config_rejected',
+  'invalid_callback',
+] as const;
+export type CodexLoginBlock = typeof CODEX_LOGIN_BLOCKS[number];
+
+export function isCodexLoginBlock(value: unknown): value is CodexLoginBlock {
+  return typeof value === 'string' && (CODEX_LOGIN_BLOCKS as readonly string[]).includes(value);
+}
 
 export type CodexAccountAction = AccountAction
-  | { action: 'start'; target?: 'managed' | 'isolated' | undefined; method?: CodexLoginMethod | undefined }
+  | { action: 'active' }
+  | { action: 'start'; target?: CodexLoginTarget | undefined; method?: CodexLoginMethod | undefined }
   | { action: 'completeCallback'; operationId: string; callbackUrl: string }
   | { action: 'status' | 'cancel'; operationId: string }
   | { action: 'isolatedStatus' }
@@ -83,6 +101,39 @@ export interface CodexOAuthLogin {
 export type CodexLoginStart = CodexDeviceLogin | CodexOAuthLogin;
 
 export type CodexLoginStatus = 'pending' | 'succeeded' | 'cancelled' | 'expired' | 'failed';
+
+export interface CodexLoginStatusResponse {
+  status: CodexLoginStatus;
+  phase: CodexLoginPhase;
+  callbackReceived?: boolean;
+  errorCode?: CodexLoginBlock;
+}
+
+export interface CodexActiveDeviceLogin {
+  operationId: string;
+  target: CodexLoginTarget;
+  method: 'deviceCode';
+  phase: Exclude<CodexLoginPhase, 'completed'>;
+  expiresAt: number;
+  callbackReceived?: boolean;
+}
+
+export interface CodexActiveOAuthLogin {
+  operationId: string;
+  target: CodexLoginTarget;
+  method: 'oauth';
+  phase: Exclude<CodexLoginPhase, 'completed'>;
+  expiresAt: number;
+  callbackReceived?: boolean;
+  authUrl: string;
+  redirectUri: string;
+}
+
+export type CodexActiveLogin = CodexActiveDeviceLogin | CodexActiveOAuthLogin;
+
+export interface CodexActiveLoginResponse {
+  active: CodexActiveLogin | null;
+}
 
 export function isCodexVerificationUrl(value: unknown): value is string {
   return typeof value === 'string' && /^https:\/\/auth\.openai\.com\/codex\/device\/?$/.test(value);

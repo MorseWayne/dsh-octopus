@@ -812,6 +812,29 @@ const CSS = `
 .dtr-account-row strong { color: var(--dtr-ink); }
 .dtr-account-edit { border-block-end: 0; padding-block-end: 0; }
 .dtr-device-code { user-select: all; letter-spacing: .08em; font-variant-numeric: tabular-nums; }
+.dtr-auth-callout {
+  display: grid;
+  gap: 4px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--dtr-border);
+  background: var(--dtr-surface);
+  color: var(--dtr-ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.dtr-auth-callout-info {
+  border-color: color-mix(in srgb, var(--dtr-brand) 42%, var(--dtr-border));
+  background: color-mix(in srgb, var(--dtr-brand) 9%, var(--dtr-surface));
+  font-weight: 550;
+}
+.dtr-auth-callout-success {
+  border-color: color-mix(in srgb, var(--dtr-success) 45%, var(--dtr-border));
+  background: color-mix(in srgb, var(--dtr-success) 10%, var(--dtr-surface));
+  color: var(--dtr-success);
+  font-weight: 600;
+}
+.dtr-auth-callout-success .dtr-muted { font-weight: 400; }
 .dtr-agent-accounts { min-inline-size: 0; overflow-wrap: anywhere; }
 .dtr-agent-advanced summary { color: var(--dtr-muted); font-size: 13px; }
 .dtr-agent-advanced[open] summary { margin-block-end: 8px; }

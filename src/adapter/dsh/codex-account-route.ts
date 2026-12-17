@@ -9,6 +9,7 @@ import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 const path = '/' + CODEX_ACCOUNTS_PATH;
 const actionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('list') }),
+  z.strictObject({ action: z.literal('active') }),
   z.strictObject({
     action: z.literal('start'),
     target: z.enum(['managed', 'isolated']).optional(),
@@ -31,6 +32,7 @@ const actionSchema = z.discriminatedUnion('action', [
 export function codexAccountRoute(manager: CodexAccounts) {
   return accountRoute<CodexAccountAction>(path, actionSchema, async (action, request) => {
     switch (action.action) {
+      case 'active': return manager.active();
       case 'start':
         try { return await manager.start(request.signal, action.target ?? 'managed', action.method ?? 'deviceCode'); }
         catch (error) {

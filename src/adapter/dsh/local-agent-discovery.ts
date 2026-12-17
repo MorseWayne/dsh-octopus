@@ -44,6 +44,7 @@ export class LocalAgentDiscovery {
   private cacheKey: string | undefined;
   private readonly cached = new Map<string, { status: LocalAgentStatus; checkedAt: number; target?: string | undefined }>();
   private readonly inflight = new Map<string, Promise<LocalAgentStatus>>();
+  private readonly agentControllers = new Map<string, AbortController>();
   private refresh: { key: string; promise: Promise<void> } | undefined;
   private controller = new AbortController();
 
@@ -98,20 +99,32 @@ export class LocalAgentDiscovery {
       partial, refreshing: !!this.refresh || this.inflight.size > 0, fresh: !partial && Date.now() < expiresAt } satisfies LocalAgentStatusSnapshot;
   }
 
+  private agentController(id: string): AbortController {
+    let controller = this.agentControllers.get(id);
+    if (!controller || controller.signal.aborted) {
+      controller = new AbortController();
+      this.agentControllers.set(id, controller);
+    }
+    return controller;
+  }
+
   /** Defer even synchronous adapter setup until the snapshot has been returned.
    * The inventory joins dispatch's per-executor flights, independent of a tab's signal. */
-  revalidate(config: LocalAgentsConfig): Promise<void> {
+  revalidate(config: LocalAgentsConfig, options?: { forceRefresh?: boolean }): Promise<void> {
     const key = this.key(config);
-    if (this.refresh?.key === key) return this.refresh.promise;
+    const forceRefresh = options?.forceRefresh === true;
+    if (!forceRefresh && this.refresh?.key === key) return this.refresh.promise;
     if (this.cacheKey !== key) {
       this.invalidate();
       this.cacheKey = key;
     }
     const generation = this.controller.signal;
     const promise = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
-      if (!generation.aborted && key === this.key(config)) await this.probeAll(config);
+      if (!generation.aborted && key === this.key(config)) {
+        await this.probeAll(config, forceRefresh ? { forceRefresh: true } : undefined);
+      }
     }).catch(() => { /* stale inventory remains readable after invalidation */ })
-      .finally(() => { if (!generation.aborted) this.refresh = undefined; });
+      .finally(() => { if (!generation.aborted && this.refresh?.promise === promise) this.refresh = undefined; });
     this.refresh = { key, promise };
     return promise;
   }
@@ -144,8 +157,69 @@ export class LocalAgentDiscovery {
     this.refresh = undefined;
     this.controller.abort();
     this.controller = new AbortController();
+    for (const controller of this.agentControllers.values()) controller.abort();
+    this.agentControllers.clear();
     this.cached.clear();
     this.inflight.clear();
+  }
+
+  invalidateAgent(id: LocalAgentId): void {
+    const controller = this.agentControllers.get(id);
+    if (controller) {
+      controller.abort();
+      this.agentControllers.delete(id);
+    }
+    this.cached.delete(id);
+    this.inflight.delete(id);
+  }
+
+  async revalidateAgent(
+    config: LocalAgentsConfig,
+    id: LocalAgentId,
+    options?: { forceRefresh?: boolean; manualRefresh?: boolean; signal?: AbortSignal },
+  ): Promise<LocalAgentStatus | undefined> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    if (!this.adapterRegistry.ids().includes(id)) return undefined;
+    const key = this.key(config);
+    if (this.cacheKey !== key) {
+      this.invalidate();
+      this.cacheKey = key;
+    }
+    const globalGeneration = this.controller.signal;
+    const pending = this.inflight.get(id);
+    let flight: Promise<LocalAgentStatus>;
+    if (pending) {
+      flight = pending;
+    } else {
+      const entry = this.cached.get(id);
+      if (entry && !options?.forceRefresh && entry.checkedAt + this.ttlMs > Date.now()) {
+        return this.currentStatus(entry.status, config);
+      }
+      const target = id === 'opencode' && config.agents[id]?.enabled
+        ? commandTarget(resolveLocalAgentCommand(id, config.agents[id].command).command) : undefined;
+      const probeSignal = AbortSignal.any([globalGeneration, this.agentController(id).signal]);
+      const manualRefresh = options?.manualRefresh ?? (options?.forceRefresh === true);
+      flight = this.probe(id, config, probeSignal, true, manualRefresh).then(status => {
+        if (!probeSignal.aborted) this.cached.set(id, { status, checkedAt: Date.now(), target });
+        return status;
+      }).finally(() => {
+        if (this.inflight.get(id) === flight) this.inflight.delete(id);
+      });
+      flight.catch(() => {});
+      this.inflight.set(id, flight);
+    }
+    const run = flight.then(status => this.currentStatus(status, config));
+    if (!signal) return run;
+    run.catch(() => {});
+    let abort!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+    });
+    try { return await Promise.race([run, cancelled]); }
+    finally { signal.removeEventListener('abort', abort); }
   }
 
   private async probe(id: string, config: LocalAgentsConfig, signal: AbortSignal, allowDisabledDiagnostics = true, manualRefresh = false): Promise<LocalAgentStatus> {
@@ -220,10 +294,12 @@ export class LocalAgentDiscovery {
       // resolve to a different binary by the time a user submits a key.
       const target = id === 'opencode' && config.agents[id]?.enabled
         ? commandTarget(resolveLocalAgentCommand(id, config.agents[id].command).command) : undefined;
-      const flight = this.probe(id, config, generation, !isDispatchRoute, manualRefresh).then(status => {
-        if (!generation.aborted) this.cached.set(id, { status, checkedAt: Date.now(), target });
+      const probeSignal = AbortSignal.any([generation, this.agentController(id).signal]);
+      const flight = this.probe(id, config, probeSignal, !isDispatchRoute, manualRefresh).then(status => {
+        if (!probeSignal.aborted) this.cached.set(id, { status, checkedAt: Date.now(), target });
         return status;
-      }).finally(() => { if (!generation.aborted) this.inflight.delete(id); });
+      }).finally(() => { if (this.inflight.get(id) === flight) this.inflight.delete(id); });
+      flight.catch(() => {});
       this.inflight.set(id, flight);
       return flight;
     })).then(async statuses => {
@@ -262,6 +338,7 @@ export class LocalAgentDiscovery {
       return statuses.map(status => this.currentStatus(status, config, includeLogin));
     });
     if (!signal) return run;
+    run.catch(() => {});
     let abort!: () => void;
     const cancelled = new Promise<never>((_, reject) => {
       abort = () => reject(signal.reason);
@@ -287,13 +364,28 @@ export function localAgentStatusRoute(
       }
       const query = new URL(request.url).searchParams;
       const forceRefresh = query.get('refresh') === '1' || query.get('refresh') === 'true';
+      const rawAgent = query.get('agent');
+      const agentParam = rawAgent === null ? undefined : rawAgent.trim();
+      if (agentParam !== undefined && (!agentParam || (!isBuiltinLocalAgentId(agentParam) && !discovery.adapterRegistry.ids().includes(agentParam)))) {
+        return Response.json({ error: 'invalid_agent' }, { status: 400, headers: noStore });
+      }
       try {
         const config = getConfig();
         const snapshotOnly = query.get('snapshot') === '1';
         const cached = discovery.snapshot(config);
         if (!discovery.adapterRegistry.ids().length) return Response.json({ agents: [] }, { headers: noStore });
-        if (forceRefresh && !snapshotOnly) {
-          await discovery.probeAll(config, { forceRefresh, signal: request.signal });
+        if (forceRefresh && agentParam) {
+          if (!snapshotOnly) {
+            await discovery.revalidateAgent(config, agentParam, { forceRefresh: true, manualRefresh: true, signal: request.signal });
+          } else {
+            void discovery.revalidateAgent(config, agentParam, { forceRefresh: true, manualRefresh: true }).catch(() => {});
+          }
+        } else if (forceRefresh) {
+          if (!snapshotOnly) {
+            await discovery.probeAll(config, { forceRefresh, signal: request.signal });
+          } else {
+            void discovery.revalidate(config, { forceRefresh: true });
+          }
         } else if (!cached?.fresh) {
           const refresh = discovery.revalidate(config);
           // The legacy session view reads status once, without snapshot=1.

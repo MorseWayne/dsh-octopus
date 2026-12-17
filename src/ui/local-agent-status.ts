@@ -1,17 +1,18 @@
-import { LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, type LocalAgentStatus, type LocalAgentStatusSnapshot } from '../core/local-agents.ts';
+import { LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, type LocalAgentId, type LocalAgentStatus, type LocalAgentStatusSnapshot } from '../core/local-agents.ts';
 
 export interface LocalAgentStatusFetchResult extends LocalAgentStatusSnapshot {
   ok: boolean;
   error?: string;
 }
 
-export function localAgentStatusUrl(baseURI: string, pageOrigin: string, refresh = false): URL | undefined {
+export function localAgentStatusUrl(baseURI: string, pageOrigin: string, refresh = false, agent?: LocalAgentId): URL | undefined {
   try {
     const url = new URL(LOCAL_AGENT_STATUS_PATH, baseURI);
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== pageOrigin || url.username || url.password) {
       return undefined;
     }
     if (refresh) url.searchParams.set('refresh', '1');
+    if (agent) url.searchParams.set('agent', agent);
     return url;
   } catch {
     return undefined;
@@ -21,6 +22,7 @@ export function localAgentStatusUrl(baseURI: string, pageOrigin: string, refresh
 export async function fetchLocalAgentStatuses(
   options: {
     refresh?: boolean;
+    agent?: LocalAgentId;
     snapshotOnly?: boolean;
     signal?: AbortSignal;
     environment?: { baseURI: string; pageOrigin: string; fetch: typeof globalThis.fetch };
@@ -31,7 +33,7 @@ export async function fetchLocalAgentStatuses(
     : undefined);
   if (!source) return { ok: false, agents: [], error: 'Browser environment unavailable' };
   if (options.signal?.aborted) return { ok: false, agents: [], error: 'Cancelled' };
-  const url = localAgentStatusUrl(source.baseURI, source.pageOrigin, options.refresh === true);
+  const url = localAgentStatusUrl(source.baseURI, source.pageOrigin, options.refresh === true, options.agent);
   if (!url) return { ok: false, agents: [], error: 'Invalid status endpoint URL' };
   if (options.snapshotOnly) url.searchParams.set('snapshot', '1');
 
@@ -39,6 +41,7 @@ export async function fetchLocalAgentStatuses(
     try {
       const u = new URL(`/${LOCAL_AGENT_STATUS_PATH}`, source.pageOrigin);
       if (options.refresh === true) u.searchParams.set('refresh', '1');
+      if (options.agent) u.searchParams.set('agent', options.agent);
       if (options.snapshotOnly) u.searchParams.set('snapshot', '1');
       return u.origin === source.pageOrigin && u.href !== url.href ? u : undefined;
     } catch {
@@ -91,15 +94,15 @@ export function createStatusView(fetchStatus = fetchLocalAgentStatuses) {
   const listeners = new Set<() => void>();
   const publish = (next: View) => { view = next; for (const listener of listeners) listener(); };
   const delays = [100, 300, 700, 1500, 3000, 6000, 10000];
-  let active: { controller: AbortController; promise: Promise<void>; forced: boolean } | undefined;
+  let active: { controller: AbortController; promise: Promise<void>; forced: boolean; agent?: LocalAgentId | undefined } | undefined;
 
-  function load(refresh: boolean): Promise<void> {
-    if (active && (!refresh || active.forced)) return active.promise;
+  function load(refresh: boolean, agent?: LocalAgentId): Promise<void> {
+    if (active && (!refresh || (active.forced && active.agent === agent))) return active.promise;
     active?.controller.abort();
     const controller = new AbortController();
     const { signal } = controller;
     const update = async () => {
-      let result = await fetchStatus(refresh ? { refresh: true, signal } : { snapshotOnly: true, signal });
+      let result = await fetchStatus(refresh ? { refresh: true, ...(agent ? { agent } : {}), signal } : { snapshotOnly: true, signal });
       // Legacy hosts and one-shot callers have no later subscription update.
       if (!signal.aborted && !refresh && result.ok &&
           (!result.agents.length || result.fresh === false) &&
@@ -137,13 +140,16 @@ export function createStatusView(fetchStatus = fetchLocalAgentStatuses) {
     const promise = update().catch(e => {
       if (!signal.aborted) publish({ ...view, busy: false, error: e instanceof Error ? e.message : 'unavailable' });
     }).finally(() => { if (active?.controller === controller) active = undefined; });
-    active = { controller, promise, forced: refresh };
+    active = { controller, promise, forced: refresh, agent };
     return promise;
   }
-  async function refreshAfterChange() {
+  async function refreshAfterChange(agent?: LocalAgentId) {
     // An account mutation needs a new read even if a force refresh was already underway.
-    if (active?.forced) await active.promise;
-    await load(true);
+    if (active?.forced && (!agent || active.agent === agent)) await active.promise;
+    await load(true, agent);
+  }
+  function refreshAgent(id: LocalAgentId) {
+    return refreshAfterChange(id);
   }
   function subscribe(listener: () => void) {
     listeners.add(listener);
@@ -155,7 +161,7 @@ export function createStatusView(fetchStatus = fetchLocalAgentStatuses) {
       }
     };
   }
-  return { load, refreshAfterChange, snapshot: () => view, subscribe };
+  return { load, refreshAgent, refreshAfterChange, snapshot: () => view, subscribe };
 }
 
 let lastView: {key:string; store:ReturnType<typeof createStatusView>} | undefined;

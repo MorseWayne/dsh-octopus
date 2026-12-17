@@ -8,10 +8,15 @@ import {
   isCodexVerificationUrl,
   parseCodexOAuthUrl,
   type AccountAction,
+  type CodexActiveLoginResponse,
   type CodexIsolatedAuthStatus,
+  type CodexLoginBlock,
   type CodexLoginMethod,
+  type CodexLoginPhase,
   type CodexLoginStart,
   type CodexLoginStatus,
+  type CodexLoginStatusResponse,
+  type CodexLoginTarget,
 } from '../../core/local-agent-accounts.ts';
 import { agentHomeLayout } from '../sandbox/agent-homes.ts';
 import { isolatedHome } from '../sandbox/isolated-home.ts';
@@ -40,7 +45,7 @@ export async function inspectCodex<T>(command: string, home: string, signal: Abo
   finally { await rpc.close(); }
 }
 
-const loginErrors = {
+const loginErrors: Record<CodexLoginBlock, string> = {
   unsafe_account_location: 'Move Octopus stateDir outside the project and its read roots before adding a Codex account.',
   account_isolation_busy: 'Close existing AGY sessions and wait for active probes to finish before adding a Codex account.',
   account_isolation_unavailable: 'Managed Codex login requires working system bubblewrap isolation for AGY. Check Linux user namespaces and the DSH sandbox.',
@@ -62,25 +67,33 @@ function classifyCodexLoginError(error: unknown): CodexLoginBlocked | undefined 
 }
 
 export class CodexLoginBlocked extends Error {
-  readonly code: keyof typeof loginErrors;
-  constructor(code: keyof typeof loginErrors) {
+  readonly code: CodexLoginBlock;
+  constructor(code: CodexLoginBlock) {
     super(loginErrors[code]);
     this.code = code;
   }
 }
 
 interface LoginGuard {
-  checkWorkspace(target?: 'managed' | 'isolated'): void;
+  checkWorkspace(target?: CodexLoginTarget): void;
   canIsolate?(signal: AbortSignal): Promise<boolean>;
   inheritHostConfig?(): boolean;
 }
 
 interface Operation {
   id: string;
+  target: CodexLoginTarget;
+  method: CodexLoginMethod;
   status: CodexLoginStatus;
+  phase: CodexLoginPhase;
+  expiresAt: number;
+  ready: boolean;
+  callbackReceived: boolean;
+  callbackInflight?: Promise<void> | undefined;
+  errorCode?: CodexLoginBlock | undefined;
   abort: AbortController;
   done: Promise<void>;
-  oauth?: { redirectUri: string; state: string } | undefined;
+  oauth?: { authUrl: string; redirectUri: string; state: string } | undefined;
 }
 
 function unavailable() { return new Error('Codex account operation unavailable'); }
@@ -92,18 +105,70 @@ export class CodexAccounts {
   readonly lifetime = new AbortController();
   private readonly stateDir: string;
   private readonly command: () => string | undefined;
-  private readonly changed: () => void;
+  private readonly changed: () => void | Promise<void>;
   private readonly ttl: number;
   private readonly guard: LoginGuard | undefined;
   private operation?: Operation;
 
-  constructor(stateDir: string, command: () => string | undefined, changed: () => void, ttlMs = 5 * 60_000, guard?: LoginGuard) {
+  constructor(stateDir: string, command: () => string | undefined, changed: () => void | Promise<void>, ttlMs = 5 * 60_000, guard?: LoginGuard) {
     this.stateDir = stateDir;
     this.store = new CodexAccountStore(stateDir);
     this.command = command;
     this.changed = changed;
     this.ttl = ttlMs;
     this.guard = guard;
+  }
+
+  private statusPayload(op: Operation): CodexLoginStatusResponse {
+    return {
+      status: op.status,
+      phase: op.phase,
+      ...(op.callbackReceived ? { callbackReceived: true } : {}),
+      ...(op.errorCode ? { errorCode: op.errorCode } : {}),
+    };
+  }
+
+  private notifyChanged(): Promise<void> | undefined {
+    try {
+      const result = this.changed();
+      if (result && typeof (result as PromiseLike<void>).then === 'function') {
+        return Promise.resolve(result).catch(() => {});
+      }
+    } catch { /* discovery refresh failure never rolls back a persisted auth mutation */ }
+    return undefined;
+  }
+
+  active(): CodexActiveLoginResponse {
+    this.lifetime.signal.throwIfAborted();
+    const op = this.operation;
+    if (!op || op.status !== 'pending' || !op.ready || op.phase === 'completed' || Date.now() >= op.expiresAt) {
+      return { active: null };
+    }
+    if (op.method === 'oauth') {
+      if (!op.oauth) return { active: null };
+      return {
+        active: {
+          operationId: op.id,
+          target: op.target,
+          method: 'oauth',
+          phase: op.phase,
+          expiresAt: op.expiresAt,
+          ...(op.callbackReceived ? { callbackReceived: true } : {}),
+          authUrl: op.oauth.authUrl,
+          redirectUri: op.oauth.redirectUri,
+        },
+      };
+    }
+    return {
+      active: {
+        operationId: op.id,
+        target: op.target,
+        method: 'deviceCode',
+        phase: op.phase,
+        expiresAt: op.expiresAt,
+        ...(op.callbackReceived ? { callbackReceived: true } : {}),
+      },
+    };
   }
 
   isolatedStatus(): CodexIsolatedAuthStatus {
@@ -158,7 +223,7 @@ export class CodexAccounts {
     if (!storedViaRpc) {
       writeFileSync(join(home, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: trimmed }, null, 2) + '\n', { mode: 0o600 });
     }
-    this.changed();
+    this.notifyChanged();
     return this.isolatedStatus();
   }
 
@@ -179,7 +244,7 @@ export class CodexAccounts {
       finally { await rpc.close(); }
     }
     rmSync(join(home, 'auth.json'), { force: true });
-    this.changed();
+    this.notifyChanged();
     return this.isolatedStatus();
   }
 
@@ -187,14 +252,14 @@ export class CodexAccounts {
     this.lifetime.signal.throwIfAborted();
     if (action.action !== 'list') {
       this.store.change(action);
-      this.changed();
+      this.notifyChanged();
     }
     return this.store.list();
   }
 
   async start(
     signal: AbortSignal,
-    target: 'managed' | 'isolated' = 'managed',
+    target: CodexLoginTarget = 'managed',
     method: CodexLoginMethod = 'deviceCode',
   ): Promise<CodexLoginStart> {
     signal.throwIfAborted();
@@ -216,8 +281,18 @@ export class CodexAccounts {
     const home = reserved ? reserved.home : isolatedHome(this.stateDir, 'codex');
     const enforceManagedConfig = target === 'managed';
     const inheritHostConfig = this.guard?.inheritHostConfig?.() ?? true;
+    const expiresAt = Date.now() + this.ttl;
     const op: Operation = {
-      id: randomBytes(16).toString('hex'), status: 'pending', abort: new AbortController(), done: Promise.resolve(),
+      id: randomBytes(16).toString('hex'),
+      target,
+      method,
+      status: 'pending',
+      phase: 'awaiting_auth',
+      expiresAt,
+      ready: false,
+      callbackReceived: false,
+      abort: new AbortController(),
+      done: Promise.resolve(),
     };
     this.operation = op;
     const started = Promise.withResolvers<CodexLoginStart>();
@@ -225,7 +300,6 @@ export class CodexAccounts {
     const abort = () => op.abort.abort();
     const onRequestAbort = () => abort();
     signal.addEventListener('abort', onRequestAbort, { once: true });
-    const expiresAt = Date.now() + this.ttl;
     const timer = setTimeout(() => {
       startTimedOut = true;
       abort();
@@ -233,38 +307,55 @@ export class CodexAccounts {
     const deadline = setTimeout(abort, this.ttl);
     op.done = (async () => {
       try {
-        const identity = await this.login(command, home, method, enforceManagedConfig, inheritHostConfig, op.abort.signal, payload => {
-          clearTimeout(timer);
-          // Detach the HTTP start-request abort listener once the login URL/code is ready:
-          // closing the initial HTTP response must never cancel the background OAuth/device-code wait.
-          signal.removeEventListener('abort', onRequestAbort);
-          if (payload.method === 'oauth') {
-            op.oauth = { redirectUri: payload.redirectUri, state: payload.state };
-            started.resolve({
-              operationId: op.id,
-              expiresAt,
-              method: 'oauth',
-              authUrl: payload.authUrl,
-              redirectUri: payload.redirectUri,
-            });
-          } else {
-            started.resolve({
-              operationId: op.id,
-              expiresAt,
-              verificationUrl: payload.verificationUrl,
-              userCode: payload.userCode,
-            });
-          }
-        });
+        const identity = await this.login(
+          command,
+          home,
+          method,
+          enforceManagedConfig,
+          inheritHostConfig,
+          op.abort.signal,
+          payload => {
+            clearTimeout(timer);
+            // Detach the HTTP start-request abort listener once the login URL/code is ready:
+            // closing the initial HTTP response must never cancel the background OAuth/device-code wait.
+            signal.removeEventListener('abort', onRequestAbort);
+            op.ready = true;
+            if (payload.method === 'oauth') {
+              op.oauth = { authUrl: payload.authUrl, redirectUri: payload.redirectUri, state: payload.state };
+              started.resolve({
+                operationId: op.id,
+                expiresAt,
+                method: 'oauth',
+                authUrl: payload.authUrl,
+                redirectUri: payload.redirectUri,
+              });
+            } else {
+              started.resolve({
+                operationId: op.id,
+                expiresAt,
+                verificationUrl: payload.verificationUrl,
+                userCode: payload.userCode,
+              });
+            }
+          },
+          () => {
+            if (op.status === 'pending') op.phase = 'verifying';
+          },
+        );
         // Confirm the official client persisted the same identity across processes.
         const verifyHome = reserved ? this.store.home(reserved.accountId) : home;
         const persisted = await inspectCodex(command, verifyHome, op.abort.signal, readCodexIdentity, inheritHostConfig, enforceManagedConfig);
         if (op.abort.signal.aborted || Date.now() >= expiresAt || persisted !== identity || this.command() !== command)
           throw unavailable();
         if (reserved) this.store.activate(reserved.accountId, identity, command);
+        const refresh = this.notifyChanged();
+        if (refresh) {
+          await Promise.race([refresh, delay(4_000, undefined, { signal: this.lifetime.signal }).catch(() => {})]);
+        }
         op.status = 'succeeded';
-        this.changed();
+        op.phase = 'completed';
       } catch (error) {
+        const blocked = startTimedOut ? new CodexLoginBlocked('network_error') : classifyCodexLoginError(error);
         if (op.status !== 'succeeded') {
           if (reserved) {
             try { this.store.discard(reserved.accountId); } catch { /* inaccessible directories stay unregistered */ }
@@ -276,8 +367,12 @@ export class CodexAccounts {
               : op.abort.signal.aborted
                 ? 'cancelled'
                 : 'failed';
+          op.phase = 'completed';
+          if (op.status === 'failed' && blocked) {
+            op.errorCode = blocked.code;
+          }
         }
-        started.reject(startTimedOut ? new CodexLoginBlocked('network_error') : classifyCodexLoginError(error) ?? unavailable());
+        started.reject(blocked ?? unavailable());
       } finally {
         clearTimeout(timer);
         clearTimeout(deadline);
@@ -292,10 +387,16 @@ export class CodexAccounts {
    * Reconstructs the loopback target strictly from server-recorded `redirectUri` and verified `state`
    * so user input can never redirect requests to an arbitrary host or port.
    */
-  async completeCallback(operationId: string, callbackUrl: string, signal: AbortSignal): Promise<{ status: CodexLoginStatus }> {
+  async completeCallback(operationId: string, callbackUrl: string, signal: AbortSignal): Promise<CodexLoginStatusResponse> {
     signal.throwIfAborted();
     const op = this.operation;
-    if (this.lifetime.signal.aborted || !op || op.id !== operationId || op.status !== 'pending' || !op.oauth) {
+    if (this.lifetime.signal.aborted || !op || op.id !== operationId || !op.oauth) {
+      throw new CodexLoginBlocked('invalid_callback');
+    }
+    if (op.callbackReceived) {
+      return this.statusPayload(op);
+    }
+    if (op.status !== 'pending') {
       throw new CodexLoginBlocked('invalid_callback');
     }
     const trimmed = callbackUrl.trim();
@@ -314,10 +415,28 @@ export class CodexAccounts {
     if (oauthError || !code || code.length > 2048 || state !== op.oauth.state) {
       throw new CodexLoginBlocked('invalid_callback');
     }
+    if (op.callbackInflight) {
+      let onAbort!: () => void;
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      });
+      try {
+        await Promise.race([op.callbackInflight, aborted]);
+      } catch (err) {
+        if (signal.aborted) throw err;
+        throw new CodexLoginBlocked('network_error');
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+      }
+      await Promise.race([op.done.catch(() => {}), delay(1200, undefined, { signal }).catch(() => {})]);
+      return this.statusPayload(op);
+    }
     const target = new URL(op.oauth.redirectUri);
     target.searchParams.set('code', code);
     target.searchParams.set('state', op.oauth.state);
-    try {
+    const relay = (async () => {
       // Connect directly to loopback without any global HTTP proxy (`agent: false`).
       await new Promise<void>((resolveReq, rejectReq) => {
         const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
@@ -339,12 +458,20 @@ export class CodexAccounts {
         req.once('error', rejectReq);
         req.end();
       });
+      op.callbackReceived = true;
+      if (op.status === 'pending') op.phase = 'verifying';
+    })();
+    op.callbackInflight = relay;
+    try {
+      await relay;
     } catch {
       throw new CodexLoginBlocked('network_error');
+    } finally {
+      if (op.callbackInflight === relay) op.callbackInflight = undefined;
     }
-    // Give the app-server a brief moment to emit account/login/completed and verify identity.
-    await Promise.race([op.done.catch(() => {}), delay(800)]);
-    return { status: op.status };
+    // Give the app-server a brief bounded window to emit account/login/completed and verify identity.
+    await Promise.race([op.done.catch(() => {}), delay(1200, undefined, { signal }).catch(() => {})]);
+    return this.statusPayload(op);
   }
 
   private async login(
@@ -358,6 +485,7 @@ export class CodexAccounts {
       | { method: 'deviceCode'; verificationUrl: string; userCode: string }
       | { method: 'oauth'; authUrl: string; redirectUri: string; state: string }
     ) => void,
+    onAuthenticated?: () => void,
   ) {
     const completed = Promise.withResolvers<{ ok: boolean; error?: string }>();
     let loginId: string | undefined;
@@ -396,6 +524,7 @@ export class CodexAccounts {
       const outcome = early.get(loginId) ?? await completed.promise;
       if (!outcome.ok) throw new Error(outcome.error ?? 'Codex login did not complete');
       signal.throwIfAborted();
+      onAuthenticated?.();
       return readCodexIdentity(rpc);
     };
     const cancelled = Promise.withResolvers<void>();
@@ -414,7 +543,7 @@ export class CodexAccounts {
     }
   }
 
-  async status(operationId: string, cancel = false) {
+  async status(operationId: string, cancel = false): Promise<CodexLoginStatusResponse> {
     const op = this.operation;
     if (this.lifetime.signal.aborted || !op || op.id !== operationId) throw unavailable();
     if (cancel) {
@@ -422,7 +551,7 @@ export class CodexAccounts {
       op.abort.abort();
       await op.done;
     }
-    return { status: op.status };
+    return this.statusPayload(op);
   }
 
   async cancelLogin() {

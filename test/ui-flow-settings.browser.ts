@@ -827,11 +827,20 @@ export function accountService(writePreview = false, verify = false, signedOnly 
   const state = {
     enabled: () => true, revoked: false,
     actions: [] as string[], loginActions: [] as string[],
-    reject: false, rejectLogin: false, refreshes: 0, invalid: false,
+    reject: false, rejectLogin: false, refreshes: 0, invalid: false, pendingStatus: false,
     cli: 'managed' as 'managed' | 'local' | 'signed-out' | 'missing', loginBlock: '', ttl: 300_000,
     preview: undefined as undefined | { agent?: string; accountId?: string },
     imageStart: undefined as undefined | { model: string; images: unknown[]; writeMode: string },
   };
+  let activeCodex: null | {
+    operationId: string;
+    target: 'managed' | 'isolated';
+    method: 'oauth' | 'deviceCode';
+    phase: 'awaiting_auth' | 'verifying';
+    expiresAt: number;
+    authUrl?: string;
+    redirectUri?: string;
+  } = null;
   const rows = {
     codex: [{ accountId: cxId, label: 'Work', enabled: true, busy: false }],
     opencode: [{ accountId: ocId, label: 'Work', enabled: true, busy: false },
@@ -961,12 +970,31 @@ export function accountService(writePreview = false, verify = false, signedOnly 
     if (body.action === 'start' && state.loginBlock)
       return Response.json({ error: state.loginBlock, message: fakeKey }, { status: 409 });
     if (state.reject) return Response.json({ error: fakeKey }, { status: 409 });
-    if (body.action === 'start') return Response.json({ operationId, verificationUrl: 'https://auth.openai.com/codex/device',
-      userCode: 'DEMO-123', expiresAt: Date.now() + 300_000 });
+    if (agent === 'codex' && body.action === 'isolatedStatus') {
+      return Response.json({ home: '/fixture/isolated-homes/codex', signedIn: false });
+    }
+    if (body.action === 'active') return Response.json({ active: activeCodex });
+    if (body.action === 'start') {
+      const expiresAt = Date.now() + 300_000;
+      const targetKind: 'managed' | 'isolated' = body.target === 'isolated' ? 'isolated' : 'managed';
+      if (body.method === 'oauth') {
+        const authUrl = 'https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_demo&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=demo-state';
+        const redirectUri = 'http://127.0.0.1:1455/auth/callback';
+        activeCodex = { operationId, target: targetKind, method: 'oauth', phase: 'awaiting_auth', expiresAt, authUrl, redirectUri };
+        return Response.json({ operationId, method: 'oauth', authUrl, redirectUri, expiresAt });
+      }
+      activeCodex = { operationId, target: targetKind, method: 'deviceCode', phase: 'awaiting_auth', expiresAt };
+      return Response.json({ operationId, verificationUrl: 'https://auth.openai.com/codex/device',
+        userCode: 'DEMO-123', expiresAt });
+    }
     if (body.action === 'status' || body.action === 'cancel') {
       if (operationId !== body.operationId) state.invalid = true;
+      if (body.action === 'status' && state.pendingStatus) {
+        return Response.json({ status: 'pending', phase: 'awaiting_auth' });
+      }
+      activeCodex = null;
       if (body.action === 'status') rows.codex.push({ accountId: 'cx-' + '4'.repeat(32), label: 'Extra', enabled: true, busy: false });
-      return Response.json({ status: body.action === 'cancel' ? 'cancelled' : 'succeeded' });
+      return Response.json({ status: body.action === 'cancel' ? 'cancelled' : 'succeeded', phase: 'completed' });
     }
     if (verify && agent === 'opencode' && (body.action === 'grantPaid' || body.action === 'revokePaid')) {
       const grant = body.action === 'grantPaid';
@@ -1026,8 +1054,8 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   const click = (parent: HTMLElement, action: string | RegExp) => button(action, parent).click();
   const manage = async (parent: HTMLElement) => {
     click(parent, /^(管理账号|Manage accounts)$/);
-    await until(() => parent.querySelector('.dtr-account-row'), 'read accounts on demand');
-    return get('.dtr-accounts', parent);
+    await until(() => parent.querySelector('[data-accounts] .dtr-account-row'), 'read accounts on demand');
+    return get('[data-accounts]', parent);
   };
   const edit = async (parent: HTMLElement, action: string | RegExp) => {
     click(parent, action);
@@ -1087,6 +1115,8 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   let cx = await manage(codex());
   const start = async () => {
     const form = await edit(cx, 'Add account');
+    button('Device code', form).click();
+    await until(() => form.textContent?.includes('Get device code'), 'Switch managed login to device code');
     const trigger = button('Get device code', form);
     trigger.click(); trigger.click();
     await until(() => form.querySelector('.dtr-device-code'), 'Device challenge');
@@ -1096,14 +1126,22 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   };
   click(await start(), 'Cancel sign-in');
   await settled(cx);
+  equal(count('codex/cancel'), 1, 'Explicit cancel terminates login');
+  state.pendingStatus = true;
   await start();
   click(codex(), 'Close accounts');
-  await until(() => count('codex/cancel') === 2 && !codex().querySelector('.dtr-accounts'), 'Closing cancels login');
+  await until(() => !codex().querySelector('[data-accounts=codex]'), 'Accounts panel closed');
+  equal(count('codex/cancel'), 1, 'Closing accounts panel does not cancel active server login');
   cx = await manage(codex());
+  await until(() => cx.querySelector('.dtr-account-edit'), 'Reopening restores active server login');
+  check(!renderedText(cx).includes('DEMO-123'), 'Resumed device-code login never replays userCode');
+  click(get('.dtr-account-edit', cx), 'Cancel sign-in');
+  await settled(cx);
+  equal(count('codex/cancel'), 2, 'Explicit cancel on resumed login terminates it');
+  state.pendingStatus = false;
   await start();
   await until(() => renderedText(cx).includes('Extra') && !cx.querySelector('.dtr-device-code'), 'Success reloads list and clears code');
   equal(count('codex/start'), 3, 'No duplicate logins');
-  equal(count('codex/status'), 1, 'No polling after cancel');
   check(!state.invalid && state.refreshes > 0, 'Validated transport and saved discovery refresh');
   equal(fixture.writes, [], 'Account management never saves settings');
   check(!page.querySelector('[data-status=dirty]'), 'Account changes are separate from routing drafts');
@@ -1118,10 +1156,15 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   await detect('signed-out', 'Add Codex account');
   const beforeLogin = count('codex/start');
   click(codex(), 'Add Codex account');
-  await until(() => codex().querySelector('.dtr-account-edit'), 'Directly enter sign-in confirmation');
-  equal(count('codex/start'), beforeLogin, 'Opening the add flow never requests a code');
+  await until(() => codex().querySelector('[aria-label="Isolated Codex authentication"]') && codex().querySelector('[data-accounts=codex]'),
+    'Isolated Codex auth opens without auto-expanding managed add form');
+  check(!codex().querySelector('.dtr-account-edit'), 'Managed add form stays collapsed in isolated mode');
+  equal(count('codex/start'), beforeLogin, 'Opening the auth panel never requests a code');
+  const managedForm = await edit(get('[data-accounts=codex]', codex()), 'Add account');
+  button('Device code', managedForm).click();
+  await until(() => managedForm.textContent?.includes('Get device code'), 'Switch to device code for blocked start');
   state.loginBlock = 'account_isolation_busy';
-  click(codex(), 'Get device code');
+  click(managedForm, 'Get device code');
   await until(() => codex().querySelector('[role=alert]')?.textContent?.includes('Close AGY sessions'), 'Safe recovery instructions');
   check(!page.innerHTML.includes(fakeKey), 'Raw login diagnostics never reach the page');
   state.loginBlock = '';

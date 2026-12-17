@@ -128,3 +128,127 @@ test('registered local delegate recovers without opening settings and distinguis
     } finally { router.stop(); }
   } finally { await h.close(); }
 });
+
+test('per-agent invalidateAgent/revalidateAgent and /status?refresh=1&agent=codex never re-probe or abort AGY/OpenCode', async () => {
+  const { BUILTIN_AGENT_MANIFESTS } = await import('../src/core/agent-adapter.ts');
+  const fixtureOpenCodeAdapter = {
+    manifest: BUILTIN_AGENT_MANIFESTS.opencode,
+    requiresExecutable: true,
+    probe: async () => status('opencode', 'ready'),
+    executeTurn: async () => { throw new Error('unused'); },
+  };
+  const c = createDefaultLocalAgentsConfig();
+  c.agents.codex.enabled = true;
+  c.agents.agy.enabled = true;
+  c.agents.opencode = { enabled: true };
+  const counts: Record<string, number> = { codex: 0, agy: 0, opencode: 0 };
+  let codexVersion = 1;
+  const d = new LocalAgentDiscovery({
+    adapters: [fixtureAgyAdapter, fixtureOpenCodeAdapter],
+    probeFn: async id => {
+      counts[id] = (counts[id] ?? 0) + 1;
+      const base = status(id, 'ready');
+      return id === 'codex'
+        ? { ...base, version: `1.0.${codexVersion}` }
+        : { ...base, version: `kept-${id}` };
+    },
+  });
+
+  // Initial full probe populates all three agents.
+  await d.probeAll(c);
+  assert.deepEqual(counts, { codex: 1, agy: 1, opencode: 1 });
+  assert.equal(d.snapshot(c)?.agents.find(a => a.id === 'codex')?.version, '1.0.1');
+
+  // Targeted Codex invalidation + revalidation updates only Codex.
+  codexVersion = 2;
+  d.invalidateAgent('codex');
+  await d.revalidateAgent(c, 'codex');
+  assert.deepEqual(counts, { codex: 2, agy: 1, opencode: 1 });
+  const afterTargeted = d.snapshot(c);
+  assert.equal(afterTargeted?.agents.find(a => a.id === 'codex')?.version, '1.0.2');
+  assert.equal(afterTargeted?.agents.find(a => a.id === 'agy')?.version, 'kept-agy');
+  assert.equal(afterTargeted?.agents.find(a => a.id === 'opencode')?.version, 'kept-opencode');
+
+  // Status route ?refresh=1&agent=codex force-refreshes only Codex and returns full snapshot.
+  const route = localAgentStatusRoute(() => c, d);
+  codexVersion = 3;
+  const res = await route.fetch(new Request('http://example.test/api/octopus/status?refresh=1&agent=codex'));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(counts, { codex: 3, agy: 1, opencode: 1 });
+  assert.equal(body.agents.find((a: LocalAgentStatus) => a.id === 'codex')?.version, '1.0.3');
+  assert.equal(body.agents.find((a: LocalAgentStatus) => a.id === 'agy')?.version, 'kept-agy');
+  assert.equal(body.agents.find((a: LocalAgentStatus) => a.id === 'opencode')?.version, 'kept-opencode');
+
+  // Non-blocking ?refresh=1&snapshot=1&agent=codex kicks off Codex revalidation without blocking or re-probing others.
+  codexVersion = 4;
+  const snapRes = await route.fetch(new Request('http://example.test/api/octopus/status?refresh=1&snapshot=1&agent=codex'));
+  assert.equal(snapRes.status, 200);
+  const snapBody = await snapRes.json();
+  assert.equal(snapBody.refreshing, true);
+  await d.revalidateAgent(c, 'codex');
+  assert.deepEqual(counts, { codex: 4, agy: 1, opencode: 1 });
+  assert.equal(d.snapshot(c)?.agents.find(a => a.id === 'codex')?.version, '1.0.4');
+
+  // Invalid agent query returns 400 without probing.
+  const bad = await route.fetch(new Request('http://example.test/api/octopus/status?refresh=1&agent=nonexistent'));
+  assert.equal(bad.status, 400);
+  assert.deepEqual(counts, { codex: 4, agy: 1, opencode: 1 });
+});
+
+test('invalidateAgent aborts only the target agent inflight probe while preserving unrelated agents', async () => {
+  const c = createDefaultLocalAgentsConfig();
+  c.agents.codex.enabled = true;
+  c.agents.agy.enabled = true;
+  c.agents.opencode = { enabled: false };
+  let codexAborted = false;
+  let agyAborted = false;
+  const agyGate = Promise.withResolvers<void>();
+  const codexStarted = Promise.withResolvers<void>();
+  const agyStarted = Promise.withResolvers<void>();
+  let codexCalls = 0;
+  let agyCalls = 0;
+
+  const d = new LocalAgentDiscovery({
+    adapters: [fixtureAgyAdapter],
+    probeFn: async (id, _cfg, signal) => {
+      if (id === 'codex') {
+        codexCalls++;
+        if (codexCalls === 1) {
+          codexStarted.resolve();
+          await new Promise<void>((_, reject) => {
+            signal?.addEventListener('abort', () => {
+              codexAborted = true;
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+        }
+        return { ...status(id, 'ready'), version: 'codex-v2' };
+      }
+      if (id === 'agy') {
+        agyCalls++;
+        agyStarted.resolve();
+        signal?.addEventListener('abort', () => { agyAborted = true; }, { once: true });
+        await agyGate.promise;
+        return { ...status(id, 'ready'), version: 'agy-v1' };
+      }
+      return status(id, 'ready');
+    },
+  });
+
+  const all = d.probeAll(c).catch(() => {});
+  await Promise.all([codexStarted.promise, agyStarted.promise]);
+  d.invalidateAgent('codex');
+  assert.equal(codexAborted, true);
+  assert.equal(agyAborted, false);
+  const revalidated = await d.revalidateAgent(c, 'codex');
+  assert.equal(revalidated?.version, 'codex-v2');
+  const agyJoin = d.revalidateAgent(c, 'agy');
+  agyGate.resolve();
+  await Promise.all([all, agyJoin]);
+  assert.equal(agyAborted, false);
+  assert.equal(agyCalls, 1, 'AGY inflight probe must be joined, never aborted or restarted');
+  const snap = d.snapshot(c);
+  assert.equal(snap?.agents.find(a => a.id === 'codex')?.version, 'codex-v2');
+  assert.equal(snap?.agents.find(a => a.id === 'agy')?.version, 'agy-v1');
+});

@@ -1,4 +1,6 @@
 import { CodexIsolatedAuth } from './CodexIsolatedAuth.tsx';
+import type { CodexActiveLogin } from '../core/local-agent-accounts.ts';
+import { codexActiveLogin } from './account-client.ts';
 import { NativeCleanupSelect } from './NativeCleanupSelect.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import { DEFAULT_TITLE_PREFIX } from '../core/agent-sessions.ts';
@@ -283,6 +285,7 @@ export function LocalAgentsPanel({
   const [sharedFocusToken, setSharedFocusToken] = React.useState(0);
   const [expandedModels, setExpandedModels] = React.useState<Record<string, boolean>>({});
   const [managing, setManaging] = React.useState<string>();
+  const [activeCodexLogin, setActiveCodexLogin] = React.useState<CodexActiveLogin | null>(null);
   const zh = locale === 'zh';
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
   const pathInputRefs = React.useRef<Record<string, HTMLInputElement | null>>({});
@@ -301,6 +304,18 @@ export function LocalAgentsPanel({
   }, [localCfg.worktreeSetupCommand]);
 
   React.useEffect(() => { void store.load(false); }, [store]);
+
+  React.useEffect(() => {
+    if (managing !== 'codex') {
+      setActiveCodexLogin(null);
+      return;
+    }
+    const controller = new AbortController();
+    void codexActiveLogin(controller.signal)
+      .then(active => { if (!controller.signal.aborted) setActiveCodexLogin(active); })
+      .catch(() => { /* active status unavailable */ });
+    return () => controller.abort();
+  }, [managing]);
 
   const statusById = React.useMemo(
     () => new Map<LocalAgentId, LocalAgentStatus>((statuses ?? []).map(s => [s.id, s])),
@@ -839,23 +854,40 @@ export function LocalAgentsPanel({
                 savedEnabled={summary.savedEnabled && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange}
                 statusModels={status?.models}
                 refresh={() => void store.refreshAfterChange()}/>}
-              {id === 'codex' ? <>
-                {(savedLocalCfg.codexSessionStorage ?? 'isolated') === 'isolated' && (
-                  <CodexIsolatedAuth
-                    key={'iso-' + localDiscoveryKey(savedLocalCfg)}
+              {id === 'codex' ? (() => {
+                const codexIsolated = (savedLocalCfg.codexSessionStorage ?? 'isolated') === 'isolated';
+                const refreshCodex = () => store.refreshAfterChange('codex');
+                return <>
+                  {codexIsolated && (
+                    <CodexIsolatedAuth
+                      key={'iso-' + localDiscoveryKey(savedLocalCfg)}
+                      zh={zh}
+                      disabled={disabled}
+                      savedEnabled={summary.savedEnabled}
+                      hasCommand={!!status?.command}
+                      activeLogin={activeCodexLogin}
+                      onActiveChange={setActiveCodexLogin}
+                      refreshing={busy}
+                      refresh={refreshCodex}
+                    />
+                  )}
+                  <ManagedAccounts
+                    key={localDiscoveryKey(savedLocalCfg)}
+                    agent={id}
                     zh={zh}
                     disabled={disabled}
+                    initialAdd={!codexIsolated && offerLogin}
+                    activeCodexLogin={activeCodexLogin}
+                    onCodexActiveChange={setActiveCodexLogin}
+                    status={status}
+                    live={summary.freshness === 'live'}
+                    expiresAt={expiresAt}
                     savedEnabled={summary.savedEnabled}
-                    hasCommand={!!status?.command}
-                    refresh={() => void store.refreshAfterChange()}
+                    bindings={accountId => bindingLabels(id, accountId)}
+                    refresh={() => void refreshCodex()}
                   />
-                )}
-                <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
-                  initialAdd={offerLogin}
-                  status={status} live={summary.freshness === 'live'} expiresAt={expiresAt} savedEnabled={summary.savedEnabled}
-                  bindings={accountId => bindingLabels(id, accountId)}
-                  refresh={() => void store.refreshAfterChange()} />
-              </>
+                </>;
+              })()
                 : id === 'agy' && renderAgyConsole?.({
                   // The embedded console already checked its draft before handing off navigation.
                   onOpenDelegationSharedTools: () => {

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import {
-  ACCOUNT_LABEL_LIMIT, OPENCODE_LABEL_LIMIT, type ManagedAccount, type OpenCodeAccountAction,
+  ACCOUNT_LABEL_LIMIT, OPENCODE_LABEL_LIMIT,
+  type CodexActiveLogin, type CodexLoginMethod, type ManagedAccount, type OpenCodeAccountAction,
 } from '../core/local-agent-accounts.ts';
 import type { AgentAccountStatus, LocalAgentStatus } from '../core/local-agents.ts';
 import { AccountRequestError, canGrantZenBilling, codexLoginHint, hasOpenCodeBindings, manageAccounts,
@@ -13,6 +14,8 @@ interface Props {
   disabled: boolean;
   savedEnabled: boolean;
   initialAdd: boolean;
+  activeCodexLogin?: CodexActiveLogin | null | undefined;
+  onCodexActiveChange?: ((active: CodexActiveLogin | null) => void) | undefined;
   live: boolean;
   expiresAt: number | undefined;
   status: LocalAgentStatus | undefined;
@@ -20,7 +23,9 @@ interface Props {
   refresh(): void;
 }
 
-type Edit = { action: 'rename' | 'remove' | 'setEnabled' | 'paid'; row: ManagementList['accounts'][number] } | { action: 'codexLogin' };
+type Edit =
+  | { action: 'rename' | 'remove' | 'setEnabled' | 'paid'; row: ManagementList['accounts'][number] }
+  | { action: 'codexLogin'; method: CodexLoginMethod };
 
 function accountState(row: ManagedAccount, probe: AgentAccountStatus | undefined, zh: boolean) {
   if (!row.enabled) return zh ? '已停用' : 'Disabled';
@@ -35,7 +40,7 @@ function accountState(row: ManagedAccount, probe: AgentAccountStatus | undefined
 }
 
 export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expiresAt, status, bindings, refresh,
-  initialAdd }: Props) {
+  initialAdd, activeCodexLogin, onCodexActiveChange }: Props) {
   const text = (cn: string, en: string) => zh ? cn : en;
   const codex = agent === 'codex';
   const [list, setList] = React.useState<ManagementList>();
@@ -55,11 +60,18 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
   const access = { list, savedEnabled, live, expiresAt, status };
   const canGrantPaid = () => canGrantZenBilling(access, location.origin);
   const canAddCodex = codex && !!status?.command && savedEnabled;
-  const showCodexLogin = codex && edit?.action === 'codexLogin';
+  const slotTakenByOther = codex && Boolean(activeCodexLogin && activeCodexLogin.target !== 'managed');
+  const resumedManagedLogin = codex && activeCodexLogin?.target === 'managed' ? activeCodexLogin : undefined;
+  const showCodexLogin = codex && (edit?.action === 'codexLogin' || Boolean(resumedManagedLogin));
+  const codexLoginMethod: CodexLoginMethod = resumedManagedLogin
+    ? resumedManagedLogin.method
+    : edit?.action === 'codexLogin'
+      ? edit.method
+      : 'oauth';
   const row = edit && 'row' in edit ? edit.row : undefined;
   const affected = row && (edit?.action === 'remove' || (edit?.action === 'setEnabled' && row.enabled))
     ? bindings(row.accountId) : [];
-  const locked = busy || !!edit;
+  const locked = busy || !!edit || Boolean(resumedManagedLogin);
   const limit = codex ? ACCOUNT_LABEL_LIMIT : OPENCODE_LABEL_LIMIT;
 
   const restoreFocus = React.useRef<'codexLogin' | 'opener' | null>(null);
@@ -101,7 +113,9 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
       if (controller.signal.aborted) return;
       setList(result);
       setHasBindings(result.accounts.length > 0);
-      if (openAdd && !disabled && canAddCodex && result.accounts.length < result.limit) setEdit({ action: 'codexLogin' });
+      if (openAdd && !disabled && canAddCodex && !slotTakenByOther && result.accounts.length < result.limit) {
+        setEdit({ action: 'codexLogin', method: 'oauth' });
+      }
       if (success) done(success);
       if (action.action !== 'list') refresh();
     } catch (cause) {
@@ -214,32 +228,72 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
           onClick={e => begin(e, { action: 'remove', row: account })}>{account.local ? text('撤销绑定', 'Revoke binding') : remove}</button>
       </div>
     </div>)}
-    {!edit && <div ref={feedback} className="dtr-account-feedback">
+    {!edit && !resumedManagedLogin && <div ref={feedback} className="dtr-account-feedback">
       {error && <span role="alert" className="dtr-text-warn">{error}</span>}
       <span role="status">{busy ? text('正在处理…', 'Working…') : notice}</span>
       {codex && list && (list.accounts.length >= list.limit
         ? <span>{text('已达账号上限。请先移除不用的账号。', 'Account limit reached. Remove an unused account first.')}</span>
-        : canAddCodex ? <button ref={addButton} type="button" className="dtr-link" disabled={disabled || busy}
-            onClick={e => begin(e, { action: 'codexLogin' })}>
-            {text('添加账号', 'Add account')}
-          </button>
+        : canAddCodex ? <>
+            <button ref={addButton} type="button" className="dtr-link" disabled={disabled || busy || slotTakenByOther}
+              onClick={e => begin(e, { action: 'codexLogin', method: 'oauth' })}>
+              {text('添加账号', 'Add account')}
+            </button>
+            {slotTakenByOther && (
+              <span className="dtr-muted">
+                {text('独立目录正在进行登录，请先完成或取消后再添加受管账号。', 'An isolated Codex sign-in is in progress. Finish or cancel it before adding a managed account.')}
+              </span>
+            )}
+          </>
           : !error && <span>{text('请先启用并保存 Codex CLI，再刷新检测。', 'Enable and save Codex CLI, then refresh detection.')}</span>)}
     </div>}
-    {edit && <div className="dtr-account-edit" ref={region} tabIndex={-1}
+    {(edit || showCodexLogin) && <div className="dtr-account-edit" ref={region} tabIndex={-1}
       onKeyDown={e => {
-        if (e.key === 'Escape' && !busy) { e.stopPropagation(); e.preventDefault(); done(''); }
+        if (e.key === 'Escape' && !busy && !resumedManagedLogin) { e.stopPropagation(); e.preventDefault(); done(''); }
         if (e.key === 'Enter' && e.target instanceof HTMLInputElement) { e.preventDefault(); confirm(); }
       }}>
-      {showCodexLogin ? <CodexAccounts zh={zh} disabled={disabled || !canAddCodex} onFinish={(result, reason) => {
-        done(result === 'succeeded' ? text('登录成功，已启用。', 'Signed in and enabled.') : result === 'cancelled' ? text('已取消登录。', 'Sign-in cancelled.') : '');
-        if (reason) setError(codexLoginHint(reason, zh));
-        else if (result === 'succeeded') {
-          refresh();
-          void run({ action: 'list' }, text('登录成功，已启用。', 'Signed in and enabled.'));
-        } else if (result !== 'cancelled') setError(result === 'expired'
-          ? text('设备码已过期，请重新添加。', 'Code expired. Add the account again.')
-          : text('未确认登录。请刷新账号，检查 CLI 和重复身份后重试。', 'Sign-in unconfirmed. Refresh accounts, check the CLI and avoid duplicate identities.'));
-      }}/> : <>
+      {showCodexLogin ? <>
+        {!resumedManagedLogin && (
+          <div className="dtr-controls" role="group" aria-label={text('选择登录方式', 'Choose sign-in method')}>
+            <button
+              type="button"
+              className={codexLoginMethod === 'oauth' ? 'dtr-primary' : undefined}
+              aria-pressed={codexLoginMethod === 'oauth'}
+              disabled={disabled || !canAddCodex || slotTakenByOther}
+              onClick={() => setEdit({ action: 'codexLogin', method: 'oauth' })}
+            >
+              {text('OpenAI 网页登录（OAuth）', 'Sign in with OpenAI (OAuth)')}
+            </button>
+            <button
+              type="button"
+              className={codexLoginMethod === 'deviceCode' ? 'dtr-primary' : undefined}
+              aria-pressed={codexLoginMethod === 'deviceCode'}
+              disabled={disabled || !canAddCodex || slotTakenByOther}
+              onClick={() => setEdit({ action: 'codexLogin', method: 'deviceCode' })}
+            >
+              {text('设备码登录', 'Device code')}
+            </button>
+          </div>
+        )}
+        <CodexAccounts
+          key={codexLoginMethod}
+          zh={zh}
+          target="managed"
+          method={codexLoginMethod}
+          disabled={disabled || !canAddCodex || slotTakenByOther}
+          initialActive={resumedManagedLogin}
+          onActiveChange={onCodexActiveChange}
+          onFinish={(result, reason) => {
+            done(result === 'succeeded' ? text('登录成功，已启用。', 'Signed in and enabled.') : result === 'cancelled' ? text('已取消登录。', 'Sign-in cancelled.') : '');
+            if (reason) setError(codexLoginHint(reason, zh));
+            else if (result === 'succeeded') {
+              refresh();
+              void run({ action: 'list' }, text('登录成功，已启用。', 'Signed in and enabled.'));
+            } else if (result !== 'cancelled') setError(result === 'expired'
+              ? text('登录会话已过期，请重新添加。', 'Sign-in session expired. Add the account again.')
+              : text('未确认登录。请刷新账号，检查 CLI 和重复身份后重试。', 'Sign-in unconfirmed. Refresh accounts, check the CLI and avoid duplicate identities.'));
+          }}
+        />
+      </> : edit && <>
         {row && <strong>{row.label}</strong>}
         {edit.action === 'rename' && <label className="dtr-field">{codex ? text('账号名称', 'Account name') : text('绑定名称', 'Binding name')}
           <input ref={label} maxLength={limit} defaultValue={row?.label} autoComplete="off" disabled={busy || disabled}/>

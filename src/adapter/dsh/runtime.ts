@@ -104,7 +104,13 @@ export class OctopusRouter {
     this.codexAccounts = new CodexAccounts(stateDir, () => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.codex;
       return resolveLocalAgentCommand('codex', entry.command).command;
-    }, () => this.localAgents.discovery.invalidate(), undefined, {
+    }, () => {
+      if (this.stopped || !this.localAgents) return;
+      const discovery = this.localAgents.discovery;
+      discovery.invalidateAgent('codex');
+      const config = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents);
+      return discovery.revalidateAgent(config, 'codex').then(() => undefined, () => undefined);
+    }, undefined, {
       checkWorkspace: target => this.checkCodexLogin(join(stateDir, target === 'isolated' ? 'isolated-homes' : 'codex-accounts')),
       inheritHostConfig: inheritHostConfig('codex'),
     });
@@ -289,6 +295,7 @@ export class OctopusRouter {
     this.stopped = true;
     this.providerLifetime.abort();
     void this.codexAccounts.dispose();
+    this.localAgents.discovery.invalidate();
     this.localAgents.stopMaintenanceTimers();
   }
 }
