@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { DelegatedApprovalPolicy } from '../../core/agent-adapter.ts';
+import { normalizeDelegatedApproval, type DelegatedApprovalMode, type DelegatedApprovalPolicy } from '../../core/agent-adapter.ts';
 import { hasTerminalOverrides, terminalAction, terminalFrame } from '../../core/agy-terminal-action.ts';
 import { isUnshareableHostTool } from '../../core/host-tool-policy.ts';
 import type { RequestPermissionParams, RequestPermissionResult } from './protocol.ts';
@@ -16,15 +16,7 @@ import {
 import type { ProtectedRootOptions } from '../sandbox/paths.ts';
 import type { ConfinementMode } from '../sandbox/types.ts';
 
-export type DelegatedApprovalMode = 'auto' | 'file-only';
-
-/**
- * Normalizes delegated approval policies to the two active runtime modes:
- * `'auto'` and `'file-only'`. Legacy `'review'` conservatively maps to `'file-only'`.
- */
-export function normalizeDelegatedApproval(policy?: DelegatedApprovalPolicy): DelegatedApprovalMode {
-  return policy === 'file-only' || policy === 'review' ? 'file-only' : 'auto';
-}
+export { normalizeDelegatedApproval, type DelegatedApprovalMode };
 
 export interface DelegatedPolicyContext {
   readonly mode: ConfinementMode;

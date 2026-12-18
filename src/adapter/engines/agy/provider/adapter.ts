@@ -48,7 +48,6 @@ import {
 } from '../../../../core/agy-types.ts'
 import { isQuotaOrRateLimitError, isTosViolationError } from '../runtime/account-pool.ts'
 import { policyKey, SessionPolicyChangedError } from '../runtime/permission-manager.ts'
-import { EgressBlockedError } from '../runtime/egress-guard.ts'
 import { formatCatalogProbeError, UnsupportedModelError, type AcpSessionPool, type ManagedAcpSession } from '../runtime/session-pool.ts'
 import { continuationSource, detectContinuation, endsWithAcpReceipt, type ContinuationMessage } from './continuation.ts'
 import { prepareMcpReceipt, receiptImageBudget } from './tool-receipt.ts'
@@ -349,7 +348,6 @@ export class AcpAdapter extends LlmAdapter {
     const triedAccounts = new Set<string>()
     let crashRetried = recoveryPolicy !== undefined
     let nextBlockIndex = 0
-    let lastEgressBlockedError: EgressBlockedError | null = null
     let lastVerificationError: AccountVerificationError | null = null
     const maxAccounts = this.deps.pool.enabledAccountCount()
     const maxIterations = maxAccounts + 2
@@ -383,25 +381,6 @@ export class AcpAdapter extends LlmAdapter {
         ))
       } catch (err) {
         if (err instanceof UnsupportedModelError && retryUnsupported(err)) continue
-        if (err instanceof EgressBlockedError && !options.signal?.aborted) {
-          lastEgressBlockedError = err
-          const alreadyTried = triedAccounts.has(err.accountId)
-          triedAccounts.add(err.accountId)
-          if (!alreadyTried && triedAccounts.size < maxAccounts && !this.deps.pool.isStrictModelRoute?.(requestedModel)) {
-            this.deps.log?.(
-              `account "${err.accountId}" blocked by local egress geo-fence, failing over (${triedAccounts.size}/${maxAccounts} tried)`,
-            )
-            continue
-          }
-          yield {
-            type: 'finish',
-            reason: {
-              kind: 'error',
-              failure: { code: 'ACP_ERROR', message: err.message },
-            },
-          }
-          return
-        }
         if (err instanceof AccountVerificationError && !options.signal?.aborted) {
           lastVerificationError = err
           const alreadyTried = triedAccounts.has(err.accountId)
@@ -433,16 +412,6 @@ export class AcpAdapter extends LlmAdapter {
                 code: lastVerificationError.code,
                 message: `[需验证账号] 账号“${lastVerificationError.accountId}”：${lastVerificationError.message}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
               },
-            },
-          }
-          return
-        }
-        if (lastEgressBlockedError && err instanceof Error && /No healthy accounts available/i.test(err.message)) {
-          yield {
-            type: 'finish',
-            reason: {
-              kind: 'error',
-              failure: { code: 'ACP_ERROR', message: lastEgressBlockedError.message },
             },
           }
           return
@@ -649,7 +618,7 @@ export class AcpAdapter extends LlmAdapter {
       const finishGeoFailure = (upstream: Error, noFailover = false): void => {
         const snap = this.deps.pool.recordGeoRejection(session.accountId)
         const error = acpError(snap
-          ? `[地域限制熔断] Google API 拒绝了当前网络出口地域${snap.country ? `（${snap.country}）` : ''}。已断开当前连接并在本地暂停使用该账号出口 60 秒；切换出口后可点击「检测出口」。`
+          ? `[地域限制熔断] Google API 拒绝了当前网络出口地域${snap.country ? `（${snap.country}）` : ''}。已断开当前连接并在本地暂停使用该账号出口 60 秒；请检查该账号的代理或网络出口地区。`
           : sanitizeDiagnosticText(upstream.message, 300), 'ACP_GEO_UNSUPPORTED')
         if (snap) {
           this.deps.pool.reportAccountFailure(session.accountId, targetModel, upstream)
@@ -1196,7 +1165,7 @@ export class AcpAdapter extends LlmAdapter {
           // persistent session; never recreate it or replay the preceding prompt or tools.
           try {
             const { session } = launch
-            await this.deps.pool.assertEgressAllowed(session.accountId, this.deps.pool.accountEnvFor(session), signal)
+            this.deps.pool.accountEnvFor(session)
             if (rec.isCancelled || rec.isReleased || policyKey(this.deps.pool.policy(session.dshSessionKey)) !== policyKey(launch.policy)) {
               throw new SessionPolicyChangedError()
             }

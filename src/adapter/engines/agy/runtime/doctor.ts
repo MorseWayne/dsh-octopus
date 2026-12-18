@@ -30,18 +30,9 @@ function summarizeAccountLine(account: AccountHealthSnapshot, now: number): stri
     `${account.label}${account.id !== account.label ? ` (${account.id})` : ''}`,
     account.enabled ? '启用' : '停用',
   ]
-  if (account.egress) {
+  if (account.egress?.status === 'unsupported') {
     const mode = account.egress.proxyMode === 'proxy' ? '代理' : '直连'
-    if (account.egress.status === 'supported') {
-      parts.push(`出口=${account.egress.country ?? 'Google可用'}/${mode}${account.egress.ipMasked ? ` (${account.egress.ipMasked})` : ''}`)
-    } else if (account.egress.status === 'unsupported') {
-      const region = account.egress.country ?? (account.egress.probeSource === 'runtime-400' ? '上游400' : 'Google受限')
-      parts.push(`出口=${region}/${mode} [已拦截]`)
-    } else {
-      parts.push(`出口=异常/${mode}`)
-    }
-  } else {
-    parts.push('出口=待检测')
+    parts.push(`出口=上游400/${mode} [已熔断]`)
   }
 
   if (account.tosBlocked) {
@@ -96,7 +87,7 @@ export function formatAgyStatusReport(status: StatusSnapshot, now = Date.now()):
     `Antigravity ACP 状态概览 (${status.providerId})`,
     `• 连接状态：${connText} · 套餐：${sanitizeDiagnosticText(status.tierName ?? '未知', 60)}`,
     `• 会话连续性：活跃长连接 ${status.activeSessions} 个 · 可原生恢复索引 ${status.persistedSessions ?? 0} 个`,
-    `• 策略与持久化：地域防护=${status.config.geoFenceMode ?? 'block'} · 配额调度=${status.config.quotaAwareScheduling ? '开启' : '仅观测'} · 本机覆盖配置=${status.hasPersistedConfig ? '已启用' : '默认'}`,
+    `• 策略与持久化：配额调度=${status.config.quotaAwareScheduling ? '开启' : '仅观测'} · 本机覆盖配置=${status.hasPersistedConfig ? '已启用' : '默认'}`,
   ]
 
   if (status.mcpBridge) {
@@ -230,59 +221,35 @@ export async function runAgyDoctor(
     }
   }
 
-  // 3. Egress & Geo-fence compliance check across enabled accounts
-  try {
-    if (initialStatus.accounts.some(account => account.enabled)) await deps.pool.checkAccountEgress()
-    const afterEgress = deps.pool.getStatus()
-    const enabled = afterEgress.accounts.filter((a) => a.enabled)
-    const unsupported = enabled.filter((a) => a.egress?.status === 'unsupported')
-    const degraded = enabled.filter((a) => a.egress?.status === 'error' || a.egress?.status === 'unknown')
-    const summary = enabled
-      .map((a) => {
-        const eg = a.egress
-        const mode = eg?.proxyMode === 'proxy' ? '代理' : '直连'
-        const region =
-          eg?.country ??
-          (eg?.status === 'supported'
-            ? 'Google可用'
-            : eg?.status === 'unsupported'
-              ? eg.probeSource === 'runtime-400'
-                ? '上游400'
-                : 'Google受限'
-              : eg?.status ?? '未知')
-        return `${a.label}=${region}(${mode}${eg?.ipMasked ? `, ${eg.ipMasked}` : ''})`
-      })
-      .join('；')
-
-    if (unsupported.length > 0 && enabled.length === unsupported.length) {
-      checks.push({
-        id: 'egress',
-        level: 'FAIL',
-        title: '网络出口与 Google 地域合规',
-        detail: sanitizeDiagnosticText(`全部启用账号均处于受限地区，本地硬熔断生效中：${summary}`, 240),
-      })
-    } else if (unsupported.length > 0 || degraded.length > 0) {
-      checks.push({
-        id: 'egress',
-        level: 'WARN',
-        title: '网络出口与 Google 地域合规',
-        detail: sanitizeDiagnosticText(`部分账号出口受限或探测异常（多账号池将自动避障）：${summary}`, 240),
-      })
-    } else {
-      checks.push({
-        id: 'egress',
-        level: enabled.length ? 'PASS' : 'WARN',
-        title: '网络出口与 Google 地域合规',
-        detail: enabled.length ? sanitizeDiagnosticText(`全部启用账号出口合规：${summary}`, 240) : '没有启用的账号，已跳过出口检测。',
-      })
-    }
-  } catch (err) {
-    const msg = sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 180)
+  // 3. Passive upstream geo-rejection state across enabled accounts
+  const enabled = initialStatus.accounts.filter((a) => a.enabled)
+  const unsupported = enabled.filter((a) => a.egress?.status === 'unsupported')
+  if (unsupported.length > 0 && enabled.length === unsupported.length) {
+    checks.push({
+      id: 'egress',
+      level: 'FAIL',
+      title: '网络出口与 Google 地域状态',
+      detail: sanitizeDiagnosticText(
+        `全部启用账号近期均收到上游 Google 地域限制（400）：${unsupported.map(a => a.label).join('、')}`,
+        240,
+      ),
+    })
+  } else if (unsupported.length > 0) {
     checks.push({
       id: 'egress',
       level: 'WARN',
-      title: '网络出口与 Google 地域合规',
-      detail: `出口检测未能完成：${msg}`,
+      title: '网络出口与 Google 地域状态',
+      detail: sanitizeDiagnosticText(
+        `部分账号近期收到上游地域限制（多账号池自动避障）：${unsupported.map(a => a.label).join('、')}`,
+        240,
+      ),
+    })
+  } else {
+    checks.push({
+      id: 'egress',
+      level: enabled.length ? 'PASS' : 'WARN',
+      title: '网络出口与 Google 地域状态',
+      detail: enabled.length ? '未观测到上游地域限制；由 agy 原生连接直接承载。' : '没有启用的账号。',
     })
   }
 

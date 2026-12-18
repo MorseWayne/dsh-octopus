@@ -81,7 +81,7 @@ test('orderedAgentTabIds and resolveNextTabKey support LTR, RTL, wrapping, Home,
 
   assert.deepEqual(
     orderedAgentTabIds(['custom-x', 'opencode', 'agy', 'codex']),
-    ['codex', 'agy', 'opencode', 'custom-x'],
+    ['codex', 'agy', 'custom-x', 'opencode'],
   );
 
   const ids: readonly AgentToolTabId[] = ['codex', 'agy', 'opencode', 'shared'];

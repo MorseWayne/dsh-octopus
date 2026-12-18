@@ -3,8 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import type { LocalAgentRunSnapshot, LocalAgentWorktreeInfo } from '../../../core/local-agent-runs.ts';
 import { checkoutBackup } from '../checkout-sync.ts';
 import type { LocalAgentRunTracker } from '../local-agent-tracker.ts';
-import { nativeJournalPath, nativeSealPath } from '../opencode-native-worktree.ts';
-import { directoryIdentity, isWithinRoot, nativeGitFlags, runGit, runNativeGit, WORKTREE_BRANCH_PREFIX } from './git-primitives.ts';
+import { directoryIdentity, isWithinRoot, nativeGitFlags, runGit, WORKTREE_BRANCH_PREFIX } from './git-primitives.ts';
 import { assertSoleBranchCheckout, coverageRetentionPath, retentionPath, withWorktreePathLock } from './manual-ops.ts';
 
 type Storage = {
@@ -32,10 +31,11 @@ function remove(path: string) {
 }
 
 function quarantines(base: string, tree: LocalAgentWorktreeInfo) {
-  const dirs = [nativeJournalPath(tree.path)];
+  const dirs: string[] = [];
   if (!physical(base)) return dirs;
   for (const entry of readdirSync(base, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith('.manual-cleanup-')) continue;
+    const legacy = entry.name === '.opencode-publish-' + basename(tree.path);
+    if (!entry.isDirectory() || (!legacy && !entry.name.startsWith('.manual-cleanup-'))) continue;
     const dir = join(base, entry.name);
     const log = join(dir, 'cleanup.json');
     const info = stat(log);
@@ -85,7 +85,10 @@ async function removeCheckout(tree: LocalAgentWorktreeInfo, base: string, backup
   const identity = existing[0] && directoryIdentity(existing[0]);
   if (identity && tree.directoryIdentity && identity !== tree.directoryIdentity) throw new Error('checkout_changed');
   const markerIdentity = tree.directoryIdentity ?? identity;
-  const artifacts = [nativeSealPath(path), ...dirs];
+  const artifacts = [...dirs];
+  if ('openCodeNative' in tree && tree.openCodeNative === true) {
+    artifacts.push(join(base, '.opencode-owned-' + id));
+  }
   if (markerIdentity) {
     artifacts.push(retentionPath(base, path, markerIdentity), coverageRetentionPath(base, path, markerIdentity));
   }
@@ -102,8 +105,7 @@ async function removeCheckout(tree: LocalAgentWorktreeInfo, base: string, backup
   if (existing.length > 1) throw new Error('ambiguous_checkout');
   let removed = false;
   if (physical(repoRoot)) {
-    const git = async (...args: string[]) => (await (tree.openCodeNative
-      ? runNativeGit(repoRoot, args) : runGit(repoRoot, [...nativeGitFlags, ...args]))).stdout;
+    const git = async (...args: string[]) => (await runGit(repoRoot, [...nativeGitFlags, ...args])).stdout;
     if ((await git('rev-parse', '--show-toplevel')).trimEnd() !== repoRoot) throw new Error('repository_changed');
     const listing = async () => (await git('worktree', 'list', '--porcelain', '-z'))
       .split('\0\0').filter(Boolean).map(row => row.split('\0'));
@@ -116,7 +118,7 @@ async function removeCheckout(tree: LocalAgentWorktreeInfo, base: string, backup
         field.startsWith('branch ') && field !== 'branch refs/heads/' + branch)) throw new Error('checkout_changed');
     if (existing.length && (existing[0] !== target || !registered && !tree.directoryIdentity))
       throw new Error('checkout_changed');
-    await assertSoleBranchCheckout(repoRoot, branch, target ?? null, tree.openCodeNative);
+    await assertSoleBranchCheckout(repoRoot, branch, target ?? null);
     const branchRef = 'refs/heads/' + branch;
     const refs = (await git('for-each-ref', '--format=%(refname) %(objectname) %(symref)', branchRef, ...backups.keys()))
       .trimEnd().split('\n').map(row => row.split(' '));
@@ -144,7 +146,7 @@ async function removeCheckout(tree: LocalAgentWorktreeInfo, base: string, backup
       removed = !!existing.length;
     }
     if (head) {
-      await assertSoleBranchCheckout(repoRoot, branch, null, tree.openCodeNative);
+      await assertSoleBranchCheckout(repoRoot, branch, null);
       await git('branch', '-D', '--', branch);
       removed = true;
     }
@@ -172,11 +174,15 @@ export async function forceRemoveRunWorktree(storage: Storage, run: LocalAgentRu
   const state = resolve(stateDir);
   physical(state);
   if (!/^lar-[a-f0-9]{12}$/.test(runId)) throw new Error('invalid_run_id');
+  // Only explicit force-forget can reclaim private checkouts from pre-ACP versions.
+  // Never derive the deletion target from paths in the persisted record.
   const edit = join(state, 'opencode-edit-' + runId);
-  if (physical(edit) && stat(join(edit, '.git'))) throw new Error('unsafe_edit');
-  if (tree?.openCodeEdit) {
-    if (tree.path !== join(edit, 'checkout') || tree.repoRoot !== join(edit, 'store.git') ||
-        isWithinRoot(edit, tree.openCodeEdit.project)) throw new Error('unsafe_edit');
+  if (tree && 'openCodeEdit' in tree) {
+    const legacy = tree.openCodeEdit;
+    if (run.agent !== 'opencode' || !legacy || typeof legacy !== 'object' ||
+        !('project' in legacy) || typeof legacy.project !== 'string' ||
+        tree.path !== join(edit, 'checkout') || tree.repoRoot !== join(edit, 'store.git') ||
+        isWithinRoot(edit, legacy.project) || (physical(edit) && stat(join(edit, '.git')))) throw new Error('unsafe_edit');
     return { removed: remove(edit) };
   }
   let removed = false;
@@ -201,5 +207,5 @@ export async function forceRemoveRunWorktree(storage: Storage, run: LocalAgentRu
       removed = await removeCheckout(tree, resolve(worktreeBaseDir), backups);
     });
   }
-  return { removed: remove(edit) || removed };
+  return { removed };
 }

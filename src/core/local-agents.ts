@@ -1,10 +1,5 @@
-import { allowedOpenCodeModel, isOpenCodeModelId, isOpenCodeModelRef, openCodeMessage, openCodeModelAvailable, openCodeReady,
-  openCodePairMatches, openCodeSupportsMcp, type OpenCodeCode, type ServiceDiagnosticReason, type OpenCodeDeclarations,
-  type OpenCodeDeclaredCapabilities, type OpenCodePrice } from './opencode.ts';
-import { nativeLoginModel } from './opencode-login.ts';
-import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement, type BenchmarkCoverage } from './combination-benchmarks.ts';
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
-import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, openCodeNativeManifest, openCodeReadOperations, manifestRefusal, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
+import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, manifestRefusal, inferModelQuotaGroup, isValidAgentId, normalizeDelegatedApproval, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
@@ -14,13 +9,19 @@ import {
   IncompatibleEffortProfile, endpointRank, resolveScenarioEffort, selectedModelEffort, scenarioRule, SCENARIO_GROUPS,
   type Difficulty, type EffortProfile, type RouteEndpoint, type ScenarioRouteRule
 } from './scenario-routing.ts';
-import { genericAcpConfigFingerprint, parseGenericAcpAgents, type GenericAcpAgentConfig } from './generic-acp.ts';
+import {
+  createOpenCodeGenericAcpConfig,
+  genericAcpConfigFingerprint,
+  MAX_CUSTOM_ACP_AGENTS,
+  parseGenericAcpAgents,
+  type GenericAcpAgentConfig,
+} from './generic-acp.ts';
 export * from './agent-adapter.ts';
 export * from './generic-acp.ts';
 
 export * from './host-tool-policy.ts';
 
-export const LOCAL_AGENT_IDS = Object.freeze(['codex', 'agy', 'opencode'] as const);
+export const LOCAL_AGENT_IDS = Object.freeze(['codex', 'agy'] as const);
 export type LocalAgentId = string;
 export type BuiltinLocalAgentId = typeof LOCAL_AGENT_IDS[number];
 
@@ -63,27 +64,21 @@ const WORKTREE_DEFAULTS = Object.freeze({
 export const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>> = Object.freeze({
   codex: BUILTIN_AGENT_MANIFESTS.codex.label,
   agy: BUILTIN_AGENT_MANIFESTS.agy.label,
-  opencode: BUILTIN_AGENT_MANIFESTS.opencode.label,
 });
 
-/** Maps each local CLI agent to the closest canonical channel provider in capability-atlas / model-evidence. */
+/** Maps each local CLI agent to the closest canonical channel provider in capability-atlas. */
 export const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>> = Object.freeze({
   codex: BUILTIN_AGENT_MANIFESTS.codex.atlasProvider,
   agy: BUILTIN_AGENT_MANIFESTS.agy.atlasProvider,
-  opencode: BUILTIN_AGENT_MANIFESTS.opencode.atlasProvider,
 });
 
 export interface LocalAgentEntryConfig {
   enabled: boolean;
-  /** Built-in automatic routing preference. Only OpenCode defaults to off. */
+  /** Automatic routing participation toggle. Custom ACP adapters default to explicit unless opted in. */
   autoParticipate?: boolean;
   fastMode?: boolean;
   /** Optional explicit executable path; omitted means auto-detect. */
   command?: string;
-}
-
-export function openCodeWriteAllowed(config: LocalAgentsConfig, boundary: LocalAgentWritePolicy) {
-  return boundary !== 'read-only' && config.writePolicy === boundary;
 }
 
 export interface LocalAgentException {
@@ -102,26 +97,22 @@ export const DEFAULT_NATIVE_STORAGE: NativeStorage = 'isolated';
 
 export function sessionStorageFor(config: LocalAgentsConfig, agent: string, accountId?: string): NativeStorage {
   if (agent === 'codex' && !accountId) return config.codexSessionStorage ?? DEFAULT_NATIVE_STORAGE;
-  if (agent === 'opencode') return config.opencodeSessionStorage ?? DEFAULT_NATIVE_STORAGE;
   // Named Codex accounts always use their own private home, independent of the CLI setting.
   return 'shared';
 }
 
 export function inheritHostConfigFor(
   config: LocalAgentsConfig | undefined,
-  agent: 'codex' | 'agy' | 'opencode',
+  agent: 'codex' | 'agy',
 ): boolean {
   if (agent === 'codex') return config?.codexInheritHostConfig !== false;
-  if (agent === 'agy') return config?.agyInheritHostConfig !== false;
-  return config?.opencodeInheritHostConfig !== false;
+  return config?.agyInheritHostConfig !== false;
 }
 
 export interface LocalAgentsConfig {
   codexSessionStorage?: NativeStorage;
-  opencodeSessionStorage?: NativeStorage;
   codexInheritHostConfig?: boolean;
   agyInheritHostConfig?: boolean;
-  opencodeInheritHostConfig?: boolean;
   codexAutoArchive?: boolean;
   nativeCleanupOnForget?: NativeCleanup;
   codexTitlePrefix?: string;
@@ -129,10 +120,10 @@ export interface LocalAgentsConfig {
   agyPermissionReview?: boolean;
   hostCapabilities?: LocalAgentHostCapabilitiesConfig;
   agents: Record<'codex' | 'agy', LocalAgentEntryConfig> & Record<string, LocalAgentEntryConfig>;
-  /** User-configured generic ACP v1 local CLI executors (e.g. Gemini CLI, Goose, custom ACP). */
+  /** User-configured generic ACP v1 local CLI executors (e.g. OpenCode, Gemini CLI, Goose, custom ACP). */
   customAcpAgents?: GenericAcpAgentConfig[];
   exceptions: LocalAgentException[];
-  /** Three-tier write policy: read-only (default), automatic isolated Git worktree, or direct workspace-write. */
+  /** Three-tier write policy: read-only, automatic isolated Git worktree (default), or direct workspace-write. */
   writePolicy: LocalAgentWritePolicy;
   timeoutSeconds: number;
   /** Optional repository-relative gitignored directories to symlink into new isolated worktrees (e.g. node_modules, .cache). */
@@ -153,15 +144,6 @@ export interface LocalAgentModelEntry {
   id: string;
   label: string;
   efforts: string[];
-  openCode?: {
-    anonymous: boolean;
-    price: OpenCodePrice;
-    origin?: 'zen' | 'local' | 'native';
-    declared?: OpenCodeDeclaredCapabilities;
-    zenDeclared?: OpenCodeDeclaredCapabilities;
-    nativeChat?: true;
-    workspaceTool?: true;
-  };
   defaultEffort?: string;
   /** Adapter-defined key in the account's modelGroupQuotas. */
   quotaGroup?: string;
@@ -199,14 +181,10 @@ export interface LocalAgentQuotaInfo {
 export interface LocalAgentStatus {
   /** Saved setting projected by the host, independent of readiness and probe age. */
   autoParticipate?: boolean;
-  declared?: OpenCodeDeclarations;
-  code?: OpenCodeCode;
-  serviceReason?: ServiceDiagnosticReason;
   coInstallConflict?: { detected: true; owner: string; reason: string };
   manifest?: AgentCapabilityManifest;
   /** Probe evidence only. Dispatch must still obtain a turn-scoped grant. */
   verifiedMcpBridge?: 'http';
-  verifiedReadOnlyShell?: true;
   atlasProvider?: string;
   accounts?: readonly AgentAccountStatus[];
   id: LocalAgentId;
@@ -223,6 +201,8 @@ export interface LocalAgentStatus {
   defaultServiceTier?: string;
   quota?: LocalAgentQuotaInfo;
   probedAt: number;
+  /** Host cache deadline for this executor, independent of other agents in the snapshot. */
+  probeExpiresAt?: number;
 }
 
 export interface LocalAgentStatusResponse {
@@ -243,8 +223,7 @@ export interface LocalAgentParticipationRequest {
 }
 
 export function automaticParticipation(id: BuiltinLocalAgentId, config?: LocalAgentsConfig): boolean {
-  const saved = config?.agents[id]?.autoParticipate;
-  return id === 'opencode' ? saved === true : saved !== false;
+  return config?.agents[id]?.autoParticipate !== false;
 }
 
 export function participatesInRoute(id: string, manifest: AgentCapabilityManifest | undefined,
@@ -254,8 +233,6 @@ export function participatesInRoute(id: string, manifest: AgentCapabilityManifes
   // Opting out narrows the built-in executor to explicit routes, never its model or account inventory.
   if (policy !== 'explicit' && (!isBuiltinLocalAgentId(id) || automaticParticipation(id, config))) return true;
   if (request.agent) return false;
-  if (id === 'opencode' && config?.agents.opencode?.enabled && automaticParticipation(id, config) &&
-      !request.rule?.primary && !request.rule?.fallback) return true;
   if (!isBuiltinLocalAgentId(id) && config?.agents[id]?.enabled && config.agents[id]?.autoParticipate === true &&
       !request.rule?.primary && !request.rule?.fallback) return true;
   return [request.rule?.primary, request.rule?.fallback].some(e => e?.channel === 'local' && e.agent === id && (!request.model || e.model === request.model));
@@ -264,8 +241,8 @@ export function participatesInRoute(id: string, manifest: AgentCapabilityManifes
 export function localDiscoveryKey(config: LocalAgentsConfig): string {
   const extra = Object.keys(config.agents).filter(id => !isBuiltinLocalAgentId(id)).sort();
   return JSON.stringify([
-    sessionStorageFor(config, 'codex'), sessionStorageFor(config, 'opencode'),
-    inheritHostConfigFor(config, 'codex'), inheritHostConfigFor(config, 'agy'), inheritHostConfigFor(config, 'opencode'),
+    sessionStorageFor(config, 'codex'),
+    inheritHostConfigFor(config, 'codex'), inheritHostConfigFor(config, 'agy'),
     ...LOCAL_AGENT_IDS.map(id => [localAgentEnabled(config, id), config.agents[id]?.command ?? '']),
     ...extra.map(id => [id, config.agents[id]!.enabled, config.agents[id]!.command ?? '']),
     ...(config.customAcpAgents?.length ? [genericAcpConfigFingerprint(config.customAcpAgents)] : []),
@@ -277,11 +254,14 @@ export function isLocalAgentId(value: unknown): value is LocalAgentId {
 }
 
 export function formatLocalAgentLabel(id: string, fallbackLabel?: string): string {
-  return fallbackLabel ?? (Object.hasOwn(LOCAL_AGENT_LABELS, id) ? LOCAL_AGENT_LABELS[id]! : id);
+  if (fallbackLabel) return fallbackLabel;
+  if (Object.hasOwn(LOCAL_AGENT_LABELS, id)) return LOCAL_AGENT_LABELS[id]!;
+  if (id === 'opencode') return 'OpenCode';
+  return id;
 }
 
 export function isBuiltinLocalAgentId(value: unknown): value is BuiltinLocalAgentId {
-  return value === 'codex' || value === 'agy' || value === 'opencode';
+  return value === 'codex' || value === 'agy';
 }
 
 export function isLocalAgentWritePolicy(value: unknown): value is LocalAgentWritePolicy {
@@ -321,11 +301,12 @@ export function shouldAutoWorktree(
 
 export function localTurnWriteBoundary(policy: LocalAgentWritePolicy, category: string,
   mode?: LocalAgentWritePolicy, worktree?: boolean): LocalAgentWritePolicy {
-  if (mode && worktree !== undefined && worktree !== (mode === 'worktree'))
+  if (mode && worktree !== undefined && mode !== (worktree ? 'worktree' : 'read-only'))
     throw new PreparationRefused('Conflicting worktree and writeMode constraints.');
   if (mode === 'workspace-write' && policy !== 'workspace-write')
     throw new PreparationRefused('Current policy does not allow workspace-write.');
   if (mode) return mode;
+  if (worktree === false) return 'read-only';
   if (shouldAutoWorktree(policy, category, worktree)) return 'worktree';
   return policy === 'workspace-write' && !(LOCAL_AGENT_READ_ONLY_CATEGORIES as readonly string[]).includes(category)
     ? 'workspace-write' : 'read-only';
@@ -457,16 +438,22 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
   ]);
   const defaults = createDefaultLocalAgentsConfig();
   const settings: Partial<LocalAgentsConfig> = {};
-  for (const key of ['codexSessionStorage', 'opencodeSessionStorage'] as const) {
-    if (!Object.hasOwn(src, key)) continue;
-    const value = src[key];
-    if (value !== 'shared' && value !== 'isolated') fail(basePath + '.' + key, 'expected shared or isolated');
-    settings[key] = value;
+  if (Object.hasOwn(src, 'codexSessionStorage')) {
+    const value = src.codexSessionStorage;
+    if (value !== 'shared' && value !== 'isolated') fail(basePath + '.codexSessionStorage', 'expected shared or isolated');
+    settings.codexSessionStorage = value;
   }
-  for (const key of ['codexInheritHostConfig', 'agyInheritHostConfig', 'opencodeInheritHostConfig'] as const) {
+  if (Object.hasOwn(src, 'opencodeSessionStorage')) {
+    const value = src.opencodeSessionStorage;
+    if (value !== 'shared' && value !== 'isolated') fail(basePath + '.opencodeSessionStorage', 'expected shared or isolated');
+  }
+  for (const key of ['codexInheritHostConfig', 'agyInheritHostConfig'] as const) {
     if (!Object.hasOwn(src, key)) continue;
     if (typeof src[key] !== 'boolean') fail(basePath + '.' + key, 'must be a boolean');
     settings[key] = src[key];
+  }
+  if (Object.hasOwn(src, 'opencodeInheritHostConfig') && typeof src.opencodeInheritHostConfig !== 'boolean') {
+    fail(basePath + '.opencodeInheritHostConfig', 'must be a boolean');
   }
   if (Object.hasOwn(src, 'codexAutoArchive')) {
     if (typeof src.codexAutoArchive !== 'boolean') fail(basePath + '.codexAutoArchive', 'must be a boolean');
@@ -505,22 +492,29 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
       if (typeof entry.enabled !== 'boolean') fail(`${entryPath}.enabled`, 'must be a boolean');
       const parsed: LocalAgentEntryConfig = { enabled: entry.enabled };
       if (Object.hasOwn(entry, 'autoParticipate')) {
-        if ((!isBuiltinLocalAgentId(id) && !customAcpIds.has(id)) || typeof entry.autoParticipate !== 'boolean')
+        if ((!isBuiltinLocalAgentId(id) && !customAcpIds.has(id) && id !== 'opencode') || typeof entry.autoParticipate !== 'boolean')
           fail(entryPath + '.autoParticipate', 'expected a boolean for a built-in or custom ACP agent');
         parsed.autoParticipate = entry.autoParticipate;
       }
       if (Object.hasOwn(entry, 'fastMode')) {
         if (typeof entry.fastMode !== 'boolean') fail(`${entryPath}.fastMode`, 'must be a boolean');
-        if (id === 'opencode') fail(entryPath + '.fastMode', 'OpenCode does not support fast mode');
         parsed.fastMode = entry.fastMode;
       }
-      // Accept legacy OpenCode booleans on load and omit them on the next save.
       for (const key of ['nativeWrite', 'directWrite']) {
-        if (Object.hasOwn(entry, key) && (id !== 'opencode' || typeof entry[key] !== 'boolean'))
-          fail(entryPath + '.' + key, 'expected a boolean for OpenCode');
+        if (Object.hasOwn(entry, key) && typeof entry[key] !== 'boolean')
+          fail(entryPath + '.' + key, 'must be a boolean');
       }
       if (Object.hasOwn(entry, 'command') && entry.command !== undefined) {
         parsed.command = cleanText(entry.command, 512, `${entryPath}.command`);
+      }
+      // Auto-migrate legacy built-in `agents.opencode` configs into the Generic ACP preset.
+      if (id === 'opencode' && !customAcpIds.has('opencode')) {
+        if (!parsed.enabled) continue;
+        if (customAcpAgents.length < MAX_CUSTOM_ACP_AGENTS) {
+          customAcpAgents.push(createOpenCodeGenericAcpConfig(parsed.command));
+          customAcpAgents.sort((a, b) => a.id.localeCompare(b.id, 'en'));
+          customAcpIds.add('opencode');
+        }
       }
       agents[id] = parsed;
     }
@@ -541,13 +535,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
       const row = ownRecord(rawList[i], rowPath, ['agent', 'scope', 'model', 'effort']);
       if (!isLocalAgentId(row.agent)) fail(`${rowPath}.agent`, 'expected a valid agent ID');
       const scope = parseScope(row.scope, `${rowPath}.scope`);
-      let model: string;
-      if (row.agent === 'opencode') {
-        if (typeof row.model !== 'string' || UNSAFE_TEXT.test(row.model))
-          fail(`${rowPath}.model`, 'must be single-line text with no control characters');
-        model = row.model.trim();
-        if (!isOpenCodeModelRef(model)) fail(`${rowPath}.model`, 'expected an OpenCode model identifier');
-      } else model = cleanText(row.model, 128, `${rowPath}.model`);
+      const model = cleanText(row.model, 200, `${rowPath}.model`);
       const key = `${row.agent}:${scope}`;
       if (seen.has(key)) fail(rowPath, `duplicate exception for ${row.agent} (${scope})`);
       seen.add(key);
@@ -974,9 +962,6 @@ export type LocalAgentSelectionMode =
   | 'fallback-default';
 
 export interface LocalAgentSelectionRequest {
-  /** Internal entry point, never copied from tool parameters. */
-  openCodeUse?: 'image' | 'skill' | 'context' | 'edit' | 'resume';
-  benchmarks?: readonly Measurement[];
   writeBoundary?: LocalAgentWritePolicy;
   approvalPolicy?: DelegatedApprovalPolicy;
   accountId?: string;
@@ -1002,9 +987,6 @@ export interface LocalAgentSelectionRequest {
 }
 
 export interface LocalAgentSelectionResult {
-  nativeLogin?: 'explicit' | 'automatic';
-  basis?:SelectionBasis;
-  comparison?:string;
   accountPinned?: boolean;
   accountId?: string;
   explanation: RouteDecisionExplanation;
@@ -1014,15 +996,9 @@ export interface LocalAgentSelectionResult {
   cliModel: string;
   cliEffort?: string;
   selectionMode: LocalAgentSelectionMode;
-
 }
 
 export function findModelInAgent(status: LocalAgentStatus, modelQuery: string): { entry: LocalAgentModelEntry; impliedEffort?: string } | undefined {
-  if (status.id === 'opencode') {
-    // Only the complete provider/model is an authorization. Never resolve a display name or CLI alias.
-    const entry = status.models.find(m => m.id === modelQuery);
-    return entry && /^[^/\s]+\/\S+$/.test(modelQuery) ? { entry } : undefined;
-  }
   const exact = status.models.find(m => m.id === modelQuery || m.cliModel === modelQuery);
   if (exact) return { entry: exact };
   for (const m of status.models) {
@@ -1058,26 +1034,9 @@ function quotaTier(health: AgentQuotaHealth): number {
   return health === 'ok' ? 0 : health === 'unknown' ? 1 : health === 'warning' ? 2 : 3;
 }
 
-/** Legacy probes only advertised the original anonymous catalog. They cannot attest a price. */
-export function openCodeAnonymous(model: Pick<LocalAgentModelEntry,'id' | 'openCode'>): boolean {
-  return model.openCode === undefined ? allowedOpenCodeModel(model.id)
-    : isOpenCodeModelId(model.id) && model.openCode.anonymous === true && model.openCode.price === 'free' &&
-      (model.openCode.origin === undefined || model.openCode.origin === 'zen');
-}
-
-function automaticOpenCodeModel(model: LocalAgentModelEntry): boolean {
-  return model.openCode !== undefined && openCodeAnonymous(model);
-}
-
-export function hasAutomaticOpenCodeModel(status?: LocalAgentStatus): boolean {
-  return status?.id === 'opencode' &&
-    status.models.some(m => (automaticOpenCodeModel(m) || nativeLoginModel(m)) && availableModelEfforts(status, m) !== undefined);
-}
-
 /** Only definitive discovery failures permit crossing channels before a turn starts. */
 export function confirmedUnavailable(status: LocalAgentStatus): boolean {
-  return !!status.unavailableReason || (status.id === 'opencode' &&
-    (status.code === 'opencode_missing' || status.code === 'opencode_model' || status.code === 'opencode_sandbox'));
+  return !!status.unavailableReason;
 }
 
 export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, manifest: AgentCapabilityManifest | undefined,
@@ -1096,19 +1055,6 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
       detail: status.id + '/' + model.id + (image === false ? ' does not support image input.' : ' has no confirmed image input.') });
     return false;
   }
-  if (status.id === 'opencode') {
-    if (pin === undefined) {
-      if ((!openCodeAnonymous(model) && !nativeLoginModel(model)) || !openCodeModelAvailable(status, model.id)) {
-        excluded.push({agent: status.id, reason: 'account-mismatch', detail: model.id + ' is unavailable without an explicit OpenCode binding.'});
-        return;
-      }
-      return supportsImage() ? { quotaState: quotaForModel(manifest, model, status) } : undefined;
-    }
-    if (!openCodeModelAvailable(status, model.id, pin)) {
-      excluded.push({ agent: status.id, reason: 'account-mismatch', detail: openCodeMessage('opencode_account') });
-      return;
-    }
-  }
   // Explicit-only bindings never affect an unbound turn.
   if ((!status.accounts && (pin === undefined || pin === manifest?.implicitAccountId)) ||
        (pin === undefined && manifest?.anonymousWithExplicitKeys))
@@ -1116,10 +1062,12 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   const matches = status.accounts?.filter(a => a.accountId.trim() && (pin !== undefined
     ? a.accountId === pin
     : !a.explicitOnly && (!implicitOnly || a.implicit))) ?? [];
-  if (!matches.length) excluded.push(status.id === 'opencode'
-    ? { agent: status.id, reason: 'account-mismatch', detail: openCodeMessage('opencode_account') }
-    : { agent: status.id, ...(pin !== undefined ? { accountId: pin } : {}),
-      reason: 'account-mismatch', detail: `Account ${pin ?? 'catalog'} unavailable for ${model.id}.` });
+  if (!matches.length) excluded.push({
+    agent: status.id,
+    ...(pin !== undefined ? { accountId: pin } : {}),
+    reason: 'account-mismatch',
+    detail: `Account ${pin ?? 'catalog'} unavailable for ${model.id}.`,
+  });
   const available = [];
   for (const account of matches) {
     if (requiresImageAttachment && account.supportsImageAttachments === false) {
@@ -1141,7 +1089,7 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
       continue;
     }
     if (!supportsImage(account)) continue;
-    const namedKey = pin !== undefined && (status.id === 'opencode' || (manifest?.anonymousWithExplicitKeys && account.explicitOnly));
+    const namedKey = pin !== undefined && manifest?.anonymousWithExplicitKeys && account.explicitOnly;
     const usable = account.signedIn === true || (account.signedIn === undefined &&
       (namedKey || (account.implicit && account.accountId === manifest?.implicitAccountId)));
     const quotaState = quotaForModel(manifest, model, status, account);
@@ -1176,10 +1124,8 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
 /** Advertised efforts for which at least one matching account can run the model. */
 export function availableModelEfforts(status:LocalAgentStatus, model:LocalAgentModelEntry, accountId?:string):string[] | undefined {
   if (!status.enabled || !status.available || (status.signedIn===false && !status.accounts?.some(a=>a.signedIn))) return;
-  if (status.id === 'opencode' && (!openCodeReady(status) || !findModelInAgent(status, model.id))) return;
   const manifest = status.manifest ?? (isBuiltinLocalAgentId(status.id) ? BUILTIN_AGENT_MANIFESTS[status.id] : undefined);
   const available = (effort?:string) => {
-    if (status.id === 'opencode' && !openCodeModelAvailable(status, model.id, accountId, effort)) return false;
     const choice = chooseAccount(status,model,manifest,accountId,effort,[]);
     return !!choice && choice.quotaState !== 'exhausted';
   };
@@ -1195,7 +1141,6 @@ export class LocalCandidatesUnavailable extends PreparationRefused {}
 function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[],
   request: LocalAgentSelectionRequest): LocalAgentSelectionResult[] {
   const { category, requestedModel, requestedEffort, constraints } = request;
-  if (constraints?.requireFreeOpenCode) throw new PreparationRefused(openCodeMessage('opencode_retired'));
   const boundary = request.writeBoundary ?? constraints?.writeMode ?? localTurnWriteBoundary(config.writePolicy, category);
   const rule = scenarioRule(request.scenarioRoutes, category);
   if (rule?.needsLocalTarget && !request.agent && !requestedModel)
@@ -1222,11 +1167,10 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   add(rule?.primary, 'scenario-primary', rule?.effort);
   add(rule?.fallback, 'scenario-fallback', rule?.effort);
   if (!rule?.primary && !rule?.fallback) {
-    // A legacy exception cannot opt an agent back in or promote OpenCode ahead of ranked defaults.
+    // A legacy exception cannot opt an agent back in.
     for (const scope of [category, '*']) {
       for (const row of config.exceptions) {
-        if (row.scope !== scope || (row.agent === 'opencode' && !request.agent) ||
-            !participatesInRoute(row.agent, declared.get(row.agent), named, config)) continue;
+        if (row.scope !== scope || !participatesInRoute(row.agent, declared.get(row.agent), named, config)) continue;
         add({ channel: 'local', agent: row.agent, model: row.model }, scope === '*' ? 'exception-agent' : 'exception-category', rule?.effort ?? row.effort);
       }
     }
@@ -1254,22 +1198,8 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     if (seen.has(key)) continue;
     seen.add(key);
     const status = byId.get(agent);
-    // Never let an obsolete Zen target activate a potentially billable fallback.
-    if (agent === 'opencode' && (!requestedModel || requestedModel === endpoint.model) &&
-        (isOpenCodeModelId(endpoint.model) || account !== undefined) &&
-        !status?.models.some(m => m.id === endpoint.model && m.openCode?.origin !== 'native'))
-      throw new PreparationRefused(openCodeMessage('opencode_retired'));
     const reject = (reason: Exclusion['reason'], refusal: string | Pick<Exclusion, 'detail' | 'missingOperations'>) =>
       excluded.push({ agent, model: endpoint.model, reason, ...(typeof refusal === 'string' ? { detail: refusal } : refusal) });
-    if (mode === 'scenario-primary' && rule?.fallback?.channel === 'local' && rule.fallback.agent === 'opencode' &&
-        !requestedModel && status?.enabled && localAgentEnabled(config, agent, manifestFor(status)) &&
-        (!status.available || !status.models.length) && !confirmedUnavailable(status))
-      throw new PreparationRefused('Local readiness unconfirmed. ' + agent);
-    if (agent === 'opencode' && status?.enabled && !openCodeReady(status)) {
-      const detail = openCodeMessage(status.code ?? 'opencode_handshake');
-      if (mode === 'scenario-primary' && !confirmedUnavailable(status)) throw new PreparationRefused(detail);
-      reject('unavailable', detail); continue;
-    }
     if (!status || !status.available || (status.signedIn === false && !status.accounts?.some(a => a.signedIn))) {
       reject('unavailable', agent + ' is unavailable or signed out.'); continue;
     }
@@ -1279,91 +1209,16 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     const explicit = requestedModel ? findModelInAgent(status, requestedModel) : undefined;
     if (requestedModel && explicit?.entry.id !== match.entry.id) continue;
     const model = match.entry;
-    const login = agent === 'opencode' && nativeLoginModel(model);
-    if (constraints?.requireAutomaticNativeOpenCode && !login) {
-      reject('model-mismatch', 'Native OpenCode automatic selection changed.'); continue;
-    }
-    let nativeLogin: LocalAgentSelectionResult['nativeLogin'];
     const manifest = manifestFor(status);
-    const confinedOpenCode = agent === 'opencode' && manifest?.executionBoundary === 'confined';
-    if (login) {
-      const named = request.agent === agent && requestedModel === model.id;
-      const configured = mode === 'scenario-primary' || mode === 'scenario-fallback';
-      nativeLogin = constraints?.requireAutomaticNativeOpenCode || (!named && !configured) ? 'automatic' : 'explicit';
-      if (confinedOpenCode) {
-        if (account !== undefined || constraints?.requireFreeOpenCode ||
-            (nativeLogin === 'automatic' && !automaticParticipation('opencode', config)) ||
-            (requestedEffort && !model.efforts.includes(requestedEffort)) ||
-            (constraints?.requiresResume && !status.declared?.loadSession) ||
-            ((constraints?.requiresImage || constraints?.requiresImageAttachment || request.scenario.image) && !model.imageInput) ||
-            (constraints?.requiresWorktree && boundary !== 'worktree')) {
-          reject('missing-capability', openCodeMessage('opencode_denied')); continue;
-        }
-      } else if (account !== undefined || constraints?.requireFreeOpenCode ||
-          (nativeLogin === 'automatic' && !automaticParticipation('opencode', config)) ||
-          (boundary !== 'read-only' && (!openCodeWriteAllowed(config, boundary) || !model.openCode?.workspaceTool ||
-            !status.declared?.httpMcp || (request.openCodeUse && request.openCodeUse !== 'resume'))) ||
-          (request.openCodeUse === 'context' && !model.openCode?.workspaceTool) || (request.openCodeUse && !named) ||
-          (requestedEffort && !model.efforts.includes(requestedEffort)) || constraints?.requiresMcpBridge || (constraints?.requiresResume && !status.declared?.loadSession) ||
-          constraints?.requiresImageAttachment || ((constraints?.requiresImage || request.scenario.image) &&
-            (request.openCodeUse !== 'image' || !model.imageInput || !status.declared?.image || boundary !== 'read-only' ||
-              constraints?.requiresResume || requestedEffort)) ||
-          constraints?.requiresAdditionalReadRoots || (constraints?.requiresWorktree && boundary !== 'worktree')) {
-        reject('missing-capability', openCodeMessage('opencode_denied')); continue;
-      }
-    } else if (agent === 'opencode') {
-      if (request.openCodeUse === 'edit' && (!allowedOpenCodeModel(model.id) || account !== undefined || requestedEffort)) {
-        reject('missing-capability', openCodeMessage('opencode_denied'));
-        continue;
-      }
-      const configured = mode === 'scenario-primary' || mode === 'scenario-fallback';
-      const automatic = constraints?.requireFreeOpenCode || (!configured && !request.agent);
-      if (automatic && (!automaticParticipation(agent, config) || account !== undefined || !automaticOpenCodeModel(model))) {
-        reject('model-mismatch', model.id + ' is not eligible for automatic OpenCode routing. Automatic Zen routing requires a verified free anonymous model.');
-        continue;
-      }
-      const legacy = !model.openCode && openCodeAnonymous(model) && !status.models.some(m => m.openCode);
-      if (!legacy && model.openCode?.price !== 'free' &&
-          !openCodePairMatches(account, model.id, request.accountId, requestedModel, configured ? rule : undefined)) {
-        reject('model-mismatch', model.id + ' requires an explicit model selection (price: ' + (model.openCode?.price ?? 'unknown') + ').');
-        continue;
-      }
-      if ((constraints?.requiresMcpBridge || request.openCodeUse === 'skill' || request.openCodeUse === 'context') &&
-          ((request.openCodeUse === 'context' && account !== undefined) || !openCodeSupportsMcp(status, model.id, account))) {
-        reject('missing-capability', openCodeMessage('opencode_denied'));
-        continue;
-      }
-    }
     // Naming a model must not append an unpinned copy of a configured endpoint.
     if (requestedModel && (mode === 'auto-ranked' || mode === 'fallback-default') &&
         [rule?.primary, rule?.fallback].some(e => e?.channel === 'local' && e.agent === agent && e.accountId &&
           findModelInAgent(status, e.model)?.entry === model)) continue;
     const advertised = request.manifests?.[agent] ?? status.manifest;
-    // A read-only projection belongs to the authenticated workspace-capable
-    // model, not to every model sharing a CLI or a text/image-only grant.
-    const canQuery = agent !== 'opencode' || confinedOpenCode || (login && status.declared?.httpMcp && model.openCode?.workspaceTool &&
-      request.openCodeUse !== 'image' && request.openCodeUse !== 'edit');
-    const native = agent === 'opencode' && !confinedOpenCode && openCodeWriteAllowed(config, boundary);
-    if (native && !login && (!automaticOpenCodeModel(model) || !model.openCode?.nativeChat)) {
-      reject('missing-capability', 'OpenCode edits require a signed-in model with tools.'); continue;
-    }
-    if (native && (account !== undefined || constraints?.requiresMcpBridge || constraints?.requiresImage ||
-        (!login && boundary === 'workspace-write' && constraints?.requiresResume))) {
-      reject('missing-capability', 'OpenCode native writes require a text turn without external tools.'); continue;
-    }
-    const routeManifest = native ? openCodeNativeManifest(manifest) : manifest;
-    const operations = confinedOpenCode
-      ? (routeManifest?.workspaceOperations ?? advertised?.workspaceOperations)
-      : native ? routeManifest?.workspaceOperations : !canQuery ? undefined
-      : agent !== 'opencode' ? advertised?.workspaceOperations
-      : openCodeReadOperations(advertised, status);
-    if (agent === 'opencode' && !confinedOpenCode && boundary === 'read-only' && constraints?.requiresShell &&
-        request.openCodeUse && request.openCodeUse !== 'resume') {
-      reject('missing-capability', 'OpenCode requiresShell needs a standalone read-only workspace turn.'); continue;
-    }
-    const missing = executorRefusal(agent, routeManifest, boundary, constraints, native)
-      ?? unavailableOperations(agent, operations, boundary === 'read-only', request.approvalPolicy === 'file-only', constraints)
-      ?? manifestRefusal(routeManifest, constraints, status);
+    const operations = manifest?.workspaceOperations ?? advertised?.workspaceOperations;
+    const missing = executorRefusal(agent, manifest, boundary, constraints)
+      ?? unavailableOperations(agent, operations, boundary === 'read-only', normalizeDelegatedApproval(request.approvalPolicy) === 'file-only', constraints)
+      ?? manifestRefusal(manifest, constraints, status);
     if (missing) { reject('missing-capability', missing); continue; }
     if (requestedEffort && explicit?.impliedEffort && requestedEffort !== explicit.impliedEffort)
       throw new PreparationRefused('Requested effort conflicts with model variant.');
@@ -1373,65 +1228,39 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       rule?.effort, request.implicitOnly, !!(constraints?.requiresImageAttachment || constraints?.requiresImage || request.scenario.image));
     for (let i = firstAccountExclusion; i < excluded.length; i++) excluded[i]!.model = model.id;
     if (!choice) continue;
-    if (native && choice.accountId !== undefined) {
-      reject('account-mismatch', 'OpenCode writes cannot use an account binding.'); continue;
-    }
     if (choice.quotaState === 'exhausted') { reject('account-exhausted', agent + '/' + model.id + ' is exhausted.'); continue; }
     const accountEfforts = status.accounts?.find(a => choice.accountId === undefined ? a.implicit : a.accountId === choice.accountId)?.modelEfforts?.[model.id];
     const efforts = accountEfforts ? model.efforts.filter(e => accountEfforts.includes(e)) : model.efforts;
     if (override && !efforts.includes(override)) { reject('model-mismatch', 'Requested effort "' + override + '" is not supported by ' + model.id); continue; }
-    // A legacy continuation or tool grant may have no selected variant.
-    // Do not invent one on those paths. Explicit tiers still require ACP confirmation.
-    const keepDefault = agent === 'opencode' && !override && ((login && !request.difficulty && (!lock || lock === 'auto')) || request.openCodeUse === 'edit' ||
-      ((request.openCodeUse || constraints?.requiresMcpBridge) && !request.difficulty && (!lock || lock === 'auto')));
     let effort;
     try {
-      effort = keepDefault ? undefined : selectedModelEffort(model.id, efforts, category, request.scenario.depth, request.difficulty,
+      effort = selectedModelEffort(model.id, efforts, category, request.scenario.depth, request.difficulty,
         request.effortProfile, lock ?? match.impliedEffort, override);
     } catch (error) {
       if (!ready.length || !(error instanceof IncompatibleEffortProfile)) throw error;
       continue;
     }
-    if (!keepDefault && !effort && (efforts.length || (model.cliModelByEffort && !efforts.length))) { reject('model-mismatch', model.id + ' has no eligible effort.'); continue; }
-    if (agent === 'opencode' && effort && !openCodeModelAvailable(status, model.id, choice.accountId, effort)) {
-      reject('model-mismatch', openCodeMessage('opencode_model'));
-      continue;
-    }
+    if (!effort && (efforts.length || (model.cliModelByEffort && !efforts.length))) { reject('model-mismatch', model.id + ' has no eligible effort.'); continue; }
     const selectionMode = requestedModel || requestedEffort ? 'requested-once' : mode;
     const saved = rule?.effort;
     const chosen = {agent, label: status.label, model: model.id, ...choice, ...(effort && {effort}),
       ...(!override && saved && saved !== 'auto' && effort !== saved && { unavailableEffort: saved })};
-    const result = { agent, model: model.id, ...(nativeLogin && { nativeLogin }), ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
+    const result = { agent, model: model.id, ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
       ...resolveCliModelInvocation(model, effort), selectionMode,
       explanation: {selectionMode, chosen, excluded, summary: routeSummary(chosen,selectionMode)} };
     if (mode !== 'auto-ranked' && mode !== 'fallback-default' || requestedModel) return [result];
     ready.push(result);
   }
   if (ready.length) {
-    const candidates = ready.map(result => ({endpoint:{channel:'local' as const,agent:result.agent,model:result.model},effort:result.effort,result}));
-    const {ordered,reason,basis,coverage} = benchmarkOrder(candidates,request.benchmarks ?? [],category,request.scenario.workload);
-    const first = ordered[0]!.result;
-    first.basis = basis;
-    if (reason) first.comparison = reason;
-    first.explanation.summary += ' · ' + basisCopy[basis].en + (reason ? ' · '+reason : '');
-    if (coverage) {
-      first.explanation.benchmarkCoverage = coverage;
-      first.explanation.summary += ` · ${coverage.matched}/${coverage.eligible} eligible combinations measured`;
-    }
-    return ordered.map(c=>c.result);
+    return ready;
   }
   const reasons = [...new Set(excluded.map(e => e.detail))].join(' ');
   if (requestedModel && !matches.length) {
-    if (request.agent === 'opencode') {
-      const status = byId.get('opencode');
-      const Refusal = status && (openCodeReady(status) || confirmedUnavailable(status)) ? LocalCandidatesUnavailable : PreparationRefused;
-      throw new Refusal(openCodeMessage(status?.code ?? 'opencode_model'));
-    }
     const executor = request.agent ? ' on ' + formatLocalAgentLabel(request.agent, byId.get(request.agent)?.label) : '';
     throw new PreparationRefused([`Requested model "${requestedModel}" is not available${executor}.`, reasons].filter(Boolean).join(' '));
   }
   const inconclusive = statuses.some(s => s.enabled && localAgentEnabled(config, s.id, manifestFor(s)) && (!request.agent || request.agent === s.id)
-    && (!s.available || !s.models.length || (s.id === 'opencode' && !openCodeReady(s))) && !confirmedUnavailable(s));
+    && (!s.available || !s.models.length) && !confirmedUnavailable(s));
   if (inconclusive) throw new PreparationRefused('Local readiness unconfirmed. '+reasons);
   throw new LocalCandidatesUnavailable(reasons || 'No enabled local agent is ready.');
 }
@@ -1455,9 +1284,6 @@ export function previewWorkload(group:string): Scenario['workload'] {
 interface PreviewCandidate {
   endpoint: RouteEndpoint;
   effort?: string | undefined;
-  basis: SelectionBasis;
-  comparison?: string | undefined;
-  benchmarkCoverage?: BenchmarkCoverage | undefined;
 }
 export interface ScenarioPreview {
   primary?: PreviewCandidate;
@@ -1465,7 +1291,7 @@ export interface ScenarioPreview {
   blocked?: string;
 }
 export function scenarioPreviews(statuses: readonly LocalAgentStatus[], _legacyCatalog?: unknown,
-  config = createDefaultLocalAgentsConfig(), benchmarks: readonly Measurement[] = [], profile?: EffortProfile,
+  config = createDefaultLocalAgentsConfig(), _legacyBenchmarks?: unknown, profile?: EffortProfile,
   routes?: Record<string,ScenarioRouteRule>, localError?:string): Record<string,ScenarioPreview> {
   const owner = (e: RouteEndpoint) => e.channel === 'local' ? 'local:' + e.agent : 'dsh:' + e.provider;
   function preview(group: typeof SCENARIO_GROUPS[number]): ScenarioPreview {
@@ -1483,14 +1309,13 @@ export function scenarioPreviews(statuses: readonly LocalAgentStatus[], _legacyC
     try {
       if (localError) throw new PreparationRefused(localError);
       const writeBoundary=localTurnWriteBoundary(config.writePolicy,category);
-      const local = rankedLocalTargets(config,statuses,{category,scenario,benchmarks,
+      const local = rankedLocalTargets(config,statuses,{category,scenario,
         ...(writeBoundary === 'worktree' && {constraints:{requiresWorktree:true}}),
         writeBoundary,
         ...(profile && {effortProfile:profile}),
         ...(lock && {scenarioRoutes:{[category]:{effort:lock}}})});
       for (const choice of local) ranked.push({endpoint:{channel:'local',agent:choice.agent,model:choice.model},
-        effort:choice.effort,basis:choice.basis ?? (['auto-ranked','fallback-default'].includes(choice.selectionMode) ? 'preset' : 'configured'),
-        comparison:choice.comparison,benchmarkCoverage:choice.explanation.benchmarkCoverage});
+        effort:choice.effort});
     } catch (error) {
       if (error instanceof LocalCandidatesUnavailable) return {};
       if (!(error instanceof PreparationRefused)) throw error;

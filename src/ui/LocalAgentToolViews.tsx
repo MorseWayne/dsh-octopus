@@ -1,7 +1,4 @@
-import { formatOpenCodeDiagnostic, isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
-import { openCodeModelDetail } from './route-models.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
-import { RouteEvidence, routeEvidenceStyles } from './RouteEvidence.tsx';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 import * as React from 'react';
 import {
@@ -18,7 +15,6 @@ import {
 } from './local-agent-runs-client.ts';
 import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import { WorktreeHistory } from './WorktreeMergeNotice.tsx';
-import { hasReviewOnlyWorktree, isOpenCodeEditWorktree } from './worktree-state.ts';
 import { classificationLabels } from './worktree-storage.ts';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
@@ -223,7 +219,7 @@ const TOOL_VIEW_STYLES = `
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
 }
-` + routeEvidenceStyles;
+`;
 
 export interface ToolCallSlotProps {
   t: Translate;
@@ -369,10 +365,6 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const resumed = Boolean(args.resume_run_id) || data?.resumed === true;
   const turn = typeof data?.turn === 'number' ? data.turn : !resumed && status === 'background' && data?.jobId ? 1 : undefined;
   const supersededTurn = !runningCall && typeof ownedRun?.turns === 'number' && ownedRun.turns > (turn ?? 1);
-  // Only the immutable first decision can cross turns, and only by the result's run ID.
-  const firstDispatch = !resumed && Boolean(resultRunId) &&
-    (data?.turn === 1 || (data?.turn === undefined && !supersededTurn));
-  const firstDecision = firstDispatch && ownedRun?.runId === resultRunId ? ownedRun?.routeDecision : undefined;
   const cardTurn = resumed ? (turn && turn > 1 ? turn : undefined) : turn ?? 1;
   const latestRun = (ownedRun?.turns ?? 1) === cardTurn ? ownedRun : undefined;
   // The snapshot belongs to the latest turn. Never borrow its account, receipt,
@@ -430,10 +422,6 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const promptText = typeof args.prompt === 'string' ? args.prompt : undefined;
 
   const receipt = data?.receipt ?? (isError ? undefined : liveRun?.receipt);
-  const code = (receipt as { code?: unknown } | undefined)?.code;
-  const diagnostic = isOpenCodeCode(code)
-    ? formatOpenCodeDiagnostic(code, data?.error ?? liveRun?.error, t('language') === 'zh')
-    : undefined;
   const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
   const dotState = settledPhase === 'killed'
     ? 'warning'
@@ -441,9 +429,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
       ? 'error'
       : runDotState(settledPhase ?? (effectiveLive ? 'running' : 'completed'), receipt);
 
-  const summary = diagnostic ?? (isError
+  const summary = isError
     ? (typeof data?.error === 'string' ? data.error : rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
-    : description || (category ?? t('localAgentsPanelSectionTitle')));
+    : description || (category ?? t('localAgentsPanelSectionTitle'));
   const trailingMeta = [
     settledPhase === 'killed' ? phaseLabel(settledPhase, t) : receiptLabel(receipt, t),
     model ? `${model}${effort ? ` · ${effort}` : ''}` : '',
@@ -491,13 +479,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} discard/>
           : <WorktreeHistory worktree={liveRun.worktree} t={t} className="wt-feedback-agent"/>}
       </div>}
-      {!supersededTurn && liveRun && hasReviewOnlyWorktree(liveRun) && <div className="dtr-tv-card wt-card-status" data-review-only="true">
-        <span className="wt-pill" data-review-only="true">{t('wtReviewOnlyLabel')}</span>
-        {(resultRunId || (blockCallId && liveRun.callId === blockCallId))
-          ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} discard reviewOnlyLabel={false}/>
-          : null}
-      </div>}
-      {!supersededTurn && worktree && !liveRun?.worktree?.openCodeEdit && !(liveRun && hasPendingWorktree(liveRun)) &&
+      {!supersededTurn && worktree && !(liveRun && hasPendingWorktree(liveRun)) &&
         <WorktreeHistory worktree={worktree} t={t}/>}
 
       {expanded && (
@@ -514,7 +496,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
              {(hasWorktree || readOnly !== undefined || isBackground) && <span>
                <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
-               {isOpenCodeEditWorktree(worktree) ? t('wtReviewOnlyLabel') : hasWorktree || savedBoundary === 'worktree' ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
+               {hasWorktree || savedBoundary === 'worktree' ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
                {isBackground ? ` · ${t('localAgentsBackgroundTag')}` : ''}
              </span>}
             {reviewVerdict && (
@@ -529,9 +511,8 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             {isPaged && <span>{t('localAgentsOutputPagedShort', { returned: pagedReturned, total: pagedTotal })}</span>}
           </div>
 
-          {firstDispatch && <RouteEvidence decision={firstDecision} t={t} compact />}
-          {isError || diagnostic ? (
-            <div className="dtr-tv-error">{diagnostic ?? rawResult ?? t('localAgentsPhaseFailed')}</div>
+          {isError ? (
+            <div className="dtr-tv-error">{rawResult ?? t('localAgentsPhaseFailed')}</div>
           ) : responseText ? (
             <>
               <div className="dtr-tv-body">
@@ -650,8 +631,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                   const models = Array.isArray(agent.models) ? agent.models as Record<string, unknown>[] : [];
                   const modelCount = typeof agent.modelCount === 'number' ? agent.modelCount : models.length;
                   // Unknown CLI diagnostics may contain credentials. Render only known messages.
-                  const errText = id === 'opencode' && isOpenCodeCode(agent.code) ? openCodeMessage(agent.code, t('language') === 'zh')
-                    : agent.error === 'Codex account status timed out before identity could be confirmed'
+                  const errText = agent.error === 'Codex account status timed out before identity could be confirmed'
                     || agent.error === 'AGY has no active account' ? agent.error
                     : agent.error ? t('localAgentsDetailProbeError') : '';
                   const state = !enabled
@@ -680,18 +660,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                       )}
                       {models.length > 0 && (
                         <div className="dtr-tv-agent-models">
-                          {models.map(m => {
-                            if (id !== 'opencode' || typeof m.id !== 'string') return String(m.label ?? m.id);
-                            const meta = m.openCode;
-                            if (!meta || typeof meta !== 'object' || !('anonymous' in meta) || !('price' in meta))
-                              return m.id + ' · ' + openCodeModelDetail({id:m.id},t);
-                            const price = meta.price === 'free' || meta.price === 'paid' ? meta.price : 'unknown';
-                            const origin = 'origin' in meta && (meta.origin === 'native' || meta.origin === 'zen' || meta.origin === 'local')
-                              ? meta.origin : undefined;
-                            return m.id + ' · ' + openCodeModelDetail({id:m.id,openCode:{anonymous:meta.anonymous === true,price,
-                              ...(origin && {origin}),
-                              ...('nativeChat' in meta && meta.nativeChat === true && {nativeChat:true})}},t);
-                          }).join(' · ')}
+                          {models.map(m => String(m.label ?? m.id)).join(' · ')}
                         </div>
                       )}
                     </div>

@@ -1,5 +1,4 @@
 import { reviewTarget, targetHead, targetRef } from "../smart-merge-target.ts";
-import { assertNativePublicationSettled, assertNoDirectPublication, hasNativeGuard, nativeJournalPath, nativeSealPath, validateNativeCheckout } from "../opencode-native-worktree.ts";
 import { CheckoutConflict, checkTargetAvailable, targetCheckout, assertResolverGitConfig, checkoutDelta, checkoutFields } from "../checkout-sync.ts";
 import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
@@ -10,7 +9,6 @@ import { mkdtempSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSy
 import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { createInterface } from "node:readline";
-import { PreparationRefused } from "../../../core/dispatch-receipt.ts";
 import {
   MAX_WORKTREE_FILE_DIFF_BATCH,
   WORKTREE_INLINE_DIFF_BYTES,
@@ -19,7 +17,7 @@ import {
 import { isMergeOid, pendingPublication, hasCheckoutBackups, type LocalAgentWorktreeInfo } from "../../../core/local-agent-runs.ts";
 import type { ManualProof } from "../../../core/manual-merge.ts";
 import { normalizeWorktreeRelativePath } from "../../../core/local-agents.ts";
-import { execFileAsync, GIT_TIMEOUT_MS, WORKTREE_BRANCH_PREFIX, runGit, runGitBuffer, runGitOk, runNativeGit, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
+import { execFileAsync, GIT_TIMEOUT_MS, WORKTREE_BRANCH_PREFIX, runGit, runGitBuffer, runGitOk, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
 import { activeLinkedSymlinks, snapshotPathspec, InvalidDiffPath, trackedChanges, applyNumstat } from "./diff.ts";
 
 export async function ensureGitAuthorFlags(repoDir: string): Promise<string[]> {
@@ -160,15 +158,9 @@ function assertNoRepositoryChecks(directories: string[]) {
 /** Build the review from Git objects. Rebuilding a dirty snapshot may give it a
  * different commit timestamp, so bind the decision to tree, index and parent IDs. */
 async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOptions, mode: 'inspect' | 'plan' | 'recheck' = 'plan', name?: string) {
-  const publication = assertNativePublicationSettled(info);
   if (!info.directoryIdentity || !isMergeOid(info.baseCommit) ||
-      (info.baselineCommit !== undefined && !isMergeOid(info.baselineCommit)) || info.openCodeEdit || (!info.openCodeNative && hasNativeGuard(info.path)))
+      (info.baselineCommit !== undefined && !isMergeOid(info.baselineCommit)))
     throw new Error('uncertain_baseline');
-  assertNoDirectPublication(info.repoRoot);
-  if (info.openCodeNative) {
-    await verifyManagedWorktree(info);
-    await validateNativeCheckout(info);
-  }
   await assertResolverGitConfig(info.repoRoot);
   await assertResolverGitConfig(info.path);
   // Review always compares the working snapshot to the recorded baseline.
@@ -213,8 +205,7 @@ async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOpt
 
   const destination = target.ref ? await targetCheckout(info.repoRoot, target.ref) : { checkout: null, identity: '' };
   const snapshot = createHash('sha256').update(JSON.stringify([common, directoryIdentity(common), info.repoRoot, directoryIdentity(info.repoRoot), info.path, info.branch,
-    info.directoryIdentity, directoryIdentity(admin), publication, info.baseCommit, info.baselineCommit, info.baseBranch, base, target.ref, destination, main, targetTree, head, tree, index])).digest('hex');
-  assertNativePublicationSettled(info, publication);
+    info.directoryIdentity, directoryIdentity(admin), undefined, info.baseCommit, info.baselineCommit, info.baseBranch, base, target.ref, destination, main, targetTree, head, tree, index])).digest('hex');
   return { common, adminId: directoryIdentity(admin), git, destination, targetBranch: target.name, targetRef: target.ref, main, base, head, headTree, tree, index, paths, changedPaths, targetTree, hooks, snapshot };
 }
 
@@ -529,7 +520,6 @@ export async function withManualCandidate<T>(
     persist(): Promise<void>;
   }) => Promise<T>) {
   if (!members.length) throw new Error('empty_selection');
-  const publications = members.map(member => assertNativePublicationSettled(member.worktree));
   const repo = members[0]!.worktree.repoRoot;
   return withMergeWorkspace(repo, true, async opts => {
     // Inspect every member before combining the selected snapshots.
@@ -570,7 +560,6 @@ export async function withManualCandidate<T>(
       if (await targetHead(repo, targetBranch) !== main) throw new Error('target_changed');
       await checkoutDelta(repo, main, candidate, checkout, opts.env);
     }
-    members.forEach((member, index) => assertNativePublicationSettled(member.worktree, publications[index]));
     const first = sources[0]!;
     const paths = await first.paths(main, candidate);
     if (!paths.length) throw new Error('already_merged');
@@ -578,7 +567,7 @@ export async function withManualCandidate<T>(
     if (paths.some(p => !scope.has(p))) throw new Error('integration_diff_changed');
     return accept({ main, commit: candidate, tree: await git(['rev-parse', candidate + '^{tree}']), paths, common: first.common, destination: first.destination,
       snapshots: sources.map(s => s.snapshot),
-      sources: sources.map(({ head, tree, index, adminId }, i) => ({ head, tree, index, adminId, ...(publications[i] && { seal: publications[i] }) })),
+      sources: sources.map(({ head, tree, index, adminId }) => ({ head, tree, index, adminId })),
       persist: () => importCandidate(repo, opts.env, main, candidate, signal) });
   });
 }
@@ -598,9 +587,9 @@ export function withWorktreePathLock(worktreePath: string, task: () => Promise<v
   return tracked;
 }
 
-export async function assertSoleBranchCheckout(repo: string, branch: string, expected: string | null, native = false) {
+export async function assertSoleBranchCheckout(repo: string, branch: string, expected: string | null) {
   const args = ['worktree', 'list', '--porcelain', '-z'];
-  const list = await (native ? runNativeGit(repo, args) : workspaceGit(repo, args, process.env));
+  const list = await workspaceGit(repo, args, process.env);
   const records = list.stdout.split('\0\0').filter(row => row.split('\0').includes('branch refs/heads/' + branch));
   if (records.length > 1 || records.some(row => expected === null || row.split('\0')[0] !== 'worktree ' + expected))
     throw new Error('branch_checked_out_elsewhere');
@@ -617,11 +606,9 @@ export class CleanupIncomplete extends Error {
 // an empty original location. A replacement or ambiguous move keeps the log.
 async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCheck,
   validate: (moved: string) => Promise<void>, transaction: CleanupTransaction) {
-  await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path, info.openCodeNative);
-  const native = !!info.openCodeNative;
-  const git = (args: string[]) => native ? runNativeGit(info.repoRoot, args) : workspaceGit(info.repoRoot, args, process.env);
-  const dir = native ? nativeJournalPath(info.path) : mkdtempSync(join(dirname(info.path), '.manual-cleanup-'));
-  if (native) mkdirSync(dir, { mode: 0o700 });
+  await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
+  const git = (args: string[]) => workspaceGit(info.repoRoot, args, process.env);
+  const dir = mkdtempSync(join(dirname(info.path), '.manual-cleanup-'));
   const path = join(dir, basename(info.path));
   const log = join(dir, 'cleanup.json');
   const journal = { original: info.path, quarantined: path, branch: info.branch, identity: info.directoryIdentity,
@@ -636,17 +623,16 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
     await validate(path);
     await check();
     await validate(path);
-    await assertSoleBranchCheckout(info.repoRoot, info.branch, path, info.openCodeNative);
+    await assertSoleBranchCheckout(info.repoRoot, info.branch, path);
     if (directoryIdentity(path) !== info.directoryIdentity || realpathSync(path) !== path) throw new Error('checkout_changed');
     transaction.guard();
     removing = true;
     await git(['worktree', 'remove', '--force', path]);
     if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('checkout_changed');
-    await assertSoleBranchCheckout(info.repoRoot, info.branch, null, info.openCodeNative);
+    await assertSoleBranchCheckout(info.repoRoot, info.branch, null);
     transaction.guard();
     await transaction.finish();
     committed = true;
-    if (native) unlinkSync(nativeSealPath(info.path));
     transaction.onRemoved();
     clear();
     if (info.agentMerge?.manual && info.directoryIdentity) {
@@ -665,7 +651,6 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
       }
       if (directoryIdentity(info.path) !== info.directoryIdentity || realpathSync(info.path) !== info.path ||
           lstatSync(path, { throwIfNoEntry: false })) throw new Error('checkout_changed');
-      // The native journal intentionally fences verifyManagedWorktree here.
       const listing = await git(['worktree', 'list', '--porcelain', '-z']);
       if (!listing.stdout.split('\0\0').some(row => row.split('\0')[0] === 'worktree ' + info.path &&
           row.split('\0').includes('branch refs/heads/' + info.branch))) throw new Error('checkout_changed');
@@ -676,37 +661,9 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
   }
 }
 
-export async function removeNativeCheckout(info: LocalAgentWorktreeInfo, baseDir: string, check: CleanupCheck,
-  cleanOnly: boolean, transaction?: CleanupTransaction) {
-  if (dirname(info.path) !== resolve(baseDir) || !isStrictPhysicalChild(baseDir, info.path))
-    throw new PreparationRefused('Native cleanup requires the original managed path.');
-  const active = { ...info, status: 'active' as const };
-  const publication = assertNativePublicationSettled(active);
-  await verifyManagedWorktree(active);
-  await validateNativeCheckout(active);
-  if (cleanOnly && (await runNativeGit(info.path, ['status', '--porcelain', '-z', '-uall', '--ignored=matching'])).stdout)
-    throw new PreparationRefused('Native expiry will not remove a worktree with changes.');
-  await check();
-  assertNativePublicationSettled(active, publication);
-  return quarantineCheckout(info, check, async path => {
-    await verifyManagedWorktree({ ...active, path });
-    await validateNativeCheckout(active, undefined, path);
-  }, transaction ?? {
-    guard() {}, onRemoved() {},
-    async finish() {
-      await runNativeGit(info.repoRoot, ['update-ref', '-d', 'refs/heads/' + info.branch, info.baselineCommit ?? info.baseCommit]);
-    },
-  });
-}
-
-export async function discardLocalAgentWorktree(info: LocalAgentWorktreeInfo, baseDir?: string): Promise<void> {
+export async function discardLocalAgentWorktree(info: LocalAgentWorktreeInfo, _baseDir?: string): Promise<void> {
   return withWorktreePathLock(info.path, async () => {
-    if (info.openCodeNative) {
-      if (!baseDir) throw new PreparationRefused('Native discard requires the configured worktree storage root.');
-      return removeNativeCheckout(info, baseDir, () => {}, false);
-    }
-    if (hasNativeGuard(info.path)) throw new PreparationRefused('Native worktree requires its original managed receipt.');
-    await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path, info.openCodeNative);
+    await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
     // Unlink any shared directory symlinks first so cleanup never touches target contents.
     for (const relPath of activeLinkedSymlinks(info)) {
       try { rmSync(join(info.path, relPath), { force: true }); } catch { /* ignore */ }
@@ -767,13 +724,12 @@ async function assertPublishedBaseline(info: LocalAgentWorktreeInfo, head: strin
 }
 
 export async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: string) {
-  assertNativePublicationSettled(info);
   assertCleanupAllowed(baseDir, info.path);
   if (info.agentMerge?.revertedBy || hasCheckoutBackups(info) || pendingPublication(info) || info.agentMerge?.outcome === 'ai_covered' || info.acknowledgedWithoutProof) throw new Error('external_merge_unverified');
   if (!info.directoryIdentity || dirname(info.path) !== resolve(baseDir) || !isStrictPhysicalChild(baseDir, info.path) ||
       info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path)) throw new Error('unverified_directory');
   const { head } = await verifyIntegrationCheckout(info);
-  await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path, info.openCodeNative);
+  await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
   const targetRef = info.agentMerge && (info.mergedVia === 'agent' || info.agentMerge.manual || info.agentMerge.targetBranch) ? (await reviewTarget(info)).oid
     : info.baseBranch && info.baseBranch !== 'HEAD' ? 'refs/heads/' + info.baseBranch : 'HEAD';
   const extra = await assertOrdinaryIndex(info.path, process.env, 'all');
@@ -811,9 +767,9 @@ export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualPro
     const source = await integrationSource(active, opts, 'recheck', name);
     if (source.main !== commit || source.targetRef !== proof.targetRef) throw new Error('target_changed');
     if (source.adminId !== proof.adminId || source.head !== proof.head || source.tree !== proof.tree || source.index !== proof.index ||
-        assertNativePublicationSettled(active) !== proof.seal) throw new Error('source_changed');
+        proof.seal !== undefined) throw new Error('source_changed');
     if (!cleanup) return;
-    await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path, info.openCodeNative);
+    await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
     await assertPublishedBaseline(info, source.head, commit);
     // Compare non-ignored extras against the accepted tree without writing the source index.
     // Directory-only ignore rules can still expose setup symlinks such as node_modules.
@@ -838,7 +794,6 @@ export function removeManualWorktree(info: LocalAgentWorktreeInfo, baseDir: stri
       await check();
       await checkManualSource(info, proof, commit, true);
       await check();
-      if (info.openCodeNative) return removeNativeCheckout(info, baseDir, check, false, transaction);
       return quarantineCheckout(info, check, path => checkManualSource({ ...info, path }, proof, commit, true), transaction);
     });
   });
@@ -885,15 +840,10 @@ export async function removeIntegratedWorktree(info: LocalAgentWorktreeInfo, bas
     if (info.agentMerge?.revertedBy || info.acknowledgedWithoutProof || info.agentMerge?.outcome === 'ai_covered' || pendingPublication(info))
       throw new Error('external_merge_unverified');
     assertCleanupAllowed(baseDir, info.path);
-    if (info.openCodeNative) {
-      if (info.baselineCommit) await inspectIntegratedWorktree(info, baseDir);
-      return removeNativeCheckout(info, baseDir, check, true);
-    }
-    if (hasNativeGuard(info.path)) throw new PreparationRefused('Native worktree requires its original managed receipt.');
     const { head, ref } = await inspectIntegratedWorktree(info, baseDir);
     await check();
     await runGit(info.repoRoot, ['worktree', 'remove', info.path]);
-    await assertSoleBranchCheckout(info.repoRoot, info.branch, null, info.openCodeNative);
+    await assertSoleBranchCheckout(info.repoRoot, info.branch, null);
     await runGit(info.repoRoot, ['update-ref', '-d', ref, head]);
   });
 }

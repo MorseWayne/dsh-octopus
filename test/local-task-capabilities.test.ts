@@ -44,6 +44,9 @@ test('workspace requirements filter the configured chain by effective boundary a
     assert.equal(selectLocalAgentTarget(config, statuses, {...route, constraints}).agent, 'agy');
     const fileOnly = selectLocalAgentTarget(config, statuses, {...route, approvalPolicy:'file-only', constraints});
     assert.equal(fileOnly.agent, 'codex');
+    const legacy = selectLocalAgentTarget(config, statuses, {...route, approvalPolicy:'review', constraints});
+    assert.equal(legacy.agent, 'codex');
+    assert.deepEqual(legacy.explanation.excluded[0]?.missingOperations, [key]);
     assert.ok(fileOnly.explanation.excluded.some(e => e.agent === 'agy' && e.detail.includes(key)));
     assert.deepEqual(fileOnly.explanation.excluded[0]?.missingOperations, [key]);
     assert.throws(() => selectLocalAgentTarget(config, statuses, {...route, agent:'agy', approvalPolicy:'file-only', constraints}), /Supply known workspace file paths/);

@@ -5,10 +5,8 @@ import { isThirdPartyQuotaGroup } from '../../../core/agy-quota-warnings.ts'
 import {
   LOW_QUOTA_THRESHOLD,
   type AccountAuthMethod,
-  type AccountEgressSnapshot,
   type AccountHealthSnapshot,
   type AccountQuotaSample,
-  type GeoFenceMode,
   type QuotaBucketState,
   type StatusSnapshot,
 } from '../../../core/agy-types.ts'
@@ -101,17 +99,7 @@ const refreshFailureByStatus: Record<number, string> = {
   503: '无法启动只读配额查询，请检查 agy CLI 和账号环境。',
 }
 
-const egressFailureByStatus: Record<number, string> = {
-  404: '账号不存在，请检查账号配置。',
-  409: 'ACP 插件当前未启用，无法执行出口检测。',
-}
-
-export type AccountActionKind = 'refresh' | 'clear' | 'egress'
-
-export interface EgressBadgeDisplay {
-  label: string
-  tone: 'success' | 'error' | 'warn' | 'idle'
-}
+export type AccountActionKind = 'refresh' | 'clear'
 
 export interface LowQuotaWarningItem {
   group: string
@@ -143,41 +131,6 @@ export function lowQuotaWarnings(
     }
   }
   return out
-}
-
-export function formatEgressProbeSource(probeSource: string | null | undefined): string | null {
-  if (probeSource === 'google-aistudio') return 'Google 匿名预检'
-  if (probeSource === 'google-cloudcode') return 'Google API 连通检查'
-  if (probeSource === 'runtime-400') return '运行时 400 熔断'
-  return null
-}
-
-export function formatEgressBadge(egress: AccountEgressSnapshot | undefined, mode: GeoFenceMode = 'block'): EgressBadgeDisplay {
-  if (mode === 'off') {
-    const result = !egress ? '' : ` · 上次检测：${{ supported: '通过', unsupported: '受限', unknown: '未确认', error: '失败' }[egress.status]}${egress.country ? `（${egress.country}）` : ''}`
-    return { label: `本地检查已关闭${result}`, tone: 'idle' }
-  }
-  if (!egress) {
-    return { label: '出口：待检测', tone: 'idle' }
-  }
-  const modeLabel = egress.proxyMode === 'proxy' ? '代理' : '直连'
-  if (egress.status === 'supported') {
-    return {
-      label: `出口：${egress.country ?? 'Google 可用'}（${modeLabel}）· 合规`,
-      tone: 'success',
-    }
-  }
-  if (egress.status === 'unsupported') {
-    const region = egress.country ?? (egress.probeSource === 'runtime-400' ? '上游 400' : 'Google 受限区')
-    return {
-      label: `出口：${region}（${modeLabel}）· 不支持 Gemini（${mode === 'warn' ? '仅告警' : '策略拦截'}）`,
-      tone: 'error',
-    }
-  }
-  return {
-    label: egress.status === 'unknown' ? `出口：地域待确认（${modeLabel}）` : `出口：探测异常（${modeLabel}）`,
-    tone: 'warn',
-  }
 }
 
 export function isBusinessAccount(account: Pick<AccountHealthSnapshot, 'authMethod'>): boolean {
@@ -332,17 +285,13 @@ export async function requestAccountAction(
   let failure =
     action === 'refresh'
       ? '配额刷新失败，请稍后重试。'
-      : action === 'egress'
-        ? '出口检测失败，请稍后重试。'
-        : '本地冷却未能清除，请重试。'
+      : '本地冷却未能清除，请重试。'
   let updatedStatus: StatusSnapshot | undefined
   try {
     const endpoint =
       action === 'refresh'
         ? 'quota/refresh'
-        : action === 'egress'
-          ? 'egress/check'
-          : 'cooldown/clear'
+        : 'cooldown/clear'
     const payload: Record<string, unknown> = { accountId }
     if (action === 'refresh' && typeof opts?.maxAgeMs === 'number' && opts.maxAgeMs > 0) {
       payload.maxAgeMs = opts.maxAgeMs
@@ -370,29 +319,9 @@ export async function requestAccountAction(
       } else {
         failure = refreshFailureByStatus[response.status] ?? failure
       }
-    } else if (action === 'egress') {
-      failure = egressFailureByStatus[response.status] ?? failure
     }
   } catch { /* use the same safe failure for network and malformed replies */ }
   const err = new Error(failure) as Error & { status?: StatusSnapshot | undefined }
   if (updatedStatus) err.status = updatedStatus
   throw err
-}
-
-export async function requestAllAccountsEgressCheck(request = fetch): Promise<StatusSnapshot> {
-  let failure = '全部出口检测失败，请稍后重试。'
-  try {
-    const response = await request('/plugins/agy-acp/accounts/egress/check', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    })
-    if (response.ok) {
-      const { status } = await response.json() as { status?: StatusSnapshot | undefined }
-      if (status && Number.isFinite(status.updatedAt) && Array.isArray(status.accounts)) return status
-    } else {
-      failure = egressFailureByStatus[response.status] ?? failure
-    }
-  } catch { /* keep locally authored safe failure message */ }
-  throw new Error(failure)
 }

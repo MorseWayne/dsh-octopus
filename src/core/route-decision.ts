@@ -8,7 +8,7 @@ const pins = ['agent', 'model', 'accountId', 'effort', 'fast'] as const;
 const capabilities = [
   'requiresWorktree', 'requiresResume', 'requiresStrictReadOnly', 'requiresShell', 'requiresDirectoryListing',
   'requiresWorkspaceSearch', 'requiresImage', 'requiresImageAttachment', 'requiresAdditionalReadRoots',
-  'requiresMcpBridge', 'requireFreeOpenCode', 'requireAutomaticNativeOpenCode',
+  'requiresMcpBridge',
 ] as const satisfies readonly (keyof TaskConstraints)[];
 const id = z.string().min(1).max(512);
 const accountRef = z.int().positive().optional();
@@ -88,7 +88,6 @@ export function captureRouteDecision(input: {
     selectionMode: input.direct || requested.length ? 'requested-once' : input.selection.selectionMode, requested,
     scenario: { ...(primary && { primary }), ...(fallback && { fallback }), ...(rule?.effort && { effort: rule.effort }),
       ...(rule?.needsLocalTarget && { needsLocalTarget: true }) },
-    ...(selection?.basis && { basis: selection.basis }),
     chosen: { agent: chosen.agent, model: chosen.model, ...account(chosen), accountPinned: !!selection?.accountPinned,
       ...(chosen.effort && { effort: chosen.effort }), ...(chosen.unavailableEffort && { unavailableEffort: chosen.unavailableEffort }) },
     excluded: excluded.slice(0, maxExclusions).map(row => ({

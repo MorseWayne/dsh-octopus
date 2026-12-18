@@ -7,7 +7,7 @@ import type { RouteDecision } from './route-decision.ts';
 import type { TurnInputRequirements, WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalPendingQuestion, LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
 export type { LocalPendingQuestion, LocalTurnReceipt, LocalTaskReport } from './local-turn-receipt.ts';
-import type { DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
+import type { AdapterEvidenceMap, DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
 import type { NativeStorage, LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 export type { RouteDecision } from './route-decision.ts';
 export type { LocalAgentRunEvidence } from './agent-adapter.ts';
@@ -31,8 +31,8 @@ export const LOCAL_AGENT_WORKTREES_SMART_CLEANUP_PATH = 'api/octopus/worktrees/s
 export const LOCAL_AGENT_WORKTREES_CLEANUP_PATH = 'api/octopus/worktrees/cleanup';
 export const LOCAL_AGENT_WORKTREES_RECONCILE_PATH = 'api/octopus/worktrees/reconcile';
 export interface LocalAgentPreviewRequest extends WorkspaceRequirements, TurnInputRequirements {
-  requireFreeOpenCode?: boolean;
   sessionId?: string;
+  cwd?: string;
   category?: string;
   agent?: string;
   accountId?: string;
@@ -112,12 +112,10 @@ export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
   images?: LocalAgentImageAttachment[];
   readPaths?: string[];
   description?: string;
-  cwd?: string;
   sourceRunId?: string;
 }
 
 export interface LocalAgentPreviewSelection {
-  nativeLogin?: 'explicit' | 'automatic';
   workspaceOperations?: readonly WorkspaceRequirement[];
   agent: string;
   agentLabel: string;
@@ -202,7 +200,7 @@ export function currentStorageOwner(item: WorktreeStorageItem, runs: readonly Lo
   if (!item.runId) return !owners.length && !runs.some(r => r.worktree?.path === item.path);
   const run = owners[0], tree = run?.worktree;
   if (owners.length !== 1 || !run || !tree || run.sessionArchived || isLocalAgentRunLive(run.phase) ||
-      run.queuedPrompts?.length || tree.handedOffToRunId || tree.openCodeEdit || tree.directoryRemovedAt ||
+      run.queuedPrompts?.length || tree.handedOffToRunId || tree.directoryRemovedAt ||
       tree.acknowledgedWithoutProof || tree.agentMerge?.outcome === 'ai_covered' || tree.agentMerge?.revertedBy ||
       tree.agentMerge?.cleanup === 'partial' || pendingPublication(tree) || hasCheckoutBackups(tree)) return false;
   return run.runId === item.runId && run.sessionId === item.sessionId && !!run.turns && run.turns === item.runTurn &&
@@ -422,9 +420,6 @@ export function isLocalMergeBranch(name: string) {
 }
 
 export interface LocalAgentWorktreeInfo {
-  /** A private single-file checkout. Never eligible for generic integration or cleanup. */
-  openCodeNative?: true;
-  openCodeEdit?: { project: string; head: string; file: string; seal: string };
   agentMerge?: WorktreeAgentMerge;
   /** Explicit owner acknowledgement, never proof that a checkout is safe to delete. */
   acknowledgedWithoutProof?: boolean;
@@ -571,6 +566,8 @@ export type LocalAgentTranscriptItem =
   };
 
 export interface LocalAgentStreamEvent {
+  /** Public adapter metadata for this turn, stored under the executing agent's ID. */
+  adapterEvidence?: AdapterEvidenceMap[string];
   openCodeGrant?: LocalAgentRunEvidence['openCodeGrant'];
   promptAccepted?: true;
   changedFiles?: string[];
@@ -720,9 +717,6 @@ export function isWorktreeClosedForResume(worktree: LocalAgentWorktreeInfo): boo
 export function canResumeLocalAgentRun(snapshot: Pick<LocalAgentRunSnapshot, 'phase' | 'threadId' | 'agent' | 'worktree'>): boolean {
   if (isLocalAgentRunLive(snapshot.phase)) return false;
   if (!snapshot.agent) return false;
-  if (snapshot.agent === 'opencode' && (!snapshot.threadId || (snapshot.worktree &&
-      (snapshot.worktree.openCodeEdit ||
-       snapshot.worktree.status !== 'active' || snapshot.phase !== 'completed')))) return false;
   if (snapshot.worktree && isWorktreeClosedForResume(snapshot.worktree)) return false;
   return true;
 }

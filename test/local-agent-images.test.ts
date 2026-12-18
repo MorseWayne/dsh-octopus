@@ -58,7 +58,6 @@ test('account-backed fake peer receives image-only start and resume and rejects 
   const pool = new AcpSessionPool({ accountProvider: provider, getConfig: () => ({ enabled: true, requestTimeoutMs: 5000 }), resolveBin: () => process.execPath, log: () => {} } as any);
   t.after(() => (pool as any).dispose());
   const p = pool as any;
-  p.assertEgressAllowed = async () => {};
   p.recordTurnUsage = () => {};
   p.reportAccountSuccess = () => {};
   p.selectAdvertisedModel = async () => ({ currentModel: 'model', route: { kind: 'model' }, configOptions: [] });
@@ -305,7 +304,6 @@ test('confined read-only AGY session honors additionalReadRoots and reports clea
   const pool = new AcpSessionPool({ accountProvider: provider, getConfig: () => ({ enabled: true, requestTimeoutMs: 5000 }), resolveBin: () => process.execPath, log: () => {} } as any);
   t.after(() => (pool as any).dispose());
   const p = pool as any;
-  p.assertEgressAllowed = async () => {};
   p.recordTurnUsage = () => {};
   p.reportAccountSuccess = () => {};
   p.selectAdvertisedModel = async () => ({

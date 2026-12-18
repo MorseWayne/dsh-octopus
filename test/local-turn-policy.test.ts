@@ -18,7 +18,7 @@ import { resolveActiveRegistry } from '../src/core/active-registry.ts';
 import { readRouteDecision } from '../src/core/route-decision.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { AccountModelUnsupportedError, BUILTIN_AGENT_MANIFESTS, createDefaultHostCapabilitiesConfig, createDefaultLocalAgentsConfig,
-  type LocalAgentStatus } from '../src/core/local-agents.ts';
+  createOpenCodeGenericAcpConfig, type AgentCapabilityManifest, type LocalAgentStatus } from '../src/core/local-agents.ts';
 
 function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard') {
   const dir = mkdtempSync(join(tmpdir(), 'turn-policy-'));
@@ -30,11 +30,30 @@ function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard') 
   const routing = createDefaultRoutingConfig();
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
   local.writePolicy = 'workspace-write';
+  local.customAcpAgents = [createOpenCodeGenericAcpConfig()];
   local.agents.opencode = { enabled: true };
   local.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled: false };
   const calls: LocalAgentExecutionRequest[] = [];
-  const state = { mode, available: true, signedIn: true, account: 'original', model: 'model', owner, probe: () => {} };
-  const adapters = Object.values(BUILTIN_AGENT_MANIFESTS).map((manifest): AgentAdapter => ({
+  const state = { mode, preset: 'custom', hostHome: undefined as string | undefined, available: true, signedIn: true, account: 'original', model: 'model', owner, probe: () => {} };
+  const openCodeAcpManifest: AgentCapabilityManifest = {
+    id: 'opencode',
+    label: 'OpenCode (ACP)',
+    atlasProvider: 'generic-acp',
+    multiAccount: false,
+    quotaGranularity: 'none',
+    routingParticipation: 'explicit',
+    executionBoundary: 'confined',
+    mcpBridgeScope: 'full',
+    mcpBridgeVerification: 'http-handshake',
+    supportsImageAttachments: true,
+    supportsAdditionalReadRoots: true,
+    supportsStrictReadOnly: true,
+    supportsWorktreeConfinement: true,
+    supportsNativeResume: true,
+    supportsLiveSteer: false,
+    supportsMcpBridge: ['http'],
+  };
+  const adapters = [...Object.values(BUILTIN_AGENT_MANIFESTS), openCodeAcpManifest].map((manifest): AgentAdapter => ({
     manifest, requiresExecutable: true,
     async probe(): Promise<LocalAgentStatus> {
       state.probe();
@@ -56,7 +75,10 @@ function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard') 
   let registry: { get(name: string, owner: unknown): { execute(input: object, exec: object): Promise<{runId: string}> } };
   const ctx = {
     agents: { get: () => state.owner, list: () => [state.owner] },
-    get: (name: string) => name === 'sandboxPolicy' ? { resolve: () => policy } : undefined,
+    get: (name: string) => name === 'sandboxPolicy' ? { resolve: () => policy }
+      : name === 'octopusProtectedRoots' ? () => ({ hostHome: state.hostHome })
+      : name === 'permissionPresets' ? { current: () => state.preset }
+      : name === 'approval' ? { overrideOf: () => state.preset === 'auto' ? 'ask' : 'never' } : undefined,
     tools: { include: (reg: typeof registry) => { registry = reg; } },
     effect() {}, logger: { warn() {} },
   };
@@ -75,6 +97,85 @@ function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard') 
   });
   return { tools, tracker, delegate, wait, local, routing, calls, state, cwd, reference, policy, dir };
 }
+
+test('DSH auto keeps child credentials masked on new and resumed Codex, AGY and ACP turns', async t => {
+  const { delegate, state, policy, calls } = fixture(t);
+  policy.mode = 'danger-full-access';
+  state.preset = 'auto';
+  for (const agent of ['codex', 'agy', 'opencode']) {
+    const { runId } = await delegate({ agent });
+    await delegate({ resume_run_id: runId });
+    for (const call of calls.slice(-2)) {
+      assert.equal(call.agent, agent);
+      assert.equal(call.approvalPolicy, 'auto');
+      assert.equal(call.codexAutoReview, agent === 'codex' ? true : undefined);
+      assert.ok(!call.hostFullAccess);
+      assert.equal(call.allowWrite, false);
+    }
+  }
+  state.preset = 'danger-full-access';
+  await delegate({ agent: 'codex' });
+  assert.equal(calls.at(-1)?.hostFullAccess, true);
+  assert.equal(calls.at(-1)?.codexAutoReview, undefined);
+  assert.equal(calls.at(-1)?.allowWrite, false);
+  state.preset = 'custom';
+  await delegate({ agent: 'codex' });
+  assert.equal(calls.at(-1)?.hostFullAccess, undefined);
+});
+
+test('Codex resolves native review per owning session on handoff, queued resume and preset changes', async t => {
+  const { delegate, tools, state, policy, tracker, calls, wait } = fixture(t);
+  const { runId } = await delegate({ agent: 'agy' });
+  state.preset = 'auto';
+  policy.mode = 'danger-full-access';
+  const handoff = await tools.handoffRunFromUi(runId, { targetAgent: 'codex' });
+  assert.ok(handoff.ok);
+  await wait(handoff.runId, 1);
+  assert.equal(calls.at(-1)?.codexAutoReview, true);
+  state.preset = 'custom';
+  policy.mode = 'workspace-write';
+  await delegate({ resume_run_id: handoff.runId });
+  assert.equal(calls.at(-1)?.codexAutoReview, undefined);
+  assert.equal(calls.at(-1)?.approvalPolicy, 'auto');
+  tracker.enqueuePrompt(handoff.runId, { prompt: 'check the fix' });
+  tracker.setQueuePaused(handoff.runId, true);
+  state.preset = 'auto';
+  policy.mode = 'danger-full-access';
+  assert.ok((await tools.queueActionFromUi(handoff.runId, { action: 'resume-queue' })).ok);
+  await wait(handoff.runId, 3);
+  assert.equal(calls.at(-1)?.codexAutoReview, true);
+  assert.equal(calls.at(-1)?.hostFullAccess, undefined);
+  assert.equal(calls.at(-1)?.allowWrite, false);
+});
+
+test('explicit worktree false stays read-only with workspace-write configured', async t => {
+  const { delegate, calls, tools } = fixture(t);
+  const request = { agent: 'codex', category: 'deep', worktree: false };
+  const preview = await tools.previewRoute(request);
+  assert.ok(preview.ok && preview.selection.writeBoundary === 'read-only');
+  await delegate(request);
+  assert.equal(calls[0]?.allowWrite, false);
+  await assert.rejects(delegate({ ...request, constraints: { writeMode: 'workspace-write' } }), /Conflicting/);
+  await delegate({ agent: 'codex', category: 'deep', constraints: { writeMode: 'workspace-write' } });
+  assert.equal(calls[1]?.allowWrite, true);
+});
+
+test('preview and dispatch validate the same explicit project from a HOME session', async t => {
+  const { tools, delegate, calls, policy, state, dir, cwd } = fixture(t);
+  state.owner.session.header.cwd = dir;
+  policy.workspaceRoot = dir;
+  state.hostHome = dir;
+  const request = { sessionId: state.owner.id, agent: 'codex', category: 'scout', cwd: 'project' };
+  const preview = await tools.previewRoute(request);
+  assert.ok(preview.ok);
+  await delegate({ agent: 'codex', cwd: 'project' });
+  assert.equal(calls[0]?.cwd, cwd);
+  for (const target of ['project/../project', 'missing', '.']) {
+    assert.equal((await tools.previewRoute({ ...request, cwd: target })).ok, false);
+    await assert.rejects(delegate({ agent: 'codex', cwd: target }));
+  }
+  assert.equal(calls.length, 1);
+});
 
 test('scout and code-review need explicit writes, local permission and the current parent workspace', async t => {
   const { tools, delegate, calls, tracker, local, policy, reference } = fixture(t);
@@ -638,13 +739,13 @@ test('coordinator uses only the saved chain and preserves its private decision t
   const fallback = { ...primary, agent: 'agy', model: 'model', accountId: state.account };
   routing.scenarioRoutes = { 'scout-quick': { primary, fallback }, '*': { effort: 'auto' } };
   const digest = resolveActiveRegistry(routing).configDigest;
-  const { runId } = await delegate({ prompt: 'private-prompt user requests codex', difficulty: 'heavy',
+  const { runId } = await delegate({ prompt: 'private-prompt user requests codex',
     constraints: { requiresResume: true, writeMode: 'read-only' } });
   assert.deepEqual(calls.map(r => [r.agent, r.accountId]), [['agy', state.account]]);
   const decision = tracker.get(runId)!.routeDecision!;
   assert.deepEqual(decision, {
     version: 1, source: 'coordinator', selectionMode: 'scenario-fallback', requested: [], configDigest: digest,
-    category: 'scout', workload: 'repository-code', depth: 'routine', difficulty: 'heavy', constraints: ['requiresResume'],
+    category: 'scout', workload: 'repository-code', depth: 'routine', difficulty: 'light', constraints: ['requiresResume'],
     writeBoundary: 'read-only', scenario: { primary: { agent: 'codex', model: 'absent' },
       fallback: { agent: 'agy', model: 'model', accountRef: 1 }, effort: 'auto' },
     chosen: { agent: 'agy', model: 'model', accountRef: 1, accountPinned: true },

@@ -5,7 +5,6 @@ export interface ManagedAccount {
   enabled: boolean;
   busy: boolean;
   explicitOnly?: true;
-  local?: OpenCodeLocalProvider;
 }
 
 export type AccountAction =
@@ -19,32 +18,9 @@ export interface AccountList {
   limit: number;
 }
 
-export const OPENCODE_ACCOUNTS_PATH = 'api/octopus/accounts/opencode';
-export const OPENCODE_ACCOUNT_LIMIT = 16;
-export const OPENCODE_LABEL_LIMIT = 48;
-/** The public, immutable scope of one local binding. No paths or credentials. */
-export interface OpenCodeLocalProvider {
-  provider: string;
-  baseURL: string;
-  models: string[];
-  source: 'config' | 'login';
-}
-export const OPENCODE_PAID_MODEL_LIMIT = 16;
-export const OPENCODE_PAID_DURATION_MS = 24 * 60 * 60 * 1000;
-export interface ZenPaidGrant {
-  model: string;
-  expiresAt: number;
-}
-export type OpenCodeAccountAction = AccountAction
-  | { action: 'grantPaid'; accountId: string; model: string; confirmCharges: true }
-  | { action: 'revokePaid'; accountId: string; model: string };
-export interface OpenCodeAccountList extends AccountList {
-  accounts: (ManagedAccount & { paidModels?: ZenPaidGrant[] })[];
-  /** Whether the listener permits billing consent for an existing Zen binding. */
-  canGrantPaid: boolean;
-}
-
 export const CODEX_ACCOUNTS_PATH = 'api/octopus/accounts/codex';
+// ChatGPT account/read can take over 10s even with refreshToken disabled.
+export const CODEX_PROBE_TIMEOUT_MS = 20_000;
 export const CODEX_ACCOUNT_LIMIT = 8;
 export const ACCOUNT_LABEL_LIMIT = 32;
 

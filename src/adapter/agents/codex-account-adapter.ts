@@ -1,8 +1,8 @@
 import { AccountModelUnsupportedError } from '../../core/agent-adapter.ts';
 import { parseCodexModelList, parseCodexRateLimits, type AgentAccountStatus, type LocalAgentModelEntry,
   type LocalAgentQuotaInfo, type LocalAgentStatus } from '../../core/local-agents.ts';
-import { inspectCodex, readCodexIdentity, type CodexAccounts } from '../dsh/codex-accounts.ts';
-import type { CodexConnection } from '../dsh/local-agent-codex-rpc.ts';
+import { CodexSignedOutError, inspectCodex, readCodexIdentity, type CodexAccounts } from '../dsh/codex-accounts.ts';
+import { CodexAutoReviewError, type CodexConnection } from '../dsh/local-agent-codex-rpc.ts';
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { createCodexAdapter, editCodexSession, executeCodexTurn } from './codex-adapter.ts';
 import type { AgentAdapter } from './types.ts';
@@ -32,14 +32,16 @@ async function inventory(rpc: CodexConnection, identity: string): Promise<Invent
   return { models, ...(quota && { quota }) };
 }
 
-function combine(cli: LocalAgentStatus, additional: Array<{ accountId: string; label: string; data?: Inventory }>) {
+type AccountProbe = { accountId: string; label: string; data?: Inventory; signedIn?: boolean };
+
+function combine(cli: LocalAgentStatus, additional: AccountProbe[]) {
   const models = new Map<string, LocalAgentModelEntry>();
   const accounts: AgentAccountStatus[] = [];
-  function include(accountId: string, label: string, data?: Inventory, implicit = false) {
+  function include({ accountId, label, data, signedIn }: AccountProbe, implicit = false) {
     const catalog = data?.models ?? [];
     const reportsTiers = catalog.some(m => m.serviceTiers !== undefined);
     accounts.push({
-      accountId, label, ...(implicit && data && cli.signedIn === undefined ? {} : { signedIn: !!data }),
+      accountId, label, ...(signedIn !== undefined && { signedIn }),
       modelsComplete: true, models: catalog.map(m => m.id),
       modelEfforts: Object.fromEntries(catalog.map(m => [m.id, m.efforts])),
       modelCapabilities: Object.fromEntries(catalog.map(m => [m.id, {
@@ -58,14 +60,18 @@ function combine(cli: LocalAgentStatus, additional: Array<{ accountId: string; l
   }
   // The CLI may use a custom provider which explicitly requires no OpenAI login.
   // This selector is distinct from all cx-... records and never enters a turn.
-  include(cliSelector, 'Codex CLI', cli.available && cli.signedIn !== false ? cli : undefined, true);
-  for (const row of additional) include(row.accountId, row.label, row.data);
+  include({ accountId: cliSelector, label: 'Codex CLI',
+    ...(cli.available && cli.signedIn !== false && { data: cli }),
+    ...(cli.signedIn !== undefined && { signedIn: cli.signedIn }) }, true);
+  for (const row of additional) include(row);
+  const signedIn = accounts.some(a => a.signedIn === true);
+  const allSignedOut = accounts.every(a => a.signedIn === false);
   return {
     id: cli.id, label: cli.label, enabled: cli.enabled, probedAt: cli.probedAt,
     ...(cli.available && cli.defaultServiceTier && { defaultServiceTier: cli.defaultServiceTier }),
     ...(cli.version && { version: cli.version }), ...(cli.command && { command: cli.command }),
     available: !!cli.command && models.size > 0,
-    ...(cli.available && cli.signedIn === undefined ? {} : { signedIn: accounts.some(a => a.signedIn) }),
+    ...((signedIn || allSignedOut) && !(cli.available && cli.signedIn === undefined) && { signedIn }),
     models: [...models.values()], accounts,
   };
 }
@@ -93,10 +99,17 @@ export function createAccountCodexAdapter(
       if (!enabled.length) return status;
       const rows = await Promise.all(enabled.map(async ({ accountId, label }) => {
         try {
-          const data = await manager.store.use(accountId, command, (home, identity) =>
-            inspectCodex(command, home, signal, rpc => inventory(rpc, identity), options?.inheritHostConfig ?? inheritHostConfig?.() ?? true));
-          return { accountId, label, data };
-        } catch { return { accountId, label }; }
+          return await manager.store.use(accountId, command, async (home, identity): Promise<AccountProbe> => {
+            try {
+              const data = await inspectCodex(command, home, signal, rpc => inventory(rpc, identity),
+                options?.inheritHostConfig ?? inheritHostConfig?.() ?? true);
+              return { accountId, label, data, signedIn: true };
+            } catch (error) {
+              // Only an explicit sign-out is conclusive. A failed RPC supplies no usable models.
+              return { accountId, label, ...(error instanceof CodexSignedOutError && { signedIn: false }) };
+            }
+          });
+        } catch { return { accountId, label, signedIn: false }; } // Invalid local account binding.
       }));
       signal.throwIfAborted();
       return { ...combine(status, rows), manifest };
@@ -131,7 +144,7 @@ export function createAccountCodexAdapter(
             },
           }, confinement));
       } catch (err) {
-        if (err instanceof AccountModelUnsupportedError) throw err;
+        if (err instanceof AccountModelUnsupportedError || err instanceof CodexAutoReviewError) throw err;
         throw new Error(signal.aborted ? 'Codex execution cancelled' : 'Managed Codex turn failed. Check the account, model and quota.');
       }
     },

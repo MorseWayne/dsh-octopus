@@ -50,7 +50,6 @@ export interface AgyAcpSettingsSectionProps {
 export function AgyAcpSettingsSection({
   locale = 'zh',
   initialPanel = 'accounts',
-  inModal = false,
   statusOverride,
   guardRef,
   pendingTarget,
@@ -75,20 +74,19 @@ export function AgyAcpSettingsSection({
     onDirtyChange?.(next);
   }, [onDirtyChange]);
 
+  const requestLeave = React.useCallback((proceed: () => void) => {
+    if (dirty && typeof window !== 'undefined' && !window.confirm(zh
+      ? 'AGY 引擎配置尚未保存，确定离开吗？'
+      : 'AGY engine settings have unsaved changes. Leave anyway?')) return;
+    if (dirty) handleDirtyChange(false);
+    proceed();
+  }, [dirty, handleDirtyChange, zh]);
+
   React.useEffect(() => {
     if (!guardRef) return;
-    guardRef.current = {
-      hasUnsaved: () => dirty,
-      requestLeave: proceed => {
-        if (!dirty || typeof window === 'undefined' || window.confirm(t('AGY 引擎配置尚未保存，确定离开吗？', 'AGY engine settings have unsaved changes. Leave anyway?'))) {
-          proceed();
-        }
-      },
-    };
-    return () => {
-      if (guardRef) guardRef.current = null;
-    };
-  }, [dirty, guardRef, zh]);
+    guardRef.current = { hasUnsaved: () => dirty, requestLeave };
+    return () => { guardRef.current = null; };
+  }, [dirty, guardRef, requestLeave]);
 
   React.useEffect(() => {
     if (!pendingTarget) return;
@@ -128,9 +126,11 @@ export function AgyAcpSettingsSection({
           ariaLabel={t('AGY 控制台分组', 'AGY Console sections')}
           value={tab}
           onChange={next => {
-            setFocusBin(false);
-            setFocusHint(undefined);
-            setTab(next);
+            if (next !== tab) requestLeave(() => {
+              setFocusBin(false);
+              setFocusHint(undefined);
+              setTab(next);
+            });
           }}
           items={[
             { id: 'accounts', label: t('账号与额度', 'Accounts'), count: status?.accounts.length },
@@ -173,7 +173,6 @@ export function AgyAcpSettingsSection({
           status={status}
           locale={locale}
           focusBin={focusBin}
-          guardUnsavedNavigation={inModal || true}
           onStatusUpdate={next => store.applyStatus(next)}
           onDirtyChange={handleDirtyChange}
           onOpenDelegationSharedTools={onOpenDelegationSharedTools}

@@ -118,16 +118,16 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
     assert.ok(Object.hasOwn(normal.properties, key), key);
     assert.ok(Object.hasOwn(automatic.properties, key), key);
   }
-  const restricted = { account_id: 'x', fast: false, approval_policy: 'review', skillName: 'inspect' };
+  const restricted = { account_id: 'x', fast: false, approval_policy: 'review' };
   for (const key of Object.keys(restricted)) {
     assert.ok(Object.hasOwn(normal.properties, key), key);
     assert.ok(!Object.hasOwn(automatic.properties, key), key);
   }
-  for (const retired of ['sharedContext', 'editPaths', 'fork_run_id', 'accountId']) {
+  for (const retired of ['skillName', 'workload', 'difficulty', 'depth', 'sharedContext', 'editPaths', 'fork_run_id', 'accountId']) {
     assert.ok(!Object.hasOwn(normal.properties, retired), retired);
     assert.ok(!Object.hasOwn(automatic.properties, retired), retired);
   }
-  for (const [key, value] of Object.entries({ ...restricted, accountId: 'x', editPaths: [], fork_run_id: '', sharedContext: false,
+  for (const [key, value] of Object.entries({ ...restricted, skillName: 'inspect', accountId: 'x', editPaths: [], fork_run_id: '', sharedContext: false,
     approvalPolicy: 'auto', requestedTarget: {}, account: '',
     agentId: '', agent_id: 'codex', requestedModel: 'm', model_id: 'm', accountID: 'x', reasoningEffort: 'high',
     fast_mode: true, source: 'workbench', userSpecified: true, routeDecision: {},
@@ -141,7 +141,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, resume_run_id: '  ' }), /original run ID/);
   await assert.rejects(h.tool(standard, 'local_agent_delegate', { ...task, agent: 'codex' }, owner), /mode changed/);
   assert.match(JSON.stringify(normal), /workspace-write/);
-  assert.match(JSON.stringify(automatic), /workspace-write/);
+  assert.deepEqual(automatic.properties.constraints.properties.writeMode.enum, ['read-only', 'worktree']);
   assert.doesNotMatch(schema('local_agent_worktree'), /reconcile|mark_merged/);
   assert.match(schema('local_agent_worktree'), /file_diff/);
   assert.match(schema('local_agent_worktree'), /"merge"/);
@@ -223,6 +223,58 @@ test('the shipped preset mounts only the platform shell and read-only file tools
     assert.ok(fsSearch);
     assert.equal(fsSearch.sampleOverCapGlobResults, false);
   }
+});
+
+test('HOME coordinator shell follows live DSH review and withdraws from declarations when unavailable', async t => {
+  const { ctx, owner, state, signal, executed } = await shellFixture(t);
+  const home = ctx.workingDirectory.get(owner.session);
+  const blocked = join(home, '.ssh');
+  mkdirSync(blocked);
+  ctx.provide('octopusProtectedRoots', () => ({ hostHome: home }));
+  let preset = 'workspace-write', approval = 'ask', deny = false;
+  const policy = { mode: 'workspace-write', sessionId: owner.id, workspaceRoot: home };
+  ctx.provide('permissionPresets', { current: () => preset });
+  ctx.provide('approval', { overrideOf: () => approval });
+  ctx.provide('sandboxPolicy', { resolve: () => policy });
+  const reviewed: string[] = [];
+  ctx.on('tools/pre-execute', (exec, next) => {
+    if (preset === 'auto') {
+      reviewed.push(exec.name);
+      if (deny) return Promise.resolve({ kind: 'deny' as const, reason: 'Denied by DSH' });
+    }
+    return next();
+  });
+  const visible = () => ToolStep.capture(ctx.tools, owner).declarations.map(d => d.name).filter(n => shells.includes(n));
+  assert.deepEqual(visible(), []);
+  preset = 'auto';
+  assert.deepEqual(visible(), []);
+  policy.mode = 'danger-full-access';
+  assert.deepEqual(visible(), shells);
+  const step = ToolStep.capture(ctx.tools, owner);
+  const run = async () => (await ctx.tools.execute({ agent: owner, signal, toolStep: step, calls: [
+    { type: 'tool-call', id: ToolCallId('diagnostic'), name: 'bash', arguments: JSON.stringify(shellArgs) },
+  ] })).results[0]!.result;
+  assert.equal((await run()).value, shellArgs.command);
+  deny = true;
+  assert.match((await run()).error.message, /Denied by DSH/);
+  assert.deepEqual(reviewed, ['bash', 'bash']);
+  deny = false;
+  state.plan = { active: true };
+  assert.deepEqual(visible(), []);
+  assert.ok((await run()).isError);
+  state.plan = { active: false };
+  preset = 'custom';
+  approval = 'never';
+  assert.deepEqual(visible(), []);
+  assert.ok((await run()).isError);
+  preset = 'danger-full-access';
+  assert.equal((await run()).value, shellArgs.command);
+  policy.workspaceRoot = blocked;
+  assert.deepEqual(visible(), []);
+  await ctx.workingDirectory.set(owner, blocked);
+  assert.deepEqual(visible(), []);
+  assert.ok((await run()).isError);
+  assert.deepEqual(executed, ['bash', 'bash']);
 });
 
 test('DSH evaluates shell plan state at dispatch, separately from delegation and integration', async t => {

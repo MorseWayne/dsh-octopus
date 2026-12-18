@@ -273,6 +273,7 @@ test('commitHandoff and runCleanupReviewTurn read full untruncated turn-history 
     prepareLogin: async () => ({}),
     resolveCodexFastOptions: () => ({}),
     agyTerminalOptions: () => ({}),
+    delegatedAccess: () => ({}),
     launchManagedTurn: async (_owner, _runId, _turn, _notify, execute) => execute(new AbortController().signal),
     withTurnCapabilityBridge: async (_exec, _owner, _cfg, _cwd, _ro, _step, fn) => fn(undefined, undefined, []),
     runFreshTurn: async (_runId, _wt, _st, _sel, _guard, _route, req) => {

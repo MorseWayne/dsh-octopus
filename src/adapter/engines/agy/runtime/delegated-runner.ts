@@ -46,7 +46,6 @@ export interface DelegatedRunnerHost {
   log?(msg: string): void
   getAccountGenerationSignal(accountId: string): AbortSignal
   getQuotaSample(accountId: string): AccountQuotaSample | undefined
-  assertEgressAllowed(accountId: string, env: NodeJS.ProcessEnv | undefined, signal?: AbortSignal): Promise<void>
   newClient(
     accountId: string,
     policy: FilePolicy,
@@ -122,7 +121,7 @@ export async function runAgyDelegatedPrompt(
   let policyDenials = 0
   let pendingQuestion: LocalPendingQuestion | undefined
   const recentDenials: string[] = []
-  let stage = 'account and egress checks'
+  let stage = 'account verification'
   let sessionId: string | undefined
   let client: AcpClient | undefined
   let closed: Promise<void> | undefined
@@ -131,7 +130,6 @@ export async function runAgyDelegatedPrompt(
   try {
     validate()
     if (lease.accountId !== accountId) throw new Error('Account lease mismatch')
-    await host.assertEgressAllowed(lease.accountId, lease.env, signal)
     if (lease.requiresFileCredentialMode) {
       const versionArgv = await host.prepareArgv([bin, '--version'], { ...validate(), mode: 'read-only' }, signal)
       await requireFileCredentialMode(versionArgv, lease.env, validate().workspaceRoot, signal)

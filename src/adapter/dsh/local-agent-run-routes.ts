@@ -1015,8 +1015,8 @@ function localAgentWorktreesCleanupRoute(actions: LocalAgentRouteActions) {
 const optionalText = z.string().trim().min(1).optional();
 const routeSchema = z.strictObject({
   ...workspaceRequirementSchema.shape,
+  cwd: optionalText,
   category: optionalText, agent: optionalText, accountId: optionalText, model: optionalText, effort: optionalText,
-  requireFreeOpenCode: z.boolean().optional(),
   approvalPolicy: z.enum(['auto', 'review', 'file-only']).optional(),
   writeMode: z.enum(['read-only', 'workspace-write', 'worktree']).optional(), worktree: z.boolean().optional(),
   difficulty: z.enum(['light', 'standard', 'heavy']).optional(),
@@ -1028,7 +1028,7 @@ const previewSchema = routeSchema.extend({
   requiresImageAttachment: z.boolean().optional(), requiresAdditionalReadRoots: z.boolean().optional(),
 });
 const startSchema = routeSchema.extend({ requireTaskReport: z.boolean().optional(), prompt: z.string().trim().max(200000), description: optionalText,
-  sessionId: optionalText, sourceRunId: optionalText, cwd: optionalText, images: z.unknown().optional() });
+  sessionId: optionalText, sourceRunId: optionalText, images: z.unknown().optional() });
 
 export function workbenchRoute(kind: 'start' | 'preview', actions: LocalAgentRouteActions) {
   return {

@@ -1,14 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
-import { availableParallelism, devNull } from 'node:os';
+import { devNull } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 // Only promote measured, self-contained tests. New suites automatically run in integration.
 const fast = new Set([
-  'account-management-ui', 'acp-delegated-policy', 'active-registry', 'agy-egress-guard', 'config', 'delegated-permission', 'delegation',
+  'account-management-ui', 'acp-delegated-policy', 'active-registry', 'config', 'delegated-permission', 'delegation',
   'diff-load-scheduler', 'diff-reviewer-model', 'host-tool-policy', 'local-agent-phase3',
-  'local-agent-run-routes', 'local-task-capabilities', 'model-evidence', 'octopus-ui-labels',
-  'reviewed-routing', 'revision-guard',
+  'local-agent-run-routes', 'local-task-capabilities', 'octopus-ui-labels', 'revision-guard',
   'routing-editor', 'routing-policy', 'run-drafts', 'scenario-routing', 'smart-evidence',
   'workbench-delete-client', 'workbench-grouping', 'worktree-ui',
 ]);
@@ -45,13 +44,6 @@ if (args.includes('--list')) {
 } else {
   // The fast allowlist uses scoped mocks and can share the TypeScript module cache.
   if (tier === 'fast') options.unshift('--test-isolation=none');
-  // Real CLI catalog probes use production deadlines. Leave CPU for the
-  // sandbox processes unless the caller specified how to schedule tests.
-  const realCli = process.env.OPENCODE_SMOKE_BIN || process.env.OCTOPUS_NATIVE_REAL_OFFLINE === '1';
-  if (realCli && tier !== 'fast' && availableParallelism() > 4 &&
-      !options.some(arg => /^--test-(concurrency|isolation)(=|$)/.test(arg))) {
-    options.unshift('--test-concurrency=3');
-  }
   // Fixtures own their Git config. Runner-installed filters (notably Git LFS)
   // must not change the behavior of an otherwise clean test repository.
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull };

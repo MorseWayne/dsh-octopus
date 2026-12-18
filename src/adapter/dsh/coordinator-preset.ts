@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-system-prompt';
@@ -6,8 +8,9 @@ import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME } from '../../core/agy-types.ts';
 import { COORDINATOR_PRESET, isCoordinatorTool } from '../../core/coordinator.ts';
 import type { ProtectedRootOptions } from '../sandbox/paths.ts';
-import { classifyWorkspaceRoot } from '../sandbox/path-policy.ts';
+import { classifyWorkspaceRoot, resolveRealPath } from '../sandbox/path-policy.ts';
 import { installCoordinatorPromptGovernance } from './coordinator-prompt-governance.ts';
+import { sessionAccess } from './session-access.ts';
 
 export type ProtectedRootsProvider = () => ProtectedRootOptions;
 
@@ -63,17 +66,57 @@ function resolveProtectedRootOptions(ctx: Context): ProtectedRootOptions | undef
   return typeof provider === 'function' ? provider() : undefined;
 }
 
+/** DSH checks tools/pre-execute (including Auto) and any user decision before
+ * tool guards. Only the live, matching preset can authorize a shell at HOME. */
+function coordinatorShellRefusal(ctx: Context, agent: Agent, opts?: ProtectedRootOptions, workdir?: unknown) {
+  const wd = ctx.get('workingDirectory');
+  const root = wd?.get(agent.session);
+  if (!root || wd?.host(agent.session)) {
+    return 'Octopus 总控：无法确认本地工作目录，宿主 Shell 不可用。';
+  }
+  const options = { ...(opts ?? resolveProtectedRootOptions(ctx)), requirePhysical: false };
+  const home = options.hostHome ?? homedir();
+  const rootClass = classifyWorkspaceRoot(root, options);
+  if (rootClass === 'coordination-root' && root === home) {
+    if (sessionAccess(ctx, agent).hostShellRoot !== root) {
+      return 'Octopus 总控：当前主目录会话的权限设置不支持宿主 Shell。请切换到具体项目，或通过 local_agent_delegate 指定子项目 cwd。';
+    }
+  } else if (rootClass !== 'project') {
+    return 'Octopus 总控：当前工作目录包含受保护存储或范围过宽，宿主 Shell 已禁用。请切换到具体项目目录。';
+  }
+  if (typeof workdir === 'string') {
+    const target = resolveRealPath(resolve(root, workdir));
+    if (!target || (target !== root && classifyWorkspaceRoot(target, options) !== 'project'))
+      return 'Octopus 总控：Shell workdir 必须是可访问的项目目录。';
+  }
+}
+
 // Mirror and history are internal DSH adapter plumbing, not reverse MCP grants.
 export const coordinatorEntry = (tool: string) => isCoordinatorTool(tool) || tool === MIRROR_TOOL_NAME || tool === READ_HISTORY_TOOL_NAME;
 
 /** A preset-local root also filters late registrations and tools owned by an Agent itself.
  * Neither a global lazy gateway nor an inherited PTC root is used by this preset. */
 export class CoordinatorRegistry extends NativeToolRegistry {
+  private readonly ctx: Context;
+  constructor(ctx: Context) {
+    super();
+    this.ctx = ctx;
+  }
   override get(tool: string, scope?: object) {
     return coordinatorEntry(tool) ? super.get(tool, scope) : undefined;
   }
   override getAll(scope?: object) {
-    return super.getAll(scope).filter(tool => coordinatorEntry(tool.name));
+    const tools = super.getAll(scope).filter(tool => coordinatorEntry(tool.name));
+    if (!scope || !('session' in scope)) return tools;
+    const agent = scope as Agent;
+    const planning = coordinatorShellBlockedByPlanMode(this.ctx, agent);
+    const shell = !planning && tools.some(tool => tool.name === 'bash' || tool.name === 'pwsh') &&
+      !coordinatorShellRefusal(this.ctx, agent);
+    return tools.filter(({ name }) => {
+      if (name === 'bash' || name === 'pwsh') return shell;
+      if (name === 'edit' || name === 'write' || name === 'apply_patch') return !planning;
+      return true;
+    });
   }
 }
 
@@ -86,16 +129,7 @@ export function guardCoordinatorTool(ctx: Context, exec: ToolExecution, protecte
   if (exec.name === 'bash' || exec.name === 'pwsh') {
     if (!isLiveRoot(ctx, exec.agent)) return 'Octopus coordinator: shell commands require a root session.';
     if (coordinatorShellBlockedByPlanMode(ctx, exec.agent)) return 'Octopus coordinator: shell commands are unavailable in plan mode.';
-    const wd = ctx.get('workingDirectory');
-    const root = wd?.get(exec.agent.session);
-    if (!root || wd?.host(exec.agent.session)) {
-      return 'Octopus 总控：无法确认本地工作目录，无隔离的宿主 shell 不可用。请通过 local_agent_delegate 指定安全的子项目 cwd 派单。';
-    }
-    const protectedOpts = protectedOptsOverride ?? resolveProtectedRootOptions(ctx);
-    const rootClass = classifyWorkspaceRoot(root, { ...protectedOpts, requirePhysical: false });
-    if (rootClass !== 'project') {
-      return 'Octopus 总控：当前工作目录包含受保护存储或范围过宽，无隔离的宿主 shell 已禁用。请通过 local_agent_delegate 显式指定安全的子项目 cwd 派单执行命令，或切换到具体项目目录。';
-    }
+    return coordinatorShellRefusal(ctx, exec.agent, protectedOptsOverride, (exec.arguments as { workdir?: unknown } | undefined)?.workdir);
   }
 }
 
@@ -128,7 +162,7 @@ export function apply(ctx: Context) {
   // enforce the positive list, even if another plugin registers a new tool.
   ctx.tools.restrict({ deny: COORDINATOR_DENIED_INHERITED_TOOLS });
   ctx.tools.guard(exec => guardCoordinatorTool(ctx, exec));
-  ctx.tools.setRoot(new CoordinatorRegistry());
+  ctx.tools.setRoot(new CoordinatorRegistry(ctx));
   ctx.inject(['systemPrompt', 'agents', 'tools', 'workingDirectory'], scopedCtx => {
     installCoordinatorPromptGovernance(scopedCtx, { isLiveRoot, sessionMode });
   });

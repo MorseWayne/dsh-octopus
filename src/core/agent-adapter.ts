@@ -1,11 +1,15 @@
-import { openCodeMessage, openCodeReady, openCodeResumeMethod, supportedOpenCodeVersion } from './opencode.ts';
 import { shellWorkspaceOperations, unsupportedTurnInputs, type TurnInputCapabilities, type TurnInputRequirements,
   type WorkspaceOperations, type WorkspaceRequirement, type WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalAgentStatus, LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
-import type { BenchmarkCoverage } from './combination-benchmarks.ts';
 
 export const DELEGATED_APPROVAL_POLICIES = ['auto', 'review', 'file-only'] as const;
 export type DelegatedApprovalPolicy = typeof DELEGATED_APPROVAL_POLICIES[number];
+export type DelegatedApprovalMode = Exclude<DelegatedApprovalPolicy, 'review'>;
+
+/** Legacy review disables terminal execution. Use the same mode in routing and ACP. */
+export function normalizeDelegatedApproval(policy?: DelegatedApprovalPolicy): DelegatedApprovalMode {
+  return policy === 'file-only' || policy === 'review' ? 'file-only' : 'auto';
+}
 
 export function isDelegatedApprovalPolicy(value: unknown): value is DelegatedApprovalPolicy {
   return DELEGATED_APPROVAL_POLICIES.some(policy => policy === value);
@@ -166,14 +170,6 @@ export const BUILTIN_AGENT_MANIFESTS = {
     quotaGranularity: 'model-group', supportsStrictReadOnly: true, supportsWorktreeConfinement: true,
     supportsNativeResume: true, supportsLiveSteer: false, supportsMcpBridge: ['http', 'stdio'],
   },
-  opencode: {
-    id: 'opencode', label: 'OpenCode', atlasProvider: 'opencode', multiAccount: false, quotaGranularity: 'none',
-    executionBoundary: 'confined', supportsImageAttachments: true, supportsAdditionalReadRoots: true,
-    workspaceOperations: { readOnly: shellWorkspaceOperations, writable: shellWorkspaceOperations },
-    defaultEnabled: false, routingParticipation: 'explicit', mcpBridgeVerification: 'http-handshake', mcpBridgeScope: 'full',
-    supportsStrictReadOnly: true, supportsWorktreeConfinement: true, supportsNativeResume: true,
-    supportsLiveSteer: false, supportsMcpBridge: ['http'],
-  },
 } as const satisfies Record<string, AgentCapabilityManifest>;
 
 export function builtinManifest(id: string): AgentCapabilityManifest | undefined {
@@ -182,14 +178,7 @@ export function builtinManifest(id: string): AgentCapabilityManifest | undefined
 
 export type AgentQuotaHealth = 'ok' | 'warning' | 'exhausted' | 'unknown';
 
-/** Legacy OpenCode-specific account fields retained for persisted compatibility. */
-export interface LegacyOpenCodeAccountFields {
-  /** OpenCode projections contain no local source paths or credential material. */
-  origin?: 'zen' | 'local';
-  zenPaidUntil?: Readonly<Record<string, number>>;
-}
-
-export interface AgentAccountStatus extends LegacyOpenCodeAccountFields {
+export interface AgentAccountStatus {
   /** Peer handshake for this account. No observation is distinct from a negative one. */
   supportsImageAttachments?: boolean;
   /** Positively observed on this account. Absence is conclusive only for a complete inventory. */
@@ -222,15 +211,7 @@ export function inferModelQuotaGroup(modelId: string): string | undefined {
   return /^(gemini|claude)(?:[-\s]|$)/i.exec(modelId)?.[1]?.toLowerCase();
 }
 
-/** Legacy OpenCode-specific constraint flags retained for V3/tool schema compatibility. */
-export interface LegacyOpenCodeConstraints {
-  /** Preserve the automatic dispatch restrictions when smart routing submits an exact tuple. */
-  requireFreeOpenCode?: boolean;
-  /** Keep the signed-in model and recheck autoParticipate after Smart narrows the route. */
-  requireAutomaticNativeOpenCode?: boolean;
-}
-
-export interface TaskConstraints extends WorkspaceRequirements, TurnInputRequirements, LegacyOpenCodeConstraints {
+export interface TaskConstraints extends WorkspaceRequirements, TurnInputRequirements {
   writeMode?: LocalAgentWritePolicy;
   requiresWorktree?: boolean;
   requiresResume?: boolean;
@@ -244,7 +225,6 @@ export function requiresMcpHandshake(manifest: AgentCapabilityManifest | undefin
 }
 
 export function effectiveMcpTransports(manifest: AgentCapabilityManifest | undefined, status?: LocalAgentStatus): AgentCapabilityManifest['supportsMcpBridge'] {
-  if (manifest?.id === 'opencode' && (!openCodeReady(status) || !status?.declared?.httpMcp)) return [];
   if (requiresMcpHandshake(manifest)) {
     return status?.available && status.verifiedMcpBridge === 'http' ? ['http'] : [];
   }
@@ -255,9 +235,6 @@ export function effectiveMcpTransports(manifest: AgentCapabilityManifest | undef
 export function hostMcpBridgeKind(executor: string | undefined, manifest: AgentCapabilityManifest | undefined) {
   if (!manifest) return 'none';
   if (executor !== manifest.id) return 'unwired';
-  if (executor === 'opencode') {
-    return manifest.executionBoundary === 'confined' && manifest.supportsMcpBridge.length ? 'shared' : 'opencode-context';
-  }
   if (manifest.mcpBridgeScope === 'read-only') return 'unwired';
   // Any confined executor (including custom Generic ACP adapters) declaring HTTP MCP support
   // is wired through the shared loopback MCP bridge; transport verification is enforced separately
@@ -267,17 +244,12 @@ export function hostMcpBridgeKind(executor: string | undefined, manifest: AgentC
   return manifest.supportsMcpBridge.length ? 'shared' : 'none';
 }
 
-export function openCodeNativeManifest(manifest: AgentCapabilityManifest | undefined): AgentCapabilityManifest | undefined {
-  return manifest && { ...manifest, supportsWorktreeConfinement: true,
-    workspaceOperations: { readOnly: manifest.workspaceOperations?.readOnly ?? [], writable: shellWorkspaceOperations } };
-}
-
 /** Shared by ranking and admission. A live executor can lose confinement after discovery. */
 export function executorRefusal(id: string, manifest: AgentCapabilityManifest | undefined,
-  boundary: LocalAgentWritePolicy, needs?: TurnInputRequirements, nativeOpenCode = false) {
+  boundary: LocalAgentWritePolicy, needs?: TurnInputRequirements) {
   const label = manifest?.label ?? id;
   const policy = manifest?.executionBoundary ?? builtinManifest(id)?.executionBoundary;
-  if (policy === 'read-only' && boundary !== 'read-only' && !(id === 'opencode' && nativeOpenCode)) return `${label} requires read-only execution.`;
+  if (policy === 'read-only' && boundary !== 'read-only') return `${label} requires read-only execution.`;
   if (policy === 'confined' && !(boundary === 'read-only' ? manifest?.supportsStrictReadOnly : manifest?.supportsWorktreeConfinement))
     return `${label} requires a live confined child session for ${boundary} execution. Restore confinement before retrying.`;
   return executorInputRefusal(id, manifest, needs);
@@ -287,48 +259,13 @@ export function executorInputRefusal(id: string, manifest: AgentCapabilityManife
   if (!needs?.requiresAdditionalReadRoots && !needs?.requiresImageAttachment) return;
   const bridge = hostMcpBridgeKind(id, manifest);
   // Inline attachments need no host bridge. Extra filesystem access still requires a compatible binding.
-  const legacyOpenCode = id === 'opencode' && manifest?.executionBoundary !== 'confined';
-  const inputs = legacyOpenCode || manifest?.id !== id ? undefined
+  const inputs = manifest?.id !== id ? undefined
     : bridge === 'unwired' ? { supportsImageAttachments: manifest.supportsImageAttachments === true } : manifest;
   return unsupportedTurnInputs(manifest?.label ?? id, inputs, needs);
 }
 
-/** The login adapter supplies the query bridge. Only a successful isolated
- * execution probe on this CLI can add the optional command tool. */
-export function openCodeReadOperations(manifest: AgentCapabilityManifest | undefined, status: LocalAgentStatus): WorkspaceOperations {
-  const ops = manifest?.workspaceOperations?.readOnly ?? [];
-  const readOnly = ops.filter(op => op !== 'requiresShell');
-  if (manifest?.id === 'opencode' && status.id === manifest.id && status.signedIn !== false &&
-      status.declared?.httpMcp && status.verifiedReadOnlyShell === true &&
-      readOnly.includes('requiresDirectoryListing') && readOnly.includes('requiresWorkspaceSearch'))
-    return { readOnly: shellWorkspaceOperations, writable: [] };
-  return { readOnly, writable: [] };
-}
-
 /** Expose verified transports on status.manifest for callers that read the legacy probe result. */
 export function projectProbeStatus(manifest: AgentCapabilityManifest, status: LocalAgentStatus): LocalAgentStatus {
-  if (manifest.id === 'opencode') {
-    const available = openCodeReady(status);
-    const confinedWritable = available && manifest.executionBoundary === 'confined' && manifest.supportsWorktreeConfinement;
-    const projection = available && status.declared?.httpMcp && status.models.some(m =>
-      m.openCode?.origin === 'native' && m.openCode.workspaceTool);
-    const transports = effectiveMcpTransports(manifest, status);
-    const { verifiedMcpBridge, ...base } = status;
-    const missingModelsOnly = status.available && !available && status.enabled && !status.code &&
-      supportedOpenCodeVersion(status.version) && !!status.declared && status.models.length === 0;
-    return { ...base, available,
-      ...(status.available && !available && status.enabled && !status.code && {
-        code: missingModelsOnly ? 'opencode_model' : 'opencode_handshake',
-        error: openCodeMessage(missingModelsOnly ? 'opencode_model' : 'opencode_handshake'),
-      }),
-      ...(verifiedMcpBridge && transports.length && { verifiedMcpBridge }),
-      manifest: { ...manifest, supportsMcpBridge: transports,
-        ...(manifest.workspaceOperations && { workspaceOperations: confinedWritable
-          ? manifest.workspaceOperations
-          : projection ? openCodeReadOperations(manifest, status) : { readOnly: [], writable: [] } }),
-        supportsLiveSteer: available && manifest.supportsLiveSteer,
-        supportsNativeResume: available && manifest.supportsNativeResume && !!openCodeResumeMethod(status.declared) } };
-  }
   return { ...status, manifest: requiresMcpHandshake(manifest)
     ? { ...manifest, supportsMcpBridge: effectiveMcpTransports(manifest, status) } : manifest };
 }
@@ -336,12 +273,11 @@ export function projectProbeStatus(manifest: AgentCapabilityManifest, status: Lo
 /** Requirements decidable without a live model or account catalog. */
 export function missingManifestCapability(manifest: AgentCapabilityManifest | undefined, constraints?: TaskConstraints, status?: LocalAgentStatus) {
   if (constraints?.requiresStrictReadOnly && !manifest?.supportsStrictReadOnly) return 'strict read-only';
-  if (constraints?.requiresResume && (!manifest?.supportsNativeResume ||
-      (manifest.id === 'opencode' && (!openCodeReady(status) || !openCodeResumeMethod(status?.declared))))) return 'native resume';
+  if (constraints?.requiresResume && !manifest?.supportsNativeResume) return 'native resume';
   if (constraints?.requiresMcpBridge) {
     if (!effectiveMcpTransports(manifest, status).length) return 'an MCP bridge';
     const kind = hostMcpBridgeKind(status?.id ?? manifest?.id, manifest);
-    if (kind !== 'shared' && kind !== 'opencode-context') return 'a compatible host tool bridge';
+    if (kind !== 'shared') return 'a compatible host tool bridge';
   }
   if ((constraints?.requiresWorktree || constraints?.writeMode === 'worktree') && !manifest?.supportsWorktreeConfinement)
     return 'worktree confinement';
@@ -350,8 +286,6 @@ export function missingManifestCapability(manifest: AgentCapabilityManifest | un
 export function manifestRefusal(manifest: AgentCapabilityManifest | undefined, constraints: TaskConstraints | undefined, status: LocalAgentStatus) {
   const missing = missingManifestCapability(manifest, constraints, status);
   if (!missing) return;
-  if (manifest?.id === 'opencode' && missing === 'native resume') return openCodeMessage('opencode_resume');
-  if (manifest?.id === 'opencode' && missing === 'an MCP bridge') return openCodeMessage('opencode_mcp_handshake');
   if (missing === 'a compatible host tool bridge') return `${status.label} has no compatible host tool bridge.`;
   if (missing === 'an MCP bridge' && requiresMcpHandshake(manifest))
     return `Required ${status.label} HTTP MCP handshake failed or tools/list was not confirmed.`;
@@ -360,7 +294,6 @@ export function manifestRefusal(manifest: AgentCapabilityManifest | undefined, c
 
 export interface RouteDecisionExplanation {
   summary: string;
-  benchmarkCoverage?: BenchmarkCoverage;
   selectionMode: LocalAgentSelectionMode;
   chosen: { agent: AgentId; label: string; model: string; effort?: string; unavailableEffort?: string; accountId?: string; quotaState: AgentQuotaHealth };
   excluded: Array<{

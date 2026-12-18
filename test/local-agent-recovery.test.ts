@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
 import { createDefaultLocalAgentsConfig, type LocalAgentId, type LocalAgentStatus } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
+import { deriveExecutorDiagnostics } from '../src/core/executor-diagnostics.ts';
 import { LocalAgentDiscovery, localAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
 import { createStatusView, fetchLocalAgentStatuses } from '../src/ui/local-agent-status.ts';
@@ -42,6 +43,27 @@ test('status page, forced refresh and dispatch share one probe; aborting one con
   assert.ok(d.snapshot(c)?.checkedAt);
   await d.probeAll(c, {dispatch:'auto'});
   assert.equal(probes, 2);
+});
+
+test('a targeted Codex refresh stays current when another executor expires', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const savedConfig = createDefaultLocalAgentsConfig();
+  const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], ttlMs: 60_000,
+    probeFn: async id => ({ ...status(id, 'ready'), signedIn: true }) });
+  await discovery.probeAll(savedConfig);
+  now += 55_000;
+  await discovery.revalidateAgent(savedConfig, 'codex', { forceRefresh: true });
+  now += 5_000;
+  const snapshot = discovery.snapshot(savedConfig)!;
+  assert.equal(snapshot.fresh, false);
+  const freshness = (id: string) => deriveExecutorDiagnostics({
+    id, savedConfig, status: snapshot.agents.find(a => a.id === id)!, probeMeta: { ...snapshot, now },
+  }).freshness;
+  assert.equal(freshness('agy'), 'expired');
+  assert.equal(freshness('codex'), 'live');
+  now += 55_000;
+  assert.equal(freshness('codex'), 'expired');
 });
 
 test('a late old-config completion cannot replace the newer snapshot', async () => {
@@ -135,13 +157,9 @@ test('registered local delegate recovers without opening settings and distinguis
 });
 
 test('per-agent invalidateAgent/revalidateAgent and /status?refresh=1&agent=codex never re-probe or abort AGY/OpenCode', async () => {
-  const { BUILTIN_AGENT_MANIFESTS } = await import('../src/core/agent-adapter.ts');
-  const fixtureOpenCodeAdapter = {
-    manifest: BUILTIN_AGENT_MANIFESTS.opencode,
-    requiresExecutable: true,
-    probe: async () => status('opencode', 'ready'),
-    executeTurn: async () => { throw new Error('unused'); },
-  };
+  const { createGenericAcpAdapter } = await import('../src/adapter/agents/generic-acp-adapter.ts');
+  const { createOpenCodeGenericAcpConfig } = await import('../src/core/generic-acp.ts');
+  const fixtureOpenCodeAdapter = createGenericAcpAdapter(createOpenCodeGenericAcpConfig());
   const c = createDefaultLocalAgentsConfig();
   c.agents.codex.enabled = true;
   c.agents.agy.enabled = true;

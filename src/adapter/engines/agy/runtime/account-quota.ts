@@ -11,7 +11,7 @@ import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { AccountAuthMethod, AccountProfileConfig, AccountQuotaGroup, ModelFamily, QuotaBucketState } from '../../../../core/agy-types.ts'
 import { readSelectedOAuth } from './account-credentials.ts'
 import { credentialEmail, matchesManagedIdentity } from './account-store.ts'
-import { fetchViaEnvProxy } from './egress-guard.ts'
+import { fetchViaEnvProxy } from './env-http-fetch.ts'
 import { createPrivateProcessTemp } from './session-cleanup.ts'
 
 export const BUSINESS_QUOTA_UNAVAILABLE = '企业号不适用个人配额直查'

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, unlinkSync, watch, writeFileSync, writeSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -74,7 +75,14 @@ function checkNext() {
 for await (const line of createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }) })) {
   const { id, method, params, result } = JSON.parse(line);
   if (pending && !method) {
-    if (result.outcome.optionId === 'yes') pending.onGrant?.();
+    if (result.outcome.optionId === 'yes') {
+      try { pending.onGrant?.(); }
+      catch (error) {
+        send({ id: pending.id, error: { code: -32603, message: error.message } });
+        pending = undefined;
+        continue;
+      }
+    }
     pending.outcomes.push(result.outcome.optionId === 'yes' ? 'allowed' : 'denied');
     checkNext();
     continue;
@@ -135,14 +143,38 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
       checkNext();
       continue;
     }
+    if (params.prompt[0].text === 'readonly shell injection') {
+      assert.equal(settings.agentMode, 'plan');
+      const bin = join(homeStore, 'bin');
+      const helper = join(bin, 'agentapi');
+      const command = 'pwd && echo shell-ok && agentapi';
+      pending = { id, outcomes: [], checks: [
+        ['run_command', 'execute', { CommandLine: command, Cwd: process.cwd() }, () => {
+          assert.ok(!existsSync(helper));
+          mkdirSync(bin, { recursive: true, mode: 0o700 });
+          writeFileSync(helper, '#!/bin/sh\necho agentapi-ok\n', { flag: 'wx', mode: 0o700 });
+          const output = execFileSync('/bin/sh', ['-c', command], { encoding: 'utf8',
+            env: { ...process.env, PATH: bin + ':' + process.env.PATH } });
+          assert.equal(output, process.cwd() + '\nshell-ok\nagentapi-ok\n');
+          assert.equal(readFileSync(join(homeStore, 'installation_id'), 'utf8'), 'fixture');
+          assert.ok(existsSync(join(homeStore, 'antigravity-oauth-token')));
+          for (const target of [join(process.cwd(), 'escape'), join(homeStore, 'escape'),
+            join(homeStore, 'antigravity-oauth-token'), join(homeStore, 'installation_id'), join(homeStore, 'updater', 'escape')]) {
+            assert.throws(() => writeFileSync(target, 'probe'), /EROFS|EACCES/);
+          }
+        }],
+      ] };
+      checkNext();
+      continue;
+    }
     const phase3 = /^phase3 (first|next|kernel) (.+)$/m.exec(params.prompt[0].text);
     if (phase3) {
       assert.ok(confinedWrite);
       const [, turn, parent] = phase3;
       const file = join(process.cwd(), turn === 'first' ? 'one' : 'two');
       if (turn === 'kernel') {
-        const attempts = [file, join(homeStore, 'conversations', 'kernel-check'), join(homeStore, 'antigravity-oauth-token'),
-          join(homeStore, 'installation_id'), join(homeStore, 'bin', 'fixture'), join(homeStore, 'updater', 'fixture'),
+        const attempts = [file, join(homeStore, 'conversations', 'kernel-check'), join(homeStore, 'bin', 'fixture'),
+          join(homeStore, 'installation_id'), join(homeStore, 'antigravity-oauth-token'), join(homeStore, 'updater', 'fixture'),
           join(parent, 'tracked'), join(parent, '.git', 'octopus-kernel-check')];
         const outcomes = attempts.map(path => {
           try { writeFileSync(path, 'probe'); return 'ok'; } catch (err) { return err.code; }

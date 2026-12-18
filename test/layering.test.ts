@@ -113,11 +113,10 @@ test('shared adapter/sandbox and adapter/acp never depend on engines, agents, ds
   }
 });
 
-test('DSH dispatch layer and agent SPI never import concrete engines directly (except composition root and provider route)', () => {
+test('DSH dispatch layer and agent SPI never import concrete engines directly (except composition root)', () => {
   const enginesRoot = join(src, 'adapter/engines');
   const allowedImporters = new Set([
     join(src, 'adapter/dsh/runtime.ts'),
-    join(src, 'adapter/dsh/opencode-account-route.ts'),
   ]);
   const targets = [...files(join(src, 'adapter/dsh')), join(src, 'adapter/agents/types.ts')];
   for (const file of targets) {

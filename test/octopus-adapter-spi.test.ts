@@ -266,7 +266,7 @@ test('explicit adapter routing and bridge checks', async t => {
   t.after(() => h.close());
   const { registry: fixtures } = fixture();
   const registry = new AgentAdapterRegistry(['codex', 'agy'].map(id => fixtures.get(id)));
-  const third = { ...fixtures.get(claude.id), manifest: BUILTIN_AGENT_MANIFESTS.opencode };
+  const third = { ...fixtures.get(claude.id), manifest: { ...claude, defaultEnabled: false, routingParticipation: 'explicit' as const } };
   registry.register(third);
   const otherProbe = t.mock.method(third, 'probe');
   const config = createDefaultRoutingConfig();
@@ -298,7 +298,7 @@ test('explicit adapter routing and bridge checks', async t => {
   assert.equal(probe.mock.callCount(), 0);
 
   local.agents[id] = { enabled: true };
-  local.agents.opencode = { enabled: true };
+  local.agents[claude.id] = { enabled: true };
   local.exceptions = [{ agent: id, model, scope: '*' }];
   updateVolatile(routing, createVolatile(config));
   const auto = await preview();
@@ -503,6 +503,11 @@ test('AGY dispatch and resume refuse hard requirements before creating a turn an
   const preview = await router.localAgents.previewRoute({category:'code-review',agent:'agy'});
   assert.ok(preview.ok);
   assert.deepEqual(preview.selection.workspaceOperations,['requiresShell','requiresDirectoryListing','requiresWorkspaceSearch']);
+  const legacy = await router.localAgents.previewRoute({category:'code-review',agent:'agy',approvalPolicy:'review'});
+  assert.ok(legacy.ok);
+  assert.deepEqual(legacy.selection.workspaceOperations, []);
+  assert.equal(legacy.selection.approvalPolicy, 'file-only');
+  await assert.rejects(h.tool(lead,'local_agent_delegate',{...args,approval_policy:'review',constraints:{requiresShell:true}}), /requiresShell/);
   const first = await h.tool<{runId:string}>(lead,'local_agent_delegate',{...args,approval_policy:'file-only',run_in_background:false});
   assert.match(calls[0]!.systemInstructions!, /absolute path/);
   assert.match(calls[0]!.systemInstructions!, /General shell execution is unavailable/);

@@ -12,7 +12,6 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { inflateSync } from 'node:zlib';
 import { build } from 'esbuild';
 
 const selected = process.env.DTR_TEST_SCENARIOS?.split(',').map(s => s.trim()).filter(Boolean);
@@ -93,29 +92,21 @@ const fixture = (await build({
 })).outputFiles[0].text;
 const inline = source => source.replace(/<\/script/gi, '<\\/script');
 const policy = "default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
-// Only the attachment fixture renders inline thumbnails. Keep all network requests blocked.
-const pagePolicy = scenario => scenario.startsWith('accounts-native-login') ? policy + '; img-src data:' : policy;
 const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${pagePolicy(scenario)}">
+<meta http-equiv="Content-Security-Policy" content="${policy}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>${theme}</style>
 <style>
   html { font-size: 16px; }
   body { margin: 0; font: 14px var(--dsw-font-family); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
   #fixture { max-width: ${scenario === 'medium' ? 619 : ['wide', 'atlas-preview'].includes(scenario) ? 1080 : 780}px; margin-inline: auto; padding: 12px; }
-  ${scenario.startsWith('accounts-opencode-picker') ? `
-    /* Keep the screenshot viewport fixed. Only the settings pane scrolls. */
-    html, body { height: 100%; overflow: hidden; }
-    #fixture { box-sizing: border-box; height: 100%; overflow: auto; overflow-anchor: none; max-width: 980px; }
-    .oct-sel-menu { animation: none !important; }
-  ` : ''}
   #result { display: none; }
-</style></head><body${['narrow', 'work-style-preview', 'accounts-providers-preview', 'accounts-native-text-preview', 'accounts-native-login-narrow', 'accounts-native-login-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
+</style></head><body${['narrow', 'work-style-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
 <script>${inline(react)}</script>
 <script>${inline(fixture)}</script>
 <script>window.__ModuleLoader__ = { load(entry) { window.dtrTestClient = entry; } };</script>
 <script>
-  window.dtrOrigin = ${JSON.stringify(scenario === 'accounts-http' || scenario === 'accounts-native-login'
+  window.dtrOrigin = ${JSON.stringify(scenario === 'accounts-http'
     ? 'http://192.168.1.50:3080' : 'https://settings.test')};
   window.dtrBase = window.dtrOrigin + '/';
 </script>
@@ -123,9 +114,9 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
 <script>dtrTestFixture.run(${JSON.stringify(scenario)});</script></body></html>`;
 // Chromium headless clamps non-emulated top-level windows to 500px. A 360px
 // srcdoc frame supplies a genuine viewport for media queries and popover layout.
-const wideFrames = new Set(['accounts-preview','accounts-providers-preview','accounts-native-text-preview','accounts-native-login-preview']);
+const wideFrames = new Set(['accounts-preview']);
 const framedPage = scenario => `<!doctype html><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${pagePolicy(scenario)}; frame-src about:">
+<meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
 <style>body { margin: 0; } #result { display: none; } iframe { display:block; margin-inline:auto; border:0; }</style>
 <iframe title="Settings viewport" id="preview" style="${wideFrames.has(scenario) ? 'width:1080px;height:920px' : 'width:360px;height:690px'}"></iframe><pre id="result"></pre>
 <script>
@@ -137,42 +128,6 @@ const framedPage = scenario => `<!doctype html><meta charset="utf-8">
   });
   frame.srcdoc = ${JSON.stringify(page(scenario)).replace(/</g, '\\u003c')};
 </script>`;
-
-// A DOM result alone cannot detect an empty compositor frame. Check the actual
-// menu area in Chromium's 8-bit RGB(A) PNG for text contrast along scanlines.
-function assertPaintedPicker(png, rect, framed) {
-  const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
-  const stride = png[25] === 6 ? 4 : 3;
-  assert(png[24] === 8 && [2,6].includes(png[25]) && png[28] === 0, 'Unexpected screenshot format');
-  const left = Math.ceil(rect.x + (framed ? (width - 360) / 2 : 0)) + 5;
-  const right = left + Math.floor(rect.width) - 10;
-  const top = Math.ceil(rect.y) + 5, bottom = top + Math.floor(rect.height) - 10;
-  assert(left >= 0 && right <= width && top >= 0 && bottom <= height, 'Picker outside the captured frame');
-  const chunks = [];
-  for (let pos = 8; pos < png.length;) {
-    const size = png.readUInt32BE(pos);
-    if (png.toString('ascii',pos+4,pos+8) === 'IDAT') chunks.push(png.subarray(pos+8,pos+8+size));
-    pos += 12 + size;
-  }
-  const pixels = inflateSync(Buffer.concat(chunks));
-  const green = new Uint8Array(width);
-  let textLines = 0;
-  for (let y = 0; y < bottom; ++y) {
-    const start = y * (1 + width * stride), filter = pixels[start];
-    let diagonal = 0, edges = 0;
-    for (let x = 0; x < right; ++x) {
-      const a = green[x-1] ?? 0, b = green[x], c = diagonal;
-      const pa = Math.abs(b-c), pb = Math.abs(a-c), pc = Math.abs(a+b-2*c);
-      const predictor = filter === 0 ? 0 : filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a+b)>>1
-        : pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      green[x] = pixels[start + 2 + x*stride] + predictor;
-      if (x >= left && Math.abs(green[x]-a) > 32) edges++;
-      diagonal = b;
-    }
-    if (y >= top && edges >= 12) textLines++;
-  }
-  assert(textLines >= 12, 'Picker screenshot is blank or missing readable model rows');
-}
 
 const scratch = await mkdtemp(join(tmpdir(), 'dtr-ui-flow-'));
 try {
@@ -187,27 +142,13 @@ try {
     { scenario: 'legacy', window: '960,850' },
     { scenario: 'shared', window: '1100,920' },
     { scenario: 'guard', window: '960,850' },
-    { scenario: 'accounts-signed-only', window: '1100,940' },
-    { scenario: 'accounts-native-text', window: '1100,940' },
-    { scenario: 'accounts-native-text-narrow', window: '960,920' },
-    { scenario: 'accounts-native-login', window: '1100,940' },
-    { scenario: 'accounts-native-login-narrow', window: '960,920' },
     { scenario: 'accounts-first', window: '1100,940' },
-    { scenario: 'accounts-verify', window: '1100,940' },
     { scenario: 'accounts', window: '1100,940' },
     { scenario: 'accounts-http', window: '960,850' },
     { scenario: 'accounts-narrow', window: '960,920' },
     ...(!previews ? [] : [
       { scenario: 'accounts-preview', window: '1100,1080', png: join(previews, 'accounts-preview.png') },
-      { scenario: 'accounts-providers-preview', window: '1100,1080', png: join(previews, 'accounts-providers.png') },
-      { scenario: 'accounts-native-text-preview', window: '1100,1080', png: join(previews, 'native-text.png') },
-      { scenario: 'accounts-native-text-mobile-preview', window: '960,920', png: join(previews, 'native-text-mobile.png') },
-      { scenario: 'accounts-native-login-preview', window: '1100,1080', png: join(previews, 'native-login.png') },
-      { scenario: 'accounts-native-login-mobile-preview', window: '960,920', png: join(previews, 'native-login-mobile.png') },
       { scenario: 'accounts-mobile-preview', window: '960,920', png: join(previews, 'accounts-mobile-preview.png') },
-      { scenario: 'accounts-opencode-picker-preview', window: '1280,1050', png: join(previews, 'opencode-picker.png') },
-      { scenario: 'accounts-opencode-picker-mobile-preview', window: '960,920', png: join(previews, 'opencode-picker-mobile.png') },
-      { scenario: 'accounts-opencode-access-mobile-preview', window: '960,920', png: join(previews, 'opencode-access-mobile.png') },
       { scenario: 'routing-preview', window: '1300,1220', png: join(previews, 'routing-preview.png') },
       { scenario: 'picker-preview', window: '1120,1080', png: join(previews, 'picker-preview.png') },
       { scenario: 'work-style-preview', window: '1100,940', png: join(previews, 'work-style.png') },
@@ -225,7 +166,7 @@ try {
   let failed = false;
   for (const { scenario, window, png } of scenarios) {
     const html = join(scratch, `${scenario}.html`);
-    const framed = wideFrames.has(scenario) || ['narrow','accounts-narrow','accounts-native-text-narrow','accounts-native-login-narrow'].includes(scenario) || scenario.endsWith('-mobile-preview');
+    const framed = wideFrames.has(scenario) || ['narrow','accounts-narrow'].includes(scenario) || scenario.endsWith('-mobile-preview');
     await writeFile(html, framed ? framedPage(scenario) : page(scenario));
     const url = pathToFileURL(html);
     const result = spawnSync(chrome, [
@@ -233,7 +174,6 @@ try {
       '--disable-sync', '--disable-extensions', '--metrics-recording-only', '--no-first-run', '--no-default-browser-check',
       '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND',
       '--disable-smooth-scrolling', '--run-all-compositor-stages-before-draw',
-      ...(scenario.startsWith('accounts-opencode-picker') ? ['--force-device-scale-factor=1'] : []),
       '--dump-dom', '--virtual-time-budget=12000', `--window-size=${window}`,
       ...(png ? [`--screenshot=${png}`] : []),
       `--user-data-dir=${join(scratch, scenario)}`, url.href,
@@ -257,10 +197,6 @@ try {
     if (report.ok) assert(Array.isArray(report.steps) && report.steps.length, scenario + ': no completed assertion steps');
     if (report.ok && png) {
       await access(png, constants.R_OK);
-      if (scenario.startsWith('accounts-opencode-picker')) {
-        try { assertPaintedPicker(await readFile(png), report.picker, framed); }
-        catch (error) { report.ok = false; report.error = `${error.message} · ${png}`; }
-      }
     }
     if (!report.ok) failed = true;
     console[report.ok ? 'log' : 'error'](`${scenario}: ${report.ok ? 'PASS' : 'FAIL'} (React ${report.react}, viewport ${report.viewport})`);

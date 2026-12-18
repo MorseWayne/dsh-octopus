@@ -8,7 +8,7 @@ const translate = (dictionary: typeof en | typeof zh): Translate => ((key: keyof
 
 test('execution evidence and task phases are localized without exposing internal mode names', () => {
   const input = 'new_thread · resume_native · resume_replay · worktree · read-only · workspace-write · auto · review · file-only';
-  assert.equal(executionLabel(input, translate(zh)), '新会话 · 原生续聊 · 上下文续跑 · 隔离分支 · 只读 · 直接写入 · 自动放行 · 需审批 · 仅改文件');
+  assert.equal(executionLabel(input, translate(zh)), '新会话 · 原生续聊 · 上下文续跑 · 隔离分支 · 只读 · 直接写入 · 自动策略 · 仅文件操作 · 仅文件操作');
   assert.equal(phaseLabel('completed', translate(zh)), '已完成');
   assert.equal(phaseLabel('killed', translate(zh)), '已停止');
   assert.equal(phaseLabel('failed', translate(zh)), '失败');

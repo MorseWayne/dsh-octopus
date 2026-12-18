@@ -10,7 +10,7 @@ import { pendingFor, pendingMerges, subscribePending } from "../../pending-merge
 import type { Translate } from "../../settings-copy.ts";
 import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeFileDiffState } from "../../WorktreeDiffReviewer.tsx";
 import { WorktreeHistory } from "../../WorktreeMergeNotice.tsx";
-import { getActiveWorktreeAction, isOpenCodeEditWorktree, manualMergeBlockCopy, manualMergeBlockReason, releaseWorktreeAction, sameReviewTree, subscribeWorktreeAction, tryAcquireWorktreeAction } from "../../worktree-state.ts";
+import { getActiveWorktreeAction, manualMergeBlockCopy, manualMergeBlockReason, releaseWorktreeAction, sameReviewTree, subscribeWorktreeAction, tryAcquireWorktreeAction } from "../../worktree-state.ts";
 import { ChevronSvg, ExpandDiffIcon } from "./TranscriptRows.tsx";
 
 export interface SharedWorktreeReview {
@@ -69,7 +69,7 @@ export function useWorktreeReview({
 }): SharedWorktreeReview {
   const [diffData, setDiffData] = React.useState<LocalAgentDiffResponse | null>(null);
   const [loadingDiff, setLoadingDiff] = React.useState(false);
-  const reviewOnly = isOpenCodeEditWorktree(worktree);
+  const reviewOnly = false;
   const [confirmAction, setConfirmAction] = React.useState<'discard' | null>(null);
   const [localBusyAction, setLocalBusyAction] = React.useState<'merge' | 'discard' | 'notes' | null>(null);
   const sharedBusy = React.useSyncExternalStore(
@@ -281,11 +281,6 @@ export function useWorktreeReview({
 }
 
 export function worktreeStatusLabel(worktree: LocalAgentWorktreeInfo, t: Translate): string {
-  if (isOpenCodeEditWorktree(worktree)) {
-    return worktree.status === 'discarded'
-      ? t('localAgentsWorktreeDiscarded')
-      : t('wtReviewOnlyLabel');
-  }
   if (worktree.agentMerge?.revertedBy) return t('mmReverted');
   const outcome = worktree.agentMerge?.outcome;
   if (outcome === 'ai_covered') return t('mmCovered');
@@ -311,7 +306,7 @@ export function worktreeSetupChips(worktree: LocalAgentWorktreeInfo, t: Translat
 
 export function WorktreeMergeBlockedPill({ run, t }: { run: LocalAgentRunSnapshot | undefined; t: Translate }) {
   React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
-  if (!run || isOpenCodeEditWorktree(run.worktree) || pendingFor(run)) return null;
+  if (!run || pendingFor(run)) return null;
   const reason = manualMergeBlockReason(run);
   if (!reason) return null;
   const info = manualMergeBlockCopy(reason, run, t);
@@ -342,7 +337,7 @@ export function WorktreeInspectorOverview({
   review: SharedWorktreeReview;
   onOpenFullDiff: (file?: string | null) => void;
 }) {
-  const reviewOnly = isOpenCodeEditWorktree(worktree);
+  const reviewOnly = false;
   const showDiffAction = canViewDiff && worktree.status === 'active';
   const [fileQuery, setFileQuery] = React.useState('');
   const [flatFiles, setFlatFiles] = React.useState(false);
@@ -643,7 +638,7 @@ export function WorktreePanel({
   selectedFile: string | null;
   onSelectedFileChange: (file: string | null) => void;
 }) {
-  const reviewOnly = isOpenCodeEditWorktree(worktree);
+  const reviewOnly = false;
   const showDiffAction = canViewDiff && worktree.status === 'active';
   const [editingLine, setEditingLine] = React.useState<ParsedDiffLine | null>(null);
   const [editingNoteId, setEditingNoteId] = React.useState<string | null>(null);

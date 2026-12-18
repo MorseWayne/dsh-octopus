@@ -1,7 +1,6 @@
 // Real browser scenario, bundled and invoked by scripts/test-ui-settings.mjs.
 // Only synthetic account data and mocked transports are used.
-import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig, projectProbeStatus } from '../src/core/local-agents.ts';
-import type { OpenCodeAccountList, OpenCodeLocalProvider } from '../src/core/local-agent-accounts.ts';
+import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 import type { RoutingMutation } from '../src/ui/routing-editor.ts';
 import type { Translate } from '../src/ui/settings-copy.ts';
@@ -80,9 +79,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   }
   if (accounts && !first) {
     initial.localAgents = createDefaultLocalAgentsConfig();
-    initial.localAgents.agents.opencode = { enabled: true };
     if (locale === 'en') initial.localAgents.agents.agy.command = '/fixture/unused-agy';
-    initial.scenarioRoutes = { ...initial.scenarioRoutes, '*': { primary: { channel: 'local', agent: 'opencode', model: ocModel, accountId: ocId } } };
   }
   if (legacy) Object.assign(initial, { reviewed: legacyPolicy, candidatePool: legacyPool });
   if (availability) {
@@ -456,103 +453,69 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   snapshot: { config: { mcpBridge: boolean } };
 }) {
   const { t, mount, selections } = fixture;
-  const guardSelector = '[data-agy-unsaved-guard]';
-  const bridge = (page: HTMLElement) => get<HTMLInputElement>('[data-agy-section=main-chat-mcp-bridge] input[role=switch]', page);
+  let accept = false;
+  let confirmations = 0;
+  window.confirm = message => {
+    check(String(message).includes('尚未保存'), 'Confirmation describes the unsaved configuration');
+    confirmations++;
+    return accept;
+  };
+  const bridge = (page: HTMLElement) => get<HTMLInputElement>('form.oct-ds-root input[type=checkbox]', page);
   async function dirty(page: HTMLElement) {
-    // A just-mounted workbench has no tabs until React commits. Only the session dialog bypasses them.
     if (!page.matches('[role=dialog]')) {
       await until(() => page.querySelector('[data-agent-tab=agy]'), 'AGY tab mounted');
-      const agyTab = get('[data-agent-tab=agy]', page);
-      if (agyTab.getAttribute('aria-selected') !== 'true') agyTab.click();
-      await until(() => page.querySelector('[data-account-toggle=agy]'), 'AGY account management');
+      get('[data-agent-tab=agy]', page).click();
+      await until(() => page.querySelector('[data-account-toggle=agy]'), 'AGY accounts');
       page.querySelector<HTMLElement>('[data-account-toggle=agy][aria-expanded=false]')?.click();
     }
-    await until(() => page.querySelector('[data-agy-section=config] > button'), 'AGY config disclosure');
-    const trigger = get('[data-agy-section=config] > button', page);
-    if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
-    await until(() => page.querySelector('[data-agy-section=main-chat-mcp-bridge]'), 'bridge settings');
-    check(get('[data-agy-section=main-chat-mcp-bridge]', page).textContent?.includes('AGY 担任总控时必须开启'), 'Coordinator bridge policy explanation missing');
+    await until(() => page.querySelector('.oct-ds-segmented'), 'AGY console sections');
+    button('桥接与引擎', page).click();
+    await until(() => page.querySelector('form.oct-ds-root input[type=checkbox]'), 'Bridge settings');
+    check(bridge(page).checked && renderedText(page).includes('担任总控必需'), 'Bridge state and scope');
     bridge(page).click();
-    await until(() => page.querySelector('[data-agy-section=config] .agy-acp-collapse-meta')?.textContent?.includes('未保存'), 'dirty AGY');
+    await until(() => renderedText(page).includes('有未保存的更改') &&
+      (page.matches('[role=dialog]') || page.querySelector('[data-agent-tab=agy] .dtr-agent-tab-dirty')), 'Dirty AGY config');
+    await new Promise(resolve => setTimeout(resolve, 20));
   }
-  async function prompt(page: HTMLElement) {
-    await until(() => page.querySelector(guardSelector) === document.activeElement, 'AGY guard focus');
-    return get(guardSelector, page);
-  }
-  async function keep(page: HTMLElement) {
-    button('继续编辑', await prompt(page)).click();
-    await until(() => !page.querySelector(guardSelector), 'return to editing');
-    check(!bridge(page).checked, 'AGY edit lost');
+  function keep(page: HTMLElement, attempt: () => void) {
+    const count = confirmations;
+    attempt();
+    equal(confirmations, count + 1, 'Unsaved navigation requires a single confirmation');
+    check(!bridge(page).checked, 'Draft is retained');
   }
   await dirty(inline);
   const summary = get('.oct-launch > details > summary', inline);
-  summary.focus();
+  keep(inline, () => summary.click());
+  accept = true;
   summary.click();
-  await keep(inline);
-  check(document.activeElement === summary, 'Continue editing lost origin focus');
-  summary.click();
-  button('放弃修改并离开', await prompt(inline)).click();
-  await until(() => !inline.querySelector('.dtr-editor'), 'explicit discard collapses inline');
+  accept = false;
+  await until(() => !inline.querySelector('.dtr-editor'), 'Confirmed discard collapses inline settings');
   button(t('octopusLaunchAgents'), inline).click();
   const main = mount('workbench', 'main');
   await dirty(main);
   const before = selections.length;
-  button(t('octopusRouting'), main).click();
-  await keep(main);
-  button(t('octopusLaunchRouting'), inline).click();
-  await keep(main);
-  get('.oct-back', main).click();
-  await keep(main);
-  equal(selections.length, before, 'Blocked navigation changed host panel');
-
-  button('保存并应用', main).click();
-  await until(() => agy.writes.length === 1, 'ordinary AGY save');
-  get('.oct-back', main).click();
-  await until(() => main.querySelector('.agy-acp-notice[role=alert]'), 'cannot leave while busy');
-  equal(selections.length, before, 'Busy save allowed exit');
+  keep(main, () => button('账号与额度', main).click());
+  keep(main, () => button(t('octopusRouting'), main).click());
+  keep(main, () => get('[data-account-toggle=agy]', main).click());
+  keep(main, () => get('[data-agent-tab=codex]', main).click());
+  equal(selections.length, before, 'Blocked navigation changed the host panel');
+  button('保存引擎配置', main).click();
+  await until(() => agy.writes.length === 1, 'AGY save');
   agy.save.resolve(Response.json({ error: 'fixture rejected save' }, { status: 409 }));
-  await until(() => main.querySelector('.agy-acp-sticky-bar [role=alert]')?.textContent === 'fixture rejected save', 'ordinary error visible with draft');
+  await until(() => renderedText(main).includes('fixture rejected save'), 'Failed save displays the server error');
   check(!bridge(main).checked, 'Failed save dropped the draft');
-  get('[data-agy-section=config] > button', main).click();
-  const failed = await prompt(main);
-  agy.save = deferred<Response>();
-  button('先保存再离开', failed).click();
-  await until(() => agy.writes.length === 2, 'guarded AGY save');
-  agy.save.resolve(Response.json({ error: 'fixture refused exit' }, { status: 409 }));
-  await until(() => failed.querySelector('[role=alert]')?.textContent === 'fixture refused exit', 'guard reports failure');
-  check(!bridge(main).checked, 'Failed guarded save dropped the draft');
-  button('放弃修改并离开', failed).click();
-  await until(() => get('[data-agy-section=config] > button', main).getAttribute('aria-expanded') === 'false'
-    && !main.querySelector('[data-agy-section=main-chat-mcp-bridge]') && !main.querySelector(guardSelector), 'discard collapses bridge config and shows accounts');
-  check(!main.querySelector('.agy-acp-tabs'), 'AGY inner horizontal tabs removed');
-  check(!main.querySelector('.dtr-agent-advanced input'), 'AGY must not render a duplicate path input in Octopus advanced paths');
-  get('[data-agent-tab=codex]', main).click();
-  await until(() => main.querySelector('[data-agent-id=codex]'), 'switch to Codex tab');
-  check(Boolean(main.querySelector('.dtr-local-list')), 'unified executor status list rendered');
-  check(renderedText(get('[data-agent-id=codex]', main)).includes('身份未知') && !renderedText(get('[data-agent-id=codex]', main)).includes('已登录'), 'Codex timeout identity-unknown stays unavailable');
-  get('[data-agent-tab=opencode]', main).click();
-  await until(() => main.querySelector('[data-agent-id=opencode]'), 'switch to OpenCode tab');
-  check(renderedText(get('[data-agent-id=opencode]', main)).includes('OpenCode 默认关闭'), 'OpenCode default-off explanation stays clear');
-  get('[data-agent-tab=agy]', main).click();
-  await dirty(main);
-  get('[data-account-toggle=agy]',main).click();
-  await keep(main);
-  get('[data-agent-tab=codex]', main).click();
-  await keep(main);
-  get('[data-agent-tab=codex]', main).click();
-  button('放弃修改并离开', await prompt(main)).click();
-  await until(() => get('[data-agent-tab=codex]', main).getAttribute('aria-selected') === 'true'
-    && Boolean(main.querySelector('[data-agent-id=codex]')), 'discard allows switching from AGY tab to Codex tab');
-  await dirty(main);
-  button(/前往.*派单共享工具设置/, get('[data-agy-section=config]', main)).click();
-  button('放弃修改并离开', await prompt(main)).click();
+  button('前往派单共享工具设置', main).click();
+  await until(() => renderedText(main).includes('以免丢失草稿'), 'Shared tools jump warns about unsaved changes');
+  button('放弃修改', main).click();
+  await until(() => bridge(main).checked, 'Discard restores saved config');
+  button('前往派单共享工具设置', main).click();
   await until(() => main.querySelector('[data-agent-tab=shared][aria-selected=true]')
-    && document.activeElement === main.querySelector('.dtr-host-heading'), 'one confirmation opens shared tools from embedded bridge');
+    && document.activeElement === main.querySelector('.dtr-host-heading'), 'Open shared tools from embedded bridge');
   const sharedTab = get('[data-agent-tab=shared]', main);
   sharedTab.focus();
   press(sharedTab, 'ArrowLeft');
-  await until(() => document.activeElement === main.querySelector('[data-agent-tab=opencode]'), 'leave shared tools by keyboard');
-  press(get('[data-agent-tab=opencode]', main), 'ArrowRight');
+  await until(() => document.activeElement === main.querySelector('[data-agent-tab=agy]'), 'leave shared tools by keyboard');
+  press(get('[data-agent-tab=agy]', main), 'ArrowRight');
   await until(() => document.activeElement === sharedTab, 'a consumed shortcut must not steal tab focus');
   get('[data-agent-tab=agy]', main).click();
   await until(() => main.querySelector('[data-agent-id=agy] .dtr-agent-advanced'), 'AGY advanced controls');
@@ -560,39 +523,26 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   await until(() => main.querySelector('.dtr-local-path-readonly button'), 'AGY path action visible');
   button(t('localAgentsActionAgyPath'), get('.dtr-local-path-readonly', main)).click();
   await until(() => main.querySelector('[data-agent-tab=agy][aria-selected=true]')
-    && main.querySelector('[data-agy-section=config] > button[aria-expanded=true]')
-    && document.activeElement?.getAttribute('aria-label') === 'agy 可执行文件路径', 'LocalAgentsPanel AGY path action opens AGY bridge config and focuses agyBin');
+    && document.activeElement === main.querySelector('input[placeholder="/usr/local/bin/agy"]'), 'Focus the AGY binary path');
   const widget = mount('badge', 'conversation.session.header.actions');
-  await until(() => widget.querySelector('.agy-acp-header-badge'), 'session badge');
-  get('.agy-acp-header-badge', widget).click();
+  await until(() => widget.querySelector('.oct-ds-header-trigger'), 'Session badge');
+  get('.oct-ds-header-trigger', widget).click();
   await until(() => document.querySelector('[role=dialog]'), 'AGY console');
   const modal = get('[role=dialog]');
-  check(modal.querySelector('[data-agy-section=sessions] > [aria-expanded=true]')
-    && modal.querySelector('[data-agy-section=accounts] > [aria-expanded=false]'), 'Session shortcut stays focused on sessions');
+  equal(button('活跃会话', modal).getAttribute('aria-selected'), 'true', 'Session shortcut opens sessions');
   await dirty(modal);
-  bridge(modal).focus();
-  press(bridge(modal), 'Escape');
-  await keep(modal);
-  modal.parentElement!.click();
-  await keep(modal);
-  get('.agy-acp-modal-close', modal).focus();
-  get('.agy-acp-modal-close', modal).click();
-  await keep(modal);
-  button(/前往.*派单共享工具设置/, modal).click();
-  const jump = await prompt(modal);
+  keep(modal, () => press(bridge(modal), 'Escape'));
+  keep(modal, () => modal.parentElement!.click());
+  keep(modal, () => button('Close', modal).click());
   agy.save = deferred<Response>();
-  button('先保存再离开', jump).click();
-  await until(() => agy.writes.length === 3, 'save before jump');
-  equal(agy.writes.map(write => write.mcpBridge), [false, false, false], 'Explicit AGY saves only');
+  button('保存引擎配置', modal).click();
+  await until(() => agy.writes.length === 2, 'Save before jumping');
+  equal(agy.writes.map(write => write.mcpBridge), [false, false], 'Explicit AGY saves only');
   agy.save.resolve(Response.json({ status: { ...agy.snapshot, updatedAt: 2, config: { ...agy.snapshot.config, mcpBridge: false } } }));
-  await until(() => !modal.isConnected && document.activeElement === main.querySelector('.dtr-host-heading'), 'one save exits modal and focuses delegation tools');
-  equal(selections.slice(before), ['octopus'], 'A modal jump must navigate exactly once');
-  const badge = get('.agy-acp-header-badge', widget);
-  badge.click();
-  await until(() => document.querySelector('.agy-acp-modal-close') === document.activeElement, 'focus enters reopened modal');
-  press(get('.agy-acp-modal-close'), 'Escape');
-  await until(() => !document.querySelector('[role=dialog]') && document.activeElement === badge, 'clean Escape returns focus');
-  equal(agy.writes.length, 3, 'Clean exit did not save again');
+  await until(() => renderedText(modal).includes('引擎与桥接配置已保存') && !renderedText(modal).includes('有未保存的更改'), 'Saved AGY configuration');
+  button('前往派单共享工具设置', modal).click();
+  await until(() => !modal.isConnected && document.activeElement === main.querySelector('.dtr-host-heading'), 'Save and jump to delegation tools');
+  equal(selections.slice(before), ['octopus'], 'A modal jump navigates once');
   equal(fixture.writes.length, 0, 'AGY changes must not mutate Octopus');
 }
 
@@ -612,13 +562,8 @@ export async function run(scenario: string) {
     snapshot: { enabled: true, updatedAt: 1, sessions: [], accounts: [], models: [], reviewProviders: [],
       config: { mcpBridge: scenario !== 'shared', sessionIdleTtlMs: 1800000, requestTimeoutMs: 600000, geoFenceMode: 'block' } },
   };
-  const openCodeCapture = scenario.startsWith('accounts-opencode-picker-') ? 'picker'
-    : scenario === 'accounts-opencode-access-mobile-preview' ? 'access' : undefined;
-  const signedOnly = scenario === 'accounts-signed-only';
-  const nativeText = scenario.startsWith('accounts-native-text') ? nativeTextService() : undefined;
-  const nativeLogin = scenario.startsWith('accounts-native-login');
-  const first = signedOnly || scenario === 'accounts-first' || !!openCodeCapture;
-  const accounts = scenario.startsWith('accounts') ? accountService(!!openCodeCapture, scenario === 'accounts-verify' || nativeLogin, signedOnly, nativeLogin) : undefined;
+  const first = scenario === 'accounts-first';
+  const accounts = scenario.startsWith('accounts') ? accountService() : undefined;
   const presetPreview = scenario === 'work-style-preview' || scenario === 'work-style-mobile-preview';
   const layout = scenario === 'shared' || presetPreview || scenario === 'guard' || !!accounts;
   let probes = 0;
@@ -629,14 +574,8 @@ export async function run(scenario: string) {
         equal(body.action, 'settings', 'Only cleanup preferences may be requested in settings');
         return Response.json({ ok: true, action: 'settings', autoCleanup: body.autoCleanup ?? false });
       }
-      if (nativeText && String(url) === 'https://settings.test/api/octopus/opencode/providers')
-        return nativeText.handle(init);
-      if (nativeText && String(url) === 'https://settings.test/api/octopus/opencode/native-login')
-        return Response.json({ enabled: false, providers: [], models: [] });
       const accountResponse = accounts?.handle(String(url), init);
       if (accountResponse) return accountResponse;
-      if (String(url).endsWith('/api/octopus/benchmarks') && init?.method === 'GET')
-        return Response.json({ terminal: { rows: [] }, frontier: { rows: [] } });
       if (String(url).endsWith('/plugins/agy-acp/status') && !init?.method) {
         return layout ? Response.json(agy.snapshot) : Response.json({}, { status: 503 });
       }
@@ -660,7 +599,6 @@ export async function run(scenario: string) {
             agents: [
               { id: 'codex', label: 'Codex', enabled: true, available: false, error: 'Codex account status timed out before identity could be confirmed', models: [{ id: 'gpt-5', label: 'GPT-5', efforts: ['medium'] }], probedAt: 1 },
               { id: 'agy', label: 'AGY', enabled: true, available: false, signedIn: false, accounts: [], models: [], probedAt: 1 },
-              { id: 'opencode', label: 'OpenCode', enabled: false, available: false, models: [], probedAt: 1 },
             ],
           });
         }
@@ -674,16 +612,14 @@ export async function run(scenario: string) {
     },
     XMLHttpRequest:deny('XHR'), WebSocket:deny('WebSocket'), EventSource:undefined,
   });
-  const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '',
-    picker: undefined as undefined | {x:number; y:number; width:number; height:number} };
+  const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '' };
   const capture = presetPreview ? 'presets' : scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker'
     : accounts && scenario.endsWith('preview') ? 'accounts' : undefined;
   try {
     const locale = scenario === 'narrow' || scenario === 'medium' || scenario === 'guard' || scenario === 'accounts-narrow' ||
-      scenario === 'accounts-native-text-narrow' || scenario === 'accounts-native-login-narrow' || capture ? 'zh' : 'en';
+      capture ? 'zh' : 'en';
     const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts, first,
       scenario === 'shared' || presetPreview);
-    if (accounts && first) accounts.state.enabled = () => fixture.saved().localAgents?.agents.opencode?.enabled === true;
     try {
       if (layout) {
         await until(() => document.querySelector('.oct-launch > details > summary'), 'settings launcher');
@@ -711,26 +647,21 @@ export async function run(scenario: string) {
           await previewDefaultPreset(fixture, page, scenario === 'work-style-mobile-preview');
           steps.push('New-session default mode preview using the fixture preset registry.');
         } else if (accounts && first) {
-          await firstOpenCodeFlow(fixture, page, accounts, signedOnly ? 'signedOnly' : openCodeCapture);
-          if (openCodeCapture === 'picker') {
-            const menu = get('.oct-sel-menu').getBoundingClientRect();
-            report.picker = {x:menu.x,y:menu.y,width:menu.width,height:menu.height};
-            steps.push('Visible model menu at ' + [menu.x,menu.y,menu.width,menu.height].map(Math.round).join(', '));
-          }
-          steps.push(signedOnly ? 'Search providers and save a signed-in model without a separate account.'
-            : openCodeCapture ? 'OpenCode ' + openCodeCapture + ' with synthetic text-only models.'
-            : 'Enabled OpenCode from empty routes, refreshed, filtered, saved a model with its legacy binding. Verified reload and revocation.');
-        } else if (nativeText) {
-          await nativeTextFlow(fixture, page, nativeText, !!capture);
-          steps.push('Manual OpenCode text with exact model, independent consent and isolated offline transport.');
-        } else if (nativeLogin) {
-          await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
-          await nativeLoginFlow(fixture, page, accounts!, !!capture);
-          steps.push('OpenCode signed-in models, automatic discovery, shared routing switch, recovery, route constraints and pasted and dropped image attachments.');
+          check(!page.querySelector('[data-agent-tab=opencode]'), 'No built-in OpenCode tab');
+          button('+ OpenCode (ACP)', page).click();
+          await until(() => renderedText(page).includes('$ opencode acp'), 'ACP template filled in');
+          check(!!page.querySelector('[data-agent-tab=opencode]'), 'Added ACP agent has a tab');
+          equal(fixture.writes.length, 0, 'Adding a template only modifies the draft');
+          button(t('save'), page).click();
+          await until(() => fixture.writes.length === 1 && page.querySelector('[data-status=saved]'), 'ACP configuration saved');
+          const local = fixture.saved().localAgents!;
+          const spec = local.customAcpAgents?.find(agent => agent.id === 'opencode');
+          check(spec?.command === 'opencode' && spec.args.join(' ') === 'acp', 'Preset command persisted');
+          check(local.agents.opencode?.enabled && local.agents.opencode.autoParticipate === false, 'Automatic routing requires opt-in');
+          steps.push('OpenCode ACP preset saved with explicit routing.');
         } else if (accounts) {
-          await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
+          await until(() => page.querySelector('[data-agent-tab=codex][data-tab-tone=ready]'), 'saved Codex probe');
           await accountFlow(fixture, page, scenario, accounts);
-          if (scenario === 'accounts-verify') steps.push('Automatic native provider viewing and absence of legacy account controls.');
           steps.push('Production account components with offline host transport, safe submission and account state checks.');
         } else if (scenario === 'shared') {
           await sharedFlow(fixture, page);
@@ -746,14 +677,6 @@ export async function run(scenario: string) {
         await until(() => !button(t('scenarioFill'),page).disabled, 'discovery ready');
         if (scenario === 'narrow' || scenario === 'desktop') {
           const preview = await showPreview(page, t);
-          const expand = button(t('benchmarkToggleExpand'), page);
-          expand.focus();
-          expand.click();
-          await until(() => page.querySelector('.dtr-benchmark-board'), 'benchmark expansion');
-          equal(expand.getAttribute('aria-expanded'), 'true', 'Expansion exposed to assistive technology');
-          check(document.activeElement === expand, 'Benchmark disclosure lost focus');
-          expand.click();
-          await until(() => !page.querySelector('.dtr-benchmark-board'), 'benchmark collapse');
           for (const control of Array.from(page.querySelectorAll('[aria-controls]'))) {
             check(document.getElementById(control.getAttribute('aria-controls')!), 'Disclosure references a missing element');
           }
@@ -812,25 +735,12 @@ export async function run(scenario: string) {
 
 // This is an in-memory transport for the production components, never a real login or dispatch.
 const cxId = 'cx-' + '1'.repeat(32);
-const ocId = 'oc-' + '2'.repeat(32);
-const ocModel = 'opencode/big-pickle';
-const privateModel = 'opencode/review-pro';
-const editModel = 'opencode/fixture-code-free';
-const localId = 'oc-' + '8'.repeat(32);
-const secondZen = 'oc-' + '9'.repeat(32);
-const nativeRef = 'google-ai-plan/org/' + 'long-model-name-'.repeat(5) + 'preview';
-const localScope: OpenCodeLocalProvider = {
-  provider:'studio', source:'config', baseURL:'https://models.example.test/v1', models:['studio/org/model:variant'],
-};
 const fakeKey = 'fixture-only-opaque-value';
-export function accountService(writePreview = false, verify = false, signedOnly = false, nativeLogin = false) {
+function accountService() {
   const state = {
-    enabled: () => true, revoked: false,
-    actions: [] as string[], loginActions: [] as string[],
-    reject: false, rejectLogin: false, refreshes: 0, invalid: false, pendingStatus: false,
+    actions: [] as string[], refreshes: 0, invalid: false, pendingStatus: false,
     cli: 'managed' as 'managed' | 'local' | 'signed-out' | 'missing', loginBlock: '', ttl: 300_000,
     preview: undefined as undefined | { agent?: string; accountId?: string },
-    imageStart: undefined as undefined | { model: string; images: unknown[]; writeMode: string },
   };
   let activeCodex: null | {
     operationId: string;
@@ -843,12 +753,7 @@ export function accountService(writePreview = false, verify = false, signedOnly 
   } = null;
   const rows = {
     codex: [{ accountId: cxId, label: 'Work', enabled: true, busy: false }],
-    opencode: [{ accountId: ocId, label: 'Work', enabled: true, busy: false },
-      ...(verify ? [{accountId:secondZen,label:'Research',enabled:true,busy:false},
-        {accountId:localId,label:'studio',enabled:true,busy:false,explicitOnly:true,local:localScope}]
-        : [{accountId:'oc-' + '5'.repeat(32),label:'Extra',enabled:true,busy:false}])] as OpenCodeAccountList['accounts'],
   };
-  if (signedOnly) rows.opencode.length = 0;
   const operationId = '3'.repeat(32);
   function inventory() {
     const now = Date.now();
@@ -863,36 +768,6 @@ export function accountService(writePreview = false, verify = false, signedOnly 
           ...rows.codex.filter(r => r.enabled).map(r => ({ ...r, signedIn: true, quotaState: 'ok' }))] : [] },
       { id: 'agy', label: 'AGY', enabled: true, available: false, accounts: [], models: [], probedAt: now,
         manifest: BUILTIN_AGENT_MANIFESTS.agy },
-      !state.enabled() ? {id:'opencode', label:'OpenCode', enabled:false, available:false, models:[], probedAt:now}
-      : signedOnly ? {id:'opencode',label:'OpenCode',enabled:true,command:'/fixture/opencode',version:'2.5.1',
-        available:false,code:'opencode_model',models:[],probedAt:now,declared:{loadSession:true,httpMcp:true}}
-      : projectProbeStatus({ ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: true }, {
-        id: 'opencode', label: 'OpenCode', command: '/fixture/opencode', version: '2.5.1', enabled: true, available: true, verifiedMcpBridge: 'http',
-        declared: { loadSession: true, resume: true, httpMcp: true, image: !writePreview, fork: true },
-        accounts: [...rows.opencode.filter(r => r.enabled && !state.revoked).map(r => {
-          const paid = verify ? r.paidModels ?? [] : [{model:privateModel,expiresAt:now+60_000}];
-          return {accountId:r.accountId,label:r.label,origin:r.local ? 'local' as const : 'zen' as const,
-            explicitOnly:true as const,modelsComplete:true,
-            models:r.local?.models ?? [ocModel,...paid.map(g=>g.model),...(writePreview ? [editModel] : [])],
-            ...(!r.local && {zenPaidUntil:Object.fromEntries(paid.map(g=>[g.model,g.expiresAt]))})};
-        }),
-          ...(verify || signedOnly ? [] : [{accountId:localId,label:'Studio',origin:'local' as const,explicitOnly:true as const,
-            modelsComplete:true,models:['studio/alpha','studio/second']}])],
-        models: [
-          { id: ocModel, label: 'Big Pickle', efforts: [], openCode:{anonymous:true,price:'free'} },
-          ...(writePreview ? [
-            { id:editModel, label:'代码助手', efforts:[], imageInput:false, openCode:{anonymous:true,price:'free',nativeChat:true} as const },
-            { id:'opencode/fixture-read-free', label:'代码阅读', efforts:[], imageInput:false, openCode:{anonymous:true,price:'free'} as const },
-            ...Array.from({length:8},(_,i)=>({id:'opencode/fixture-text-'+i, label:'文本 '+i, efforts:[],
-              openCode:{anonymous:true,price:'free'} as const})),
-          ] : []),
-          { id: privateModel, label: 'Review Pro', efforts: [], openCode:{anonymous:false,price:'paid',origin:'zen'} },
-          ...(verify || signedOnly ? rows.opencode.flatMap(r => r.local?.models.map(id=>({id,label:id,efforts:[],
-            openCode:{anonymous:false,price:'unknown',origin:'local'} as const})) ?? []) : [
-            { id: 'studio/alpha', label: 'Alpha', efforts: [], openCode:{anonymous:false,price:'unknown',origin:'local'} as const },
-            { id: 'studio/second', label: 'Second', efforts: [], openCode:{anonymous:false,price:'unknown',origin:'local'} as const },
-          ]),
-        ], probedAt: now }),
     ] });
   }
   function handle(url: string, init?: RequestInit) {
@@ -901,75 +776,19 @@ export function accountService(writePreview = false, verify = false, signedOnly 
       if (target.searchParams.has('refresh')) state.refreshes++;
       return inventory();
     }
-    if (nativeLogin && target.pathname === '/api/octopus/runs/start') {
-      state.imageStart = JSON.parse(String(init?.body));
-      return Response.json({ ok: false, error: 'Offline fixture' }, { status: 409 });
-    }
     if (target.pathname === '/api/octopus/routing/preview') {
       state.preview = JSON.parse(String(init?.body));
       return Response.json({ ok: true, selection: { agent: 'codex', agentLabel: 'Codex', accountId: cxId,
         model: 'gpt-5', writeBoundary: 'read-only', approvalPolicy: 'auto', explanation: { summary: 'Selected ' + cxId, excluded: [] } } });
     }
-    if (target.pathname === '/api/octopus/opencode/providers') {
-      state.actions.push('readProviders');
-      equal(JSON.parse(String(init?.body)), {action:'readProviders'}, 'One catalog read');
-      if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.mode !== 'same-origin' ||
-          init.cache !== 'no-store' || init.redirect !== 'error' || target.search || target.hash) state.invalid = true;
-      if (state.reject) return Response.json({ error: fakeKey }, { status: 409 });
-      if (nativeLogin) {
-        return Response.json({
-          partial: false,
-          textEnabled: true,
-          sources: [
-            { integration: 'google-ai-plan', oauth: 1, keys: 0, env: 0, providers: ['google-ai-plan'],
-              models: [{ ref: 'google-ai-plan/gemini-4-neon', text: true, image: true, tools: true, reasoning: true, enabled: true }] },
-            { integration: 'google', oauth: 0, keys: 1, env: 0, providers: ['google'],
-              models: [{ ref: 'google/gemini-4-neon', text: true, image: false, tools: true, reasoning: true, enabled: true, textOffer: '1'.repeat(48) }] },
-            { integration: 'anthropic', oauth: 1, keys: 0, env: 0, providers: ['anthropic'],
-              models: [{ ref: 'anthropic/claude-sonnet', text: true, image: false, tools: true, reasoning: true, enabled: true }] },
-            { integration: 'studio', oauth: 0, keys: 1, env: 0, providers: ['studio'],
-              models: [{ ref: localScope.models[0]!, text: true, image: false, tools: false, reasoning: false, enabled: true }] },
-            { integration: 'envonly', oauth: 0, keys: 0, env: 2, providers: ['envonly'],
-              models: [{ ref: 'envonly/hidden', text: true, image: false, tools: false, reasoning: false, enabled: true }] },
-            { integration: 'disconnected', oauth: 0, keys: 0, env: 0, providers: ['disconnected'],
-              models: [{ ref: 'disconnected/hidden', text: true, image: false, tools: false, reasoning: false, enabled: true }] },
-            { integration: 'opencode', oauth: 0, keys: 1, env: 0, providers: ['opencode'],
-              models: [ocModel, privateModel].map(ref => ({ ref, text: true, image: true, tools: true, reasoning: true, enabled: true })) },
-          ],
-        });
-      }
-      return Response.json({partial:false, sources:[{integration:'google-ai-plan', oauth:2, keys:1, env:0, providers:['google-ai-plan'],
-        models:[{ref:nativeRef, text:true, image:true, tools:true, reasoning:false, enabled:true}]},
-        {integration:'opencode',oauth:0,keys:1,env:0,providers:['opencode'],models:[ocModel, privateModel].map(ref =>
-          ({ref, text:true, image:true, tools:true, reasoning:true, enabled:true}))}]});
-    }
-    if (target.pathname === '/api/octopus/opencode/native-login') {
-      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      state.loginActions.push(String(body.action));
-      if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.mode !== 'same-origin' ||
-          init.cache !== 'no-store' || init.redirect !== 'error' || target.search || target.hash) state.invalid = true;
-      check(body.action === 'status' || body.action === 'refresh', 'Only query the current OpenCode login');
-      if (state.rejectLogin) return Response.json({ error: 'opencode_service', reason: 'timeout', message: fakeKey }, { status: 409 });
-      const enabled = state.enabled() && (nativeLogin || signedOnly);
-      return Response.json({ enabled,
-        ...(nativeLogin && enabled && { capabilities: [{ model: 'google-ai-plan/gemini-4-neon', image: true, efforts: [] }] }),
-        providers: enabled ? ['google-ai-plan', 'google', 'anthropic'] : [],
-        models: enabled ? ['google-ai-plan/gemini-4-neon', 'google/gemini-4-neon', 'anthropic/claude-sonnet'] : [],
-      });
-    }
-    const agent = (['codex', 'opencode'] as const).find(id => target.pathname === '/api/octopus/accounts/' + id);
-    if (!agent) return;
+    if (target.pathname !== '/api/octopus/accounts/codex') return;
+    const agent = 'codex';
     const body = JSON.parse(String(init?.body));
     state.actions.push(agent + '/' + body.action);
     if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.cache !== 'no-store' || init.redirect !== 'error'
         || target.search || target.hash || Object.hasOwn(body, 'apiKey')) state.invalid = true;
-    if (agent === 'opencode' && body.action === 'hasBindings') {
-      equal(body, {action:'hasBindings'}, 'Only check for existing bindings');
-      return Response.json({hasBindings:rows.opencode.length > 0});
-    }
     if (body.action === 'start' && state.loginBlock)
       return Response.json({ error: state.loginBlock, message: fakeKey }, { status: 409 });
-    if (state.reject) return Response.json({ error: fakeKey }, { status: 409 });
     if (agent === 'codex' && body.action === 'isolatedStatus') {
       return Response.json({ home: '/fixture/isolated-homes/codex', signedIn: false });
     }
@@ -996,53 +815,25 @@ export function accountService(writePreview = false, verify = false, signedOnly 
       if (body.action === 'status') rows.codex.push({ accountId: 'cx-' + '4'.repeat(32), label: 'Extra', enabled: true, busy: false });
       return Response.json({ status: body.action === 'cancel' ? 'cancelled' : 'succeeded', phase: 'completed' });
     }
-    if (verify && agent === 'opencode' && (body.action === 'grantPaid' || body.action === 'revokePaid')) {
-      const grant = body.action === 'grantPaid';
-      equal(body,{action:body.action,accountId:secondZen,model:privateModel,...(grant && {confirmCharges:true})},
-        'Only the named Zen identity and exact model can change');
-      const target = rows.opencode.find(row => row.accountId === secondZen)!;
-      target.paidModels = grant ? [{model:privateModel,expiresAt:Date.now()+86_400_000}] : [];
-    } else if (body.action !== 'list') {
+    if (body.action !== 'list') {
       const item = rows[agent].find(r => r.accountId === body.accountId);
       if (!item) state.invalid = true;
       else if (body.action === 'rename') item.label = body.label;
       else if (body.action === 'setEnabled') item.enabled = body.enabled;
       else if (body.action === 'remove') {
-        if (verify) equal(body,{action:'remove',accountId:localId},'Revoke only the existing local binding');
         rows[agent].splice(rows[agent].findIndex(r => r.accountId === body.accountId), 1);
       }
       else state.invalid = true;
     }
-    return Response.json({ accounts: rows[agent], limit: 8, canGrantPaid: true });
+    return Response.json({ accounts: rows[agent], limit: 8 });
   }
   return { state, handle };
-}
-
-async function searchNative(panel: HTMLElement) {
-  const search = get<HTMLInputElement>('input[type=search]', panel);
-  check(search.labels?.length && search.labels[0]!.textContent?.trim(), 'Native search has a visible label');
-  const filter = (value: string) => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, value);
-    search.dispatchEvent(new Event('input', { bubbles: true }));
-  };
-  search.focus();
-  filter('GOOGLE-AI-PLAN');
-  await until(() => renderedText(panel).includes(nativeRef) && !panel.textContent?.includes(ocModel), 'Search by native provider');
-  filter('review-pro');
-  await until(() => renderedText(panel).includes(privateModel) && !panel.textContent?.includes(nativeRef), 'Search by native model');
-  check(/推理|Reasoning/.test(renderedText(panel)), 'Matching model shows its declared capabilities');
-  filter('no-match');
-  await until(() => !panel.querySelector('details') && /未找到匹配|No matching/.test(renderedText(panel)), 'Announced empty results');
-  press(search, 'Escape');
-  await until(() => search.isConnected && !search.value && panel.querySelectorAll('details').length === 2, 'Escape restores the native list');
-  check(document.activeElement === search, 'Filtering preserves keyboard focus');
 }
 
 async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string, mock: ReturnType<typeof accountService>) {
   const { state } = mock;
   const { t } = fixture;
   const codex = () => get('[data-agent-id=codex]', page);
-  const openCode = () => get('[data-agent-id=opencode]', page);
   const selectTab = async (id: string) => {
     const trigger = get(`[data-agent-tab=${id}]`, page);
     if (trigger.getAttribute('aria-selected') !== 'true') {
@@ -1078,40 +869,12 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
     check(list.getBoundingClientRect().height > 0, 'Executor list visible');
     return;
   }
-  await selectTab('opencode');
-  check(!openCode().querySelector('[data-auto-agent], [data-write-grant]') && openCode().querySelector('.dtr-agent-advanced'),
-    'Agents and accounts has advanced controls without duplicate permissions');
-  click(openCode(), t('agentViewProviders'));
-  check(!openCode().querySelector('[data-existing-bindings]'), 'No legacy binding panel');
-  await until(() => openCode().querySelector('.dtr-providers'), 'Provider panel mounted');
-  let panel = get('.dtr-providers', openCode());
-  check(!openCode().querySelector('input[type=password]'), 'OpenCode owns login');
-  await until(() => panel.textContent?.includes(nativeRef), 'full native model ID');
-  equal([...state.actions].sort(), ['readProviders'], 'Opening loads the catalog once');
-  equal(panel.querySelectorAll('input[type=checkbox]').length, 0, 'No extra provider permissions');
-  check(!panel.querySelector('input:not([type=search]):not([type=checkbox]),select,[role=combobox]') && !fixture.writes.length, 'No implicit bindings');
-  if (scenario === 'accounts-http') {
-    check(!state.invalid && !renderedText(panel).includes('HTTPS'), 'Same-origin HTTP supports explicit provider reads');
+  if (scenario !== 'accounts') {
+    const panel = await manage(codex());
+    check(!state.invalid && count('codex/list') === 1, 'Same-origin account listing');
+    check(page.scrollWidth <= page.clientWidth + 1 && panel.scrollWidth <= panel.clientWidth + 1, 'Account settings fit the viewport');
     return;
   }
-  await searchNative(panel);
-  equal([...state.actions].sort(), ['readProviders'], 'Filtering stays local');
-  get('summary', panel).click();
-  if (scenario.includes('narrow') || scenario.includes('mobile') || scenario.includes('preview')) {
-    panel.scrollIntoView({block:'center'});
-    check(page.scrollWidth <= page.clientWidth + 1 && panel.scrollWidth <= panel.clientWidth + 1, 'Long provider name wraps');
-    return;
-  }
-  click(openCode(), t('agentCloseProviders'));
-  await until(() => !panel.isConnected, 'Close provider results');
-  click(openCode(), t('agentViewProviders'));
-  await until(() => openCode().querySelector('.dtr-providers'), 'Reload native providers');
-  panel = get('.dtr-providers', openCode());
-  await until(() => panel.textContent?.includes(nativeRef) && count('readProviders') === 2, 'Reopening refreshes the catalog');
-  check(!openCode().querySelector('[data-accounts=opencode]'), 'No account data before opening legacy controls');
-  equal(state.actions,['readProviders','readProviders'],'Only the native provider endpoint is used');
-  if (scenario === 'accounts-verify') return;
-  await selectTab('codex');
   let cx = await manage(codex());
   const start = async () => {
     const form = await edit(cx, 'Add account');
@@ -1209,7 +972,7 @@ async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: Re
   get<HTMLDetailsElement>('.dtr-editor > details.dtr-section:has(.oct-sim-notice)', main).open = true;
   const submit = button(t('octopusSimulate'), form);
   await choose(button(t('octopusAccount'), form), 'Codex · Work', labels => {
-    check(labels.includes('Codex · Extra') && labels.includes('OpenCode · Extra'), 'Disambiguate matching executor labels');
+    check(labels.includes('Codex · Extra'), 'The newly added managed account is available');
     check(!labels.some(s => /Blank fixture|Implicit fixture|cx-|oc-|^$/.test(s)), 'Never offer an opaque or implicit account');
   });
   await until(() => !submit.disabled, 'pinned simulation available');
@@ -1218,12 +981,6 @@ async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: Re
     'simulation result rendered for the selected account');
   check(state.preview?.agent === 'codex' && state.preview?.accountId === cxId, 'Pin includes matching executor');
   check(!renderedText(form).includes(cxId), 'No opaque identifier in simulation');
-  await choose(button(t('octopusExecutor'), form), 'OpenCode');
-  check(submit.disabled && form.querySelector('[role=alert]'), 'Switching executor cannot replace a pin');
-  await choose(button(t('routeLegacyBinding'), form), t('routeKeylessDefault'));
-  check(!submit.disabled, 'Explicitly clearing restores default dispatch');
-  await choose(button(t('octopusExecutor'), form), 'Codex');
-  await choose(button(t('octopusAccount'), form), 'Codex · Work');
   const accounts = get('[data-accounts=codex]', page);
   button('Disable', accounts).click();
   await until(() => accounts.querySelector('.dtr-account-edit'), 'disable pinned account');
@@ -1232,7 +989,7 @@ async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: Re
   check(!renderedText(form).includes(cxId), 'Stale pin retains its readable label');
   const scenario = get('.dtr-scenario-row:not(.dtr-scenario-head)', main);
   const primary = get('.dtr-scenario-cell', scenario);
-  await choose(get('[role=combobox]', primary), 'OpenCode / ' + ocModel);
+  await choose(get('[role=combobox]', primary), 'Codex / gpt-5');
   await until(() => primary.querySelectorAll('[role=combobox]').length === 2, 'separate account selector for chosen model');
   await choose(primary.querySelectorAll<HTMLElement>('[role=combobox]')[1]!, 'Extra');
   equal(fixture.writes.length, 0, 'Picker changes are drafts');
@@ -1240,440 +997,6 @@ async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: Re
   button(t('save'), main).click();
   await until(() => fixture.writes.length === 1, 'scenario pin persisted');
   const pinned = fixture.saved().scenarioRoutes?.['frontend-visual']?.primary;
-  check(pinned?.channel === 'local' && pinned.agent === 'opencode' && pinned.accountId === 'oc-' + '5'.repeat(32), 'Persisted named account');
+  check(pinned?.channel === 'local' && pinned.agent === 'codex' && pinned.accountId === 'cx-' + '4'.repeat(32), 'Persisted named account');
   check(!JSON.stringify(fixture.writes).includes(fakeKey), 'No key in settings writes');
-}
-
-async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }: ReturnType<typeof accountService>,
-  capture?: 'picker' | 'access' | 'signedOnly') {
-  const { t, saved } = fixture;
-  const save = async () => {
-    const next = fixture.writes.length + 1;
-    await until(() => !button(t('save'), page).disabled, 'valid draft');
-    button(t('save'), page).click();
-    await until(() => fixture.writes.length === next && page.querySelector('[data-status=saved]'), 'settings persisted');
-  };
-  const primary = () => get('.dtr-scenario-row:not(.dtr-scenario-head) .dtr-scenario-cell', page);
-  const model = () => get<HTMLButtonElement>('[role=combobox]', primary());
-  const options = () => Array.from(document.querySelectorAll<HTMLElement>('.oct-sel-option'));
-  const auto = (id = 'opencode') => get<HTMLInputElement>(`.dtr-participants input[data-auto-agent="${id}"]`, page);
-  equal([...page.querySelectorAll<HTMLInputElement>('[data-auto-agent]')].map(node => [node.dataset.autoAgent,node.checked,node.disabled]),
-    [['codex',true,false],['agy',true,false],['opencode',false,true]], 'One automatic routing list, with compatible defaults');
-  equal([...page.querySelectorAll<HTMLElement>('[data-write-agent]')].map(node=>node.dataset.writeAgent),
-    ['codex','agy','opencode'], 'All executors show policy applicability');
-  check(!saved().scenarioRoutes && !saved().localAgents, 'Start with no configured executors or routes');
-  get('[data-agent-tab=opencode]', page).click();
-  await until(() => page.querySelector('[data-agent-id=opencode] [role=switch][aria-checked=false]'), 'OpenCode off by default');
-  get('[data-agent-id=opencode] [role=switch]', page).click();
-  await save();
-  check(state.enabled() && !saved().scenarioRoutes && !auto().checked, 'Enable alone does not create routes or opt in');
-  await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'OpenCode discovered after enable');
-  const refresh = async () => {
-    const count = state.refreshes;
-    button(t('routeRefresh'), page).click();
-    await until(() => state.refreshes > count && !button(t('routeRefresh'), page).disabled, 'fresh status');
-  };
-  await refresh();
-  if (capture === 'signedOnly') {
-    const card = get('[data-agent-id=opencode]', page);
-    // The routing refresh button and the agent card subscribe separately.
-    await until(() => card.querySelector('.dtr-controlled-models summary'), 'Live signed-in catalog on the agent card');
-    const dispatch = get('.dtr-controlled-models', card);
-    get('summary', dispatch).click();
-    check(renderedText(dispatch).includes('anthropic/claude-sonnet') && !dispatch.textContent?.includes('opencode/'),
-      'Only eligible signed-in models are listed before viewing native providers');
-    button(t('agentViewProviders'), card).click();
-    check(!state.actions.includes('opencode/hasBindings'), 'No request to retired account endpoint');
-    await until(() => card.querySelector('.dtr-providers'), 'Provider panel mounted');
-    const native = get('.dtr-providers', card);
-    await until(() => native.querySelector('input[type=search]'), 'Native catalog loaded');
-    await searchNative(native);
-    equal([...state.actions].sort(), ['readProviders'], 'One read with no account operations');
-    check(!card.querySelector('[data-existing-bindings],[data-accounts],input[type=password]') &&
-      !/Add account|Bind local|Select a compatible/.test(renderedText(card)), 'No account prompt without legacy records');
-    check(!dispatch.textContent?.includes('opencode/') && !dispatch.textContent?.includes(nativeRef),
-      'Same-name native models do not confer eligibility');
-    button('Go to Scenario routing', dispatch).click();
-    model().click();
-    await until(() => options().some(o => renderedText(o).includes('anthropic/claude-sonnet')), 'Signed-in model in existing picker');
-    check(!options().some(o => renderedText(o).includes(privateModel) || renderedText(o).includes(nativeRef)),
-      'No native or unauthorized Zen option');
-    options().find(o => renderedText(o).includes('anthropic/claude-sonnet'))!.click();
-    await until(() => renderedText(primary()).includes('anthropic/claude-sonnet'), 'Selected full provider/model ID');
-    equal(primary().querySelectorAll('[role=combobox]').length, 1, 'No account selector');
-    await save();
-    equal(saved().scenarioRoutes, {'frontend-visual':{primary:{channel:'local',agent:'opencode',model:'anthropic/claude-sonnet'}}},
-      'Signed-in route is saved without accountId');
-    check(!state.invalid && fixture.writes.length === 2 && !JSON.stringify(fixture.writes).includes(nativeRef),
-      'No implicit writes or native data in settings');
-    return;
-  }
-  if (capture) {
-    const mobile = capture === 'access';
-    const policy = t(mobile ? 'localAgentsWritePolicyDirect' : 'localAgentsWritePolicyWorktree');
-    const radio = Array.from(page.querySelectorAll<HTMLButtonElement>('.dtr-local-write-grid [role=radio]'))
-      .find(node => get('.dtr-mode-title',node).textContent === policy);
-    check(radio, 'Write policy control available');
-    radio.click();
-    const access = get('[data-write-agent=opencode]', page);
-    await until(() => radio.getAttribute('aria-checked') === 'true', 'Global write policy selected');
-    check(!access.querySelector('input'), 'OpenCode follows the global write policy');
-    auto().click();
-    await until(() => auto().checked, 'shared automatic routing setting');
-    await save();
-    equal(saved().localAgents?.writePolicy, mobile ? 'workspace-write' : 'worktree', 'Global write policy persisted');
-    if (mobile) {
-      equal(innerWidth,360,'Mobile access viewport');
-      get('.dtr-local-write-grid', page).scrollIntoView({block:'start',behavior:'instant'});
-      if (access.getBoundingClientRect().bottom > get('.dtr-footer',page).getBoundingClientRect().top)
-        access.scrollIntoView({block:'center',behavior:'instant'});
-      check(visible(access) && page.scrollWidth <= page.clientWidth + 1,'Visible mobile write status without overflow');
-      return;
-    }
-    const positionPicker = async () => {
-      const trigger = model();
-      page.scrollTop += trigger.getBoundingClientRect().top - Math.round(innerHeight * 0.32);
-      await until(() => hitVisible(trigger), 'model trigger positioned inside the settings viewport');
-    };
-    const hitVisible = (node:HTMLElement) => {
-      const r = node.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth &&
-        node.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
-    };
-    const editOption = () => options().find(row => renderedText(row).includes(editModel));
-    await positionPicker();
-    model().click();
-    await until(() => editOption(), 'synthetic OpenCode edit option');
-    editOption()!.click();
-    await until(() => renderedText(primary()).includes(t('ocTreeTurn')) && renderedText(primary()).includes(t('routeKeylessDefault')),
-      'signedOnly worktree selection with separate account control');
-    await positionPicker();
-    model().click();
-    await until(() => editOption(), 'reopen selected model');
-    const filters = get('.oct-sel-filters');
-    const zen = button('OpenCode · opencode', filters);
-    if (innerWidth <= 360) {
-      check(filters.scrollWidth > filters.clientWidth, 'Provider tabs can scroll on mobile');
-      filters.scrollLeft = filters.scrollWidth;
-      check(filters.scrollLeft > 0, 'Provider bar scrolls horizontally');
-      button('OpenCode · studio',filters).click();
-      await until(() => options().length === 2 && options().every(row=>renderedText(row).includes('studio/')), 'mobile provider switch');
-    }
-    zen.click();
-    await until(() => zen.getAttribute('aria-pressed') === 'true' && hitVisible(zen) && !!editOption(), 'selected filter visible');
-    const list = get('.oct-sel-list');
-    check(list.scrollHeight > list.clientHeight, 'long model list is scrollable');
-    list.scrollTop = list.scrollHeight;
-    check(list.scrollTop > 0, 'model list scrolls independently');
-    const search = get<HTMLInputElement>('.oct-sel-search-input');
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(search,'代码');
-    search.dispatchEvent(new Event('input',{bubbles:true}));
-    await until(() => options().length === 2 && editOption()?.getAttribute('aria-selected') === 'true', 'filtered selected edit model');
-    check(options().some(row=>renderedText(row).includes(t('ocWriteCapable'))) &&
-      options().some(row=>renderedText(row).includes(t('localAgentsReadOnlyTag'))), 'Write and read-only model labels');
-    // Wait for React effects and popover sizing before allowing a screenshot.
-    const menu = get('.oct-sel-menu');
-    const ready = () => {
-      const r = menu.getBoundingClientRect();
-      const anchor = model().getBoundingClientRect();
-      const gap = Math.min(Math.abs(r.top-anchor.bottom),Math.abs(r.bottom-anchor.top));
-      return r.width >= 280 && r.height >= 140 && gap <= 9 && getComputedStyle(menu).opacity === '1' &&
-        [model(),menu,search,zen,...options()].every(hitVisible) && search.value === '代码' &&
-        zen.getAttribute('aria-pressed') === 'true' && editOption()?.getAttribute('aria-selected') === 'true';
-    };
-    await until(ready,'visible, anchored picker with search, provider and selected model');
-    const rect = menu.getBoundingClientRect();
-    await new Promise(resolve => setTimeout(resolve,160));
-    const final = menu.getBoundingClientRect();
-    check(ready() && Math.abs(final.y-rect.y)<1 && Math.abs(final.x-rect.x)<1,'Stable screenshot geometry');
-    return;
-  }
-  const policy = (key: Parameters<Translate>[0]) => Array.from(page.querySelectorAll<HTMLButtonElement>('.dtr-local-write-grid [role=radio]'))
-    .find(node => get('.dtr-mode-title',node).textContent === t(key))!;
-  for (const [label, mode] of [
-    ['localAgentsWritePolicyWorktree','worktree'],
-    ['localAgentsWritePolicyDirect','workspace-write'],
-    ['localAgentsWritePolicyReadOnly','read-only'],
-  ] as const) {
-    policy(label).click();
-    await until(() => policy(label).getAttribute('aria-checked') === 'true', 'Global policy ' + mode);
-    const row = get('[data-write-agent=opencode]',page);
-    check(!row.querySelector('input'), 'No separate OpenCode write controls');
-    equal(renderedText(get('[role=status]',row)), renderedText(get('[data-write-agent=codex] [role=status]',page)),
-      'OpenCode and Codex show the same write policy');
-    await save();
-    equal(saved().localAgents?.writePolicy, mode, 'Global policy saved');
-    check(!/nativeWrite|directWrite/.test(JSON.stringify(saved().localAgents?.agents.opencode)), 'No agent-specific flags');
-  }
-  for (const id of ['codex','agy']) {
-    const input = auto(id);
-    input.focus();
-    input.click();
-    await until(() => !auto(id).checked && document.activeElement === input, id + ' opt-out and stable focus');
-  }
-  equal(renderedText(get('.dtr-status',page)), t('dirtySectionsPrefix', { sections: t('octopusRouting') }), 'Participation changes only routing');
-  model().click();
-  await until(() => options().some(row => renderedText(row).includes(privateModel)), 'discovery supplied the new model');
-  button('OpenCode · studio', get('.oct-sel-filters')).click();
-  await until(() => options().length === 2 && options().every(row => renderedText(row).includes('studio/')), 'filter by actual provider');
-  check(options().some(row => renderedText(row).includes(t('routeUnknownPrice'))), 'Unknown price shown');
-  button('OpenCode · opencode', get('.oct-sel-filters')).click();
-  await until(() => options().some(row => renderedText(row).includes(privateModel)), 'switch to Zen models');
-  const search = get<HTMLInputElement>('.oct-sel-search-input');
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'REVIEW PRO');
-  search.dispatchEvent(new Event('input', {bubbles:true}));
-  await until(() => options().length === 1 && renderedText(options()[0]!).includes(privateModel), 'case-insensitive label search');
-  check([t('routePaid'),t('routeAccountOnly')].every(text => renderedText(options()[0]!).includes(text)), 'Account and price shown');
-  options()[0]!.click();
-  await until(() => primary().querySelectorAll('[role=combobox]').length === 2, 'account picker appeared');
-  check(button(t('save'), page).disabled && renderedText(primary()).includes(t('routeNeedsAccount')), 'No implicit pin for a paid model');
-  primary().querySelectorAll<HTMLElement>('[role=combobox]')[1]!.click();
-  await until(() => options().some(row => renderedText(row).includes('Work')), 'compatible accounts');
-  options().find(row => renderedText(row).includes('Work'))!.click();
-  await until(() => renderedText(primary()).includes('Work') && !button(t('save'), page).disabled, 'account binding staged');
-  auto().click();
-  await until(() => auto().checked, 'opt-in staged');
-  await save();
-  equal(saved().scenarioRoutes, {'frontend-visual':{primary:{channel:'local', agent:'opencode', model:privateModel, accountId:ocId}}}, 'Exact persisted route');
-  check(saved().localAgents?.agents.opencode?.autoParticipate, 'Independent opt-in saved');
-  fixture.unmount('fixture');
-  fixture.mount('fixture', 'settings.section');
-  await until(() => page.querySelector('.oct-launch > details > summary'), 'reopen settings');
-  get('.oct-launch > details > summary', page).click();
-  await until(() => page.querySelector('.dtr-scenario-cell') && renderedText(primary()).includes('Work'), 'binding restored');
-  check(auto().checked && renderedText(model()).includes(privateModel), 'selection restored after remount');
-  for (const id of ['codex','agy']) {
-    check(!auto(id).checked && saved().localAgents?.agents[id]?.autoParticipate === false, id + ' opt-out survives remount');
-  }
-  const writesBeforeRefresh = fixture.writes.length;
-  state.revoked = true;
-  await refresh();
-  await until(() => renderedText(primary()).includes(t('routeStaleBinding')), 'Revoked binding stays visible');
-  check(!renderedText(primary()).includes(ocId), 'No opaque account ID in stale binding');
-  equal(fixture.writes.length, writesBeforeRefresh, 'Refresh never replaces a binding');
-}
-
-// Exact owner endpoint only. These cases never call a provider or mount an
-// OpenCode process. The existing deny-by-default browser transport stays active.
-function nativeTextService() {
-  const model = 'groq/openai/gpt-oss-120b';
-  const prompt = '  Summarize in one line.\n保留正文与空格。  ';
-  const reply = 'Synthetic answer · <b>plain text</b>';
-  const actions: string[] = [];
-  let stopped = false;
-  let ticket = '';
-  const refs = ['google/gemini-4-neon', 'deepseek/deepseek-v4-pro', model, 'mistral/mistral-large-latest',
-    'google-ai-plan/gemini-4-neon'];
-  function handle(init?: RequestInit) {
-    equal([init?.method,init?.mode,init?.credentials,init?.redirect,init?.cache],
-      ['POST','same-origin','same-origin','error','no-store'], 'Native text owner transport');
-    const body = JSON.parse(String(init?.body));
-    actions.push(body.action);
-    if (body.action === 'readProviders') {
-      equal(body,{action:'readProviders'},'No task data in discovery');
-      return Response.json({textEnabled:true,partial:false,sources:refs.map((ref,i) => {
-        const integration = ref.split('/')[0]!;
-        const oauth = integration === 'google-ai-plan';
-        return {integration,providers:[integration],keys:oauth ? 0 : 1,oauth:oauth ? 1 : 0,env:0,
-          models:[{ref,text:true,enabled:true,tools:true,image:false,reasoning:true,
-            ...(!oauth && {textOffer:String(i+1).repeat(48)})}]};
-      })});
-    }
-    if (body.action === 'prepareText') {
-      equal(body,{action:'prepareText',review:true,offer:'3'.repeat(48),model,prompt},'Review the exact task');
-      ticket = (stopped ? 'b' : 'a').repeat(48);
-      return Response.json({model,ticket,expiresAt:Date.now()+60_000});
-    }
-    check(!!ticket, 'No replay');
-    equal(body,{action:'sendText',model,prompt,ticket,confirmSend:true,allowRetries:true,acceptMultipleCharges:true},
-      'One reviewed text with both confirmations');
-    ticket = '';
-    if (stopped) return Response.json({text:reply});
-    return new Promise<Response>((_, reject) => {
-      init!.signal!.addEventListener('abort', () => {
-        stopped = true;
-        reject(new DOMException('Cancelled', 'AbortError'));
-      }, {once:true});
-    });
-  }
-  return {model,prompt,reply,actions,handle};
-}
-
-async function nativeTextFlow(fixture:Fixture, page:HTMLElement, service:ReturnType<typeof nativeTextService>, capture:boolean) {
-  const zh = fixture.t('language') === 'zh';
-  await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'Saved OpenCode status');
-  const tab = get('[data-agent-tab=opencode]', page);
-  if (tab.getAttribute('aria-selected') !== 'true') tab.click();
-  await until(() => page.querySelector('[data-agent-id=opencode]'), 'OpenCode panel');
-  const card = get('[data-agent-id=opencode]', page);
-  button(fixture.t('agentViewProviders'), card).click();
-  await until(() => card.querySelector('.dtr-providers'), 'Provider view');
-  for (const stop of [true,false]) {
-    await until(() => card.querySelectorAll('.dtr-provider-list details').length === 5, 'Native catalog');
-    const list = get('.dtr-provider-list', card);
-    equal(list.querySelectorAll('button').length,4,'Only the four verified key sources have actions');
-    const group = Array.from(list.querySelectorAll('details')).find(el => el.textContent?.includes(service.model))!;
-    get('summary',group).click();
-    button((zh ? '单次文本' : 'One-time text') + ' · ' + service.model,group).click();
-    await until(() => card.querySelector('.dtr-native-text textarea'), 'One-time text editor');
-    const task = get('.dtr-native-text', card);
-    const input = get<HTMLTextAreaElement>('textarea',task);
-    const review = button(zh ? '核对发送内容' : 'Review text',task);
-    check(review.disabled && !input.value,'Empty text cannot proceed');
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(input, service.prompt);
-    input.dispatchEvent(new Event('input',{bubbles:true}));
-    await until(() => !review.disabled,'Valid synthetic text');
-    review.click();
-    await until(() => task.querySelectorAll('input[type=checkbox]').length === 2,'Distinct confirmations');
-    check(get<HTMLTextAreaElement>('textarea',task).readOnly && get<HTMLTextAreaElement>('textarea',task).value === service.prompt,
-      'Review preserves all whitespace');
-    check(renderedText(task).includes(service.model) && renderedText(task).includes('Groq') &&
-      /3 次|3 times/.test(renderedText(task)), 'Model, destination and retry scope');
-    const [retry, charges] = Array.from(task.querySelectorAll<HTMLInputElement>('input[type=checkbox]'));
-    const send = button(zh ? '确认发送本次任务' : 'Confirm and send this task',task);
-    check(send.disabled && !retry!.checked && !charges!.checked, 'Fresh consent required');
-    retry!.click();
-    check(send.disabled, 'One checkbox cannot authorize a request');
-    charges!.click();
-    await until(() => !send.disabled,'Ready to send after both consents');
-    check(task.scrollWidth <= task.clientWidth + 1 && page.scrollWidth <= page.clientWidth + 1, 'Text controls fit viewport');
-    const sendRect = send.getBoundingClientRect();
-    check(sendRect.top >= 0 && sendRect.bottom <= Math.min(innerHeight, get('.dtr-footer',page).getBoundingClientRect().top),
-      'Confirm and send must be visible above the sticky settings footer');
-    if (capture) return;
-    send.click();
-    if (stop) {
-      await until(() => task.querySelector('[role=status]') && !task.querySelector('textarea'), 'Send started');
-      const stopButton = button(zh ? '中止' : 'Stop',task);
-      if (innerWidth <= 390) press(stopButton, 'Escape');
-      else stopButton.click();
-      await until(() => /结果未知|Outcome unknown/.test(renderedText(task)),'Stopping warns about possible charges');
-      check(task.isConnected && !task.querySelector('textarea'), 'Cancellation stays visible without exposing the prompt');
-    } else {
-      await until(() => task.querySelector<HTMLTextAreaElement>('textarea')?.value === service.reply, 'Plain-text result');
-      check(!task.querySelector('b') && !button(zh ? '复制结果' : 'Copy result',task).disabled, 'Copyable escaped text');
-    }
-    button(zh ? '关闭并清除' : 'Close and clear',task).click();
-    await until(() => !task.isConnected && card.querySelector('.dtr-providers'), 'Close and clear');
-    await until(() => card.querySelector('.dtr-provider-list'), 'Reload after closing text task');
-    check(!card.querySelector('.dtr-native-text') && !card.textContent?.includes(service.reply), 'No previous text or reply');
-  }
-  equal(service.actions,['readProviders','prepareText','sendText','readProviders','prepareText','sendText','readProviders'],
-    'Each attempt needs a new review. No retry after cancellation.');
-  equal(fixture.writes.length,0,'No settings changes');
-}
-
-async function nativeLoginFlow(fixture: Fixture, page: HTMLElement, mock: ReturnType<typeof accountService>, capture: boolean) {
-  const { state } = mock;
-  const { t } = fixture;
-  const zh = t('language') === 'zh';
-  const tab = get('[data-agent-tab=opencode]', page);
-  if (tab.getAttribute('aria-selected') !== 'true') tab.click();
-  await until(() => page.querySelector('[data-agent-id=opencode]'), 'OpenCode panel');
-  const card = get('[data-agent-id=opencode]', page);
-  await until(() => card.querySelector('.dtr-controlled-models')?.textContent?.includes('anthropic/claude-sonnet'),
-    'Signed-in choices appear without opening providers');
-  const dispatch = get('.dtr-controlled-models', card);
-  equal(state.actions, [], 'The detailed catalog waits for the panel');
-  button(t('agentViewProviders'), card).click();
-  await until(() => card.querySelectorAll('.dtr-provider-item').length === 7, 'All sources loaded automatically');
-  const panel = get('.dtr-providers', card);
-  const itemFor = (name: string) => Array.from(panel.querySelectorAll<HTMLElement>('.dtr-provider-item'))
-    .find(el => el.querySelector('summary bdi')?.textContent === name)!;
-  check(!panel.querySelector('input[type=checkbox]') && !panel.querySelector('[role=combobox]'),
-    'No separate permissions or automatic provider selection');
-  check(!itemFor('google-ai-plan').querySelector('button') && !!itemFor('google').querySelector('button'),
-    'Only the API key model can send one-time text');
-  check(!/envonly|disconnected/.test(dispatch.textContent ?? ''), 'Only verified models enter dispatch');
-  check(renderedText(page).includes(t('routeOpenCodeLimit')), 'Automatic routing explains possible charges');
-  const planEntry = Array.from(dispatch.querySelectorAll('bdi')).find(el => el.textContent === 'google-ai-plan/gemini-4-neon');
-  check(planEntry?.parentElement?.textContent?.includes(t('routeNativeLogin')) && !planEntry.parentElement.textContent.includes(t('routeNeedsAccount')),
-    'Native login label replaces legacy binding prompt');
-  check(page.scrollWidth <= page.clientWidth + 1 && panel.scrollWidth <= panel.clientWidth + 1, 'Native login panel fits viewport without overflow');
-  if (capture) {
-    panel.scrollIntoView({ block: 'center', behavior: 'instant' });
-    return;
-  }
-
-  // ScenarioRoutes & TaskForm simulator checks
-  const scenarioRow = get('.dtr-scenario-row:not(.dtr-scenario-head)', page);
-  const primaryCell = get('.dtr-scenario-cell', scenarioRow);
-  const modelTrigger = get<HTMLButtonElement>('[role=combobox]', primaryCell);
-  modelTrigger.click();
-  await until(() => Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).some(o => renderedText(o).includes('google-ai-plan/gemini-4-neon')),
-    'Native login model appears in ScenarioRoutes');
-  Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(o => renderedText(o).includes('google-ai-plan/gemini-4-neon'))!.click();
-  await until(() => renderedText(primaryCell).includes(t('routeNativeLogin')) && !renderedText(primaryCell).includes(t('routeNeedsAccount')),
-    'Selected native route does not require legacy binding');
-  equal(primaryCell.querySelectorAll('[role=combobox]').length, 1, 'No accountId selector for native route');
-  button(t('save'), page).click();
-  await until(() => fixture.writes.length === 1 && page.querySelector('[data-status=saved]'), 'Native route saved');
-  equal(fixture.saved().scenarioRoutes?.['frontend-visual']?.primary,
-    { channel: 'local', agent: 'opencode', model: 'google-ai-plan/gemini-4-neon' }, 'Saved route omits accountId');
-  equal(fixture.saved().scenarioRoutes?.['*']?.primary,
-    { channel: 'local', agent: 'opencode', model: ocModel, accountId: ocId }, 'Existing saved route untouched');
-
-  // The simulated 2.5.1 service declares session/load; require a usable thread.
-  button(t('octopusLaunchRouting'), page).click();
-  const main = fixture.mount('native-workbench', 'main');
-  await until(() => main.querySelector('.oct-sim-notice'), 'Workbench route simulator mounted');
-  const simDetails = get<HTMLDetailsElement>('.dtr-editor > details.dtr-section:has(.oct-sim-notice)', main);
-  simDetails.open = true;
-  const simForm = get<HTMLFormElement>('.oct-form', simDetails);
-  const simModel = button(t('localAgentsFactModel'), simForm);
-  simModel.click();
-  await until(() => Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).some(o => renderedText(o).includes('anthropic/claude-sonnet')),
-    'Native model in TaskForm simulator');
-  Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(o => renderedText(o).includes('anthropic/claude-sonnet'))!.click();
-  await until(() => renderedText(simForm).includes(t('routeNativeLogin')) && !get<HTMLInputElement>('input[name=resume]', simForm).disabled,
-    'TaskForm offers verified continuation and labels native login');
-  check(!button(t('localAgentsFactMode'), simForm).disabled, 'Native models with workspace tools follow the saved write policy');
-
-  if (innerWidth > 400) {
-    const refresh = () => button(zh ? '刷新供应商' : 'Refresh providers', panel).click();
-    state.rejectLogin = true;
-    refresh();
-    await until(() => panel.querySelector('[role=alert]') && renderedText(primaryCell).includes(t('routeStaleModel')),
-      'Failed refresh clears stale choices');
-    check(!dispatch.textContent?.includes('anthropic/claude-sonnet'), 'Failed refresh drops old rows');
-    check(renderedText(panel).includes(zh ? 'OpenCode 私有服务' : 'private OpenCode service') &&
-      !renderedText(panel).includes(fakeKey), 'Managed service errors are localized and sanitized');
-    state.rejectLogin = false;
-    refresh();
-    await until(() => dispatch.textContent?.includes('anthropic/claude-sonnet') && !renderedText(primaryCell).includes(t('routeStaleModel')),
-      'Refresh restores signed-in choices');
-  }
-  button(t('octopusLaunchTasks'), get('.oct-tabs', main)).click();
-  await until(() => main.querySelector('.oct-new'), 'Workbench tasks');
-  get<HTMLButtonElement>('.oct-new', main).click();
-  await until(() => document.querySelector('textarea[name=prompt]'), 'New task prompt');
-  const input = get<HTMLTextAreaElement>('textarea[name=prompt]');
-  const form = input.closest('form')!;
-  get<HTMLDetailsElement>('details', form).open = true;
-  const select = async (label: string, choice: string) => {
-    button(label, form).click();
-    const option = () => Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(el => renderedText(el).includes(choice));
-    await until(option, choice);
-    option()!.click();
-    await until(() => !document.querySelector('[role=option]'), 'Selected ' + choice);
-  };
-  await select(t('octopusExecutor'), 'OpenCode');
-  const model = 'google-ai-plan/gemini-4-neon';
-  await select(t('localAgentsFactModel'), model);
-  const clipboardData = new DataTransfer();
-  clipboardData.items.add(new File([Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC'), c => c.charCodeAt(0))], 'one.png', { type: 'image/png' }));
-  input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, clipboardData }));
-  await until(() => form.querySelectorAll('.dtr-sv-image').length === 1, 'Pasted a picture');
-  const dataTransfer = new DataTransfer();
-  dataTransfer.items.add(new File([Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='), c => c.charCodeAt(0))], 'two.gif', { type: 'image/gif' }));
-  input.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer }));
-  await until(() => form.querySelectorAll('.dtr-sv-image').length === 2, 'Dropped a second picture');
-  await until(() => Array.from(form.querySelectorAll<HTMLImageElement>('.dtr-sv-image img')).every(img => img.naturalWidth > 0),
-    'Both thumbnails rendered');
-  button(t('octopusStart'), form).click();
-  await until(() => state.imageStart, 'Submit images');
-  equal(state.imageStart?.model, model, 'Exact image model');
-  equal(state.imageStart?.images.length, 2, 'Both uploads forwarded');
-  equal(state.imageStart?.writeMode, 'read-only', 'Image submission is isolated');
-  check(!state.invalid && !page.innerHTML.includes(fakeKey), 'Valid transport and no secret leakage');
 }

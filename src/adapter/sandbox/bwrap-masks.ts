@@ -205,9 +205,9 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
       continue;
     }
     if (!isIsolatedRoot && active && isSubpath(active, store)) {
-      // Active managed Codex account under `<stateDir>/codex-accounts/<id>/...`:
+      // Active managed Codex account or persistent ACP agent under its private container:
       // ensure no other visible path crosses into sibling managed accounts or the container itself,
-      // then shadow the whole `codex-accounts` container and re-expose only the active home.
+      // then shadow the whole container and re-expose only the active home.
       const rel = path.relative(store, active);
       const firstSegment = rel.split(path.sep)[0];
       const activeAccountDir = firstSegment ? path.join(store, firstSegment) : undefined;

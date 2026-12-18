@@ -49,10 +49,7 @@ export async function cleanupForgotten(rows: NativeDescriptor[], tracker: LocalA
   const pending: Promise<void>[] = [];
   const retained = new Set(tracker.sessions().map(key));
   for (const row of rows) {
-    const { runId, agent, accountId, threadId, nativeStorage, cwd } = row;
-    if (agent === 'opencode') {
-      try { registry.get(agent).nativeLogin?.forget(runId); } catch { /* Already locally forgotten. */ }
-    }
+    const { agent, accountId, threadId, nativeStorage, cwd } = row;
     if (!agent || !threadId) continue;
     const id = key(row);
     if (mode === 'none' || retained.has(id) || seen.has(id)) { summary.skipped++; continue; }
@@ -61,7 +58,7 @@ export async function cleanupForgotten(rows: NativeDescriptor[], tracker: LocalA
       let timer: NodeJS.Timeout | undefined;
       try {
         if (signal.aborted || tracker.list().some(other => key(other) === id)) { summary.skipped++; return; }
-        if (!['codex', 'agy', 'opencode'].includes(agent) || !registry.manifest(agent)) { summary.unsupported++; return; }
+        if (!registry.manifest(agent)) { summary.unsupported++; return; }
         const adapter = registry.get(agent);
         if (!adapter.manageSession) { summary.unsupported++; return; }
         const command = agent === 'agy' || adapter.requiresExecutable === false ? ''

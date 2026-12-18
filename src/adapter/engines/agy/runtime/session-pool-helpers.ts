@@ -31,7 +31,6 @@ import type {
   SessionUpdatePayload,
 } from '../../../acp/protocol.ts'
 import { isTosViolationError } from './account-pool.ts'
-import { EgressBlockedError, type EgressGuard } from './egress-guard.ts'
 import { selectOption, type ModelCatalog } from './model-catalog.ts'
 import type { DecidePermissionOptions, FilePolicy, SessionPolicy } from './permission-manager.ts'
 import type { SessionIndex } from './session-index.ts'
@@ -60,14 +59,6 @@ export interface DelegatedTurnOptions extends DelegatedPermissions {
   fallbackPrompt?: string
   mcpServers?: (http: boolean) => AcpMcpServerSpec[]
   onUpdate?: (update: SessionUpdatePayload) => void
-}
-
-export class EgressCheckError extends Error {
-  readonly status: number
-  constructor(message: string, status = 400) {
-    super(message)
-    this.status = status
-  }
 }
 
 export class UnsupportedModelError extends AccountModelUnsupportedError {
@@ -162,7 +153,6 @@ export interface SessionPoolDeps {
   hasPersistedConfig?: () => boolean
   onSessionClosed?: (key: string) => void
   accountProvider?: AccountProvider
-  egressGuard?: EgressGuard
   sessionIndex?: SessionIndex
   usageStore?: UsageStore
   getMcpServers?: (sessionKey: string, opts?: { preferHttp?: boolean; listMcpTools?: McpToolView | undefined }) => Promise<AcpMcpServerSpec[]>
@@ -254,9 +244,6 @@ export function formatCatalogProbeError(err: unknown): string {
   const verificationKind = classifyAccountVerificationError(err)
   if (verificationKind) {
     return `[需验证账号] ${formatAccountVerificationReason(verificationKind)}；已暂停该账号自动轮换，不影响其他正常账号。`
-  }
-  if (err instanceof EgressBlockedError) {
-    return sanitizeDiagnosticText(err.message, 260)
   }
   if (isGeoUnsupportedError(err)) {
     return `Google 拒绝了本次模型目录请求：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 220)}`

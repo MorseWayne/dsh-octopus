@@ -38,24 +38,22 @@ test('bundled research covers active non-API subscription families, including pr
   assert.equal(atlasForRoute('custom-unmapped-proxy', 'gemini-4-neon')?.id, 'gemini-4-neon');
 });
 
-test('GPT product specs and comparable measurements have independent exact-model sources', () => {
+test('GPT product specs have independent exact-model sources and effort catalogs', () => {
   const five = ['low', 'medium', 'high', 'xhigh', 'max'];
   const six = ['none', ...five];
   const expected = [
-    ['gpt-6.2-astra', five, ['max', 'xhigh', 'high', 'medium', 'low']],
-    ['gpt-6.2-sol', five, ['max', 'xhigh', 'high', 'medium', 'low']],
-    ['gpt-6.1-sol', five, []],
-    ['gpt-6.1-terra', six, ['max', 'xhigh', 'high', 'medium', 'low', 'none']],
-    ['gpt-6-luna', six, ['max', 'xhigh', 'high', 'medium', 'low', 'none']],
+    ['gpt-6.2-astra', five],
+    ['gpt-6.2-sol', five],
+    ['gpt-6.1-sol', five],
+    ['gpt-6.1-terra', six],
+    ['gpt-6-luna', six],
   ] as const;
-  for (const [id, levels, measured] of expected) {
+  for (const [id, levels] of expected) {
     const spec = atlasForRoute('openai', id)!;
     assert.equal(spec.context, 1_050_000, id);
     assert.equal(spec.image, true, id);
     assert.equal(spec.source, `https://developers.openai.com/api/docs/models/${id}`);
     if (id.startsWith('gpt-6.2-')) assert.equal(spec.effortSource, 'https://developers.openai.com/api/docs/models');
     assert.deepEqual(spec.efforts, levels, id);
-    assert.deepEqual([...new Set(spec.measurements.map(m => m.effort))], measured, id);
-    assert.ok(spec.measurements.every(m => m.source && new URL(m.source).hostname === 'artificialanalysis.ai'));
   }
 });

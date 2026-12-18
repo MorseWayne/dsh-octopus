@@ -20,7 +20,6 @@ import type {
 } from '../../../acp/protocol.ts'
 import { createTurnOutcomeWatcher, evaluateInlineWarningFallback } from '../acp/turn-outcome.ts'
 import { isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
-import { EgressBlockedError } from './egress-guard.ts'
 import { selectOption, values } from './model-catalog.ts'
 import { cancelled, SessionPolicyChangedError, type FilePolicy, type SessionPolicy } from './permission-manager.ts'
 import { findCurrentOption, UnsupportedModelError, type AuxiliaryPromptParams } from './session-pool-helpers.ts'
@@ -36,7 +35,6 @@ export interface AuxiliaryRunnerHost {
   enabledAccountCount(): number
   acquireAccountLease(sessionKey: string, model: string, exclude?: ReadonlySet<string>, effort?: string): Promise<AccountLease>
   getAccountGenerationSignal(accountId: string): AbortSignal
-  assertEgressAllowed(accountId: string, env: NodeJS.ProcessEnv | undefined, signal?: AbortSignal): Promise<void>
   newClient(
     accountId: string,
     policy: FilePolicy,
@@ -138,8 +136,6 @@ export async function executeAgyAuxiliaryPrompt(
     }
 
     try {
-      runSignal.throwIfAborted()
-      await host.assertEgressAllowed(lease.accountId, lease.env, runSignal)
       runSignal.throwIfAborted()
       if (params.sessionKey && host.policy(params.sessionKey).workspaceRoot !== cwd) throw new SessionPolicyChangedError()
       const filePolicy: FilePolicy = { sessionId: '__auxiliary__', mode: 'read-only', workspaceRoot: cwd }
@@ -291,14 +287,7 @@ export async function executeAgyAuxiliaryPrompt(
       }
       if (err instanceof UnsupportedModelError) {
         triedAccounts.add(lease.accountId)
-        if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
-          continue
-        }
-        throw err
-      }
-      if (err instanceof EgressBlockedError) {
-        triedAccounts.add(lease.accountId)
-        if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
+        if (triedAccounts.size < maxAccounts && !host.isStrictModelRoute(usageModel) && !runSignal.aborted) {
           continue
         }
         throw err
@@ -310,7 +299,7 @@ export async function executeAgyAuxiliaryPrompt(
         }
         triedAccounts.add(lease.accountId)
         host.reportAccountFailure(lease.accountId, usageModel, err)
-        if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
+        if (triedAccounts.size < maxAccounts && !host.isStrictModelRoute(usageModel) && !runSignal.aborted) {
           continue
         }
         throw err

@@ -155,47 +155,6 @@ test('profile compatibility is resolved on the chosen local model', () => {
   assert.equal(resolveScenarioEffort(['high','xhigh'],'deep','routine','standard',{preset:'fast'}),'high');
 });
 
-test('live effort, category and workload gate comparison equally for previews, fill and dispatch', async () => {
-  const {scenarioPreviews} = await import('../src/core/local-agents.ts');
-  const {exactMeasurement} = await import('../src/core/combination-benchmarks.ts');
-  const config = localConfig;
-  const statuses=[status('codex',[primary.model]),status('agy',[fallback.model])];
-  const row = (agent:string,model:string,score:number,effort='high') => ({
-    suite:'frontier' as const,agent,model,score,effort,samples:132,url:'https://cognition.com/data/frontier-code-2.0/data.json',
-  });
-  const measured=[row(primary.agent,primary.model,41),row(fallback.agent,fallback.model,60)] as const;
-  for (const [rows,basis,winner] of [
-    [[], 'no-data', primary], [[measured[1]],'insufficient',primary],
-    [[measured[0],row('agy',fallback.model,42)],'close',primary],
-    [[measured[0],row('claude code',fallback.model,99)],'insufficient',primary],
-    [[measured[0],row('agy',fallback.model,99,'max')],'insufficient',primary],
-    [measured,'benchmark',fallback],
-  ] as const) {
-    const choice=selectLocalAgentTarget(config,statuses,{category:'deep',scenario,benchmarks:rows});
-    const preview=scenarioPreviews(statuses,undefined,config,rows).engineering!;
-    assert.equal(preview.primary?.basis,basis);
-    assert.equal(choice.basis,basis);
-    assert.equal(choice.effort,preview.primary?.effort);
-    assert.deepEqual(preview.primary?.endpoint,winner);
-    assert.deepEqual(recommendScenarioRoutes(statuses,undefined,config,rows).engineering?.primary,winner);
-  }
-  for (const category of ['code-review','visual-engineering','frontend-engineering','ultrabrain','writing','artistry','custom-doc']) {
-    const result=selectLocalAgentTarget(config,statuses,{category,scenario,benchmarks:measured});
-    assert.equal(result.basis,'uncovered',category);
-    assert.match(result.explanation.summary,/do not cover/);
-  }
-  const heavy=selectLocalAgentTarget(config,statuses,{category:'deep',scenario,benchmarks:measured,difficulty:'heavy'});
-  assert.equal(heavy.model,primary.model);
-  assert.equal(heavy.effort,'xhigh');
-  assert.equal(heavy.basis,'insufficient');
-  assert.equal(exactMeasurement(measured,'frontier',{channel:'dsh',provider:'codex',model:primary.model},'high'),undefined);
-  const locked=selectLocalAgentTarget(config,statuses,{category:'deep',scenario,benchmarks:measured,scenarioRoutes:{engineering:{primary}}});
-  assert.equal(locked.model,primary.model);
-  const withLock=scenarioPreviews(statuses,undefined,config,measured,undefined,{engineering:{effort:'low'}});
-  assert.equal(withLock.engineering?.primary?.effort,'low');
-  assert.equal(withLock.engineering?.primary?.basis,'insufficient');
-});
-
 test('incompatible preferred effort blocks preview and fill before channel fallback', async () => {
   const {scenarioPreviews} = await import('../src/core/local-agents.ts');
   const local=[status('codex',[primary.model])];
@@ -208,60 +167,14 @@ test('incompatible preferred effort blocks preview and fill before channel fallb
   assert.match(scenarioPreviews(local,native,localConfig).engineering!.blocked!,/No compatible automatic effort/);
 });
 
-test('terminal comparison preserves preset across overlapping confidence intervals and missing candidates',()=>{
-  const statuses=[status('codex',[primary.model,'gpt-6.2-sol']),status('agy',[fallback.model])];
-  const rows=statuses.flatMap(s=>s.models.map(m=>({suite:'terminal' as const,agent:s.id,model:m.id,effort:'high',
-    score:s.id==='agy'?52:46,ci:4,samples:300,url:'fixture'})));
-  const request={category:'deep',scenario:{...scenario,workload:'terminal' as const},benchmarks:rows};
-  assert.equal(selectLocalAgentTarget(localConfig,statuses,request).basis,'close');
-  assert.equal(selectLocalAgentTarget(localConfig,statuses,{...request,benchmarks:rows.filter(r=>r.model!=='gpt-6.2-sol')}).model,primary.model);
-  assert.equal(selectLocalAgentTarget(localConfig,statuses,{...request,benchmarks:rows.map(r=>({...r,ci:1}))}).agent,'agy');
-  assert.equal(selectLocalAgentTarget(localConfig,statuses,{...request,category:'writing'}).basis,'uncovered');
-});
-
-test('an unmeasured Opus between scored candidates does not hide Neon from dispatch, preview or fill', async () => {
-  const {scenarioPreviews} = await import('../src/core/local-agents.ts');
-  const config = localConfig;
-  const opus = 'claude-opus-5-5', sol = 'gpt-6.2-sol';
-  const statuses = [status('codex',[primary.model,sol]),status('agy',[opus,fallback.model])];
-  const row = (agent:string,model:string,score:number,effort='high') => ({suite:'frontier' as const,
-    agent,model,effort,score,samples:132,url:'fixture'});
-  const rows = [row('codex',primary.model,43.56),row('codex',sol,39.72),row('claude-code',opus,99),
-    row('agy',opus,100,'max'),row('agy',fallback.model,46.24)];
-  const choice = selectLocalAgentTarget(config,statuses,{category:'deep',scenario,benchmarks:rows});
-  assert.equal(choice.model,fallback.model);
-  assert.deepEqual(choice.explanation.benchmarkCoverage,{suite:'frontier',matched:3,eligible:4});
-  const preview = scenarioPreviews(statuses,undefined,config,rows).engineering!;
-  assert.deepEqual(preview.primary?.endpoint,fallback);
-  assert.deepEqual(preview.primary?.benchmarkCoverage,choice.explanation.benchmarkCoverage);
-  assert.deepEqual(preview.fallback?.endpoint,primary);
-  assert.equal(preview.fallback?.basis,'preset');
-  assert.deepEqual(recommendScenarioRoutes(statuses,undefined,config,rows).engineering, {primary:fallback,fallback:primary});
-});
-
-test('missing scores are not zero and retaining preset order remains the tie breaker', async () => {
-  const {benchmarkOrder} = await import('../src/core/combination-benchmarks.ts');
-  const candidate=(model:string)=>({endpoint:{channel:'local' as const,agent:'codex',model},effort:'high'});
-  const preset=['unmeasured','first','second','unmeasured-tail'].map(candidate);
-  const rows=[{model:'first',score:10},{model:'second',score:20}].map(r=>({...r,suite:'frontier' as const,agent:'codex',effort:'high',samples:132,url:'fixture'}));
-  const rank=(scores:typeof rows)=>benchmarkOrder(preset,scores,'deep','repository-code');
-  assert.deepEqual(rank(rows).ordered.map(r=>r.endpoint.model),['second','unmeasured','first','unmeasured-tail']);
-  assert.deepEqual(rank([rows[0]!]).ordered,preset);
-  const tie = rank(rows.map(r=>({...r,score:20})));
-  assert.equal(tie.basis,'close');
-  assert.deepEqual(tie.ordered,preset);
-  assert.deepEqual(tie.coverage,{suite:'frontier',matched:2,eligible:4});
-});
-
-test('fallback uses only its supported account efforts and high benchmark scores cannot restore exhausted capacity',()=>{
+test('fallback uses only its supported account efforts and skips exhausted accounts',()=>{
   const statuses=[{...both[0]!,available:false,unavailableReason:'missing-executable' as const},{...both[1]!,
     accounts:[{accountId:'ok',signedIn:true,quotaState:'ok' as const,modelEfforts:{[fallback.model]:['low']}}]}];
   const selected=pick('deep',{scenarioRoutes:{engineering:{primary,fallback,effort:'xhigh'}}},statuses);
   assert.equal(selected.effort,'low');
   assert.equal(selected.cliEffort,'low');
   const exhausted=[both[0]!,{...both[1]!,accounts:[{accountId:'empty',signedIn:true,quotaState:'exhausted' as const}]}];
-  const benchmarks=[{suite:'frontier' as const,agent:'agy',model:fallback.model,effort:'high',score:100,samples:132,url:'fixture'}];
-  assert.equal(pick('deep',{benchmarks},exhausted).agent,'codex');
+  assert.equal(pick('deep',{},exhausted).agent,'codex');
 });
 
 test('a saved effort prefers an eligible account on the same model without changing auto, overrides or pins', () => {

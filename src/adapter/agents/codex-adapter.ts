@@ -1,4 +1,5 @@
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
+import { CODEX_PROBE_TIMEOUT_MS } from '../../core/local-agent-accounts.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -10,8 +11,6 @@ import type { LocalAgentContinuationMode } from '../dsh/local-agent-executor.ts'
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { cliProbe, envForLocalAgent, resolveLocalAgentCommand, type ProbeOutput } from './cli.ts';
 
-const CODEX_PROBE_TIMEOUT_MS = 12_000;
-const CODEX_ACCOUNT_TIMEOUT_MS = 5_000;
 const CODEX_OPTIONAL_GRACE_MS = 900;
 
 type CodexAuthKind = 'local-login' | 'custom-provider' | 'signed-out' | 'unknown';
@@ -46,9 +45,8 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal, launch
     let accountDone = false;
     let quotaDone = false;
     let configDone = false;
-    let accountTimedOut = false;
+    let initialized = false;
     let optionalTimedOut = false;
-    let accountTimer: ReturnType<typeof setTimeout> | undefined;
     let optionalTimer: ReturnType<typeof setTimeout> | undefined;
 
     const killGroup = (sig: NodeJS.Signals) => {
@@ -60,7 +58,6 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal, launch
     };
     const cleanup = () => {
       clearTimeout(deadline);
-      clearTimeout(accountTimer);
       clearTimeout(optionalTimer);
       signal?.removeEventListener('abort', onAbort);
       try { child.stdin.end(); } catch { /* ignore */ }
@@ -116,7 +113,8 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal, launch
 
     const maybeFinish = () => {
       if (settled || modelsResult === undefined) return;
-      if (accountTimedOut) return finish(buildResult('timeout'));
+      // Only optional quota and config data use the short grace period.
+      // Identity and model discovery share one absolute deadline.
       if (accountDone && (optionalTimedOut || (quotaDone && configDone))) finish(buildResult('complete'));
     };
 
@@ -140,7 +138,8 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal, launch
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
         if (msg.id === 1) {
-          if (accountTimer || accountDone || accountTimedOut) continue;
+          if (initialized) continue;
+          initialized = true;
           if (msg.error) {
             fail(new Error('Codex app-server initialization failed'));
             return;
@@ -151,11 +150,6 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal, launch
             child.stdin.write(`${JSON.stringify({ id: 3, method: 'account/read', params: { refreshToken: false } })}\n`);
             child.stdin.write(`${JSON.stringify({ id: 4, method: 'account/rateLimits/read', params: {} })}\n`);
             child.stdin.write(`${JSON.stringify({ id: 5, method: 'config/read', params: {} })}\n`);
-            // A cold account/read can outlast the optional metadata window even with an instant model list.
-            accountTimer = setTimeout(() => {
-              accountTimedOut = true;
-              maybeFinish();
-            }, CODEX_ACCOUNT_TIMEOUT_MS);
           } catch (err) {
             fail(err instanceof Error ? err : new Error(String(err)));
             return;
@@ -176,9 +170,8 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal, launch
           }
           maybeFinish();
         } else if (msg.id === 3) {
-          if (accountDone || accountTimedOut) continue;
+          if (accountDone) continue;
           accountDone = true;
-          clearTimeout(accountTimer);
           if (msg.error) {
             // Probe summaries also reach the Workbench and agent tools. Never
             // reflect the credential service's raw error or device-code data.
@@ -252,6 +245,7 @@ export async function executeCodexTurn(
       ...(request.runId && { runId: request.runId }),
       ...(request.additionalReadRoots?.length && { additionalReadRoots: request.additionalReadRoots }),
       ...(request.hostFullAccess && { hostFullAccess: true }),
+      ...(request.codexAutoReview && { codexAutoReview: true }),
       ...(request.nativeStorage && { nativeStorage: request.nativeStorage }),
       ...(request.inheritHostConfig !== undefined && { inheritHostConfig: request.inheritHostConfig }),
       ...(request.stateDir && { stateDir: request.stateDir }),
@@ -292,6 +286,7 @@ export async function executeCodexTurn(
       ...(outcome.usage ? { usage: outcome.usage } : {}),
       continuationMode,
       fastApplied: outcome.fastApplied,
+      ...(outcome.policyDenials && { policyDenials: outcome.policyDenials }),
       ...(request.systemInstructions ? { systemDelivery: 'developer_instructions' } : {}),
     };
   } finally {

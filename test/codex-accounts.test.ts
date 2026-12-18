@@ -141,7 +141,7 @@ const handleLine = line => {
         ...(managed?{planType:'SECRET-plan',credits:{balance:'SECRET-balance'}}:{})}});
     } else if(method==='thread/start' || method==='thread/resume') {
       if(method==='thread/resume' && params.threadId!=='thread-'+id) return error();
-      result({thread:{id:'thread-'+id}});
+      result({thread:{id:'thread-'+id},approvalPolicy:params.approvalPolicy,approvalsReviewer:params.approvalsReviewer});
     } else if(method==='thread/read') {
       if(params.threadId !== 'thread-'+id) return error();
       result({thread:{id:params.threadId,name:'named'}});
@@ -156,6 +156,7 @@ const handleLine = line => {
     }
   };
   const pending = record({method,refresh:params?.refreshToken,kind:params?.type,correct:params?.loginId===loginId,
+    approvalPolicy:params?.approvalPolicy,approvalsReviewer:params?.approvalsReviewer,
     threadId:params?.threadId,model:params?.model,sandbox:params?.sandboxPolicy,tier:params?.serviceTier});
   return pending ? pending.then(afterRecord) : afterRecord();
 };
@@ -356,6 +357,14 @@ test('default environment is unchanged, named credentials never fall back, and c
   assert.equal(signedOut.available, true);
   assert.ok(!signedOut.models.some(model => model.id === 'only-cli'));
   assert.equal(signedOut.accounts?.find(row => row.accountId === b)?.signedIn, true);
+  assert.equal(signedOut.accounts?.find(row => row.implicit)?.signedIn, false);
+  await mode('read-error');
+  const unconfirmed = await adapter.probe(entry);
+  assert.equal(unconfirmed.accounts?.find(row => row.accountId === a)?.signedIn, undefined);
+  assert.deepEqual(unconfirmed.accounts?.find(row => row.accountId === a)?.models, []);
+  assert.doesNotMatch(JSON.stringify(unconfirmed), secret);
+  await mode('no-identity');
+  assert.equal((await adapter.probe(entry)).accounts?.find(row => row.accountId === a)?.signedIn, false);
   await mode('normal');
   const run = (accountId: string) => adapter.executeTurn({ ...turn, accountId, allowWrite: true });
   const results = await Promise.all([run(a), run(b), adapter.executeTurn(turn), adapter.probe(entry)]);
@@ -419,6 +428,7 @@ test('runtime owner route → discovery → common selection → real adapter �
   routing.localAgents = local;
   const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
+  h.ctx.provide('permissionPresets', { current: () => 'auto' });
   const routes = new Map<string, Route>();
   h.ctx.provide('connection', {
     fetch: { register(route: Route) { routes.set(route.path, route); return () => routes.delete(route.path); } },
@@ -434,6 +444,7 @@ test('runtime owner route → discovery → common selection → real adapter �
   assert.equal(route().auth, 'required');
   const delegate = (args: Record<string, unknown>) => h.tool<{
     runId: string; accountId?: string; threadId: string; response: string; continuationMode: string;
+    evidence: { adapterEvidence: { codex: Record<string, string> } };
   }>(lead, 'local_agent_delegate', {
     prompt: 'Check fixture', category: 'deep', description: 'Codex offline', run_in_background: false,
     ...(!args.resume_run_id && { cwd }), ...args,
@@ -451,6 +462,12 @@ test('runtime owner route → discovery → common selection → real adapter �
   const first = await delegate({ agent: 'codex', model: 'only-' + a });
   assert.equal(first.accountId, a);
   assert.equal(first.response, 'executed '+a);
+  const turns = (await events()).filter(e => e.method === 'turn/start');
+  const approval = turns[0].sandbox.type === 'externalSandbox'
+    ? { approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' }
+    : { approvalPolicy: 'never' };
+  assert.deepEqual(before.evidence.adapterEvidence.codex, approval);
+  assert.deepEqual(first.evidence.adapterEvidence.codex, approval);
   const implicit = await delegate({ agent: 'codex', model: 'shared' });
   assert.equal(implicit.accountId, undefined);
   await login(route());
@@ -472,6 +489,7 @@ test('runtime owner route → discovery → common selection → real adapter �
     assert.equal(result.accountId, run.accountId);
     assert.equal(result.response, run.response);
     assert.equal(result.continuationMode, 'resumed_thread');
+    assert.deepEqual(result.evidence.adapterEvidence.codex, approval);
   }
   await mode('exhaust-cli');
   await assert.rejects(delegate({ resume_run_id: implicit.runId }), /account|exhausted/i);
@@ -492,6 +510,10 @@ test('runtime owner route → discovery → common selection → real adapter �
   const resumes = (await events()).filter(e => e.method === 'thread/resume');
   assert.equal(resumes.length, 6);
   assert.ok(resumes.every(e => e.threadId === 'thread-'+e.id));
+  for (const event of (await events()).filter(e => ['thread/start', 'thread/resume', 'turn/start'].includes(e.method))) {
+    assert.equal(event.approvalPolicy, approval.approvalPolicy);
+    assert.equal(event.approvalsReviewer, approval.approvalsReviewer);
+  }
   assert.doesNotMatch(JSON.stringify(h.ctx.logger.buffer.map(log => log.args.map(String))), secret);
   await call(route(), { action: 'setEnabled', accountId: b, enabled: false });
   assert.equal((await delegate(cli)).response, 'executed cli');

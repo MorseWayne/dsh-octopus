@@ -24,7 +24,7 @@ export interface LocalPendingQuestion {
 
 /** The host projects delivery and acceptance. Source identifies the observed terminal event. */
 export type LocalTurnReceipt = {
-  code?: import('./opencode.ts').OpenCodeCode;
+  code?: string;
   source: 'worker' | 'host_policy' | 'host_cancel' | 'peer_cancel' | 'upstream' | 'host' | 'host_restart';
   delivery: 'answer' | 'report' | 'missing' | 'invalid_report';
   acceptance: 'not_requested' | 'incomplete' | 'pending_review';

@@ -8,8 +8,6 @@ import {
   type LocalAgentStatus,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
-import { nativeLoginModel } from '../core/opencode-login.ts';
-import { openCodeReady } from '../core/opencode.ts';
 import type { Translate } from './settings-copy.ts';
 
 export const TRACKED_SHARED_TOOL_AGENT_IDS = Object.keys(BUILTIN_AGENT_MANIFESTS);
@@ -33,13 +31,6 @@ export interface AgentSharedToolsView {
   state: AgentSharedToolsState;
   enabled: boolean;
   bridgeKind: ReturnType<typeof hostMcpBridgeKind>;
-  /** The host implements a scoped read-only bridge for this executor. */
-  verifiableReadOnlySubset: boolean;
-  /** OpenCode's bridge requires approved shared context. */
-  optInMcpBridgeOnly: boolean;
-  /** Saved permission to ask, not a grant or an MCP probe result. */
-  textSkillEnabled?: boolean;
-  draftTextSkillEnabled?: boolean;
   confinementUnavailable: boolean;
   transports: readonly ('http' | 'stdio')[];
   unavailableReason?: 'missing-executable' | 'signed-out';
@@ -123,11 +114,6 @@ function deriveBaseState(input: {
 
   if (requiresMcpHandshake(manifest)) {
     if (!input.enabled) return { state: 'agent-disabled', transports };
-    // Signed-in sessions verify HTTP discovery on the actual approved turn.
-    // No cached handshake or reusable tool grant is implied by this view.
-    if (bridgeKind === 'opencode-context' && openCodeReady(status) && status.declared?.httpMcp &&
-        status.models.some(row => nativeLoginModel(row) && row.openCode?.workspaceTool))
-      return { state: hostCaps.enabled ? 'inherits' : 'sharing-off', transports };
     if (!transports.includes('http')) return { state: 'unknown', transports: [], unknownReason: 'http-unverified' };
   }
   if (transports.length === 0) {
@@ -172,17 +158,12 @@ export function deriveAgentSharedToolsStatus(input: {
   const manifest = status?.manifest;
   const label = formatSharedToolsAgentLabel(input.id, status);
   const bridgeKind = hostMcpBridgeKind(input.id, manifest);
-  const verifiableReadOnlySubset = bridgeKind === 'opencode-context';
-  const optInMcpBridgeOnly = verifiableReadOnlySubset;
   const confinementUnavailable = Boolean(
-    manifest && !verifiableReadOnlySubset && !manifest.supportsStrictReadOnly && !manifest.supportsWorktreeConfinement,
+    manifest && !manifest.supportsStrictReadOnly && !manifest.supportsWorktreeConfinement,
   );
   const staleSnapshot = Boolean(input.probeError && status);
 
   const savedResult = deriveBaseState(input, bridgeKind);
-  const savedCaps = effectiveHostCapabilitiesConfig(input.hostCapabilities);
-  const draftCaps = input.draftHostCapabilities ?? savedCaps;
-  const showSkill = optInMcpBridgeOnly && manifest?.id === input.id && input.enabled && savedCaps.enabled && !status?.coInstallConflict?.detected;
   let draftState: AgentSharedToolsState | undefined;
   let hasDraftChange = false;
 
@@ -211,11 +192,6 @@ export function deriveAgentSharedToolsStatus(input: {
     label,
     enabled: input.enabled,
     bridgeKind,
-    verifiableReadOnlySubset,
-    optInMcpBridgeOnly,
-    ...(showSkill && { textSkillEnabled: savedCaps.skills }),
-    ...(showSkill && draftCaps.enabled && input.draftEnabled !== false && draftCaps.skills !== savedCaps.skills &&
-      { draftTextSkillEnabled: draftCaps.skills }),
     confinementUnavailable,
     staleSnapshot,
     ...(input.probeError ? { probeError: input.probeError } : {}),
@@ -267,7 +243,6 @@ export function sharedToolsBadgeClass(view: AgentSharedToolsView): string {
   if (view.staleSnapshot) return 'dtr-pill dtr-pill-warn';
   switch (view.state) {
     case 'inherits':
-      return view.verifiableReadOnlySubset ? 'dtr-pill dtr-pill-accent' : 'dtr-pill dtr-pill-brand';
     case 'inherits-not-ready':
     case 'conflict':
       return 'dtr-pill dtr-pill-warn';
@@ -284,8 +259,6 @@ export function sharedToolsBadgeClass(view: AgentSharedToolsView): string {
 export function formatSharedToolsStateLabel(
   state: AgentSharedToolsState,
   options: {
-    verifiableReadOnlySubset: boolean;
-    optInMcpBridgeOnly: boolean;
     unknownReason?: AgentSharedToolsUnknownReason;
   },
   t: Translate,
@@ -296,21 +269,9 @@ export function formatSharedToolsStateLabel(
     case 'bridge-unavailable':
       return t('hostAgentStateBridgeUnavailable');
     case 'inherits':
-      return t(
-        options.optInMcpBridgeOnly
-          ? 'hostAgentStateOptInReadOnly'
-          : options.verifiableReadOnlySubset
-            ? 'hostAgentStateInheritsReadOnly'
-            : 'hostAgentStateInherits',
-      );
+      return t('hostAgentStateInherits');
     case 'inherits-not-ready':
-      return t(
-        options.optInMcpBridgeOnly
-          ? 'hostAgentStateOptInReadOnlyNotReady'
-          : options.verifiableReadOnlySubset
-            ? 'hostAgentStateInheritsReadOnlyNotReady'
-            : 'hostAgentStateInheritsNotReady',
-      );
+      return t('hostAgentStateInheritsNotReady');
     case 'sharing-off':
       return t('hostAgentStateSharingOff');
     case 'agent-disabled':
@@ -326,8 +287,6 @@ export function formatSharedToolsStateLabel(
 
 export function formatAgentSharedToolsBadge(view: AgentSharedToolsView, t: Translate): string {
   const base = formatSharedToolsStateLabel(view.state, {
-    verifiableReadOnlySubset: view.verifiableReadOnlySubset,
-    optInMcpBridgeOnly: view.optInMcpBridgeOnly,
     ...(view.unknownReason ? { unknownReason: view.unknownReason } : {}),
   }, t);
   if (view.staleSnapshot) {
@@ -353,13 +312,7 @@ export function formatAgentSharedToolsDetail(view: AgentSharedToolsView, t: Tran
       break;
     case 'inherits':
       if (transport) parts.push(t('hostAgentDetailProtocol', { transport }));
-      if (view.optInMcpBridgeOnly) {
-        parts.push(t('hostAgentDetailOpenCodeOptIn'), t('hostAgentDetailOpenCodeSharedContext'));
-      } else if (view.verifiableReadOnlySubset) {
-        parts.push(t('hostAgentDetailReadOnlySubset'));
-      } else {
-        parts.push(t('hostAgentDetailOnDispatch'));
-      }
+      parts.push(t('hostAgentDetailOnDispatch'));
       if (view.confinementUnavailable) parts.push(t('hostAgentDetailNoConfinement'));
       break;
     case 'inherits-not-ready': {
@@ -370,26 +323,16 @@ export function formatAgentSharedToolsDetail(view: AgentSharedToolsView, t: Tran
           ? t('localAgentsSignedOut')
           : t('localAgentsUnconfirmed');
       parts.push(t('hostAgentDetailNotReady', { reason }));
-      if (view.optInMcpBridgeOnly) parts.push(t('hostAgentDetailOpenCodeOptIn'), t('hostAgentDetailOpenCodeSharedContext'));
-      else if (view.verifiableReadOnlySubset) parts.push(t('hostAgentDetailReadOnlyNoWrite'));
       break;
     }
     case 'sharing-off':
       if (transport) parts.push(t('hostAgentDetailProtocol', { transport }));
-      if (view.optInMcpBridgeOnly) parts.push(t('hostAgentDetailOpenCodeSharingOff'), t('hostAgentDetailOpenCodeOptIn'));
-      else {
-        parts.push(t('hostAgentDetailSharingOff'));
-        if (view.verifiableReadOnlySubset) parts.push(t('hostAgentDetailReadOnlyNoWrite'));
-      }
+      parts.push(t('hostAgentDetailSharingOff'));
       break;
     case 'agent-disabled':
       if (transport) parts.push(t('hostAgentDetailProtocol', { transport }));
       if (view.bridgeKind === 'unwired') parts.push(t('hostAgentDetailBridgeUnavailable'));
-      else if (view.optInMcpBridgeOnly) parts.push(t('hostAgentDetailOpenCodeDisabled'));
-      else {
-        parts.push(t('hostAgentDetailAgentDisabled'));
-        if (view.verifiableReadOnlySubset) parts.push(t('hostAgentDetailReadOnlyNoWrite'));
-      }
+      else parts.push(t('hostAgentDetailAgentDisabled'));
       break;
     case 'unsupported':
       parts.push(t('hostAgentDetailUnsupported'));
@@ -404,24 +347,13 @@ export function formatAgentSharedToolsDetail(view: AgentSharedToolsView, t: Tran
       else if (view.unknownReason === 'http-unverified') parts.push(t('hostAgentDetailHttpUnverified'));
       else parts.push(t('hostAgentDetailUnknownUnverified'));
       if (view.bridgeKind === 'unwired') parts.push(t('hostAgentDetailBridgeUnavailable'));
-      else if (view.optInMcpBridgeOnly) parts.push(t('hostAgentDetailOpenCodeNoWrite'));
-      else if (view.verifiableReadOnlySubset) parts.push(t('hostAgentDetailReadOnlyNoWrite'));
       break;
   }
 
-  if (view.textSkillEnabled !== undefined) {
-    parts.push(t(view.textSkillEnabled ? 'hostAgentDetailOpenCodeSkill' : 'hostAgentDetailSkillOff'));
-  }
-  if (view.draftTextSkillEnabled !== undefined) {
-    parts.push(t(view.draftTextSkillEnabled ? 'hostAgentDraftSkillOn' : 'hostAgentDraftSkillOff'));
-  }
   if (view.draftState) {
-    const nextLabel = formatSharedToolsStateLabel(view.draftState, {
-      verifiableReadOnlySubset: view.verifiableReadOnlySubset,
-      optInMcpBridgeOnly: view.optInMcpBridgeOnly,
-    }, t);
+    const nextLabel = formatSharedToolsStateLabel(view.draftState, {}, t);
     parts.push(t('hostAgentDetailDraftTransition', { next: nextLabel }));
-  } else if (view.hasDraftChange && view.draftTextSkillEnabled === undefined) {
+  } else if (view.hasDraftChange) {
     parts.push(t('hostAgentDetailDraftPending'));
   }
 

@@ -66,7 +66,6 @@ import {
 import {
   CATALOG_MENU_TTL_MS,
   CATALOG_TTL_MS,
-  EgressCheckError,
   UnsupportedModelError,
   canFallbackFromResumeToLoad,
   canReplaceUnrestorableSession,
@@ -92,7 +91,6 @@ import { runAgyDelegatedPrompt } from './delegated-runner.ts'
 import { reportAgyAuxiliaryPrompt } from './auxiliary-runner.ts'
 
 export {
-  EgressCheckError,
   UnsupportedModelError,
   formatCatalogProbeError,
   type AuxiliaryPromptParams,
@@ -112,11 +110,10 @@ import {
   readDirectAccountQuota,
   requireFileCredentialMode,
 } from './account-quota.ts'
-import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
 import { normalizeFilePolicy } from './host-permissions.ts'
 import type { AgentConfinement } from '../../../sandbox/types.ts'
 import { createAgentConfinement } from '../../../sandbox/confinement.ts'
-import { maskCodexAccounts, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
+import { maskCodexAccounts, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount, withDelegatedShellBin } from './session-cleanup.ts'
 import { syncAgyHostConfig } from './host-config.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
@@ -187,7 +184,7 @@ export class AcpSessionPool extends EventEmitter {
   }
   private readonly sessionUnsubs = new Map<string, () => void>()
   private readonly accountProvider: AccountProvider
-  private readonly egressGuard: EgressGuard
+  private readonly geoRejections = new Map<string, AccountEgressSnapshot>()
   private readonly menuObservations = new Map<string, MenuObservation>()
   private readonly accountCatalogs = new Map<string, AccountModelCatalog>()
   // Freshness of a successful targeted handshake, not proof of model or effort support.
@@ -211,7 +208,6 @@ export class AcpSessionPool extends EventEmitter {
     this.deps = deps
     this.accountProvider = deps.accountProvider ?? new MultiAccountPool({ accounts: [], modelRouting: deps.getConfig().modelAccountRouting })
     this.usageStore = deps.usageStore ?? new UsageStore({ persist: false })
-    this.egressGuard = deps.egressGuard ?? new EgressGuard({ log: deps.log })
     this.sweepTimer = setInterval(() => {
       void this.sweepIdleSessions()
     }, 60_000)
@@ -226,22 +222,6 @@ export class AcpSessionPool extends EventEmitter {
 
   private accountLabel(accountId: string): string {
     return this.accountProvider.getHealthSnapshots?.().find(a => a.id === accountId)?.label ?? accountId
-  }
-
-  private findActiveGeoBlockedError(exclude?: ReadonlySet<string>): EgressBlockedError | null {
-    const mode = this.deps.getConfig().geoFenceMode
-    if (mode === 'off' || mode === 'warn') return null
-    const now = Date.now()
-    for (const acc of this.accountProvider.getHealthSnapshots?.() ?? []) {
-      if (!acc.enabled || exclude?.has(acc.id)) continue
-      const env = this.accountProvider.getAccountEnv?.(acc.id)
-      const snap = this.egressGuard.getSnapshot(acc.id, env)
-      if (!snap || snap.expiresAt <= now) continue
-      if (snap.status === 'unsupported' || (mode === 'strict' && (snap.status === 'unknown' || snap.status === 'error'))) {
-        return new EgressBlockedError(acc.id, acc.label, snap)
-      }
-    }
-    return null
   }
 
   private recordUnsupportedModel(accountId: string, model: string): void {
@@ -310,110 +290,30 @@ export class AcpSessionPool extends EventEmitter {
     excludeAccountIds?: ReadonlySet<string>,
     effort?: string,
   ): Promise<AccountLease> {
+    if (model !== undefined) this.assertModelAccountAvailable(model)
+    else if (this.enabledAccountCount() === 0) throw new Error(NO_ENABLED_ACCOUNTS)
+    const effectiveExclude = this.excludeUnsupportedAccounts(model, excludeAccountIds, effort)
+    const started = this.leaseRevision
+    let lease: AccountLease
     try {
-      if (model !== undefined) this.assertModelAccountAvailable(model)
-      else if (this.enabledAccountCount() === 0) throw new Error(NO_ENABLED_ACCOUNTS)
-      const effectiveExclude = this.excludeUnsupportedAccounts(model, excludeAccountIds, effort)
-      const started = this.leaseRevision
-      let lease: AccountLease
-      try {
-        lease = await this.accountProvider.acquire(sessionKey, model, effectiveExclude)
-      } catch (err) {
-        // Entitlements can change. Relax only the catalog hint, never scheduler health,
-        // a strict binding, or accounts already tried by this request.
-        if (effectiveExclude === excludeAccountIds || !isNoHealthyAccounts(err) || this.isStrictModelRoute(model ?? '')) throw err
-        lease = await this.accountProvider.acquire(sessionKey, model, excludeAccountIds)
-      }
-      try {
-        this.assertAccountEnabled(lease.accountId)
-        if (excludeAccountIds?.has(lease.accountId)) throw new Error(`ACP scheduler returned already-tried account ${lease.accountId}`)
-        if (this.generation(lease.accountId).revision > started) throw new Error('Account credentials changed during lease acquisition; retry')
-        return lease
-      } catch (err) { lease.release(); throw err }
+      lease = await this.accountProvider.acquire(sessionKey, model, effectiveExclude)
     } catch (err) {
-      if (isNoHealthyAccounts(err)) {
-        const geoErr = this.findActiveGeoBlockedError(excludeAccountIds)
-        if (geoErr) throw geoErr
-      }
-      throw err
+      // Entitlements can change. Relax only the catalog hint, never scheduler health,
+      // a strict binding, or accounts already tried by this request.
+      if (effectiveExclude === excludeAccountIds || !isNoHealthyAccounts(err) || this.isStrictModelRoute(model ?? '')) throw err
+      lease = await this.accountProvider.acquire(sessionKey, model, excludeAccountIds)
     }
-  }
-
-  async assertEgressAllowed(
-    accountId: string,
-    env: NodeJS.ProcessEnv | undefined,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    this.assertAccountEnabled(accountId)
-    const mode = this.deps.getConfig().geoFenceMode
-    if (mode === 'off') return
-    const prev = this.egressGuard.getSnapshot(accountId, env)
     try {
-      const snap = await this.egressGuard.assertAllowed({
-        accountId,
-        accountLabel: this.accountLabel(accountId),
-        env,
-        mode,
-        signal,
-      })
-      if (snap) {
-        if (snap.status === 'supported') {
-          this.accountProvider.clearGeoBlock?.(accountId)
-        }
-        if (!prev || prev.checkedAt !== snap.checkedAt || prev.status !== snap.status) {
-          this.emitStatus()
-        }
-      }
-    } catch (err) {
-      if (err instanceof EgressBlockedError) {
-        if (!enforcesGeoFence(this.deps.getConfig().geoFenceMode)) return
-        this.accountProvider.markGeoBlocked?.(accountId, err.snapshot.expiresAt, err.message)
-        this.emitStatus()
-      }
-      throw err
-    }
-  }
-
-  async checkAccountEgress(accountId?: string): Promise<void> {
-    if (this.disposed || !this.deps.getConfig().enabled) {
-      throw new EgressCheckError('ACP 插件未启用', 409)
-    }
-    const accounts = this.accountProvider.getHealthSnapshots?.() ?? []
-    const probeOne = async (id: string): Promise<AccountEgressSnapshot> => {
-      const env = this.accountProvider.getAccountEnv?.(id)
-      const snap = await this.egressGuard.check(id, env, { force: true, signal: this.lifetime.signal })
-      if (snap.status === 'supported') {
-        this.accountProvider.clearGeoBlock?.(id)
-      } else if (snap.status === 'unsupported' && enforcesGeoFence(this.deps.getConfig().geoFenceMode)) {
-        this.accountProvider.markGeoBlocked?.(id, snap.expiresAt, snap.reason)
-      }
-      return snap
-    }
-
-    let anySupported = false
-    if (accountId !== undefined) {
-      const target = accounts.find(a => a.id === accountId)
-      if (!target) {
-        throw new EgressCheckError('未找到该账号', 404)
-      }
-      if (!target.enabled) throw new EgressCheckError('账号已停用', 409)
-      const snap = await probeOne(accountId)
-      anySupported = snap.status === 'supported'
-    } else {
-      const enabled = accounts.filter(a => a.enabled)
-      const results = await Promise.all(enabled.map(a => probeOne(a.id)))
-      anySupported = results.some(r => r.status === 'supported')
-    }
-
-    if (anySupported && this.lastError && (this.lastError.startsWith('[安全拦截]') || this.lastError.startsWith('[地域风控熔断]'))) {
-      this.lastError = null
-      void this.refreshModels().catch(() => {})
-    }
-    this.emitStatus()
+      this.assertAccountEnabled(lease.accountId)
+      if (excludeAccountIds?.has(lease.accountId)) throw new Error(`ACP scheduler returned already-tried account ${lease.accountId}`)
+      if (this.generation(lease.accountId).revision > started) throw new Error('Account credentials changed during lease acquisition; retry')
+      return lease
+    } catch (err) { lease.release(); throw err }
   }
 
   onGeoPolicyChanged(): void {
     if (enforcesGeoFence(this.deps.getConfig().geoFenceMode)) return
+    this.geoRejections.clear()
     this.accountProvider.clearGeoBlock?.()
     if (/^\[(?:安全拦截|地域(?:风控|限制)熔断)\]/.test(this.lastError ?? '')) this.lastError = null
     this.emitStatus()
@@ -423,12 +323,34 @@ export class AcpSessionPool extends EventEmitter {
     if (!enforcesGeoFence(this.deps.getConfig().geoFenceMode)) return null
     this.assertAccountEnabled(accountId)
     const resolvedEnv = env ?? this.accountProvider.getAccountEnv?.(accountId)
-    const snap = this.egressGuard.recordGeoRejection(accountId, resolvedEnv, () => {
-      if (!this.disposed) this.emitStatus()
-    })
+    const hasProxy = Boolean(
+      resolvedEnv &&
+        (['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy'] as const).some(
+          key => typeof resolvedEnv[key] === 'string' && resolvedEnv[key]!.trim().length > 0,
+        ),
+    )
+    const now = Date.now()
+    const snap: AccountEgressSnapshot = {
+      status: 'unsupported',
+      country: null,
+      ipMasked: null,
+      proxyMode: hasProxy ? 'proxy' : 'direct',
+      checkedAt: now,
+      expiresAt: now + 60_000,
+      probeSource: 'runtime-400',
+      reason: 'Google API 拒绝了当前出口地域（400）',
+    }
+    this.geoRejections.set(accountId, snap)
+    const timer = setTimeout(() => {
+      if (this.geoRejections.get(accountId) === snap) {
+        this.geoRejections.delete(accountId)
+        if (!this.disposed) this.emitStatus()
+      }
+    }, 60_000)
+    timer.unref?.()
     this.accountProvider.markGeoBlocked?.(accountId, snap.expiresAt, snap.reason)
     if (publishError) {
-      this.lastError = `[地域风控熔断] 账号“${this.accountLabel(accountId)}”触发上游 Google 地域限制（400），已在本地熔断 60 秒；请切换至支持地区节点后点击「检测出口」。`
+      this.lastError = `[地域风控熔断] 账号“${this.accountLabel(accountId)}”触发上游 Google 地域限制（400），已在本地熔断 60 秒；请检查该账号的代理或网络出口地区。`
     }
     this.emitStatus()
     return snap
@@ -449,10 +371,13 @@ export class AcpSessionPool extends EventEmitter {
 
   reportAccountFailure(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void {
     this.recordAccountFailureUsage(accountId, model, error, options)
-    // The account scheduler itself applies a geo cooldown on reportFailure.
-    if (enforcesGeoFence(this.deps.getConfig().geoFenceMode) || classifyAccountError(error) !== 'geo') {
-      this.accountProvider.reportFailure?.(accountId, model, error, options)
+    if (classifyAccountError(error) === 'geo') {
+      // Main-chat and auxiliary calls already recorded the rejection. Delegated
+      // calls arrive here directly and must publish the same account status.
+      if (!enforcesGeoFence(this.deps.getConfig().geoFenceMode)) return
+      if ((this.geoRejections.get(accountId)?.expiresAt ?? 0) <= Date.now()) this.recordGeoRejection(accountId)
     }
+    this.accountProvider.reportFailure?.(accountId, model, error, options)
     this.emitStatus()
   }
 
@@ -465,13 +390,19 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   clearAccountCooldown(accountId?: string): void {
+    if (accountId) this.geoRejections.delete(accountId)
+    else this.geoRejections.clear()
+    if (!this.geoRejections.size && this.lastError?.startsWith('[地域风控熔断]')) this.lastError = null
     this.accountProvider.clearCooldown?.(accountId)
     this.emitStatus()
   }
 
   getAccountHealthSnapshots(): AccountHealthSnapshot[] {
+    const now = Date.now()
     return (this.accountProvider.getHealthSnapshots?.() ?? []).map(account => {
-      const egress = account.enabled ? this.egressGuard.getSnapshot(account.id, this.accountProvider.getAccountEnv?.(account.id)) : undefined
+      const cachedGeo = this.geoRejections.get(account.id)
+      if (cachedGeo && cachedGeo.expiresAt <= now) this.geoRejections.delete(account.id)
+      const egress = account.enabled && cachedGeo && cachedGeo.expiresAt > now ? cachedGeo : undefined
       return {
         ...account,
         ...(egress ? { egress } : {}),
@@ -534,14 +465,6 @@ export class AcpSessionPool extends EventEmitter {
     try {
       signal.throwIfAborted()
       if (lease.accountId !== id) throw new AccountQuotaError('账号环境不匹配，未查询配额', 409)
-      try {
-        await this.assertEgressAllowed(lease.accountId, lease.env, signal)
-      } catch (err) {
-        if (err instanceof EgressBlockedError) {
-          throw new AccountQuotaError(err.message, 451)
-        }
-        throw err
-      }
       const policy: FilePolicy = { sessionId: '__quota__', mode: 'read-only', workspaceRoot: cwd }
       if (lease.requiresFileCredentialMode) {
         const versionArgv = await this.prepareArgv([bin, '--version'], policy, signal)
@@ -1100,7 +1023,9 @@ export class AcpSessionPool extends EventEmitter {
         gitWritePolicy: 'safe-commit',
       }, signal)
       if (launch.enforcement !== 'full') throw new Error(`Cannot enforce ${policy.mode} confinement; refusing unconfined startup`)
-      argv = launch.argv
+      argv = launch.backend === 'bwrap' && engineWritableRoots && env?.HOME
+        ? withDelegatedShellBin(launch.argv, env.HOME, engineWritableRoots, env)
+        : launch.argv
     } else {
       argv = await this.prepareArgv(coordinator ? [...command] : command, policy, signal)
       if (!coordinator) {
@@ -1224,8 +1149,7 @@ export class AcpSessionPool extends EventEmitter {
       !this.accountProvider.shouldSwitchSessionAccount?.(existing.accountId, model, effectiveExclude) &&
       this.policies.get(key) === fingerprint
     ) {
-      const existingEnv = this.accountEnvFor(existing)
-      await this.assertEgressAllowed(existing.accountId, existingEnv, this.lifetime.signal)
+      this.accountEnvFor(existing)
       if (!this.owns(existing)) throw new Error('Account session was evicted; retry')
       if (policyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
       if (!options?.checkReplacementModel) existing.routingModel = model || existing.currentModel
@@ -1249,8 +1173,6 @@ export class AcpSessionPool extends EventEmitter {
       const genSignal = this.generation(lease.accountId).controller.signal
       const invalidate = () => opening.abort(genSignal.reason)
       genSignal.addEventListener('abort', invalidate, {once:true}); unlinkGeneration = () => genSignal.removeEventListener('abort',invalidate)
-      opening.signal.throwIfAborted()
-      await this.assertEgressAllowed(lease.accountId, lease.env, opening.signal)
       opening.signal.throwIfAborted()
 
       // Keep a scheduler-confirmed live session unless its selector itself needs a fresh handshake.
@@ -1626,8 +1548,8 @@ export class AcpSessionPool extends EventEmitter {
   async runDelegatedPrompt(accountId: string, model: string, prompt: string, authority: () => SessionPolicy,
     parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {}) {
     const parent = parentPolicy()
-    const resolvedHostFullAccess =
-      options.hostFullAccess ?? (parent.mode === 'danger-full-access' && parent.preset !== 'auto' && parent.approval !== 'ask')
+    const resolvedHostFullAccess = options.hostFullAccess !== false &&
+      parent.mode === 'danger-full-access' && parent.preset === 'danger-full-access' && parent.approval === 'never'
     return runAgyDelegatedPrompt({
       accountProvider: this.accountProvider,
       stateDir: this.deps.stateDir,
@@ -1640,7 +1562,6 @@ export class AcpSessionPool extends EventEmitter {
       ...(this.deps.log ? { log: this.deps.log } : {}),
       getAccountGenerationSignal: id => this.generation(id).controller.signal,
       getQuotaSample: id => this.quotaSamples.get(id),
-      assertEgressAllowed: (id, env, signal) => this.assertEgressAllowed(id, env, signal),
       newClient: (id, policy, env, signal, onPermission, delegated) =>
         this.newClient(id, policy, env, signal, onPermission, undefined, undefined, delegated),
       selectAdvertisedModel: (client, setup, id, m, configOptions, effort, strict) =>
@@ -1650,7 +1571,7 @@ export class AcpSessionPool extends EventEmitter {
       reportAccountFailure: (id, m, err) => this.reportAccountFailure(id, m, err),
     }, accountId, model, prompt, authority, ownerSignal, {
       ...options,
-      ...(resolvedHostFullAccess ? { hostFullAccess: true } : {}),
+      hostFullAccess: resolvedHostFullAccess,
     })
   }
 
@@ -1762,7 +1683,6 @@ export class AcpSessionPool extends EventEmitter {
       enabledAccountCount: () => this.enabledAccountCount(),
       acquireAccountLease: (k, m, exclude, effort) => this.acquireAccountLease(k, m, exclude, effort),
       getAccountGenerationSignal: id => this.generation(id).controller.signal,
-      assertEgressAllowed: (id, env, signal) => this.assertEgressAllowed(id, env, signal),
       newClient: (id, policy, env, signal, onPermission) =>
         this.newClient(id, policy, env, signal, onPermission),
       acquireWarmClient: (id, policy, env, signal, onPermission) =>
@@ -1994,7 +1914,7 @@ export class AcpSessionPool extends EventEmitter {
             clearTimeout(this.catalogRetry)
             this.catalogRetry = undefined
           }
-          const retryable = !tosError && errors.some(err => !(err instanceof EgressBlockedError) && !isGeoUnsupportedError(err) && !isAccountVerificationError(err))
+          const retryable = !tosError && errors.some(err => !isGeoUnsupportedError(err) && !isAccountVerificationError(err))
           const delay = retryable ? [5_000, 30_000, 60_000][this.catalogRetryCount] : undefined
           if (delay !== undefined && !this.catalogRetry) {
             this.catalogRetryCount++
@@ -2068,7 +1988,6 @@ export class AcpSessionPool extends EventEmitter {
     try {
       signal.throwIfAborted()
       if (lease.accountId !== accountId || reserved()) return 'skipped'
-      await this.assertEgressAllowed(accountId, lease.env, signal)
       const policy: FilePolicy = { sessionId: '__cleanup__', mode: 'read-only',
         workspaceRoot: this.deps.getConfig().workspaceRoot || process.cwd() }
       const { client, initResult } = await this.newClient(accountId, policy, lease.env, signal)
@@ -2132,8 +2051,6 @@ export class AcpSessionPool extends EventEmitter {
     const aborted = Promise.withResolvers<never>()
     const listener = addAbortListener(deadline, () => aborted.reject(deadline.reason))
     const probe = async () => {
-      const cfg = this.deps.getConfig()
-      await this.egressGuard.assertAllowed({ accountId: '__pending_enterprise__', env, mode: cfg.geoFenceMode, signal: deadline })
       const result = await this.readNativeCatalog({ pendingEnterpriseBin: bin }, cwd, env, deadline, 'enterprise-login')
       deadline.throwIfAborted()
       if (!result.res.sessionId?.trim() || !modelCatalog(result.res).models.length) throw new Error('Empty ACP session or catalog')
@@ -2197,7 +2114,6 @@ export class AcpSessionPool extends EventEmitter {
     try {
       signal.throwIfAborted()
       if (lease.accountId !== accountId) throw new Error('ACP catalog account changed during preparation; retry the turn')
-      await this.assertEgressAllowed(accountId, lease.env, signal)
       const root = cwd || this.deps.getConfig().workspaceRoot || process.cwd()
       const { res, initResult } = await this.readNativeCatalog(accountId, root, lease.env, signal, source)
       signal.throwIfAborted()
@@ -2335,6 +2251,7 @@ export class AcpSessionPool extends EventEmitter {
 
   /** Evict live sessions currently pinned to an account (e.g. after removal, disable, or proxy change). */
   evictSessionsForAccount(accountId: string, reason?: Error): number {
+    if (this.geoRejections.delete(accountId)) this.accountProvider.clearGeoBlock?.(accountId)
     this.disposeWarmAuxiliary(accountId, reason)
     const old = this.generation(accountId)
     this.generations.set(accountId,{version:old.version+1, revision:++this.leaseRevision, controller:new AbortController()})
@@ -2405,7 +2322,7 @@ export class AcpSessionPool extends EventEmitter {
     this.disposed = true
     clearTimeout(this.catalogRetry)
     this.lifetime.abort()
-    this.egressGuard.dispose()
+    this.geoRejections.clear()
     const keys = new Set([...this.sessions.keys(), ...this.opening.keys(), ...this.clients.keys()])
     if (keys.size) {
       const busy = [...keys].filter(key => this.active.has(key) || this.opening.has(key)).length

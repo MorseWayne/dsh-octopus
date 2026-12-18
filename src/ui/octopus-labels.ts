@@ -4,12 +4,12 @@ import type { Translate } from './settings-copy.ts';
 const zhTokens: Record<string, string> = {
   new_thread: '新会话', resume_native: '原生续聊', resume_replay: '上下文续跑',
   worktree: '隔离分支', 'read-only': '只读', 'workspace-write': '直接写入',
-  auto: '自动放行', review: '需审批', 'file-only': '仅改文件',
+  auto: '自动策略', review: '仅文件操作', 'file-only': '仅文件操作',
 };
 const enTokens: Record<string, string> = {
   new_thread: 'New session', resume_native: 'Native continuation', resume_replay: 'Context continuation',
   worktree: 'Isolated branch', 'read-only': 'Read-only', 'workspace-write': 'Direct write',
-  auto: 'Automatic', review: 'Approval required', 'file-only': 'Files only',
+  auto: 'Automatic', review: 'Files only', 'file-only': 'Files only',
 };
 export function executionLabel(value: string | undefined, t: Translate): string {
   if (!value) return '';
@@ -34,6 +34,16 @@ export function phaseLabel(phase: LocalAgentRunPhase, t: Translate, receipt?: un
   }
   return t(phase === 'completed' ? 'localAgentsPhaseCompleted' : phase === 'failed' ? 'localAgentsPhaseFailed' : phase === 'killed' ? 'octopusStopped' : 'octopusRunning');
 }
+
+export const routeMethods = {
+  'scenario-primary': 'dispatchPrimary',
+  'scenario-fallback': 'dispatchFallback',
+  'requested-once': 'dispatchPinned',
+  'exception-category': 'dispatchCategoryRule',
+  'exception-agent': 'dispatchAgentRule',
+  'auto-ranked': 'dispatchRanked',
+  'fallback-default': 'dispatchDefault',
+} as const;
 
 export function runDotState(phase: LocalAgentRunPhase | undefined, receipt?: unknown) {
   if (phase === 'killed') return 'warning';

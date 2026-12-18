@@ -147,7 +147,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         },
         approvalPolicy: approval,
         ...(request.additionalReadRoots?.length ? { additionalReadRoots: request.additionalReadRoots } : {}),
-        ...(request.hostFullAccess ? { hostFullAccess: true } : {}),
+        hostFullAccess: request.hostFullAccess === true,
         ...(request.capabilityBridge ? { bridgeServerName: request.capabilityBridge.serverName, bridgeTools: request.capabilityBridge.toolNames } : {}),
         ...(request.cliEffort ? { effort: request.cliEffort } : {}),
         ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),

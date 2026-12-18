@@ -1,7 +1,7 @@
 import { WorktreeHistory, worktreeHistoryStyles } from './WorktreeMergeNotice.tsx';
 import { ManualMergeButton } from './ManualMerge.tsx';
 import { pendingPublication } from '../core/local-agent-runs.ts';
-import { isOpenCodeEditWorktree, sameReviewTree } from './worktree-state.ts';
+import { sameReviewTree } from './worktree-state.ts';
 import * as React from 'react';
 import type { DiffAnnotation, ParsedDiffFile, ParsedDiffLine } from '../core/diff-annotations.ts';
 import { tokenizeSyntaxLine, type DiffLanguage } from '../core/diff-syntax.ts';
@@ -117,7 +117,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     feedback,
     onDiscard,
   } = props;
-  const reviewOnly = isOpenCodeEditWorktree(worktree);
+  const reviewOnly = false;
 
   const isZh = t('language') === 'zh';
   const copy = React.useMemo(() => ({

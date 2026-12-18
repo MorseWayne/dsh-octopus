@@ -9,13 +9,11 @@ import {
   type WorktreeStorageSnapshot,
 } from '../../../core/local-agent-runs.ts';
 import { effectiveLocalAgentsConfig } from '../../../core/local-agents.ts';
-import { loginModel } from '../../../core/opencode-login.ts';
 import type { RoutingConfig } from '../../../core/routing-policy.ts';
 import type { ManualMergeRequest, ManualMergeResult } from '../../../core/manual-merge.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
 import { cleanupForgotten, nativeDescriptor } from '../native-cleanup.ts';
 import { manageSession } from '../agent-sessions.ts';
-import { EDIT_ONLY_WORKTREE_ERROR as editOnly } from '../local-agent-inputs.ts';
 import type {
   LocalAgentHandoffRequest,
   LocalAgentQueueRequest,
@@ -31,9 +29,7 @@ import {
   verifyManagedWorktree,
 } from '../local-agent-worktree.ts';
 import { manualMerge } from '../manual-merge.ts';
-import { sameOriginLoginWorkbench } from '../opencode-account-route.ts';
 import { forceRemoveRunWorktree } from '../worktree/force-remove.ts';
-import { reviewEdit } from '../opencode-worktree.ts';
 
 export interface RouteActionsHost {
   readonly tracker: LocalAgentRunTracker;
@@ -94,15 +90,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
         : input.action === 'forget' ? host.withSessionWrites([input.runId], manage)
         : host.withWorktreeWrite(input.runId, () => manage());
     },
-    allowFollowUp: (runId, request, path) => {
-      const run = host.tracker.get(runId, false);
-      // A queued follow-up can arrive before the first prompt has supplied
-      // evidence, or while a later turn has replaced that evidence.
-      if (run?.agent !== 'opencode' || run.accountId !== undefined) return true;
-      const native = loginModel(run.cliModel ?? run.model) || run.evidence?.openCodeGrant?.nativeLogin ||
-        host.tracker.turnResult(runId, 1)?.evidence?.openCodeGrant?.nativeLogin;
-      return !native || sameOriginLoginWorkbench(request, path);
-    },
+    allowFollowUp: () => true,
     start: (req, request) => host.startRunFromUi(req, request),
     preview: (req, request) => host.previewRoute(req, host.lifetimeSignal, undefined, request),
     resume: (runId, prompt, options) => host.resumeRunFromUi(runId, prompt, options),
@@ -127,7 +115,6 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
             (options?.onlySettled && current.worktree?.status === 'active'))
           return { ok: false as const, status: 409, error: 'The task changed before deletion' };
         if (current.worktree && pendingPublication(current.worktree)) return { ok: false as const, status: 409, error: 'publication_pending' };
-        if (current.worktree?.openCodeEdit && current.worktree.status === 'active') return editOnly;
         if (options?.discardWorktree === true && current.worktree?.status === 'active') {
           try {
             await verifyManagedWorktree(current.worktree);
@@ -151,11 +138,6 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
       if (!run) return { ok: false, status: 404, error: 'Run not found' };
       if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
       try {
-        if (run.worktree.openCodeEdit) {
-          if (!host.stateDir || path !== run.worktree.openCodeEdit.file || run.phase !== 'completed') return editOnly;
-          const result = reviewEdit(host.stateDir, runId, run.worktree);
-          return { ok: true, diff: { runId, ...result.files[0]!, binary: false, truncated: false, diff: result.diff } };
-        }
         return { ok: true, diff: await getLocalAgentWorktreeFileDiff(runId, run.worktree, path, options) };
       } catch (err) {
         return { ok: false, status: err instanceof InvalidDiffPath ? 400 : 500, error: err instanceof Error ? err.message : String(err) };
@@ -166,10 +148,6 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
       if (!run) return { ok: false, status: 404, error: 'Run not found' };
       if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
       try {
-        if (run.worktree.openCodeEdit) {
-          if (!host.stateDir || run.phase !== 'completed') return editOnly;
-          return { ok: true, diff: reviewEdit(host.stateDir, runId, run.worktree, options?.mode) };
-        }
         const diff = await getLocalAgentWorktreeDiff(runId, run.worktree, options);
         return { ok: true, diff };
       } catch (err) {

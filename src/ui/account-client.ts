@@ -1,19 +1,16 @@
-import { publicProvider } from '../core/opencode-local.ts';
-import { isOpenCodeModelId, liveZenGrant, openCodeReady, paidZenCandidates } from '../core/opencode.ts';
 import {
-  CODEX_ACCOUNTS_PATH, CODEX_LOGIN_BLOCKS, OPENCODE_ACCOUNTS_PATH, OPENCODE_PAID_MODEL_LIMIT,
+  CODEX_ACCOUNTS_PATH, CODEX_LOGIN_BLOCKS,
   isCodexLoginBlock, isCodexOAuthUrl,
-  type AccountAction, type CodexActiveLogin, type CodexIsolatedAuthStatus, type CodexLoginBlock,
-  type CodexLoginPhase, type CodexLoginStatus, type CodexLoginStatusResponse, type ZenPaidGrant,
-  type CodexAccountAction, type OpenCodeAccountAction, type OpenCodeAccountList,
+  type AccountAction, type AccountList, type CodexActiveLogin, type CodexIsolatedAuthStatus, type CodexLoginBlock,
+  type CodexLoginPhase, type CodexLoginStatus, type CodexLoginStatusResponse,
+  type CodexAccountAction,
 } from '../core/local-agent-accounts.ts';
-import type { LocalAgentStatus } from '../core/local-agents.ts';
 
-export type ManagedExecutor = 'codex' | 'opencode';
-export type ManagementList = Omit<OpenCodeAccountList, 'canGrantPaid'> & { canGrantPaid?: boolean };
+export type ManagedExecutor = 'codex';
+export type ManagementList = AccountList;
 
-export function accountURL(agent: ManagedExecutor, base: string, origin: string): URL {
-  const url = new URL(agent === 'codex' ? CODEX_ACCOUNTS_PATH : OPENCODE_ACCOUNTS_PATH, base);
+export function accountURL(_agent: ManagedExecutor, base: string, origin: string): URL {
+  const url = new URL(CODEX_ACCOUNTS_PATH, base);
   if (!/^https?:$/.test(url.protocol) || url.origin !== origin || url.username || url.password) throw new Error('Invalid origin');
   return url;
 }
@@ -23,20 +20,6 @@ export function trustedSettingsOrigin(origin: string) {
   const url = new URL(origin);
   return !url.username && !url.password && (url.protocol === 'https:' || (url.protocol === 'http:' &&
     (url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname))));
-}
-
-export interface BillingAccess {
-  list: ManagementList | undefined;
-  status: LocalAgentStatus | undefined;
-  savedEnabled: boolean;
-  live: boolean;
-  expiresAt: number | undefined;
-}
-
-export function canGrantZenBilling({ list, savedEnabled, live, expiresAt, status }: BillingAccess, origin: string) {
-  return savedEnabled && live && (expiresAt === undefined || expiresAt > Date.now()) &&
-    openCodeReady(status) && !!status?.command &&
-    list?.canGrantPaid === true && trustedSettingsOrigin(origin);
 }
 
 export type { CodexLoginBlock };
@@ -78,7 +61,7 @@ export class AccountRequestError extends Error {
   }
 }
 
-async function post(agent: ManagedExecutor, action: CodexAccountAction | OpenCodeAccountAction | { action: 'hasBindings' }, signal?: AbortSignal) {
+async function post(agent: ManagedExecutor, action: CodexAccountAction, signal?: AbortSignal) {
   const url = accountURL(agent, document.baseURI, location.origin);
   signal?.throwIfAborted();
   const response = await fetch(url, {
@@ -95,12 +78,6 @@ async function post(agent: ManagedExecutor, action: CodexAccountAction | OpenCod
     throw new AccountRequestError(response.status);
   }
   return response.json();
-}
-
-export async function hasOpenCodeBindings(signal: AbortSignal) {
-  const result = await post('opencode', { action: 'hasBindings' }, signal);
-  if (typeof result?.hasBindings !== 'boolean') throw new AccountRequestError(502);
-  return result.hasBindings as boolean;
 }
 
 const codexLoginStatuses = new Set<CodexLoginStatus>(['pending', 'succeeded', 'cancelled', 'expired', 'failed']);
@@ -215,54 +192,27 @@ export async function codexIsolatedLogout(signal?: AbortSignal): Promise<CodexIs
   };
 }
 
-// Older callers can pass untyped requests. Reject unknown actions and extra
-// fields locally, before any credential-bearing payload can reach fetch.
-const maintenanceFields: Record<OpenCodeAccountAction['action'], string[]> = {
+const maintenanceFields: Record<AccountAction['action'], string[]> = {
   list: [], rename: ['accountId', 'label'], setEnabled: ['accountId', 'enabled'], remove: ['accountId'],
-  grantPaid: ['accountId', 'model', 'confirmCharges'], revokePaid: ['accountId', 'model'],
 };
 
 // Copy only public fields from a successful response. Never retain a request or a raw error.
-export async function manageAccounts(agent: ManagedExecutor, action: OpenCodeAccountAction, signal: AbortSignal, access?: BillingAccess): Promise<ManagementList> {
+export async function manageAccounts(agent: ManagedExecutor, action: AccountAction, signal: AbortSignal): Promise<ManagementList> {
   if (!action || typeof action.action !== 'string' || !Object.hasOwn(maintenanceFields, action.action) ||
       Object.keys(action).length !== maintenanceFields[action.action].length + 1 ||
       !maintenanceFields[action.action].every(key => Object.hasOwn(action, key)) ||
       !Object.hasOwn(action, 'action') || 'toJSON' in action ||
       Object.values(action).some(value => typeof value !== 'string' && typeof value !== 'boolean'))
     throw new AccountRequestError(400);
-  if (action.action === 'grantPaid' && (!access || !canGrantZenBilling(access, location.origin)))
-    throw new AccountRequestError(403);
-  if (action.action === 'revokePaid' || action.action === 'grantPaid') {
-    if (agent !== 'opencode' || !isOpenCodeModelId(action.model)) throw new AccountRequestError(403);
-    if (action.action === 'grantPaid' && (action.confirmCharges !== true || !access?.status ||
-        !access.list?.accounts.some(row => row.accountId === action.accountId && row.enabled && !row.local) ||
-        !paidZenCandidates(access.status, action.accountId).includes(action.model))) throw new AccountRequestError(403);
-  }
   const result: ManagementList = await post(agent, action, signal);
   if (!Array.isArray(result?.accounts) || !Number.isSafeInteger(result.limit) || result.limit < 1 ||
       result.accounts.length > result.limit) throw new AccountRequestError(502);
   const seen = new Set<string>();
-  const accounts = result.accounts.map(({ accountId, label, enabled, busy, explicitOnly, local, paidModels }) => {
+  const accounts = result.accounts.map(({ accountId, label, enabled, busy, explicitOnly }) => {
     if (typeof accountId !== 'string' || !accountId.trim() || seen.has(accountId) || typeof label !== 'string'
         || !label.trim() || typeof enabled !== 'boolean' || typeof busy !== 'boolean') throw new AccountRequestError(502);
     seen.add(accountId);
-    const grants: ZenPaidGrant[] = [];
-    if (agent === 'opencode' && paidModels !== undefined) {
-      if (local || !Array.isArray(paidModels) || paidModels.length > OPENCODE_PAID_MODEL_LIMIT) throw new AccountRequestError(502);
-      for (const grant of paidModels) {
-        if (!grant || !isOpenCodeModelId(grant.model) || !Number.isSafeInteger(grant.expiresAt) ||
-            grants.some(g => g.model === grant.model)) throw new AccountRequestError(502);
-        if (liveZenGrant(grant)) grants.push({ model: grant.model, expiresAt: grant.expiresAt });
-      }
-    }
-    return { accountId, label, enabled, busy, ...(explicitOnly === true && { explicitOnly: true as const }),
-      ...(agent === 'opencode' && local && { local: publicProvider(local) }),
-      ...(grants.length && { paidModels: grants }) };
+    return { accountId, label, enabled, busy, ...(explicitOnly === true && { explicitOnly: true as const }) };
   });
-  if (action.action === 'grantPaid' || action.action === 'revokePaid') {
-    const row = accounts.find(a => a.accountId === action.accountId);
-    if (!row || !!row.paidModels?.some(g => g.model === action.model) !== (action.action === 'grantPaid'))
-      throw new AccountRequestError(502);
-  }
-  return { accounts, limit: result.limit, canGrantPaid: result.canGrantPaid === true };
+  return { accounts, limit: result.limit };
 }

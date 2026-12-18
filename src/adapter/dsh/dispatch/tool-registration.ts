@@ -38,10 +38,8 @@ import {
   type LocalAgentId,
 } from '../../../core/local-agents.ts';
 import { operationParameters, turnInputRequirements } from '../../../core/local-task-capabilities.ts';
-import { openCodeMessage } from '../../../core/opencode.ts';
 import type { RouteDecision } from '../../../core/route-decision.ts';
-import { routingConfigFingerprint, type RoutingConfig } from '../../../core/routing-policy.ts';
-import { workloads } from '../../../core/reviewed-routing.ts';
+import { type RoutingConfig } from '../../../core/routing-policy.ts';
 import { DEFAULT_EFFORT_PROFILE, scenarioRule } from '../../../core/scenario-routing.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
 import type { ProtectedRootOptions } from '../../sandbox/paths.ts';
@@ -79,7 +77,6 @@ import type { CompletedLocalTurn, LocalAgentTurnDriver } from '../local-agent-tu
 import type { LocalAgentWorktreeMaintenance } from '../local-agent-worktree-maintenance.ts';
 import type { HostToolCoverage } from '../reviewed-coverage.ts';
 import type { SessionContextStore } from '../session-context-store.ts';
-import { captureTurnSkill, type SkillRequest } from '../turn-skill.ts';
 
 export const LOCAL_AGENT_DELEGATE_TOOL = 'local_agent_delegate';
 export const LOCAL_AGENT_STATUS_TOOL = 'local_agent_status';
@@ -157,7 +154,6 @@ export interface ToolRegistrationHost {
       notify?: boolean;
       foreground?: AbortSignal;
       originatingStep?: ToolStep;
-      skill?: SkillRequest;
     },
   ): Promise<
     | { ok: true; turn: number; snapshot: LocalAgentRunSnapshot; evidence: unknown; done: Promise<CompletedLocalTurn> }
@@ -185,7 +181,6 @@ export interface ToolRegistrationHost {
     runInBackground: boolean,
     signal: AbortSignal,
     originatingStep?: ToolStep,
-    skill?: SkillRequest,
   ): Promise<Record<string, unknown>>;
 }
 
@@ -711,7 +706,6 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
       const signal = AbortSignal.any([exec.signal, host.lifetime.signal]);
       const allAgents = await host.discovery.probeAll(localCfg, {
-        includeNativeLogin: true,
         forceRefresh: args.refresh === true,
         signal,
       });
@@ -760,13 +754,12 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
               ...(activeTruncated ? { activeTruncated: true } : {}),
             },
             totalModels: catalog.length,
-            agents: agents.map(({ id, label, enabled, available, code, quota, models, error }) => ({
+            agents: agents.map(({ id, label, enabled, available, quota, models, error }) => ({
               id,
               label,
               enabled,
               available,
               modelCount: models.length,
-              ...(code ? { code } : {}),
               ...(quota?.status === 'exhausted' ? { quotaState: 'exhausted' as const } : {}),
               ...(!available && error && (opts.maxErrorChars ?? 160) > 0
                 ? { error: truncateRunText(error, opts.maxErrorChars ?? 160) }
@@ -860,8 +853,6 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           ...(localCfg.agents[s.id]?.fastMode !== undefined ? { fastMode: localCfg.agents[s.id]!.fastMode } : {}),
           ...(s.autoParticipate !== undefined && { autoParticipate: s.autoParticipate }),
           ...(s.unavailableReason && { unavailableReason: s.unavailableReason }),
-          ...(s.code && { code: s.code }),
-          ...(s.declared && { declared: s.declared }),
           ...(s.verifiedMcpBridge && { verifiedMcpBridge: s.verifiedMcpBridge }),
           manifest: s.manifest ?? host.adapterRegistry.get(s.id).manifest,
           ...(s.accounts ? { accounts: s.accounts.map(({ modelCapabilities: _mc, modelEfforts: _me, ...a }) => ({ ...a,
@@ -877,9 +868,8 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
               id: m.id,
               label: m.label,
               efforts: m.efforts,
-              ...(m.openCode && { openCode: m.openCode }),
               ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
-              ...(s.id === 'opencode' && m.imageInput !== undefined && { imageInput: m.imageInput }),
+              ...(m.imageInput !== undefined ? { imageInput: m.imageInput } : {}),
               ...(m.serviceTiers ? { serviceTiers: m.serviceTiers } : {}),
               ...(m.quotaGroup ? { quotaGroup: m.quotaGroup } : {}),
             })),
@@ -903,18 +893,12 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       briefs: { type: 'array', items: { type: 'string' }, description: 'Session brief names to inline (max 6; e.g. "approved-plan.md").' },
       context_from_runs: { type: 'array', items: { type: 'string' }, description: 'Completed session run refs to attach ("lar-xxx" or "lar-xxx:2", max 4).' },
       inspect_run_id: { type: 'string', description: 'Read-only: inspect an active worktree run directly inside its worktree.' },
-      workload: { type: 'string', enum: [...workloads] },
-      difficulty: { type: 'string', enum: ['light', 'standard', 'heavy'] },
-      depth: { type: 'string', enum: ['routine', 'complex'] },
       constraints: {
         type: 'object',
         additionalProperties: false,
         description: 'Optional task constraints (omit for automatic capability detection).',
         properties: {
-          writeMode: { type: 'string', enum: ['read-only', 'worktree', 'workspace-write'] as const },
-          ...(!coordinator && {
-            requireAutomaticNativeOpenCode: { type: 'boolean' },
-          } as const),
+          writeMode: { type: 'string', enum: coordinator ? ['read-only', 'worktree'] as const : ['read-only', 'worktree', 'workspace-write'] as const },
           requiresWorktree: { type: 'boolean' },
           requiresResume: { type: 'boolean' },
           requiresStrictReadOnly: { type: 'boolean' },
@@ -929,11 +913,10 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       ...(!coordinator && {
         approval_policy: { type: 'string', enum: [...DELEGATED_APPROVAL_POLICIES], description: 'AGY approval policy.' },
         account_id: { type: 'string', description: 'Pin advertised account ID.' },
-        skillName: { type: 'string', description: 'Named DSH skill for OpenCode.' },
         fast: { type: 'boolean', description: 'Codex Fast Mode.' },
       } as const),
-      cwd: { type: 'string', description: 'Working directory override.' },
-      read_paths: { type: 'array', items: { type: 'string' }, description: 'Extra read-only paths.' },
+      cwd: { type: 'string', description: 'Project directory. Required for new delegations from HOME. Choose a physical subproject.' },
+      read_paths: { type: 'array', items: { type: 'string' }, description: 'Additional existing read-only paths. Verify each path before including it.' },
       image_paths: { type: 'array', items: { type: 'string' }, description: 'Local image paths (max 5).' },
       worktree: { type: 'boolean', description: 'Force isolated worktree (true) or read-only (false).' },
       require_task_report: { type: 'boolean', description: 'Require task report.' },
@@ -958,9 +941,11 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
       const rawRecord = raw as Record<string, unknown>;
       if (Object.hasOwn(rawRecord, 'sharedContext'))
-        throw new PreparationRefused('[opencode_denied] sharedContext is retired; use constraints.requiresMcpBridge instead.');
+        throw new PreparationRefused('sharedContext is retired; use constraints.requiresMcpBridge instead.');
       if (Object.hasOwn(rawRecord, 'editPaths'))
-        throw new PreparationRefused('Single-file editPaths proposals are retired. Use worktree: true for OpenCode edits.');
+        throw new PreparationRefused('Single-file editPaths proposals are retired. Use worktree: true for isolated edits.');
+      if (Object.hasOwn(rawRecord, 'skillName'))
+        throw new PreparationRefused('skillName is retired; share DSH skills via the MCP bridge instead.');
       if (Object.hasOwn(rawRecord, 'accountId'))
         throw new PreparationRefused('Use canonical account_id instead of accountId.');
       if (Object.hasOwn(rawRecord, 'fork_run_id'))
@@ -999,8 +984,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       if (delivery !== undefined && !resumeRunId) {
         throw new PreparationRefused('delivery requires resume_run_id.');
       }
-      if (requestedAgent === 'opencode' && args.resume_run_id !== undefined && !resumeRunId)
-        throw new PreparationRefused(openCodeMessage('opencode_session_missing'));
+      if (args.resume_run_id !== undefined && !resumeRunId) {
+        throw new PreparationRefused('Provide the original run ID to resume.');
+      }
 
       const prompt = typeof args.prompt === 'string' ? args.prompt : '';
       const rawCategory = typeof args.category === 'string' ? args.category.trim() : '';
@@ -1012,16 +998,12 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const inspectRunId = parseInspectRunId(args.inspect_run_id);
 
       const runInBackground = args.run_in_background ?? true;
-      const originatingStep = (args.constraints?.requiresMcpBridge || args.skillName !== undefined) && exec.toolStep?.agent === caller && typeof exec.token === 'symbol' &&
+      const originatingStep = args.constraints?.requiresMcpBridge && exec.toolStep?.agent === caller && typeof exec.token === 'symbol' &&
         exec.definition && exec.definition === host.registry.get(LOCAL_AGENT_DELEGATE_TOOL, caller) &&
         exec.toolStep.declares(exec.definition) ? exec.toolStep : undefined;
       const rawReadPaths = args.read_paths;
       const rawImagePaths = args.image_paths;
       const boundAgent = requestedAgent ?? (resumeRunId && host.tracker.get(resumeRunId, false)?.agent);
-      if (boundAgent === 'opencode' && ('imagePaths' in args || 'images' in args || 'openCodeImage' in args))
-        throw new PreparationRefused(openCodeMessage('opencode_image_scope'));
-      if (args.skillName !== undefined && (boundAgent !== 'opencode' || !originatingStep))
-        throw new PreparationRefused('skillName requires explicit OpenCode or a bound OpenCode resume from the original tool step.');
       if (boundAgent && (rawReadPaths?.length || rawImagePaths?.length)) {
         const refusal = executorInputRefusal(boundAgent, host.adapterRegistry.manifest(boundAgent), turnInputRequirements(rawImagePaths, rawReadPaths));
         if (refusal) throw new PreparationRefused(refusal);
@@ -1049,21 +1031,6 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         };
       }
 
-      const captureSkill = () => {
-        if (args.skillName === undefined) return;
-        const saved = effectiveHostCapabilitiesConfig(effectiveLocalAgentsConfig(routing.localAgents).hostCapabilities);
-        if (!saved.enabled || !saved.skills)
-          throw new PreparationRefused('[opencode_skill] DSH skill unavailable: sharing is off. In Shared tools, check global sharing and DSH skills, then save. No skill sent.');
-        const fingerprint = routingConfigFingerprint(routing);
-        return captureTurnSkill(host.ctx, host.coverage, exec, args.skillName, host.lifetime.signal, () => {
-          const current = host.config();
-          const local = effectiveLocalAgentsConfig(current.localAgents);
-          const policy = effectiveHostCapabilitiesConfig(local.hostCapabilities);
-          return host.root(caller) && localAgentEnabled(local, 'opencode') && policy.enabled === true &&
-            policy.skills === true && routingConfigFingerprint(current) === fingerprint;
-        });
-      };
-
       const capForeground = (reply: Record<string, unknown>) => {
         if (reply.status !== 'completed') return reply;
         const budgetBytes = resultBudgetBytes(caller);
@@ -1081,8 +1048,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         }
         const existing = host.tracker.get(resumeRunId, false);
         if (!existing || existing.sessionId !== String(caller.id)) {
-          throw new PreparationRefused(requestedAgent === 'opencode' ? openCodeMessage('opencode_session_missing')
-            : `Cannot resume local agent run "${resumeRunId}": run not found.`);
+          throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": run not found.`);
         }
         const categoryId = rawCategory || existing.category;
         const description = rawDescription.trim() ? rawDescription : existing.description;
@@ -1092,8 +1058,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           throw new PreparationRefused(`Inactive or unknown task category "${rawCategory}". Active categories: ${activeIds}.`);
         }
         if (!host.matchesAccount(existing, accountId))
-          throw new PreparationRefused(existing.agent === 'opencode' ? openCodeMessage('opencode_session_mismatch')
-            : 'Cannot switch account on an in-place resume; use handoff instead');
+          throw new PreparationRefused('Cannot switch account on an in-place resume; use handoff instead');
         if (requestedAgent && requestedAgent !== existing.agent) {
           throw new PreparationRefused('Resume must use the original agent and account.');
         }
@@ -1102,7 +1067,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         if (args.cwd !== undefined) {
           const cwd = resolve(resolveWorkingDirectory(host.ctx, caller), args.cwd);
           if (cwd !== existing.cwd && cwd !== existing.worktree?.repoRoot)
-            throw new PreparationRefused(existing.agent === 'opencode' ? openCodeMessage('opencode_workspace') : 'Resume requires the original workspace.');
+            throw new PreparationRefused('Resume requires the original workspace.');
         }
         const resumeBaseCwd = existing.cwd ?? resolveWorkingDirectory(host.ctx, caller);
         const protectedOpts = host.protectedRoots?.(caller) ?? host.stateDir;
@@ -1114,9 +1079,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           if (args.run_in_background === false) {
             throw new PreparationRefused('delivery: steer/queue operates asynchronously; omit run_in_background or set it to true.');
           }
-          if (args.constraints || args.skillName !== undefined || resumeReadPaths.length || requestedApproval ||
+          if (args.constraints || resumeReadPaths.length || requestedApproval ||
               inlineContext || focusFiles.length || briefRefs.length || contextFromRuns.length) {
-            throw new PreparationRefused('delivery: steer/queue reuses the active run’s existing boundary; omit constraints, read_paths, context fields, skillName, and approval_policy.');
+            throw new PreparationRefused('delivery: steer/queue reuses the active run’s existing boundary; omit constraints, read_paths, context fields, and approval_policy.');
           }
           const action = delivery === 'steer' ? 'steer' : 'enqueue';
           const queuedRes = await host.queueActionFromTool(resumeRunId, {
@@ -1158,18 +1123,14 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           ...(briefRefs.length ? { briefs: briefRefs } : {}),
           ...(contextFromRuns.length ? { contextFromRuns } : {}),
         };
-        const skill = captureSkill();
-        const pending = host.startResumedTurn(resumeRunId, caller, prompt, resumeOpts, {
-          ...(skill && { skill }),
+        const started = await host.startResumedTurn(resumeRunId, caller, prompt, resumeOpts, {
           ...(originatingStep && { originatingStep }),
           callId,
           notify: runInBackground,
           ...(runInBackground ? {} : { foreground: exec.signal }),
         });
-        const started = await (skill ? pending.catch(error => { skill.dispose(); throw error; }) : pending);
         if (!started.ok) {
-          skill?.dispose();
-          throw new PreparationRefused(existing.agent === 'opencode' ? started.error : `Cannot resume local agent run "${resumeRunId}": ${started.error}`);
+          throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": ${started.error}`);
         }
         const { turn: resumeTurn, snapshot, done } = started;
         const bgReceipt = (detached = false) => JSON.parse(JSON.stringify({
@@ -1214,8 +1175,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const freshReadPaths = parseExplicitReadPaths(rawReadPaths, freshBaseCwd, protectedOpts);
       const freshImages = loadImagePathsAsAttachments(rawImagePaths, freshBaseCwd, 0, protectedOpts);
 
-      const skill = captureSkill();
-      const pending = host.startPreparedTurn(coordinator ? 'coordinator' : 'standard', {
+      const reply = await host.startPreparedTurn(coordinator ? 'coordinator' : 'standard', {
         ...(args.require_task_report ? { requireTaskReport: true } : {}),
         ...args,
         category: cat.id,
@@ -1231,9 +1191,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         ...(briefRefs.length ? { briefs: briefRefs } : {}),
         ...(contextFromRuns.length ? { contextFromRuns } : {}),
         ...(inspectRunId ? { inspectRunId } : {}),
-      }, caller, callId, runInBackground, skill?.signal ?? exec.signal, originatingStep, skill);
-      // Keep the ordinary receipt ahead of the completion notice even for an immediately resolved adapter.
-      const reply = await (skill ? pending.catch(error => { skill.dispose(); throw error; }) : pending);
+      }, caller, callId, runInBackground, exec.signal, originatingStep);
       return capForeground(reply);
     },
   });

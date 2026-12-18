@@ -222,7 +222,7 @@ test('mixed hot and cold batches publish once, backfill old manifests, and recla
   for (const action of ['batchArchive', 'batchRestore'] as const) {
     const before = commits.mock.callCount();
     const result = await tracker.batchEditSessions(action, targets);
-    assert.deepEqual(result, { batch: { action, requested: 2, succeeded: 2, skipped: [], freedBytes: 0 }, forgottenOpenCodeRunIds: [] });
+    assert.deepEqual(result, { batch: { action, requested: 2, succeeded: 2, skipped: [], freedBytes: 0 } });
     assert.equal(commits.mock.callCount(), before + 1);
     assert.equal(notifications, before + 1);
     assert.equal(tracker.get(cold), undefined);
@@ -239,14 +239,11 @@ test('mixed hot and cold batches publish once, backfill old manifests, and recla
 
   const details = [cold, hot].map(id => runDetailPath(storagePath, id));
   const freedBytes = [cold, hot].reduce((sum, id) => sum + checkBytes(tracker, storagePath, id).storageBytes!, 0);
-  const forgotten: string[] = [];
-  const adapter = createCodexAdapter();
-  const adapters = new AgentAdapterRegistry([{ ...adapter, manifest: { ...adapter.manifest, id: 'opencode' },
-    nativeLogin: { async load() {}, project: base => base, forget: id => forgotten.push(id) } }]);
+  const adapters = new AgentAdapterRegistry();
   const result = await manageSession({ action: 'batchForget', targets, nativeCleanup: 'none' }, tracker, adapters, config, signal);
   assert.deepEqual(result.batch, { action: 'batchForget', requested: 2, succeeded: 2, skipped: [], freedBytes,
     nativeCleanup: { archived: 0, deleted: 0, failed: 0, unsupported: 0, skipped: 1 } });
-  assert.deepEqual(forgotten, [cold, hot]);
+  assert.ok(!tracker.sessions().some(row => row.runId === cold || row.runId === hot));
   assert.equal(commits.mock.callCount(), 3);
   assert.equal(notifications, 3);
   for (const path of [...details, turnDir(storagePath, cold), turnDir(storagePath, hot)]) assert.ok(!existsSync(path));
@@ -512,17 +509,14 @@ test('only forget actions accept boolean force, with safe defaults and bounded c
   assert.deepEqual(await (await post({ action: 'forget', ...target, force: true })).json(), { sessions: [] });
 });
 
-test('force holds session locks through cleanup, isolates failures and only forgets committed OpenCode logins', async () => {
+test('force holds session locks through cleanup, isolates failures and only forgets successfully cleaned sessions', async () => {
   const tracker = new LocalAgentRunTracker();
   const targets = [1, 2].map(() => {
     const runId = tracker.start({ ...task, agent: 'opencode' });
     tracker.finish(runId, { phase: 'completed' });
     return { runId, turn: 1 };
   });
-  const forgotten: string[] = [];
-  const adapter = createCodexAdapter();
-  const adapters = new AgentAdapterRegistry([{ ...adapter, manifest: { ...adapter.manifest, id: 'opencode' },
-    nativeLogin: { async load() {}, project: base => base, forget: id => forgotten.push(id) } }]);
+  const adapters = new AgentAdapterRegistry();
   const result = await manageSession({ action: 'batchForget', targets, force: true }, tracker, adapters, config, signal, undefined, {
     async cancelAndWait() { throw new Error('unexpected cancellation'); },
     async removeWorktree(run) {
@@ -535,7 +529,7 @@ test('force holds session locks through cleanup, isolates failures and only forg
   });
   assert.deepEqual(result.batch?.skipped, [{ runId: targets[0]!.runId, reason: 'worktree_failed' }]);
   assert.equal(result.batch?.succeeded, 1);
-  assert.deepEqual(forgotten, [targets[1]!.runId]);
+  assert.equal(tracker.get(targets[1]!.runId), undefined);
   assert.equal(result.sessions[0]?.runId, targets[0]!.runId);
 });
 

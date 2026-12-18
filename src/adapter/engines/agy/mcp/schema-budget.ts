@@ -34,11 +34,26 @@ const TOOL_DESC_TIGHT_CAPS = [140, 80] as const
 const TOOL_DESC_TIGHT_FLOOR = 80
 const TOOL_DESC_LAST_RESORT_CAP = 48
 
+// DSH accepts agent: '' from clients that fill optional fields. Gemini rejects
+// the entire request for that enum value, so AGY selects auto routing by omission.
+function projectDelegateSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const properties = schema.properties as Record<string, { enum?: unknown }> | undefined
+  const agent = properties?.agent
+  if (!Array.isArray(agent?.enum) || !agent.enum.includes('')) return schema
+
+  const ids = agent.enum.filter(id => id !== '')
+  const projected = { ...properties }
+  if (ids.length) projected.agent = { ...agent, enum: ids }
+  else delete projected.agent
+  return { ...schema, properties: projected }
+}
+
 export function normalizeBridgeTool(tool: BridgeToolSchema): NormalizedBridgeTool {
+  const inputSchema = tool.inputSchema ?? tool.parameters ?? { type: 'object', properties: {} }
   return {
     name: tool.name,
     description: tool.description ?? '',
-    inputSchema: tool.inputSchema ?? tool.parameters ?? { type: 'object', properties: {} },
+    inputSchema: tool.name === 'local_agent_delegate' ? projectDelegateSchema(inputSchema) : inputSchema,
   }
 }
 

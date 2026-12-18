@@ -258,7 +258,6 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   assert.deepEqual(checking.map(item => [item.id, item.state, item.transports]), [
     ['codex', 'unknown', []],
     ['agy', 'unknown', []],
-    ['opencode', 'unknown', []],
   ]);
   assert.equal(
     deriveAgentSharedToolsStatus({ id: 'codex', enabled: true, status: makeStatus({ id: 'codex' }), statusesLoaded: true }).state,
@@ -305,14 +304,25 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
     status: makeStatus({ id: 'custom-ro', label: 'Custom RO Agent', manifest: GENERIC_READONLY_WORKSPACE_MANIFEST }),
     statusesLoaded: true,
   });
-  assert.equal(genericRo.verifiableReadOnlySubset, false);
+  assert.doesNotMatch(formatAgentSharedToolsDetail(genericRo, key => key), /OpenCode|ReadOnlySubset/);
   assert.equal(formatAgentSharedToolsBadge(genericRo, tZh), '派单时继承');
 
-  // 5. OpenCode: confined manifest uses the shared HTTP MCP bridge once verified by HTTP probe.
+  // 5. Generic ACP (e.g. OpenCode preset): confined manifest uses the shared HTTP MCP bridge once verified by HTTP probe.
+  const openCodeAcpManifest: AgentCapabilityManifest = {
+    ...BUILTIN_AGENT_MANIFESTS.codex,
+    id: 'opencode',
+    label: 'OpenCode (ACP)',
+    defaultEnabled: false,
+    routingParticipation: 'explicit',
+    executionBoundary: 'confined',
+    supportsMcpBridge: ['http'],
+    mcpBridgeVerification: 'http-handshake',
+    mcpBridgeScope: 'full',
+  };
   const openCodeOff = deriveAgentSharedToolsStatus({
     id: 'opencode',
     enabled: true,
-    status: makeStatus({ id: 'opencode', manifest: BUILTIN_AGENT_MANIFESTS.opencode }),
+    status: makeStatus({ id: 'opencode', manifest: openCodeAcpManifest }),
     statusesLoaded: true,
   });
   assert.equal(openCodeOff.state, 'unknown');
@@ -321,10 +331,8 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   const verified = {
     id: 'opencode',
     enabled: true,
-    status: makeStatus({ id: 'opencode', manifest: BUILTIN_AGENT_MANIFESTS.opencode, verifiedMcpBridge: 'http', version: '2.5.1',
-      declared: { loadSession: true, resume: false, httpMcp: true, image: true, fork: false },
-      models: [{ id: 'studio/alpha', label: 'Alpha', efforts: [],
-        openCode: { origin: 'native', anonymous: false, price: 'unknown', workspaceTool: true } }] }),
+    status: makeStatus({ id: 'opencode', manifest: openCodeAcpManifest, verifiedMcpBridge: 'http', version: '2.5.1',
+      models: [{ id: 'studio/alpha', label: 'Alpha', efforts: [] }] }),
     statusesLoaded: true,
   } as const;
   const selected = { ...createDefaultHostCapabilitiesConfig(), allowedTools: ['team_task_get'] };
@@ -335,7 +343,7 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   assert.equal(sharingOff.state, 'sharing-off');
   const openCodeOptIn = deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: selected });
   assert.equal(openCodeOptIn.state, 'inherits');
-  assert.equal(openCodeOptIn.optInMcpBridgeOnly, false);
+  assert.doesNotMatch(formatAgentSharedToolsDetail(openCodeOptIn, key => key), /OpenCode|ReadOnlySubset/);
   assert.equal(formatAgentSharedToolsBadge(openCodeOptIn, tZh), '派单时继承');
   assert.equal(formatAgentSharedToolsBadge(openCodeOptIn, tEn), 'Inherits on dispatch');
 });
@@ -358,13 +366,12 @@ test('shared-tools derives fourth-adapter defaults and HTTP probe state without 
   const verified = view({ verifiedMcpBridge: 'http' });
   assert.deepEqual(verified.transports, ['http']);
   assert.equal(verified.state, 'transport-verified');
-  assert.equal(verified.optInMcpBridgeOnly, false);
-  assert.equal(verified.verifiableReadOnlySubset, false);
+  assert.doesNotMatch(formatAgentSharedToolsDetail(verified, key => key), /OpenCode|ReadOnlySubset/);
   assert.match(formatAgentSharedToolsDetail(verified, makeTranslator(zh)), /已确认 MCP http 握手.*未为此执行器接入/);
   const limited = view({ manifest: { ...BUILTIN_AGENT_MANIFESTS.codex, id, mcpBridgeScope: 'read-only', supportsMcpBridge: ['http'] } });
   assert.deepEqual(limited.transports, ['http']);
   assert.equal(limited.state, 'bridge-unavailable');
-  assert.equal(limited.verifiableReadOnlySubset, false);
+  assert.doesNotMatch(formatAgentSharedToolsDetail(limited, key => key), /OpenCode|ReadOnlySubset/);
   assert.match(formatAgentSharedToolsDetail(limited, makeTranslator(en)), /no compatible tool bridge/);
   assert.equal(view({ manifest: { ...BUILTIN_AGENT_MANIFESTS.codex, id, supportsMcpBridge: [] } }).state, 'unsupported');
 });
@@ -408,7 +415,8 @@ test('HostCapabilitiesSection: locks lossy single-Mnemon uncheck when allowWhite
   // Before-action notice is visible even before expanding; draft badge shown in header.
   assert.match(collapsedHtml, /已锁定此处单项取消.*移除本组.*不会自动放开只读白名单权限/);
   assert.match(collapsedHtml, /草稿 · 保存后生效/);
-  assert.match(collapsedHtml, /点名使用一项技能.*确认本轮共享后自行查找纯文本技能/);
+  assert.match(collapsedHtml, /已接入 DSH 工具桥的代理可按需读取共享技能/);
+  assert.doesNotMatch(collapsedHtml, /点名使用一项技能/);
 
   // Expand dsh-mnemon group -> individual Mnemon checkboxes are disabled AND invoking onChange directly refuses lossy partial uncheck.
   const expandBtn = mod.controls.find(c => c.tag === 'button' && c.label === '展开明细')!;

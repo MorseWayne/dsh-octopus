@@ -11,7 +11,6 @@ import {
   createLocalAgentPolicySnapshot,
   isLocalAgentRunLive,
   isWorktreeClosedForResume,
-  LOCAL_AGENT_HANDOFF_PATH,
   pendingPublication,
   truncateRunText,
   validateLocalAgentImages,
@@ -32,21 +31,16 @@ import {
   type LocalAgentWritePolicy,
 } from '../../../core/local-agents.ts';
 import { turnInputRequirements } from '../../../core/local-task-capabilities.ts';
-import { openCodeMessage } from '../../../core/opencode.ts';
-import { loginModel } from '../../../core/opencode-login.ts';
 import { captureRouteDecision, type RouteDecision } from '../../../core/route-decision.ts';
 import { routingConfigFingerprint, type RoutingConfig } from '../../../core/routing-policy.ts';
 import { scenarioRule } from '../../../core/scenario-routing.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
-import type { NativeLoginIntent, NativeLoginIntentOptions } from '../../agents/types.ts';
 import type { CodexLiveTurnHandle } from '../local-agent-codex-rpc.ts';
 import type { LocalAgentDiscovery } from '../local-agent-discovery.ts';
 import type { LocalAgentBridgeBinding, LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../local-agent-executor.ts';
 import {
-  billingTarget,
   checkDirectWorkspace,
   directWorkspaceIdentity,
-  EDIT_ONLY_WORKTREE_ERROR as editOnly,
   markRequested,
   READ_ONLY_BOUNDARY,
   resolveWorkingDirectory,
@@ -60,7 +54,6 @@ import type { LocalAgentRunTracker } from '../local-agent-tracker.ts';
 import type { CompletedLocalTurn, LocalAgentTurnDriver } from '../local-agent-turn-driver.ts';
 import { verifyManagedWorktree } from '../local-agent-worktree.ts';
 import type { LocalAgentWorktreeMaintenance } from '../local-agent-worktree-maintenance.ts';
-import { sameOriginLoginWorkbench } from '../opencode-account-route.ts';
 
 type TurnRequest = Omit<LocalAgentExecutionRequest, 'onLiveControl' | 'onEvent'>;
 
@@ -106,18 +99,7 @@ export interface HandoffQueueHost {
     forceProbe?: boolean,
   ): Promise<{ recheck(): void }>;
   checkParent(owner: Agent | undefined, boundary: LocalAgentWritePolicy, workspace: string): void;
-  checkNativeParent(owner: Agent | undefined, config: LocalAgentsConfig, cwd: string): void;
   checkExecutor(agent: string, cfg: LocalAgentsConfig, status: LocalAgentStatus | undefined, boundary: LocalAgentWritePolicy): void;
-  prepareLogin(
-    owner: Agent,
-    cwd: string,
-    status: LocalAgentStatus,
-    model: string,
-    automatic: boolean,
-    policy: () => void,
-    options: NativeLoginIntentOptions | undefined,
-    category?: string,
-  ): Promise<NativeLoginIntent>;
   resolveCodexFastOptions(
     agent: LocalAgentId,
     localCfg: LocalAgentsConfig,
@@ -131,7 +113,7 @@ export interface HandoffQueueHost {
     localCfg: LocalAgentsConfig,
     inWorktree: boolean,
   ): Record<string, unknown>;
-  isHostFullAccess?(owner?: Agent): boolean;
+  delegatedAccess(owner: Agent | undefined, agent: LocalAgentId): Pick<LocalAgentExecutionRequest, 'hostFullAccess' | 'codexAutoReview'>;
   launchManagedTurn(
     owner: Agent | undefined,
     runId: string,
@@ -173,30 +155,6 @@ export async function runQueueActionFromUi(
 
   if (existing.worktree && (pendingPublication(existing.worktree) || host.maintenance.hasManualLock(existing.worktree.repoRoot)))
     return { ok: false, status: 409, error: 'worktree_busy' };
-  if (existing.worktree?.openCodeEdit || 'editPaths' in req) return editOnly;
-  if (existing.agent === 'opencode' && req.action === 'steer') {
-    // Never fall through to cancel-and-resubmit: a second paid prompt could
-    // repeat an already delivered instruction.
-    const turn = existing.turns ?? 1;
-    const control = host.liveControls.get(runId);
-    const text = req.prompt?.trim();
-    if (!text || req.itemId || req.images?.length || req.model || req.effort)
-      return { ok: false, status: 400, error: 'OpenCode live steering accepts only a new text instruction.' };
-    if (req.expectedTurn !== turn || existing.phase !== 'running' || !existing.evidence?.openCodeGrant?.liveSteer ||
-        !control || host.steeringRuns.has(runId))
-      return { ok: false, status: 409, error: 'This OpenCode turn cannot accept a live instruction.' };
-    host.steeringRuns.add(runId);
-    try {
-      if (!await control.steer(text))
-        return { ok: false, status: 409, error: 'OpenCode did not receive the instruction. Use a follow-up turn.' };
-      const at = Date.now();
-      host.tracker.upsertTranscript(runId, { id: 'steer-' + at, kind: 'user', at, text, turn });
-      host.tracker.appendEvent(runId, 'phase', 'OpenCode received a live instruction');
-      return { ok: true, runId, steered: true, turn };
-    } catch {
-      return { ok: false, status: 409, error: 'OpenCode delivery unconfirmed. Check this turn before retrying.' };
-    } finally { host.steeringRuns.delete(runId); }
-  }
   if (existing.agent && req.images?.length) {
     const refusal = executorInputRefusal(existing.agent, host.adapterRegistry.manifest(existing.agent), turnInputRequirements(req.images));
     if (refusal) return { ok: false, status: 400, error: refusal };
@@ -339,11 +297,10 @@ export async function runHandoffFromUi(
   host: HandoffQueueHost,
   sourceRunId: string,
   req: LocalAgentHandoffRequest,
-  request?: Request,
+  _request?: Request,
 ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
   const source = host.tracker.get(sourceRunId, true);
   if (!source) return { ok: false, status: 404, error: 'Source run not found' };
-  if (source.worktree?.openCodeEdit || 'editPaths' in req) return editOnly;
   if (req.shareWorktree !== undefined && typeof req.shareWorktree !== 'boolean')
     return { ok: false, status: 400, error: 'Invalid shareWorktree flag' };
   if (isLocalAgentRunLive(source.phase)) {
@@ -361,33 +318,18 @@ export async function runHandoffFromUi(
   if (!localAgentEnabled(localCfg, req.targetAgent, host.adapterRegistry.manifest(req.targetAgent))) {
     return { ok: false, status: 409, error: `${formatLocalAgentLabel(req.targetAgent)} is disabled in settings` };
   }
-  if (source.agent === 'opencode' && !source.evidence?.openCodeGrant?.nativeLogin &&
-      host.adapterRegistry.get('opencode').nativeLogin)
-    return { ok: false, status: 409, error: openCodeMessage('opencode_retired') };
-  const signed = req.targetAgent === 'opencode' && !!host.adapterRegistry.get('opencode').nativeLogin;
-  if (signed && (!owner || !sameOriginLoginWorkbench(request, LOCAL_AGENT_HANDOFF_PATH) || req.accountId ||
-      !loginModel(req.model))) return { ok: false, status: 409, error: 'Select a signed-in model from the owning workbench.' };
   const fingerprint = routingConfigFingerprint(routing);
   try {
     const statuses = await host.discovery.probeAll(localCfg, {
-      includeNativeLogin: signed,
       route: { agent: req.targetAgent },
       signal: host.lifetimeSignal,
       boundAgent: req.targetAgent,
       forceRefresh: true,
     });
-    const root = source.worktree?.repoRoot ?? source.cwd ?? resolveWorkingDirectory(host.ctx, owner);
-    const checkHandoff = () => {
-      if (routingConfigFingerprint(host.config()) !== fingerprint)
-        throw new PreparationRefused('Routing policy changed during handoff.');
-      if (req.shareWorktree) host.checkNativeParent(owner, localCfg, root);
-    };
-    const login = signed && owner ? await host.prepareLogin(owner, root, statuses.find(s => s.id === 'opencode')!,
-      req.model!, false, checkHandoff, { write: !!req.shareWorktree }) : undefined;
     return await host.withWorktreeWrite(sourceRunId, async () => {
       const current = host.tracker.get(sourceRunId, false);
       if (req.shareWorktree && current?.worktree?.status === 'active') await verifyManagedWorktree(current.worktree);
-      return commitHandoff(host, source, owner, req, statuses, fingerprint, login);
+      return commitHandoff(host, source, owner, req, statuses, fingerprint);
     });
   } catch (error) {
     return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
@@ -401,7 +343,6 @@ function commitHandoff(
   req: LocalAgentHandoffRequest,
   statuses: LocalAgentStatus[],
   fingerprint: string,
-  login?: NativeLoginIntent,
 ): { ok: true; runId: string; turn: number } | { ok: false; status: number; error: string } {
   const sourceRunId = observed.runId;
   const source = host.tracker.get(sourceRunId, true);
@@ -440,11 +381,6 @@ function commitHandoff(
   const writeBoundary = transferredWorktree ? 'worktree' : 'read-only';
   if (transferredWorktree) resumeBoundary(source);
   host.checkParent(owner, writeBoundary, worktree?.repoRoot ?? effectiveCwd);
-  if (transferredWorktree && transferredWorktree.openCodeNative) {
-    if (!owner || !host.stateDir)
-      throw new PreparationRefused('Legacy OpenCode worktree handoff requires the owning session.');
-    host.checkNativeParent(owner, localCfg, transferredWorktree.repoRoot);
-  }
   host.checkExecutor(req.targetAgent, localCfg, targetStatus, writeBoundary);
   const approvalPolicy = turnApproval(req.targetAgent, localCfg, req.approvalPolicy,
     source.agent === 'agy' ? source.evidence?.approvalPolicy : undefined);
@@ -461,15 +397,12 @@ function commitHandoff(
   } catch (error) {
     return { ok: false, status: 400, error: error instanceof Error ? error.message : String(error) };
   }
-  if (!!selection.nativeLogin !== !!login) throw new PreparationRefused(openCodeMessage('opencode_denied'));
   markRequested(selection);
   const { model: chosenModel, effort: chosenEffort, cliModel, cliEffort, selectionMode } = selection;
   const rule = scenarioRule(routing.scenarioRoutes, source.category);
   const configDigest = resolveActiveRegistry(routing).configDigest;
   const decision = () => captureRouteDecision({ source: 'handoff', configDigest, category: source.category,
     rule, scenario, writeBoundary, request: { ...req, agent: req.targetAgent }, selection });
-  const billing = billingTarget(targetStatus, selection, req, rule,
-    () => routingConfigFingerprint(host.config()) === fingerprint);
   const route = { routeSummary: selection.explanation.summary, ...(selection.accountId ? { accountId: selection.accountId } : {}) };
 
   const original = source.transcript?.find(item => item.kind === 'user' && item.id === 'user-turn-1');
@@ -559,8 +492,6 @@ function commitHandoff(
       });
       const sysParts = [supplement].filter((s): s is string => Boolean(s));
       return await host.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection, { check, decision }, route, {
-        ...billing, ...login,
-        ...(login && transferredWorktree && { checkOpenCodeTurn: () => host.checkNativeParent(owner, localCfg, transferredWorktree.repoRoot) }),
         ...(req.requireTaskReport ? { requireTaskReport: true } : {}),
         agent: req.targetAgent,
         approvalPolicy,
@@ -574,7 +505,7 @@ function commitHandoff(
         cwd: effectiveCwd,
         allowWrite: effectiveAllowWrite,
         ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
-        ...(host.isHostFullAccess?.(owner) ? { hostFullAccess: true } : {}),
+        ...host.delegatedAccess(owner, req.targetAgent),
         timeoutMs: localCfg.timeoutSeconds * 1000,
         signal: runSignal,
         turnIndex: 1,

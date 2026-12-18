@@ -90,6 +90,28 @@ test('tools/list marks only eager tools and both gateways for direct loading in 
   }
 })
 
+test('AGY advertises only real executor IDs and leaves the DSH empty auto-routing value intact', async () => {
+  const name = 'local_agent_delegate'
+  const ids = ['codex', 'agy', 'opencode', 'custom-acp']
+  const agent = { type: 'string', enum: [...ids, ''], description: 'Omit for auto routing.' }
+  const properties = { prompt: { type: 'string' }, agent }
+  const parameters = { type: 'object', properties, required: ['prompt'], additionalProperties: false }
+  const expected = { ...parameters, properties: { ...properties, agent: { ...agent, enum: ids } } }
+  const direct = resolveEffectiveMcpToolPolicy({ overrides: { [name]: 'eager' } })
+  for (const toolPolicy of [coordinator, direct]) {
+    const tools = [{ name, inputSchema: parameters }, schema('web_search')]
+    const bridge = new ReverseMcpBridge({ toolPolicy, listTools: () => tools, callTool: async () => assert.fail() })
+    const listed = await bridge['dispatchRpc']('tools/list', {}, AbortSignal.timeout(5000)) as { tools: { name: string, inputSchema: unknown }[] }
+    assert.deepEqual(listed.tools.find(t => t.name === name)?.inputSchema, expected)
+    const discovery = JSON.parse(text(await call(bridge, 'dsh_discover_tools', { names: [name] })))
+    assert.deepEqual(discovery.tools[0].inputSchema, expected)
+    assert.deepEqual(parameters.properties.agent.enum, [...ids, ''])
+  }
+  const noIds = { ...parameters, properties: { ...properties, agent: { ...agent, enum: [''] } } }
+  const { budgeted } = prepareMcpDeclarations([{ name, parameters: noIds }], coordinator)
+  assert.deepEqual(budgeted.tools[0]!.inputSchema, { ...parameters, properties: { prompt: properties.prompt } })
+})
+
 test('list, discovery, calls and gateway enforce the live DSH step, including revocation', async () => {
   let available = all
   const called: string[] = []

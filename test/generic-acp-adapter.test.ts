@@ -9,6 +9,8 @@ import {
   extractAcpModels,
 } from '../src/adapter/agents/generic-acp-adapter.ts';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
+import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { suggestedHandoffTarget } from '../src/ui/route-models.ts';
 import type { AgentConfinement } from '../src/adapter/sandbox/types.ts';
 import {
   GENERIC_ACP_TEMPLATES,
@@ -43,6 +45,10 @@ async function createFakeAcpCli(dir: string, options: {
   httpMcp?: boolean;
   image?: boolean;
   denyTestCmd?: boolean;
+  legacyModels?: boolean;
+  needsLogin?: boolean;
+  noCatalog?: boolean;
+  ignoreEffort?: boolean;
 } = {}): Promise<string> {
   const scriptPath = join(dir, 'fake-acp-cli.mjs');
   const version = options.version ?? '2.1.0';
@@ -99,6 +105,17 @@ rl.on('line', async (line) => {
           },
         },
       });
+    } else if (method === 'session/new' && ${JSON.stringify(options.needsLogin === true)}) {
+      send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } });
+    } else if (method === 'session/new' && ${JSON.stringify(options.noCatalog === true)}) {
+      send({ jsonrpc: '2.0', id, result: { sessionId: 'no-catalog' } });
+    } else if (method === 'session/new' && ${JSON.stringify(options.legacyModels === true)}) {
+      send({ jsonrpc: '2.0', id, result: { sessionId: 'legacy', models: {
+        currentModelId: currentModel, availableModels: ['alpha-pro', 'alpha-fast'].map(modelId => ({ modelId, name: modelId })),
+      } } });
+    } else if (method === 'session/set_model') {
+      currentModel = params.modelId;
+      send({ jsonrpc: '2.0', id, result: {} });
     } else if (method === 'session/new') {
       send({
         jsonrpc: '2.0',
@@ -153,7 +170,7 @@ rl.on('line', async (line) => {
       });
     } else if (method === 'session/set_config_option') {
       if (params.configId === 'model') currentModel = params.value;
-      if (params.configId === 'thought_level') currentEffort = params.value;
+      if (params.configId === 'thought_level' && !${JSON.stringify(options.ignoreEffort === true)}) currentEffort = params.value;
       send({
         jsonrpc: '2.0',
         id,
@@ -249,10 +266,14 @@ test('GENERIC_ACP_TEMPLATES are valid, exclude Claude Code, and keep default rou
   assert.notEqual(baseFp, '');
 });
 
-test('parseGenericAcpAgents rejects built-in collisions, duplicates, bad env names, and invalid semver', () => {
+test('parseGenericAcpAgents rejects built-in collisions, accepts opencode preset, and validates duplicates/env/semver', () => {
   assert.throws(() => parseGenericAcpAgents([{ id: 'codex', label: 'X', command: 'x', args: [] }]), /built-in/);
   assert.throws(() => parseGenericAcpAgents([{ id: 'agy', label: 'X', command: 'x', args: [] }]), /built-in/);
-  assert.throws(() => parseGenericAcpAgents([{ id: 'opencode', label: 'X', command: 'x', args: [] }]), /built-in/);
+  assert.equal(GENERIC_ACP_TEMPLATES[0]?.templateId, 'opencode');
+  assert.deepEqual(
+    parseGenericAcpAgents([{ id: 'opencode', label: 'OpenCode (ACP)', command: 'opencode', args: ['acp'] }])[0]?.id,
+    'opencode',
+  );
   assert.throws(() => parseGenericAcpAgents([
     { id: 'my-acp', label: 'A', command: 'a', args: [] },
     { id: 'my-acp', label: 'B', command: 'b', args: [] },
@@ -263,6 +284,39 @@ test('parseGenericAcpAgents rejects built-in collisions, duplicates, bad env nam
   assert.throws(() => parseGenericAcpAgents([
     { id: 'my-acp', label: 'A', command: 'a', args: [], minimumVersion: 'v1' },
   ]), /semver/);
+});
+
+test('parseLocalAgentsConfig auto-migrates legacy agents.opencode.enabled=true into customAcpAgents', () => {
+  const migrated = parseLocalAgentsConfig({
+    agents: {
+      codex: { enabled: true },
+      agy: { enabled: true },
+      opencode: { enabled: true, command: '/opt/bin/opencode', autoParticipate: true },
+    },
+    exceptions: [],
+    writePolicy: 'read-only',
+    timeoutSeconds: 600,
+  });
+  assert.equal(migrated.customAcpAgents?.length, 1);
+  assert.equal(migrated.customAcpAgents![0]!.id, 'opencode');
+  assert.equal(migrated.customAcpAgents![0]!.command, '/opt/bin/opencode');
+  assert.deepEqual(migrated.customAcpAgents![0]!.args, ['acp']);
+  assert.equal(migrated.customAcpAgents![0]!.envAllowlist, undefined);
+  assert.equal(migrated.agents.opencode?.enabled, true);
+  assert.equal(migrated.agents.opencode?.autoParticipate, true);
+
+  // Disabled legacy opencode entry does not inject a customAcpAgents row
+  const disabledLegacy = parseLocalAgentsConfig({
+    agents: {
+      codex: { enabled: true },
+      agy: { enabled: true },
+      opencode: { enabled: false },
+    },
+    exceptions: [],
+    writePolicy: 'read-only',
+    timeoutSeconds: 600,
+  });
+  assert.equal(disabledLegacy.customAcpAgents, undefined);
 });
 
 test('buildGenericAcpEnv forwards only safe base variables and explicit envAllowlist', () => {
@@ -291,6 +345,47 @@ test('extractAcpModels falls back to defaultModel when peer advertises no catalo
   assert.equal(fallback.length, 1);
   assert.equal(fallback[0]!.id, 'gemini-2.5-pro');
   assert.equal(fallback[0]!.isDefault, true);
+});
+
+test('a default ACP model covers a missing catalog only after session creation succeeds', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'octo-probe-auth-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const command = await createFakeAcpCli(dir, { needsLogin: true });
+  const adapter = createGenericAcpAdapter({
+    id: 'fake-acp', label: 'Fake ACP', command, args: [], defaultModel: 'fallback',
+  }, { confinement: createPassthroughConfinement() });
+  const failed = await adapter.probe({ enabled: true });
+  assert.equal(failed.available, false);
+  assert.equal(failed.unavailableReason, 'signed-out');
+  assert.deepEqual(failed.models, []);
+  assert.equal(failed.verifiedMcpBridge, undefined);
+  await createFakeAcpCli(dir, { noCatalog: true });
+  const ready = await adapter.probe({ enabled: true });
+  assert.equal(ready.available, true);
+  assert.deepEqual(ready.models.map(m => m.id), ['fallback']);
+  const request = { agent: 'fake-acp', command, cwd: dir, prompt: 'inspect', allowWrite: false,
+    timeoutMs: 10000, signal: AbortSignal.timeout(15000) };
+  await assert.rejects(adapter.executeTurn({ ...request, cliModel: 'alpha-fast' }), /no longer advertises model/);
+  assert.match((await adapter.executeTurn({ ...request, cliModel: 'fallback' })).response, /echo=inspect/);
+});
+
+test('generic ACP rechecks required capabilities and effort before sending a prompt', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'octo-acp-contract-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const command = await createFakeAcpCli(dir);
+  const adapter = createGenericAcpAdapter({ id: 'fake-acp', label: 'Fake ACP', command, args: [] },
+    { confinement: createPassthroughConfinement() });
+  const probed = await adapter.probe({ enabled: true });
+  assert.equal(probed.verifiedMcpBridge, 'http');
+  const request = { agent: 'fake-acp', command, cliModel: 'alpha-pro', cwd: dir, prompt: 'inspect',
+    signal: AbortSignal.timeout(15000), timeoutMs: 10000, allowWrite: false };
+  const capabilityBridge = { serverName: 'dsh-tools', toAcpMcpServer: () => assert.fail(), toCodexServerConfig: () => assert.fail() };
+  await createFakeAcpCli(dir, { httpMcp: false, image: false, ignoreEffort: true });
+  await assert.rejects(adapter.executeTurn({ ...request, requiresMcpBridge: true, capabilityBridge }), /HTTP MCP/);
+  await assert.rejects(adapter.executeTurn({ ...request, requiresImage: true }), /image/);
+  await assert.rejects(adapter.executeTurn({ ...request, cliEffort: 'high' }), /did not confirm.*high/);
+  await assert.rejects(adapter.executeTurn({ ...request, cliEffort: 'removed' }), /no longer advertises.*removed/);
+  assert.match((await adapter.executeTurn({ ...request, capabilityBridge })).response, /echo=inspect/);
 });
 
 test('GenericAcpAdapter probes, executes turns with model/effort selection, enforces delegated redlines, and resumes sessions', async () => {
@@ -365,6 +460,11 @@ test('GenericAcpAdapter probes, executes turns with model/effort selection, enfo
     assert.equal(turn2.continuationMode, 'resumed_thread');
     assert.match(turn2.response, /echo=follow up/);
 
+    await assert.rejects(adapter.executeTurn({
+      agent: 'fake-acp', command: cli, cliModel: 'removed-model', prompt: 'never use the default model',
+      cwd: workspace, allowWrite: false, timeoutMs: 15_000, signal: new AbortController().signal,
+    }), /no longer advertises model/);
+
     // Minimum version floor failure
     const strictAdapter = createGenericAcpAdapter({ ...spec, minimumVersion: '3.0.0' }, {
       confinement: createPassthroughConfinement(true),
@@ -387,7 +487,7 @@ test('GenericAcpAdapter probes, executes turns with model/effort selection, enfo
   }
 });
 
-test('AgentAdapterRegistry.syncManaged and routing participation support custom ACP agents safely', () => {
+test('AgentAdapterRegistry.syncManaged and routing participation support custom ACP agents safely', async () => {
   const registry = new AgentAdapterRegistry([]);
   const managed = new Set<string>();
   const specA: GenericAcpAgentConfig = { id: 'goose', label: 'Goose', command: 'goose', args: ['acp'] };
@@ -434,6 +534,16 @@ test('AgentAdapterRegistry.syncManaged and routing participation support custom 
   }));
   assert.equal(participatesInRoute('gemini-cli', manifest, {}, cfgAuto), true);
 
+  const discovery = new LocalAgentDiscovery({ adapterRegistry: registry, probeFn: async id => ({
+    id, label: id, enabled: true, available: true, probedAt: Date.now(), manifest,
+    models: [{ id: 'gemini-2.5-pro', label: 'Gemini', efforts: [] }],
+  }) });
+  for (const config of [cfgExplicit, cfgAuto, cfgExplicit]) {
+    const inventory = await discovery.probeAll(config);
+    assert.equal(inventory[0]?.autoParticipate, config === cfgAuto);
+    assert.equal(suggestedHandoffTarget(inventory, 'codex'), config === cfgAuto ? 'gemini-cli' : '');
+  }
+
   const selected = selectLocalAgentTarget(cfgAuto, [{
     id: 'gemini-cli',
     label: 'Gemini CLI',
@@ -448,6 +558,78 @@ test('AgentAdapterRegistry.syncManaged and routing participation support custom 
     writeBoundary: 'read-only',
     scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
   });
-  assert.equal(selected.agent, 'gemini-cli');
-  assert.equal(selected.model, 'gemini-2.5-pro');
+    assert.equal(selected.agent, 'gemini-cli');
+    assert.equal(selected.model, 'gemini-2.5-pro');
+});
+
+test('GenericAcpAdapter uses persistent stateDir/acp-agents/<id> and OPENCODE_DB for opencode preset', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'octo-oc-acp-state-'));
+  const stateDir = join(dir, 'dsh-state');
+  const workspace = join(stateDir, 'worktrees', 'lar-example');
+  await mkdir(workspace, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+  try {
+    const cli = await createFakeAcpCli(dir, { version: '2.5.1' });
+    let capturedWritableRoots: readonly string[] = [];
+    let capturedEnv: Record<string, string | undefined> = {};
+    const confinement: AgentConfinement = {
+      backend: 'bwrap',
+      canConfine: () => true,
+      async prepare(command, spec) {
+        capturedWritableRoots = spec.engineWritableRoots ?? [];
+        return { argv: [...command], cwd: spec.workspaceRoot, backend: 'bwrap' };
+      },
+    };
+    const envInspectCli = join(dir, 'opencode');
+    const wrapperSource = `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(join(dir, 'env-dump.json'))}, JSON.stringify({
+  OPENCODE_DB: process.env.OPENCODE_DB,
+  OPENCODE_CLIENT: process.env.OPENCODE_CLIENT,
+  XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
+  XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+}));
+await import(${JSON.stringify(cli)});
+`;
+    await writeFile(envInspectCli, wrapperSource, 'utf8');
+    await chmod(envInspectCli, 0o755);
+
+    const adapter = createGenericAcpAdapter(
+      { id: 'opencode', label: 'OpenCode (ACP)', command: envInspectCli, args: ['acp'], mcpBridge: 'http' },
+      { confinement, stateDir, env: { PATH: process.env.PATH, HOME: dir } },
+    );
+    const turn = await adapter.executeTurn({
+      agent: 'opencode',
+      command: envInspectCli,
+      prompt: 'hello opencode acp',
+      cwd: workspace,
+      allowWrite: false,
+      timeoutMs: 15_000,
+      signal: new AbortController().signal,
+    });
+    assert.match(turn.response, /echo=hello opencode acp/);
+    const { readFile } = await import('node:fs/promises');
+    capturedEnv = JSON.parse(await readFile(join(dir, 'env-dump.json'), 'utf8'));
+    assert.equal(capturedEnv.OPENCODE_CLIENT, 'acp');
+    assert.ok(capturedEnv.XDG_CACHE_HOME?.endsWith('/acp-agents/opencode/cache'));
+    assert.ok(capturedEnv.XDG_STATE_HOME?.endsWith('/acp-agents/opencode/state'));
+    assert.ok(capturedEnv.OPENCODE_DB?.endsWith('/acp-agents/opencode/state/opencode.db'));
+    assert.equal(capturedWritableRoots.length, 1);
+    assert.ok(capturedWritableRoots[0]?.endsWith('/acp-agents/opencode'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ACP peers with a legacy model list receive the exact selected model before the prompt', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'acp-models-'));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const command = await createFakeAcpCli(dir, { legacyModels: true });
+  const adapter = createGenericAcpAdapter({ id: 'legacy-cli', label: 'Legacy', command, args: [] },
+    { confinement: createPassthroughConfinement() });
+  const turn = await adapter.executeTurn({
+    agent: 'legacy-cli', command, cliModel: 'alpha-fast', prompt: 'model test', cwd: dir,
+    allowWrite: false, timeoutMs: 15_000, signal: new AbortController().signal,
+  });
+  assert.match(turn.response, /model=alpha-fast/);
 });

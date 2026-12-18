@@ -1,4 +1,3 @@
-import { routeEvidenceStyles } from "../../RouteEvidence.tsx";
 import { worktreeHistoryStyles } from "../../WorktreeMergeNotice.tsx";
 
 const compactToolbar = `
@@ -16,7 +15,6 @@ const compactToolbar = `
 .dtr-sv-composer-actions .dtr-sv-btn { min-width: 30px; height: 30px; justify-content: center; }
 `;
 export const SESSION_VIEW_STYLES = `
-${routeEvidenceStyles}
 .dtr-sv {
   container: session / inline-size;
   min-width: 0;

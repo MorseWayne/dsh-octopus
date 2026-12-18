@@ -125,10 +125,10 @@ export function CodexIsolatedAuth({
     ? text('状态读取中…', 'Checking…')
     : info.signedIn
       ? info.authMode === 'apiKey'
-        ? text('已配置 API Key', 'Signed in · API Key')
+        ? text('已保存 API Key', 'API key saved')
         : info.authMode === 'chatgpt'
-          ? text('已登录 · ChatGPT', 'Signed in · ChatGPT')
-          : text('已登录', 'Signed in')
+          ? text('已保存 ChatGPT 登录凭据', 'ChatGPT credentials saved')
+          : text('已保存登录信息', 'Sign-in details saved')
       : text('未登录', 'Not signed in');
   const isRefreshingCodex = refreshingStatus || refreshing;
 

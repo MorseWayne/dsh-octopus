@@ -110,11 +110,12 @@ export function agyAccountRoots(stateDir?: string, hostHome = os.homedir(), agyS
   return [...new Set(roots.map(dir => path.resolve(dir)))];
 }
 
-/** Protected agent credential storage roots (both managed Codex accounts and per-agent isolated homes). */
+/** Private storage roots for managed Codex accounts, isolated homes and persistent ACP state. */
 export function codexAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
   return [...new Set([
     ...managedCodexAccountRoots(stateDir, hostHome),
     ...isolatedHomesRoots(stateDir, hostHome),
+    ...octopusStateDirs(stateDir, hostHome).map(dir => path.resolve(dir, 'acp-agents')),
   ])];
 }
 

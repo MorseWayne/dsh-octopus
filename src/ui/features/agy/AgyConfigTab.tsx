@@ -3,7 +3,6 @@ import { equalModelAccountRouting } from '../../../core/agy-account-routing.ts';
 import { effortLabel } from '../../../core/agy-effort.ts';
 import type {
   AccountRouteFallback,
-  GeoFenceMode,
   ModelAccountRoutingConfig,
   ModelFamily,
   PersistedConfigPatch,
@@ -53,13 +52,12 @@ export function AgyConfigTab({
   const [agyBin, setAgyBin] = React.useState(cfg?.agyBin ?? '');
   const [defaultModel, setDefaultModel] = React.useState(cfg?.defaultModel ?? '');
   const [defaultEffort, setDefaultEffort] = React.useState(cfg?.defaultEffort ?? '');
-  const [geoFenceMode, setGeoFenceMode] = React.useState<GeoFenceMode>(cfg?.geoFenceMode ?? 'block');
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState<{ tone: Tone; text: string } | null>(null);
   const [unsavedJumpWarn, setUnsavedJumpWarn] = React.useState(false);
   const binInputRef = React.useRef<HTMLInputElement | null>(null);
   const cfgKey = cfg
-    ? `${cfg.mcpBridge}|${cfg.quotaAwareScheduling ?? false}|${cfg.agyBin ?? ''}|${cfg.defaultModel ?? ''}|${cfg.defaultEffort ?? ''}|${cfg.geoFenceMode ?? 'block'}`
+    ? `${cfg.mcpBridge}|${cfg.quotaAwareScheduling ?? false}|${cfg.agyBin ?? ''}|${cfg.defaultModel ?? ''}|${cfg.defaultEffort ?? ''}`
     : '';
   const lastCfgKeyRef = React.useRef(cfgKey);
 
@@ -71,7 +69,6 @@ export function AgyConfigTab({
     setAgyBin(cfg.agyBin ?? '');
     setDefaultModel(cfg.defaultModel ?? '');
     setDefaultEffort(cfg.defaultEffort ?? '');
-    setGeoFenceMode(cfg.geoFenceMode ?? 'block');
   }, [cfgKey]);
 
   React.useEffect(() => {
@@ -84,8 +81,7 @@ export function AgyConfigTab({
         quotaAware !== (cfg.quotaAwareScheduling ?? false) ||
         agyBin.trim() !== (cfg.agyBin ?? '') ||
         defaultModel.trim() !== (cfg.defaultModel ?? '') ||
-        defaultEffort.trim() !== (cfg.defaultEffort ?? '') ||
-        geoFenceMode !== (cfg.geoFenceMode ?? 'block')),
+        defaultEffort.trim() !== (cfg.defaultEffort ?? '')),
   );
 
   React.useEffect(() => {
@@ -100,7 +96,6 @@ export function AgyConfigTab({
     setAgyBin(cfg.agyBin ?? '');
     setDefaultModel(cfg.defaultModel ?? '');
     setDefaultEffort(cfg.defaultEffort ?? '');
-    setGeoFenceMode(cfg.geoFenceMode ?? 'block');
     setUnsavedJumpWarn(false);
   }
 
@@ -124,7 +119,6 @@ export function AgyConfigTab({
       agyBin: agyBin.trim(),
       defaultModel: defaultModel.trim(),
       defaultEffort: defaultEffort.trim(),
-      geoFenceMode,
     };
     const res = await postJson('/plugins/agy-acp/config', patch as Record<string, unknown>);
     setBusy(false);
@@ -221,19 +215,6 @@ export function AgyConfigTab({
               value={defaultEffort}
               onChange={e => setDefaultEffort(e.target.value)}
               placeholder="medium / high"
-            />
-          </Field>
-
-          <Field label={t('地理出口围栏', 'Geo-fence mode')}>
-            <OctopusSelect
-              value={geoFenceMode}
-              onChange={val => setGeoFenceMode(val as GeoFenceMode)}
-              options={[
-                { value: 'block', label: t('默认阻断（推荐）', 'Block (recommended)') },
-                { value: 'strict', label: t('严格拦截', 'Strict') },
-                { value: 'warn', label: t('仅提示', 'Warn only') },
-                { value: 'off', label: t('关闭', 'Off') },
-              ]}
             />
           </Field>
         </div>

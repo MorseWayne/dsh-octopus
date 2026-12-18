@@ -1,20 +1,10 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { availableModelEfforts, effectiveLocalAgentsConfig,
-  type LocalAgentsConfig, type LocalAgentStatus } from '../../core/local-agents.ts';
+import { effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import type { LocalAgentTools } from './local-agent-tools.ts';
 import { sessionMode, coordinatorPlanning } from './coordinator-preset.ts';
-
-function openCodeAccess(local: LocalAgentsConfig, status: LocalAgentStatus) {
-  const mode = local.writePolicy;
-  if (mode === 'read-only') return 'read-only policy';
-  if (!status.models.some(m => m.openCode?.workspaceTool && availableModelEfforts(status, m)))
-    return 'no eligible signed-in edit model';
-  return (mode === 'worktree' ? 'worktree edits' : 'direct writes') +
-    ' require a writable main session and a signed-in model with editing support';
-}
 
 export function installOctopusCommand(
   ctx: Context,
@@ -64,7 +54,6 @@ export function installOctopusCommand(
             text: result.ok
               ? [
                   result.selection.explanation.summary,
-                  ...(result.selection.agent === 'opencode' ? [result.selection.writeBoundary] : []),
                   ...result.selection.explanation.excluded.map((e) =>
                     [e.agent, e.accountId, e.detail].filter(Boolean).join(' · '),
                   ),
@@ -78,20 +67,16 @@ export function installOctopusCommand(
         const local = effectiveLocalAgentsConfig(routing.localAgents);
         const mode = owner && sessionMode(ctx, owner);
         const statuses = await tools.discovery.probeAll(local, {
-          forceRefresh: command === 'doctor', includeNativeLogin: !!owner,
+          forceRefresh: command === 'doctor',
           ...(invocation?.signal ? { signal: invocation.signal } : {}),
         });
         const lines = statuses.map((s) =>
           [
             s.label,
             !s.enabled ? 'disabled' : s.available ? 'ready' : s.error || 'unavailable',
-            ...(s.enabled && s.autoParticipate !== undefined ? [s.autoParticipate
-              ? (s.id === 'opencode' ? 'auto routing includes signed-in models (subscription or charges may apply)' : 'auto routing enabled')
-              : 'explicit routes only'] : []),
-            ...(s.id === 'opencode' && s.available ? [
-              openCodeAccess(local, s),
-              s.manifest?.supportsNativeResume ? 'native resume available' : 'native resume unavailable',
-            ] : []),
+            ...(s.enabled && s.autoParticipate !== undefined
+              ? [s.autoParticipate ? 'auto routing enabled' : 'explicit routes only']
+              : []),
             ...(s.accounts?.map(
               (a) => a.accountId + ' (' + (a.signedIn === undefined ? 'login unverified' : a.signedIn ? (a.quotaState ?? 'unknown quota') : 'signed out') + ')',
             ) ?? []),

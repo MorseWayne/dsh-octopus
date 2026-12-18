@@ -284,7 +284,7 @@ test('automatic discovery filters opt-outs even with warm inventory and the lega
   assert.deepEqual((await status.json()).agents.map((s: LocalAgentStatus) => s.autoParticipate),[false,false]);
   for (const id of ['codex','agy']) assert.equal(discovery.automaticReady(local,id),false);
   assert.deepEqual(await discovery.probeAll(local,{dispatch:'auto'}),[]);
-  assert.deepEqual(await discovery.probeAll(local,{includeOpenCode:false,forceRefresh:true}),[]);
+  assert.deepEqual(await discovery.probeAll(local,{dispatch:'auto',forceRefresh:true}),[]);
   assert.deepEqual(probes,[]);
   await discovery.probeAll(local,{dispatch:'agy',forceRefresh:true});
   assert.deepEqual(probes,['agy']);
@@ -496,8 +496,6 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
       category: 'code-review',
       description: 'Review diff',
       prompt: 'Inspect the patch and report issues.',
-      workload: 'repository-code',
-      depth: 'complex',
       agent: 'codex',
       run_in_background: false,
     });

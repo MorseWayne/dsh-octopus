@@ -113,9 +113,9 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
 
 it('explains the two session modes and optional guidance in both locales', () => {
   assert.match(en.standardModeNote, /on request/);
-  assert.match(en.coordinatorModeNote, /review.*Host shell.*Git.*No code edits.*Plan mode disables shell/);
+  assert.match(en.coordinatorModeNote, /review.*home directory.*host shell.*Auto or Full Access.*Plan mode disables shell/);
   assert.match(zh.standardModeNote, /只在你要求时派单/);
-  assert.match(zh.coordinatorModeNote, /验收.*宿主 Shell.*Git.*禁止借此改代码.*计划模式下禁用 Shell/);
+  assert.match(zh.coordinatorModeNote, /验收.*主目录.*宿主 Shell.*Auto 或完全访问.*计划模式下禁用 Shell/);
   assert.match(zh.presetScope, /立即保存.*不影响已有会话/);
   assert.match(en.presetScope, /immediately.*Existing sessions stay unchanged/);
   assert.match(en.guidanceHint, /responsibilities remain unchanged/);
@@ -212,19 +212,21 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.equal(readRoutingConfig(h.live()).smart, undefined);
   });
 
-  it('loads legacy OpenCode write flags without carrying them into a new settings revision', async t => {
+  it('loads legacy OpenCode write flags, auto-migrates opencode into customAcpAgents, and drops legacy flags on save', async t => {
+    const { createOpenCodeGenericAcpConfig } = await import('../src/core/generic-acp.ts');
     const h = await settingsFixture(t);
     const localAgents = createDefaultLocalAgentsConfig();
     localAgents.writePolicy = 'worktree';
     localAgents.agents.opencode = { enabled: true, autoParticipate: true };
     const legacy = structuredClone(localAgents);
     Object.assign(legacy.agents.opencode!, { nativeWrite: false, directWrite: true });
+    const expected = { ...localAgents, customAcpAgents: [createOpenCodeGenericAcpConfig()] };
     await h.save({ ...createDefaultRoutingConfig(), localAgents: legacy });
-    assert.deepEqual(readRoutingConfig(h.live()).localAgents, localAgents);
+    assert.deepEqual(readRoutingConfig(h.live()).localAgents, expected);
     const editor = h.editor();
     const draft = editor.getSnapshot().draft!;
-    assert.deepEqual(draft.localAgents, localAgents);
-    editor.edit({ ...draft, localAgents: { ...localAgents, writePolicy: 'read-only' } });
+    assert.deepEqual(draft.localAgents, expected);
+    editor.edit({ ...draft, localAgents: { ...expected, writePolicy: 'read-only' } });
     assert.equal(await editor.save(), true);
     editor.dispose();
     assert.doesNotMatch(await readFile(h.patchPath, 'utf8'), /nativeWrite|directWrite/);
@@ -237,7 +239,6 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     const localAgents = {
       ...createDefaultLocalAgentsConfig(),
       codexSessionStorage: 'shared' as const,
-      opencodeSessionStorage: 'shared' as const,
       codexInheritHostConfig: false,
       codexAutoArchive: false,
       nativeCleanupOnForget: 'none' as const,
@@ -259,31 +260,28 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
   it('separates participation, global write policy and enablement across native save and reload', async t => {
     const h = await settingsFixture(t);
     const localAgents = createDefaultLocalAgentsConfig();
-    localAgents.agents.opencode = {enabled:true,command:'/fixture/opencode'};
     localAgents.agents.codex.fastMode = true;
     await h.save({...createDefaultRoutingConfig(),localAgents});
     const editor = h.editor();
     const edit = () => editor.edit({...editor.getSnapshot().draft!,localAgents});
-    for (const id of ['codex','agy','opencode'] as const) {
+    for (const id of ['codex','agy'] as const) {
       const entry = localAgents.agents[id]!;
-      entry.autoParticipate = id === 'opencode';
+      entry.autoParticipate = false;
       edit();
       assert.deepEqual(editor.getSnapshot().dirtySections,['routing']);
-      entry.autoParticipate = id !== 'opencode';
+      entry.autoParticipate = true;
       edit();
       assert.equal(editor.getSnapshot().dirty,false);
       assert.equal(editor.getSnapshot().draft!.localAgents!.agents[id]!.autoParticipate,undefined);
     }
     localAgents.agents.codex.autoParticipate = false;
     localAgents.agents.agy.autoParticipate = false;
-    localAgents.agents.opencode.autoParticipate = true;
     edit();
     assert.equal(await editor.save(),true);
     localAgents.writePolicy = 'read-only';
     edit();
     assert.deepEqual(editor.getSnapshot().dirtySections,['basics']);
     assert.equal(await editor.save(),true);
-    assert.deepEqual(readRoutingConfig(h.live()).localAgents!.agents.opencode,localAgents.agents.opencode);
     editor.dispose();
     await h.stop(); await h.start();
     assert.deepEqual(readRoutingConfig(h.live()).localAgents,localAgents);
@@ -299,16 +297,17 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     reopened.dispose();
   });
 
-  it('saves full OpenCode model identifiers, reboots, and selects the reloaded scenario', async t => {
+  it('saves full slash-delimited model identifiers on Generic ACP opencode preset, reboots, and selects the reloaded scenario', async t => {
+    const { createOpenCodeGenericAcpConfig } = await import('../src/core/generic-acp.ts');
     const h = await settingsFixture(t);
     const editor = h.editor();
     const localAgents = createDefaultLocalAgentsConfig();
+    localAgents.customAcpAgents = [createOpenCodeGenericAcpConfig()];
     localAgents.agents.opencode = { enabled: true };
     editor.edit({ ...editor.getSnapshot().draft!, localAgents });
     const id = `${'p'.repeat(48)}/${'a'.repeat(70)}/org/${'b'.repeat(53)}`;
     assert.equal(id.length, 177);
-    const accountId = 'oc-' + '1'.repeat(32);
-    const primary = { channel: 'local', agent: 'opencode', model: id, accountId } as const;
+    const primary = { channel: 'local', agent: 'opencode', model: id } as const;
     const fallback = { channel: 'local', agent: 'opencode', model: 'opencode/' + 'm'.repeat(120) } as const;
     editor.setScenarioRule('engineering', { primary, fallback });
     assert.equal(await editor.save(), true, JSON.stringify(editor.getSnapshot().error));
@@ -318,12 +317,11 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     const reopened = h.editor();
     const scenarioRoutes = reopened.getSnapshot().draft!.scenarioRoutes!;
     assert.deepEqual(scenarioRoutes, { engineering: { primary, fallback } });
-    const status: LocalAgentStatus = { id: 'opencode', label: 'OpenCode', enabled: true, available: true, version: '2.5.1', probedAt: Date.now(),
-      models: [{ id, label: 'Fixture', efforts: [], openCode: { origin: 'local', anonymous: false, price: 'unknown' } }],
-      accounts: [{ accountId, origin: 'local', explicitOnly: true, modelsComplete: true, models: [id] }] };
+    const status: LocalAgentStatus = { id: 'opencode', label: 'OpenCode (ACP)', enabled: true, available: true, version: '2.5.1', probedAt: Date.now(),
+      models: [{ id, label: 'Fixture', efforts: [] }] };
     const result = selectLocalAgentTarget(readRoutingConfig(h.live()).localAgents!, [status], { category: 'deep', scenarioRoutes,
       scenario: { workload: 'general', depth: 'routine', image: false, focus: 'none', minContextTokens: 0 } });
-    assert.deepEqual([result.selectionMode, result.cliModel, result.accountId], ['scenario-primary', id, accountId]);
+    assert.deepEqual([result.selectionMode, result.cliModel], ['scenario-primary', id]);
     reopened.dispose();
   });
 

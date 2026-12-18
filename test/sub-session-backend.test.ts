@@ -269,7 +269,6 @@ test('AGY cancellation publishes reported counters once without changing quota a
   const reported = t.mock.fn();
   Object.assign(pool, {
     recordTurnUsage: quota,
-    assertEgressAllowed: async () => {},
     selectAdvertisedModel: async () => ({ currentModel: 'model', route: { kind: 'model' }, configOptions: [] }),
     newClient: async () => ({ closed: Promise.resolve(), initResult: {}, client: {
       sessionNew: async () => ({ sessionId: 'session', configOptions: [] }),

@@ -4,8 +4,6 @@ import { codexActiveLogin } from './account-client.ts';
 import { NativeCleanupSelect } from './NativeCleanupSelect.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import { DEFAULT_TITLE_PREFIX } from '../core/agent-sessions.ts';
-import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
-import { nativeLoginModel } from '../core/opencode-login.ts';
 import * as React from 'react';
 import type { StatusSnapshot } from '../core/agy-types.ts';
 import { BUILTINS, isBuiltinId } from '../core/categories.ts';
@@ -36,8 +34,6 @@ import type { AgyEntryTarget, AgyUnsavedGuard } from './features/agy/AgyConsoleS
 import { getSharedStatusStore } from './store/agy/status-store.ts';
 import { GenericAcpPanel } from './features/agents/GenericAcpPanel.tsx';
 import { affectedRules, codexReadyChannel, isNamed } from './account-options.ts';
-import { ControlledModels, OpenCodeProviders } from './OpenCodeProviders.tsx';
-import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import { ManagedAccounts } from './ManagedAccounts.tsx';
 import { Icon } from './Icon.tsx';
 import { HostCapabilitiesSection, sharedToolsSummary } from './HostCapabilitiesSection.tsx';
@@ -101,7 +97,6 @@ const AGY_ACTIONS: Partial<Record<ExecutorDiagnosticSummary['nextAction'], { key
 };
 
 const DETAIL_KEYS: Partial<Record<ExecutorDetailKind, CopyKey>> = {
-  'disabled-default': 'localAgentsDetailDisabledDefault',
   'disabled-user': 'localAgentsDetailDisabledUser',
   'disabled-agy-plugin': 'localAgentsDetailDisabledAgyPlugin',
   'checking-initial': 'localAgentsDetailChecking',
@@ -109,8 +104,6 @@ const DETAIL_KEYS: Partial<Record<ExecutorDetailKind, CopyKey>> = {
   unregistered: 'localAgentsDetailUnregistered',
   conflict: 'localAgentsDetailConflict',
   'agy-confinement-missing': 'localAgentsDetailAgyConfinement',
-  'opencode-platform-unsupported': 'localAgentsDetailOpenCodePlatform',
-  'opencode-confinement-error': 'localAgentsDetailOpenCodeConfinement',
   'agy-no-account': 'localAgentsDetailAgyNoAccount',
   'agy-accounts-blocked': 'localAgentsDetailAgyBlocked',
   'agy-signed-out': 'localAgentsDetailAgySignedOut',
@@ -161,7 +154,6 @@ function formatAccountSummary(summary: ExecutorDiagnosticSummary, t: Translate):
     return t('localAgentsModeNoAccount');
   }
   if (summary.state === 'disabled' || summary.state === 'checking') return null;
-  if (summary.accountMode === 'passwordless') return t('localAgentsModePasswordless');
   if (summary.state === 'missing-executable' || summary.state === 'invalid-path' || summary.state === 'probe-failed' || summary.state === 'conflict') {
     return null;
   }
@@ -270,8 +262,7 @@ export function LocalAgentsPanel({
   const savedLocalCfg = React.useMemo(() => effectiveLocalAgentsConfig(savedAgents), [savedAgents]);
   const store = localStatusView(localDiscoveryKey(savedLocalCfg));
   const storeView = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
-  const { agents: rawStatuses, checkedAt, expiresAt, fresh, busy, error: probeError } = statusSnapshot ?? storeView;
-  const { agents: statuses, store: loginStore, sameOrigin } = useMergedLocalStatuses(rawStatuses, savedLocalCfg.agents.opencode?.enabled === true);
+  const { agents: statuses, checkedAt, expiresAt, fresh, busy, error: probeError } = statusSnapshot ?? storeView;
   const sharedAgyStore = getSharedStatusStore();
   const subscribeAgyPassive = React.useCallback(
     (listener: () => void) => (agyStatus !== undefined ? () => {} : sharedAgyStore.subscribePassive(listener)),
@@ -506,9 +497,7 @@ export function LocalAgentsPanel({
 
   const toggleAgent = (id: LocalAgentId) => {
     const entry = entryFor(id);
-    const next = { ...entry, enabled: !entry.enabled };
-    if (id === 'opencode') delete next.autoParticipate;
-    updateAgent(id, next);
+    updateAgent(id, { ...entry, enabled: !entry.enabled });
   };
 
   const setAgentCommand = (id: LocalAgentId, value: string) => {
@@ -682,21 +671,20 @@ export function LocalAgentsPanel({
         const hasDraftChange = summary.hasDraftEnableChange || summary.commandPath.hasDraftPathChange ||
           entry.fastMode !== savedLocalCfg.agents[id]?.fastMode;
         const agentLabel = formatSharedToolsAgentLabel(id, status);
-        const managed = id === 'codex' || id === 'opencode';
+        const managed = id === 'codex';
+        const codexIsolated = managed && (savedLocalCfg.codexSessionStorage ?? 'isolated') === 'isolated';
         const namedCount = id === 'codex' && status?.accounts?.filter(isNamed).length;
         const readyChannel = summary.state === 'ready' || summary.state === 'quota-warning'
           ? codexReadyChannel(status) : undefined;
         const hasAccounts = managed || (id === 'agy' && !!renderAgyConsole);
-        const nativeProviders = [...new Set(summary.models.filter(nativeLoginModel).map(m => m.id.split('/', 1)[0]!).filter(Boolean))];
-        const accountText = id === 'opencode' && nativeProviders.length
-          ? t('localAgentsModeNative', { providers: nativeProviders.join(zh ? '、' : ', ') })
-          : readyChannel === 'local'
-            ? (zh ? '沿用本机 CLI 登录，无需再添加' : 'Using your CLI sign-in. No additional account needed.')
-            : readyChannel === 'managed'
-              ? (zh ? '受管账号可用' : 'Managed account available')
-              : formatAccountSummary(summary, t);
-        const offerLogin = id === 'codex' && !!status?.command &&
-          (summary.state === 'signed-out' || summary.state === 'identity-unknown');
+        const accountText = readyChannel === 'local'
+          ? codexIsolated
+            ? (zh ? 'Codex 独立目录登录已确认，无需再添加' : 'Isolated Codex sign-in confirmed. No additional account needed.')
+            : (zh ? '沿用本机 CLI 登录，无需再添加' : 'Using your CLI sign-in. No additional account needed.')
+          : readyChannel === 'managed'
+            ? (zh ? '受管账号可用' : 'Managed account available')
+            : formatAccountSummary(summary, t);
+        const offerLogin = id === 'codex' && !!status?.command && summary.state === 'signed-out';
         const offerAgyLogin = id === 'agy' && summary.nextAction === 'agy-add-account';
         const accountsOpen = managing === id;
         const accountsId = instance + '-' + id + '-accounts';
@@ -709,8 +697,7 @@ export function LocalAgentsPanel({
           if (id === 'agy' && agyGuardRef?.current) agyGuardRef.current.requestLeave(close);
           else close();
         };
-        const detailText = isOpenCodeCode(summary.code) ? openCodeMessage(summary.code, zh)
-          : formatDetailMessage(summary, t);
+        const detailText = formatDetailMessage(summary, t);
         const bindingText = formatAffectedBindingsText(summary, draft, locale, t);
         const sharedView = sharedToolsById.get(id) ?? deriveAgentSharedToolsStatus({
           id,
@@ -724,7 +711,7 @@ export function LocalAgentsPanel({
           ...(checkedAt !== undefined ? { checkedAt } : {}),
           statusesLoaded: statuses !== undefined,
         });
-        const capText = id === 'opencode' ? '' : summary.manifest
+        const capText = summary.manifest
           ? [
               summary.manifest.supportsStrictReadOnly && t('octopusStrictCapability'),
               summary.manifest.supportsWorktreeConfinement && executionLabel('worktree', t),
@@ -776,7 +763,7 @@ export function LocalAgentsPanel({
           </div>
         );
 
-        const modelsDisclosure = id !== 'opencode' && expandedModels[id] && summary.modelCount > 0 && (
+        const modelsDisclosure = expandedModels[id] && summary.modelCount > 0 && (
           <div id={`${instance}-${id}-models`} className="dtr-local-models-list">
             {capText && <div className="dtr-muted">{capText}</div>}
             {summary.models.map(m => m.label).join(' · ')}
@@ -809,12 +796,11 @@ export function LocalAgentsPanel({
                     if (offerAgyLogin && diagnosticAction) handleOpenAgyTarget(diagnosticAction.target);
                     else setManaging(id);
                   }}>
-                  {id === 'opencode' ? t(accountsOpen ? 'agentCloseProviders' : 'agentViewProviders')
-                    : accountsOpen ? t('agentClose')
+                  {accountsOpen ? t('agentClose')
                     : offerAgyLogin ? t('localAgentsActionAgyAddAccount')
                     : offerLogin ? (zh ? '添加 Codex 账号' : 'Add Codex account') : t('agentManage')}
                 </button>}
-                {id !== 'opencode' && summary.modelCount > 0 && (
+                {summary.modelCount > 0 && (
                   <>
                     <span>{status?.available === false
                       ? (zh ? '目录模型' : 'Catalog only') + ' · ' + summary.modelCount
@@ -834,16 +820,7 @@ export function LocalAgentsPanel({
               </div>
             )}
 
-            {id === 'opencode' && entry.enabled && !accountsOpen && <span className="dtr-muted">
-              {zh ? '保存后可直接使用 OpenCode 已登录的模型。任务可能消耗订阅额度或产生费用。'
-                : 'After saving, tasks can use your signed-in OpenCode models and may consume subscription quota or incur charges.'}
-            </span>}
             {modelsDisclosure}
-            {id === 'opencode' && (accountsOpen || summary.state === 'ready') &&
-              summary.freshness !== 'checking' && summary.freshness !== 'refreshing' &&
-              <ControlledModels t={t} onOpenRouting={onOpenRouting}
-                status={summary.savedEnabled && summary.freshness === 'live' && !hasDraftChange &&
-                  (expiresAt === undefined || expiresAt > Date.now()) ? status : undefined}/>}
 
             {hasAccounts && accountsOpen && <div id={accountsId} className="dtr-agent-accounts" onKeyDown={event => {
               if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing && id !== 'agy') {
@@ -851,12 +828,7 @@ export function LocalAgentsPanel({
                 closeAccounts();
               }
             }}>
-              {id === 'opencode' && <OpenCodeProviders key={localDiscoveryKey(savedLocalCfg)} zh={zh} disabled={disabled}
-                savedEnabled={summary.savedEnabled && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange}
-                statusModels={status?.models}
-                refresh={() => void store.refreshAfterChange()}/>}
               {id === 'codex' ? (() => {
-                const codexIsolated = (savedLocalCfg.codexSessionStorage ?? 'isolated') === 'isolated';
                 const refreshCodex = () => store.refreshAfterChange('codex');
                 return <>
                   {codexIsolated && (
@@ -882,7 +854,6 @@ export function LocalAgentsPanel({
                     onCodexActiveChange={setActiveCodexLogin}
                     status={status}
                     live={summary.freshness === 'live'}
-                    expiresAt={expiresAt}
                     savedEnabled={summary.savedEnabled}
                     bindings={accountId => bindingLabels(id, accountId)}
                     refresh={() => void refreshCodex()}
@@ -911,12 +882,13 @@ export function LocalAgentsPanel({
                   {summary.nextAction === 'terminal-install' && id === 'codex' && (
                     <span className="dtr-muted">{t('localAgentsHintCodexInstall')}</span>
                   )}
-                  {summary.nextAction === 'codex-login' && summary.state === 'identity-unknown' && (
-                    <span className="dtr-muted">{t('localAgentsHintCodexAuth')}</span>
-                  )}
                   {bindingText && <span className="dtr-text-warn">{bindingText}</span>}
                 </div>
                 <div className="dtr-local-row-actions">
+                  {id === 'codex' && summary.state === 'identity-unknown' &&
+                    <button type="button" disabled={busy} onClick={() => void store.refreshAgent('codex')}>
+                      {t('localAgentsActionRefresh')}
+                    </button>}
                   {summary.nextAction === 'enable-agent' && summary.draftEnabled &&
                     <span>{t('localAgentsActionSaveDraft')}</span>}
                   {agyAction && (renderAgyConsole || onOpenAgyTarget) && (
@@ -990,7 +962,6 @@ export function LocalAgentsPanel({
           </div>
           <button type="button" disabled={busy} onClick={() => {
             void store.load(true);
-            if (sameOrigin && savedLocalCfg.agents.opencode?.enabled) void loginStore.refresh();
           }}>
             {busy ? t(statuses ? 'localAgentsUpdating' : 'localAgentsRefreshing') : t('localAgentsRefresh')}
           </button>
@@ -1061,9 +1032,9 @@ export function LocalAgentsPanel({
         <p>{t('sessionStorageHint')}</p>
       </div>
       <div className="dtr-card">
-        {(['codexSessionStorage', 'opencodeSessionStorage'] as const).map(key => {
-          const codex = key === 'codexSessionStorage';
-          const label = t(codex ? 'sessionCodexStorage' : 'sessionOpenCodeStorage');
+        {(() => {
+          const key = 'codexSessionStorage' as const;
+          const label = t('sessionCodexStorage');
           const id = instance + '-' + key;
           const isolated = (localCfg[key] ?? 'isolated') === 'isolated';
           return <div className="dtr-storage-row" key={key}>
@@ -1076,16 +1047,13 @@ export function LocalAgentsPanel({
                 { value: 'isolated', label: t('sessionStorageIsolated') },
                 { value: 'shared', label: t('sessionStorageShared') },
               ]}/>
-            <p id={id + '-hint'} aria-live="polite">{codex
-              ? t(isolated ? 'sessionCodexIsolatedHint' : 'sessionCodexSharedHint')
-              : t(isolated ? 'sessionOpenCodeIsolatedHint' : 'sessionOpenCodeSharedHint')}
-              {codex && <span>{t('sessionCodexManagedHint')}</span>}</p>
+            <p id={id + '-hint'} aria-live="polite">{t(isolated ? 'sessionCodexIsolatedHint' : 'sessionCodexSharedHint')}
+              <span>{t('sessionCodexManagedHint')}</span></p>
           </div>;
-        })}
+        })()}
         {([
           { key: 'codexInheritHostConfig', label: 'sessionInheritCodex', hint: 'sessionInheritCodexHint' },
           { key: 'agyInheritHostConfig', label: 'sessionInheritAgy', hint: 'sessionInheritAgyHint' },
-          { key: 'opencodeInheritHostConfig', label: 'sessionInheritOpenCode', hint: 'sessionInheritOpenCodeHint' },
         ] as const).map(item => {
           const switchId = instance + '-' + item.key;
           return <div className="dtr-storage-row" key={item.key}>

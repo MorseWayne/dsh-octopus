@@ -32,7 +32,7 @@ export function accountAttention(account: AccountHealthSnapshot, at: number, mod
   if (account.verificationRequired) {
     return account.verificationKind === 'license_required' ? '无有效许可' : '需验证账号'
   }
-  if (mode !== 'off' && account.egress?.status === 'unsupported') return '上次检测出口受限'
+  if (mode !== 'off' && account.egress?.status === 'unsupported') return '上游服务拒绝了当前地区'
   if (mode !== 'off' && (account.egress?.status === 'error' || account.egress?.status === 'unknown')) return '出口待核查'
   if (activeCooldowns(account.families, at).length) return '本地冷却'
   if (lowQuotaWarnings(account.quota, at).length) return '配额偏低'

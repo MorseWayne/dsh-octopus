@@ -1,8 +1,8 @@
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { AGY_CLI_STORE, credentialStoreOverrides } from './account-credentials.ts'
-import { hasPrivateTmpMount } from '../../../sandbox/bwrap-masks.ts'
+import { hasPrivateTmpMount, isSystemBwrapCommand, trustedBwrap } from '../../../sandbox/bwrap-masks.ts'
 
 export {
   buildCoordinatorBwrapMaskArgs,
@@ -92,6 +92,45 @@ export function delegatedStateRoots(home: string, workspace: string, env?: NodeJ
     } catch { /* ignore unreadable sub-root */ }
   }
   return roots
+}
+
+/** AGY 1.6 writes an executable agentapi helper before running even a read-only
+ * command. Install the private mount after the account masks have rebound HOME. */
+export function withDelegatedShellBin(
+  argv: string[], home: string, writableRoots: readonly string[], env: NodeJS.ProcessEnv,
+): string[] {
+  const store = path.join(home, '.gemini', AGY_CLI_STORE)
+  // A shared HOME or an unverified store must never supply new mounts.
+  if (!isSystemBwrapCommand(argv) || env.HOME !== home || !writableRoots.some(root => path.dirname(root) === store)) return argv
+  const separator = argv.indexOf('--')
+  const bin = path.join(store, 'bin')
+  const existing = lstatSync(bin, { throwIfNoEntry: false })
+  if (separator < 1 || realpathSync.native(store) !== store || (existing && !existing.isDirectory()) ||
+      credentialStorePaths(env).some(dir => dir === bin || dir.startsWith(bin + path.sep))) {
+    throw new Error('Unsafe AGY shell helper directory')
+  }
+  const mounts: string[] = []
+  if (!existing) {
+    // bwrap cannot mkdir a missing mountpoint on the read-only host store.
+    // Rebuild its immediate entries on tmpfs without following symlinks or
+    // widening any of the already approved persistent write grants.
+    // Never re-expose a subtree already masked by the host or by Octopus.
+    for (let i = 1; i < separator; i++) {
+      const target = argv[i] === '--tmpfs' ? argv[i + 1] : argv[i] === '--ro-bind' ? argv[i + 2] : undefined
+      if (target === store || target?.startsWith(store + path.sep))
+        throw new Error('AGY shell helper overlaps a protected mount')
+    }
+    mounts.push('--perms', '0700', '--tmpfs', store)
+    for (const entry of readdirSync(store, { withFileTypes: true })) {
+      if (entry.name === 'bin' || !(entry.isFile() || entry.isDirectory())) continue
+      const target = path.join(store, entry.name)
+      const writable = entry.isDirectory() && writableRoots.includes(target)
+      mounts.push(writable ? '--bind' : '--ro-bind', target, target)
+    }
+  }
+  mounts.push('--perms', '0700', '--tmpfs', bin)
+  if (!existing) mounts.push('--remount-ro', store)
+  return [trustedBwrap(), ...argv.slice(1, separator), ...mounts, ...argv.slice(separator)]
 }
 
 const PRIVATE_PREFIX = 'dsh-agy-'

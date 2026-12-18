@@ -1,4 +1,3 @@
-import { openCodeReady, type OpenCodeCode } from './opencode.ts';
 import {
   BUILTIN_AGENT_MANIFESTS,
   builtinManifest,
@@ -45,7 +44,6 @@ export type ExecutorAccountMode =
   | 'local-login'
   | 'custom-provider'
   | 'multi-account'
-  | 'passwordless'
   | 'signed-out'
   | 'no-account'
   | 'unknown';
@@ -60,13 +58,11 @@ export type ExecutorNextActionKind =
   | 'edit-command-path'
   | 'terminal-install'
   | 'codex-login'
-  | 'opencode-confinement'
   | 'refresh-detection'
   | 'resolve-conflict'
   | 'none';
 
 export type ExecutorDetailKind =
-  | 'disabled-default'
   | 'disabled-user'
   | 'disabled-agy-plugin'
   | 'checking-initial'
@@ -76,8 +72,6 @@ export type ExecutorDetailKind =
   | 'invalid-configured-path'
   | 'missing-cli'
   | 'agy-confinement-missing'
-  | 'opencode-platform-unsupported'
-  | 'opencode-confinement-error'
   | 'agy-no-account'
   | 'agy-all-accounts-disabled'
   | 'agy-accounts-blocked'
@@ -93,7 +87,6 @@ export type ExecutorDetailKind =
   | 'ready-local-login'
   | 'ready-custom-provider'
   | 'ready-multi-account'
-  | 'ready-passwordless'
   | 'ready-generic';
 
 export interface ExecutorAccountSummary {
@@ -124,7 +117,6 @@ export interface ExecutorAffectedBindings {
 }
 
 export interface ExecutorDiagnosticSummary {
-  code?: OpenCodeCode;
   id: LocalAgentId;
   label: string;
   manifest: AgentCapabilityManifest | undefined;
@@ -165,8 +157,6 @@ export interface DeriveExecutorDiagnosticInput {
   probeMeta?: ExecutorProbeMeta;
 }
 
-const OPENCODE_CONFINEMENT_RE = /requires Linux x86-64|bwrap|socat|untrusted OpenCode|ordinary executable|owner-only|userns|sandbox/i;
-const OPENCODE_PLATFORM_RE = /requires Linux x86-64/i;
 const AUTH_UNKNOWN_ERROR_RE = /account|identity|timed out|could not be confirmed/i;
 
 function trimmedOrUndefined(value: string | undefined | null): string | undefined {
@@ -292,6 +282,9 @@ function computeFreshness(status: LocalAgentStatus | undefined, meta: ExecutorPr
   if (hasError) return 'failed';
   if (!status) return 'unloaded';
   const now = meta?.now ?? Date.now();
+  // A targeted refresh may leave the overall snapshot stale for another executor.
+  if (status.probeExpiresAt !== undefined && Number.isFinite(status.probeExpiresAt))
+    return now >= status.probeExpiresAt ? 'expired' : 'live';
   if (meta?.fresh === false || (meta?.expiresAt !== undefined && now >= meta.expiresAt)) {
     return 'expired';
   }
@@ -312,7 +305,6 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
   const draftEntryCmd = trimmedOrUndefined(effectiveDraft.agents[id]?.command);
 
   const isAgy = id === 'agy';
-  const isOpenCode = id === 'opencode';
   const isCodex = id === 'codex';
 
   const agyEngineConfiguredBin = isAgy ? trimmedOrUndefined(agySnapshot?.config?.agyBin) : undefined;
@@ -347,21 +339,19 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
   const freshness = computeFreshness(status, probeMeta);
   const now = probeMeta?.now ?? Date.now();
 
-  const defaultAccountMode: ExecutorAccountMode = isOpenCode
-    ? 'passwordless'
-    : isAgy
-      ? 'multi-account'
-      : isCodex
-        ? (status?.signedIn === true ? 'local-login' : status?.signedIn === false ? 'signed-out' : status?.available ? 'custom-provider' : 'unknown')
-        : (status?.signedIn === true ? 'local-login' : status?.signedIn === false ? 'signed-out' : 'unknown');
+  const defaultAccountMode: ExecutorAccountMode = isAgy
+    ? 'multi-account'
+    : isCodex
+      ? (status?.signedIn === true ? 'local-login' : status?.signedIn === false ? 'signed-out' : status?.available ? 'custom-provider' : 'unknown')
+      : (status?.signedIn === true ? 'local-login' : status?.signedIn === false ? 'signed-out' : 'unknown');
 
   const baseEmptyAccountSummary: ExecutorAccountSummary = {
     total: 0,
-    usable: isOpenCode ? 0 : (status?.signedIn === true ? 1 : 0),
+    usable: status?.signedIn === true ? 1 : 0,
     disabled: 0,
     signedOut: status?.signedIn === false ? 1 : 0,
     blocked: 0,
-    unknown: !isOpenCode && status?.signedIn === undefined && !status?.available ? 1 : 0,
+    unknown: status?.signedIn === undefined && !status?.available ? 1 : 0,
     attention: 0,
     quotaStatus: status?.quota?.status ?? 'unknown',
   };
@@ -383,7 +373,6 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
     id,
     label,
     manifest,
-    ...(isOpenCode && savedEnabled && status?.code && { code: status.code }),
     savedEnabled,
     draftEnabled,
     hasDraftEnableChange,
@@ -403,11 +392,7 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
 
   // 1. Disabled in saved configuration
   if (!savedEnabled) {
-    return make(
-      'disabled',
-      isOpenCode ? 'disabled-default' : 'disabled-user',
-      'enable-agent',
-    );
+    return make('disabled', 'disabled-user', 'enable-agent');
   }
 
   // 2. AGY ACP plugin disabled in its own config
@@ -515,34 +500,6 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
     return make('ready', 'ready-multi-account', 'agy-manage-accounts');
   }
 
-  // 7. OpenCode diagnostics after owner-only model discovery
-  if (isOpenCode && status) {
-    if (!openCodeReady(status)) {
-      if (status.code === 'opencode_model') return make('empty-catalog', 'empty-catalog', 'refresh-detection');
-      if (status.code === 'opencode_sandbox') return make('confinement-unavailable', 'opencode-confinement-error', 'opencode-confinement');
-      // CLI handshake succeeded cleanly, but no signed-in provider/model is connected yet (e.g. fresh isolated DB).
-      if (status.available && !status.code && modelCount === 0) {
-        return make('empty-catalog', 'empty-catalog', 'refresh-detection');
-      }
-      if (status.code || status.available) return make('probe-failed', 'probe-endpoint-error', 'refresh-detection');
-      const err = status.error ?? '';
-      if (OPENCODE_PLATFORM_RE.test(err)) {
-        return make('confinement-unavailable', 'opencode-platform-unsupported', 'opencode-confinement');
-      }
-      if (OPENCODE_CONFINEMENT_RE.test(err) || (manifest && !manifest.supportsStrictReadOnly)) {
-        return make('confinement-unavailable', 'opencode-confinement-error', 'opencode-confinement');
-      }
-      if (modelCount === 0 && /no supported anonymous opencode model/i.test(err)) {
-        return make('empty-catalog', 'empty-catalog', 'refresh-detection');
-      }
-      return make('probe-failed', 'probe-endpoint-error', 'refresh-detection');
-    }
-    if (status.quota?.status === 'exhausted') {
-      return make('quota-exhausted', 'quota-exhausted', 'refresh-detection');
-    }
-    return make('ready', 'ready-passwordless', 'none');
-  }
-
   // The aggregate flag can describe a managed identity even if the local CLI signed out.
   if (isCodex && status?.accounts?.length) {
     if (status.available && modelCount) {
@@ -551,7 +508,7 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
       return make('ready', 'ready-multi-account', 'none', { accountMode: 'multi-account' });
     }
     if (accountSummary.unknown && !accountSummary.usable)
-      return make('identity-unknown', 'codex-identity-unknown', 'codex-login', { accountMode: 'unknown' });
+      return make('identity-unknown', 'codex-identity-unknown', 'refresh-detection', { accountMode: 'unknown' });
   }
 
   // 8. Codex & generic CLI-backed or custom adapters
@@ -574,7 +531,7 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
         return make(
           'identity-unknown',
           isCodex ? 'codex-identity-unknown' : 'generic-identity-unknown',
-          isCodex ? 'codex-login' : 'refresh-detection',
+          'refresh-detection',
           { accountMode: 'unknown' },
         );
       }

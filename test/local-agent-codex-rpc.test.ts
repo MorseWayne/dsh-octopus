@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { cliProbe } from '../src/adapter/agents/cli.ts';
 import { createCodexAdapter } from '../src/adapter/agents/codex-adapter.ts';
 import type { AgentAdapter } from '../src/adapter/agents/types.ts';
+import type { AgentConfinement } from '../src/adapter/sandbox/types.ts';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
@@ -46,7 +47,7 @@ function transcript() {
   finish('completed');
 }
 let resumes = 0, replies = 0;
-const requests = ['item/commandExecution/requestApproval','item/fileChange/requestApproval',
+const requests = ['item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval',
   'mcpServer/elicitation/request','item/tool/requestUserInput','unknown'];
 require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 0, autoClose: false })}).on('line', line => {
   const {method,params,id} = JSON.parse(line);
@@ -62,8 +63,10 @@ require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 
       if (mode === 'missing') return error('no rollout found for thread id old');
       if (mode === 'busy') return error('thread old already has an active writer');
     case 'thread/start':
+      if (mode === 'unsupported-reviewer') return error('Unsupported approvalsReviewer: SECRET');
       notify('thread/started', {thread:{id:'thread'}});
-      ok({thread:{id:'thread'}}); break;
+      ok({thread:{id:'thread'}, approvalPolicy:mode==='forced-never'?'never':params.approvalPolicy,
+        approvalsReviewer:mode==='no-reviewer'?undefined:mode==='manual-reviewer'?'user':params.approvalsReviewer}); break;
     case 'thread/unarchive': ok({}); break;
     case 'thread/archive':
       if (mode === 'silent') break;
@@ -72,7 +75,22 @@ require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 
     case 'mcpServerStatus/list':
       ok({data:[{name:'dsh_3',runtimeStatus:mode === 'bridge-fail' ? 'failed' : 'connected'}]}); break;
     case 'turn/start':
+      if (mode === 'reject-review-turn') return error('approvalsReviewer is unavailable');
       ok({turn:{id:'turn'}});
+      if (mode === 'reviews' || mode === 'review-stop') {
+        const review = (reviewId,status,extra={}) => notify('item/autoApprovalReview/' + (status==='inProgress'?'started':'completed'), {
+          reviewId, review: {status, rationale:'SECRET review notes'}, action:{command:'SECRET command'}, ...extra,
+        });
+        review('foreign','denied',{threadId:'other'});
+        review('foreign','denied',{turnId:'other'});
+        review('review-1','inProgress');
+        review('review-1','denied');
+        review('review-1','denied');
+        if (mode === 'review-stop') return finish('interrupted','SECRET');
+        review('review-2','approved');
+        review('review-3','timedOut');
+        review('review-4','aborted');
+      }
       if (mode === 'ignore-term') { setInterval(() => {}, 5000); break; }
       if (mode === 'live') break;
       if (mode === 'failed') return finish('failed','quota exhausted');
@@ -197,12 +215,86 @@ test('required bridge failure prevents turn/start', async t => {
   await f.assertExited();
 });
 
-test('server requests always receive a correlated safe reply', async t => {
+// Protocol fixtures only. The OS boundary itself is exercised by agent-confinement.test.ts.
+const testConfinement: AgentConfinement = {
+  canConfine: () => true,
+  async prepare(argv, spec) {
+    assert.equal(spec.hostFullAccess, undefined);
+    return { argv: [...argv], cwd: spec.workspaceRoot, backend: 'bwrap', enforcement: 'full' };
+  },
+};
+
+for (const mode of ['normal', 'archived', 'missing']) test('native auto-review is pinned through thread and turn setup: ' + mode, async t => {
+  const f = await fixture(t, mode);
+  const allowWrite = mode !== 'normal';
+  const outcome = await f.run({ codexAutoReview: true, confinement: testConfinement, allowWrite,
+    ...(mode !== 'normal' && { resumeThreadId: 'old', fallbackHistoryPrompt: 'history' }) });
+  const frames = (await f.frames()).filter(m => ['thread/start','thread/resume','turn/start'].includes(m.method));
+  assert.deepEqual(frames.map(x => x.method), mode === 'normal' ? ['thread/start','turn/start'] :
+    ['thread/resume', mode === 'archived' ? 'thread/resume' : 'thread/start', 'turn/start']);
+  for (const { method, params } of frames) {
+    assert.equal(params.approvalPolicy, 'on-request');
+    assert.equal(params.approvalsReviewer, 'auto_review');
+    if (method === 'turn/start') assert.deepEqual(params.sandboxPolicy, { type: 'externalSandbox', networkAccess: 'enabled' });
+    else assert.equal(params.sandbox, allowWrite ? 'workspace-write' : 'read-only');
+  }
+  assert.equal(outcome.policyDenials, undefined);
+  assert.deepEqual(f.events.find(e => e.adapterEvidence)?.adapterEvidence,
+    { approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' });
+});
+
+test('native auto-review stays disabled without an independent sandbox', async t => {
+  const f = await fixture(t);
+  await f.run({ codexAutoReview: true, allowWrite: true });
+  const frames = (await f.frames()).filter(m => m.method === 'thread/start' || m.method === 'turn/start');
+  assert.equal(frames.length, 2);
+  for (const { params } of frames) {
+    assert.equal(params.approvalPolicy, 'never');
+    assert.equal(params.approvalsReviewer, undefined);
+  }
+  assert.equal(frames[1].params.sandboxPolicy.type, 'workspaceWrite');
+  assert.ok(f.events.some(e => e.summary.includes('without the outer sandbox')));
+  await assert.rejects(f.run({ codexAutoReview: true, confinement: testConfinement, hostFullAccess: true }), /Conflicting/);
+});
+
+for (const mode of ['unsupported-reviewer', 'no-reviewer', 'manual-reviewer', 'forced-never', 'reject-review-turn'])
+  test('Codex review policy rejection or mismatch never retries under weaker permissions: ' + mode, async t => {
+    const f = await fixture(t, mode);
+    await assert.rejects(f.run({ codexAutoReview: true, confinement: testConfinement }), /did not confirm on-request with auto_review/);
+    const frames = await f.frames();
+    assert.equal(frames.filter(m => m.method === 'thread/start').length, 1);
+    assert.equal(frames.filter(m => m.method === 'turn/start').length, mode === 'reject-review-turn' ? 1 : 0);
+    assert.ok(!f.events.some(e => e.promptAccepted));
+    await f.assertExited();
+  });
+
+test('Codex reports scoped native decisions once and keeps review details out of the transcript', async t => {
+  const f = await fixture(t, 'reviews');
+  const adapter = createCodexAdapter(undefined, undefined, undefined, testConfinement);
+  const result = await adapter.executeTurn({ agent: 'codex', command: f.command, cwd: f.cwd, cliModel: 'model',
+    prompt: 'inspect', allowWrite: false, timeoutMs: 5000, signal: f.controller.signal, codexAutoReview: true,
+    onEvent: event => f.events.push(event) });
+  assert.equal(result.policyDenials, 1);
+  const reviews = f.events.filter(e => e.summary.startsWith('Codex auto-review '));
+  assert.deepEqual(reviews.map(e => e.summary.replace('Codex auto-review ', '')),
+    ['in progress', 'denied', 'approved', 'timed out', 'aborted']);
+  assert.equal(reviews[0]?.transcript?.id, reviews[1]?.transcript?.id);
+  assert.doesNotMatch(JSON.stringify([f.events, result]), /SECRET/);
+});
+
+test('interruption after review denial carries the observed policy denial count', async t => {
+  const f = await fixture(t, 'review-stop');
+  await assert.rejects(f.run({ codexAutoReview: true, confinement: testConfinement }),
+    { source: 'host_policy', policyDenials: 1, message: /auto-review denied/ });
+});
+
+for (const auto of [false, true]) test('server requests always receive a correlated safe reply, auto-review=' + auto, async t => {
   const f = await fixture(t, 'approvals');
-  await f.run();
+  await f.run(auto ? { codexAutoReview: true, confinement: testConfinement } : {});
   const replies = (await f.frames()).filter(m => !m.method);
-  assert.deepEqual(replies.map(m => m.id), [0,1,2,3,4]);
-  assert.deepEqual(replies.map(m => m.result ?? m.error.code), [{decision:'decline'},{decision:'decline'},{action:'cancel'},{answers:{}},-32601]);
+  assert.deepEqual(replies.map(m => m.id), [0,1,2,3,4,5]);
+  assert.deepEqual(replies.map(m => m.result ?? m.error.code),
+    [{decision:'decline'},{decision:'decline'},{permissions:{},scope:'turn'},{action:'cancel'},{answers:{}},-32601]);
 });
 
 test('live steer and interrupt only target the active turn', async t => {
@@ -310,13 +402,13 @@ async function codexProbeScript(
   const bin = join(dir, 'codex');
   const script = `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { createReadStream, writeSync, writeFileSync } from 'node:fs';
+import { writeSync, writeFileSync } from 'node:fs';
 if (process.argv[2] === '--version') { console.log('codex-cli 0.99.1'); process.exit(0); }
 if (process.argv[2] !== 'app-server') process.exit(2);
 const mode = ${JSON.stringify(accountBehavior)};
 writeFileSync(process.argv[1] + '.home', process.env.CODEX_HOME ?? '');
 const opts = ${JSON.stringify(options)};
-const rl = createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }), crlfDelay: Infinity });
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const reply = (id, payload) => writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\\n');
 const replyOptional = (id, behavior, result, secretTag) => {
   if (behavior === 'hang') return;
@@ -326,7 +418,6 @@ const replyOptional = (id, behavior, result, secretTag) => {
   if (typeof behavior === 'number' && behavior > 0) setTimeout(send, behavior);
   else send();
 };
-let sawAccount = false;
 rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
@@ -338,7 +429,7 @@ rl.on('line', line => {
   if (msg.method === 'model/list') {
     const sendModels = () => {
       reply(msg.id, { result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] } });
-      if (mode === 'close-early' && !sawAccount) setTimeout(() => process.exit(0), 25);
+      if (mode === 'close-early') setTimeout(() => process.exit(0), 25);
     };
     if (typeof opts.modelDelayMs === 'number' && opts.modelDelayMs > 0) setTimeout(sendModels, opts.modelDelayMs);
     else sendModels();
@@ -351,7 +442,6 @@ rl.on('line', line => {
     return replyOptional(msg.id, opts.configBehavior, { config: { service_tier: 'priority' } }, 'PRIVATE-CONFIG');
   }
   if (msg.method === 'account/read') {
-    sawAccount = true;
     if (mode === 'timeout' || mode === 'close-early') return;
     const sendAccount = () => {
       if (mode === 'local-login') return reply(msg.id, { result: { account: { email: 'user@example.com' }, requiresOpenaiAuth: true } });
@@ -395,18 +485,19 @@ test('Codex probe preserves usable local logins and custom providers while refus
   assert.equal(signedOut.models.length, 1);
 
   const timeoutBin = await codexProbeScript(t, 'timeout');
-  // A model list that arrives late must not extend the identity deadline.
-  const lateBin = await codexProbeScript(t, 'local-login', { accountDelayMs: 5250, modelDelayMs: 5500 });
+  // Real ChatGPT account/read may take ~11s even when model/list is instant.
+  const lateBin = await codexProbeScript(t, 'local-login', { accountDelayMs: 11_000, quotaBehavior: 4200 });
   const [timedOut, late] = await Promise.all([timeoutBin, lateBin].map(command => adapter.probe({ enabled: true, command })));
   assert.equal(timedOut.available, false);
   assert.equal(timedOut.signedIn, undefined);
   assert.equal(timedOut.unavailableReason, undefined);
   assert.equal(timedOut.models.length, 1);
   assert.match(timedOut.error ?? '', /account status timed out/i);
-  assert.equal(late.available, false);
-  assert.equal(late.signedIn, undefined);
+  assert.equal(late.available, true);
+  assert.equal(late.signedIn, true);
   assert.equal(late.models.length, 1);
-  assert.equal(late.error, timedOut.error);
+  assert.equal(late.error, undefined);
+  assert.equal(late.quota?.status, 'ok');
 
   const rpcErrBin = await codexProbeScript(t, 'rpc-error');
   const rpcErr = await adapter.probe({ enabled: true, command: rpcErrBin });
@@ -427,7 +518,7 @@ test('Codex probe preserves usable local logins and custom providers while refus
   assert.equal(closeEarly.available, false);
   assert.equal(closeEarly.signedIn, undefined);
   assert.equal(closeEarly.models.length, 1);
-  assert.match(closeEarly.error ?? '', /exited before|confirm/i);
+  assert.match(closeEarly.error ?? '', /exited before/i);
 
   const missingPath = await adapter.probe({ enabled: true, command: '/nonexistent-dtr-test-bin/codex' });
   assert.equal(missingPath.available, false);
@@ -463,7 +554,30 @@ test('unavailable probes stay unavailable while enabled executors remain address
   assert.deepEqual(discovery.detectActiveAgents(cfg), ['agy']);
 });
 
-test('Codex probe confirms slow (>900ms) identity without waiting 5s for missing optional data', { timeout: 4000 }, async t => {
+test('Codex retries an inconclusive identity on the next status read after 30s and keeps healthy inventory for 5 minutes', async t => {
+  let now = Date.now(), calls = 0;
+  t.mock.method(Date, 'now', () => now);
+  const cfg = createDefaultLocalAgentsConfig();
+  const discovery = new LocalAgentDiscovery({ probeFn: async id => ({
+    id, label: id, enabled: true, command: 'codex', probedAt: now, models: [{ id: 'm', label: 'm', efforts: [] }],
+    ...(calls++ === 0 ? { available: false, error: 'Codex account status timed out' } : { available: true, signedIn: true }),
+  }) });
+  const [initial] = await discovery.probeAll(cfg);
+  assert.equal(initial?.available, false);
+  assert.equal(discovery.snapshot(cfg)?.expiresAt, now + 30_000);
+  assert.equal(discovery.freshProbe(cfg, 'codex'), undefined);
+  now += 29_999;
+  await discovery.probeAll(cfg);
+  assert.equal(calls, 1);
+  now++;
+  assert.equal(discovery.snapshot(cfg)?.fresh, false);
+  const recovered = await discovery.revalidateAgent(cfg, 'codex');
+  assert.equal(recovered?.signedIn, true);
+  assert.equal(calls, 2);
+  assert.equal(discovery.snapshot(cfg)?.expiresAt, now + 300_000);
+});
+
+test('Codex probe confirms slow (>900ms) identity without an extra wait for missing optional data', { timeout: 4000 }, async t => {
   const adapter = createCodexAdapter();
   const probe = async (mode: 'local-login' | 'custom-provider', options: CodexProbeScriptOptions) => {
     const command = await codexProbeScript(t, mode, options);

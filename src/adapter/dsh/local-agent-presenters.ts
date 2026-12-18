@@ -9,7 +9,6 @@ import {
   summarizeRunTokens,
   truncateRunText,
 } from '../../core/local-agent-runs.ts';
-import { isTurnSkillName } from './turn-skill.ts';
 
 function parseToolResultJson(result: ToolResult): Record<string, unknown> | undefined {
   for (const block of result.content) {
@@ -119,7 +118,6 @@ export function presentLocalAgentDelegateCall(args: unknown): ToolCallView {
     ...(typeof input.model === 'string' ? { model: input.model } : {}),
     ...(resumeRunId ? { resume_run_id: resumeRunId } : {}),
     ...(delivery ? { delivery } : {}),
-    ...(isTurnSkillName(input.skillName) ? { skillName: input.skillName } : {}),
     ...(typeof input.effort === 'string' ? { effort: input.effort } : {}),
     ...(typeof input.fast === 'boolean' ? { fast: input.fast } : {}),
     ...(typeof input.workload === 'string' ? { workload: input.workload } : {}),

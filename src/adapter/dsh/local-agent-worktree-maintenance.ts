@@ -29,7 +29,7 @@ import type { ManualMember } from '../../core/manual-merge.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import { isProtectedExternalReadPath } from '../sandbox/path-policy.ts';
 import { coordinatorWorktreeActions, pageItems } from './coordinator-delivery.ts';
-import { EDIT_ONLY_WORKTREE_ERROR, retainWorktree } from './local-agent-inputs.ts';
+import { retainWorktree } from './local-agent-inputs.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import {
   cleanupWorktrees,
@@ -47,7 +47,6 @@ import {
 } from './local-agent-worktree.ts';
 import { cleanupStoredManual, manualMerge, recoverPublished, recoveryFailure } from './manual-merge.ts';
 import { mergeScope } from './manual-merge-policy.ts';
-import { discardEdit } from './opencode-worktree.ts';
 import { coordinatorInspection, reviewBatchPage, reviewPage, reviewStatus } from './root-review-pages.ts';
 import { parseSmartCleanupVerdicts } from './worktree-smart-cleanup.ts';
 
@@ -263,13 +262,6 @@ export class LocalAgentWorktreeMaintenance {
           check: (paths: string[]) => {
             if (this.deps.pendingSteers.has(runId) || this.deps.steeringRuns.has(runId)) throw new Error('run_busy');
             scope.check(paths);
-            if (
-              tree.openCodeNative &&
-              (this.deps.localConfig().writePolicy !== 'worktree' ||
-                isProtectedExternalReadPath(tree.repoRoot, this.deps.stateDir))
-            ) {
-              throw new Error('native_unauthorized');
-            }
           },
         };
       },
@@ -464,7 +456,7 @@ export class LocalAgentWorktreeMaintenance {
     if (!run) return { ok: false, status: 404, error: 'Run not found' };
     if (isLocalAgentRunLive(run.phase)) return { ok: false, status: 409, error: 'Run is currently active' };
     if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
-    if (run.worktree.openCodeEdit || run.worktree.status !== 'active') {
+    if (run.worktree.status !== 'active') {
       return { ok: true, cleaned: false, run };
     }
     if (this.reconcilingRuns.has(runId)) {
@@ -538,7 +530,7 @@ export class LocalAgentWorktreeMaintenance {
       autoCleanDays: this.readAutoCleanDays(),
       inspectRun: async run => {
         const wt = run.worktree;
-        if (!wt || wt.status !== 'active' || wt.openCodeEdit || (!explicit && wt.agentMerge?.turn === (run.turns ?? 1))) {
+        if (!wt || wt.status !== 'active' || (!explicit && wt.agentMerge?.turn === (run.turns ?? 1))) {
           return;
         }
         // Reconcile under the same repository lock used for resume and merge.
@@ -814,7 +806,6 @@ export class LocalAgentWorktreeMaintenance {
           .list(String(owner.id))
           .flatMap(run =>
             run.worktree?.status === 'active' &&
-            !run.worktree.openCodeEdit &&
             !isLocalAgentRunLive(run.phase) &&
             !run.sessionArchived
               ? [{ runId: run.runId, turn: run.turns ?? 1, description: run.description }]
@@ -875,7 +866,7 @@ export class LocalAgentWorktreeMaintenance {
       }
       for (const { run } of selected) {
         const wt = run.worktree!;
-        if (wt.openCodeEdit || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) {
+        if (wt.status !== 'active' || isLocalAgentRunLive(run.phase)) {
           throw new PreparationRefused(`Run ${run.runId} does not have an active settled worktree to merge.`);
         }
         this.deps.checkParent(owner, 'workspace-write', wt.repoRoot);
@@ -943,7 +934,7 @@ export class LocalAgentWorktreeMaintenance {
     const { run, turn, snapshot } = selected[0]!;
     const runId = run.runId;
     const wt = run.worktree!;
-    if (members.length !== 1 || wt.openCodeEdit || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) {
+    if (members.length !== 1 || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) {
       throw new PreparationRefused('Select a single settled worktree.');
     }
     const checkReview = () => {
@@ -966,8 +957,6 @@ export class LocalAgentWorktreeMaintenance {
         live.worktree.branch !== wt.branch ||
         live.worktree.baseCommit !== wt.baseCommit ||
         live.worktree.baselineCommit !== wt.baselineCommit ||
-        live.worktree.openCodeEdit ||
-        live.worktree.openCodeNative !== wt.openCodeNative ||
         this.deps.tracker.hasOtherWorktreeOwner(runId, wt)
       ) {
         throw new PreparationRefused('Review selection changed.');
@@ -1006,12 +995,7 @@ export class LocalAgentWorktreeMaintenance {
       return { ok: false as const, status: 409, error: `Worktree is already ${run.worktree.status}` };
     }
     try {
-      if (run.worktree.openCodeEdit) {
-        if (!this.deps.stateDir) return EDIT_ONLY_WORKTREE_ERROR;
-        discardEdit(this.deps.stateDir, runId, run.worktree);
-      } else {
-        await discardLocalAgentWorktree(run.worktree, this.deps.worktreeBaseDir);
-      }
+      await discardLocalAgentWorktree(run.worktree, this.deps.worktreeBaseDir);
       const now = Date.now();
       const updated = this.deps.tracker.updateWorktree(runId, {
         ...run.worktree,

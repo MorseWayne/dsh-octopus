@@ -5,8 +5,6 @@ import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-mi
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
-import { createOpenCodeAuthCooldown } from '../engines/opencode/auth-cooldown.ts';
-import { signedInOpenCodeAdapter } from '../agents/opencode-adapter.ts';
 import { createAgentConfinement } from '../sandbox/confinement.ts';
 import type { HostSandboxConfine } from '../sandbox/types.ts';
 import { createAccountCodexAdapter } from '../agents/codex-account-adapter.ts';
@@ -15,9 +13,6 @@ import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import type { ProtectedRootOptions } from '../sandbox/paths.ts';
 import { classifyWorkspaceRoot, isWithinRoots } from '../sandbox/path-policy.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
-import { createManagedService } from '../engines/opencode/managed-service.ts';
-import { createNativeLogin } from '../engines/opencode/native-login.ts';
-import { installOpenCodeProviders } from './opencode-account-route.ts';
 import { installCodexAccounts } from './codex-account-route.ts';
 import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 import type { AgentAdapter } from '../agents/types.ts';
@@ -39,7 +34,7 @@ import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-
 import { installLocalAgentRunRoutes } from './local-agent-run-routes.ts';
 import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { effectiveLocalAgentsConfig, genericAcpConfigFingerprint, inheritHostConfigFor, localAgentWritePolicySummary, sessionStorageFor } from '../../core/local-agents.ts';
+import { effectiveLocalAgentsConfig, genericAcpConfigFingerprint, inheritHostConfigFor, localAgentWritePolicySummary } from '../../core/local-agents.ts';
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
 import { promptString, CATEGORY_METADATA_BOUNDARY } from '../../core/prompt-metadata.ts';
 import { scenarioRule } from '../../core/scenario-routing.ts';
@@ -101,7 +96,7 @@ export class OctopusRouter {
       typeof configuration.agyAcp?.storageDir === 'string' && configuration.agyAcp.storageDir.trim()
         ? resolve(configuration.agyAcp.storageDir)
         : undefined;
-    const inheritHostConfig = (agent: 'codex' | 'agy' | 'opencode') =>
+    const inheritHostConfig = (agent: 'codex' | 'agy') =>
       () => inheritHostConfigFor(readRoutingConfig(configuration).localAgents, agent);
     const confinement = createAgentConfinement({
       hostSandbox: () => ctx.get('sandbox') as HostSandboxConfine | undefined,
@@ -145,25 +140,6 @@ export class OctopusRouter {
       checkWorkspace: target => this.checkCodexLogin(join(stateDir, target === 'isolated' ? 'isolated-homes' : 'codex-accounts')),
       inheritHostConfig: inheritHostConfig('codex'),
     });
-    // Owner-only discovery also works before the user enables dispatch.
-    const openCodeCommand = () => {
-      const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
-      if (!this.stopped) return resolveLocalAgentCommand('opencode', entry?.command).command;
-    };
-    const openCodeCooldown = createOpenCodeAuthCooldown();
-    const service = (nativeStorage: 'shared' | 'isolated') => createManagedService(openCodeCommand, {
-      stateDir, nativeStorage, inheritHostConfig: inheritHostConfig('opencode'), confinement, checkWorkspace: checkIsolated,
-      warn: event => ctx.logger.warn('OpenCode service %s', JSON.stringify(event)),
-    });
-    const login = createNativeLogin(() => {
-      const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
-      if (!this.stopped && entry?.enabled) return resolveLocalAgentCommand('opencode', entry.command).command;
-    }, () => effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.autoParticipate === true, stateDir, service('shared'),
-      () => sessionStorageFor(effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents), 'opencode'), service('isolated'),
-      inheritHostConfig('opencode'));
-    login.checkSettings();
-    this.providerLifetime.signal.addEventListener('abort', login.dispose, { once: true });
-    ctx.on('loader/volatile-update', login.checkSettings);
     let probingAgy = 0;
     let lastAgyHealth = this.agyEngine.active ? agyHealthFingerprint(this.agyEngine.pool.getStatus()) : '';
     const baseAgyAdapter = createEmbeddedAgyAdapter(this.agyEngine);
@@ -196,8 +172,8 @@ export class OctopusRouter {
         }
       : baseAgyAdapter;
     const adapterRegistry = dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
-      createAccountCodexAdapter(this.codexAccounts, stateDir, checkIsolated, inheritHostConfig('codex'), confinement), agyAdapter,
-      signedInOpenCodeAdapter(stateDir, login, confinement, checkIsolated, inheritHostConfig('opencode'), openCodeCooldown),
+      createAccountCodexAdapter(this.codexAccounts, stateDir, checkIsolated, inheritHostConfig('codex'), confinement),
+      agyAdapter,
     ]);
     this.syncCustomAcpAdapters = () => {
       if (this.stopped) return;
@@ -257,17 +233,6 @@ export class OctopusRouter {
         agyPool.off('statusDirty', onAgyStatusDirty);
       }, { once: true });
     }
-    installOpenCodeProviders(ctx, this.providerLifetime.signal, () => {
-      // The volatile reference returns a stable immutable snapshot until a save.
-      // A disable/re-enable cycle must not revive a previous text confirmation.
-      if (this.stopped || !effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.enabled)
-        return undefined;
-      return configuration.routing.get();
-    }, login, () => {
-      openCodeCooldown.clear();
-      login.invalidateCatalog();
-      this.localAgents.discovery.invalidate();
-    });
   }
 
   private checkCodexLogin(store: string) {
@@ -394,7 +359,7 @@ export class OctopusRouter {
               'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
             );
             lines.push(
-              'New local agents start isolated without this conversation’s history. Pass confirmed constraints in context, known workspace paths in focus_files, completed upstream findings in context_from_runs (do not re-transcribe them), and shared specs in briefs' +
+              'Agents may receive a redacted session summary. Pass confirmed constraints in context, known workspace paths in focus_files, completed upstream findings in context_from_runs (do not re-transcribe them), and shared specs in briefs' +
               (visibleTools?.has('local_agent_brief')
                 ? ' (manage shared specs via local_agent_brief; approved plans are archived automatically as approved-plan.md).'
                 : '.') +
@@ -422,8 +387,13 @@ export class OctopusRouter {
             lines.push(CATEGORY_METADATA_BOUNDARY, ...custom.map(row => JSON.stringify(row.id) + ' ' + promptString(row.purposeEn)));
           }
           if (visibleTools?.has('local_agent_delegate')) {
+            const cwd = this.ctx.get('workingDirectory')?.get(agent.session);
+            const broad = cwd && classifyWorkspaceRoot(cwd, { ...this.protectedRootOptions(), requirePhysical: false }) === 'coordination-root';
             lines.push(
-              'Only prompt is required to delegate (category and description auto-derive when omitted). Omit agent, model, effort, and constraints for automatic routing; pass agent or model only when the user names one. Resume via resume_run_id. Do not poll.',
+              (broad
+                ? 'For new delegations provide prompt and cwd. Choose a verified physical subproject under the session directory. Do not use the whole home directory. '
+                : 'Only prompt is required to delegate in a project. ') +
+              'Omit agent, model, effort, and constraints for automatic routing. Pass agent or model only when the user names one. Resume via resume_run_id. Do not poll.',
             );
           }
           return lines.join('\n');
@@ -484,7 +454,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     () => effectiveLocalAgentsConfig(readRoutingConfig(config).localAgents),
     router.localAgents.discovery,
     options => router.localAgents.listShareableHostTools(undefined, options),
-    router.localAgents.benchmarks,
   );
   installLocalAgentRunRoutes(ctx, router.localAgents.tracker, router.localAgents.routeActions());
   ctx.inject(['settings'], child => {

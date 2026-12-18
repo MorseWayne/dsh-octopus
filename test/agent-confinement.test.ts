@@ -347,3 +347,25 @@ test('delegated masks hide inactive isolated homes and standard system credentia
   assert.equal(isProtectedExternalReadPath(active, { stateDir, hostHome, hostFullAccess: true }), true);
   assert.equal(isProtectedExternalReadPath(stateDir, { stateDir, hostHome, hostFullAccess: true }), true);
 });
+
+test('ACP worktrees can persist their own sessions while sibling agent databases stay masked', { skip: !bwrapUsable }, async t => {
+  const stateDir = mkdtempSync(join(process.cwd(), '.acp-state-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const workspaceRoot = join(stateDir, 'worktrees', 'task');
+  const active = join(stateDir, 'acp-agents', 'opencode');
+  const sibling = join(stateDir, 'acp-agents', 'goose');
+  for (const dir of [workspaceRoot, active, sibling]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(sibling, 'session'), 'private');
+  const confinement = createAgentConfinement({ stateDir });
+  for (const hostFullAccess of [false, true]) {
+    const sandbox = await confinement.prepare(
+      ['/bin/sh', '-ec', 'test ! -e "$1/session" && echo ok > "$2/session"', 'fixture', sibling, active],
+      { workspaceRoot, mode: 'read-only', activeAccountHome: active, engineWritableRoots: [active],
+        sessionId: 'test', hostFullAccess },
+      new AbortController().signal,
+    );
+    execFileSync(sandbox.argv[0]!, sandbox.argv.slice(1), { cwd: sandbox.cwd });
+    assert.equal(readFileSync(join(active, 'session'), 'utf8'), 'ok\n');
+    assert.equal(readFileSync(join(sibling, 'session'), 'utf8'), 'private');
+  }
+});

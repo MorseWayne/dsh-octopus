@@ -18,7 +18,6 @@ import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
 import { LocalAgentDiscovery, installLocalAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
-import { BenchmarkStore } from '../src/adapter/dsh/benchmark-store.ts';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { installLocalAgentRunRoutes } from '../src/adapter/dsh/local-agent-run-routes.ts';
@@ -413,10 +412,9 @@ test(
         const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry([]) });
         const tracker = new LocalAgentRunTracker();
         let manualCalls = 0;
-        const benchmarks = new BenchmarkStore(dir, async () => assert.fail('GET must read only the benchmark cache'));
         const plugin = await ctx.plugin({
           apply(scope: Context) {
-            installLocalAgentStatusRoute(scope, createDefaultLocalAgentsConfig, discovery, () => [], benchmarks);
+            installLocalAgentStatusRoute(scope, createDefaultLocalAgentsConfig, discovery, () => []);
             installLocalAgentRunRoutes(scope, tracker, {
               start: async () => ({ ok: false, status: 409, error: 'fixture' }),
               preview: async () => ({ ok: false, refused: true, error: 'fixture' }),
@@ -438,8 +436,6 @@ test(
         const request = (path: string, body?: string) =>
           new Request('http://localhost' + path, body === undefined ? {} : { method: 'POST', headers: { origin: 'http://localhost', host: 'localhost', 'content-type': 'application/json' }, body });
         const routes: Array<[string, number, string?]> = [
-          ['/api/octopus/benchmarks', 200],
-          ['/api/octopus/benchmarks', 400, '{}'],
           ['/api/octopus/status?snapshot=1', 200],
           ['/api/octopus/host-tools', 200],
           ['/api/octopus/runs', 200],
@@ -457,9 +453,6 @@ test(
         assert.deepEqual(statuses, routes.map(([path, status]) => [path, 403, status]));
         assert.equal(manualCalls, 1, 'only the authenticated owner reaches manual merge');
         const owner = connection!.browserPeer;
-        assert.deepEqual(await (await fetch(request('/api/octopus/benchmarks'), owner)).json(), {
-          terminal: { rows: [] }, frontier: { rows: [] },
-        });
         if (variant === 'existing exact route') {
           assert.deepEqual(await (await fetch(request(statusPath), owner)).json(), { existing: true });
           assert.ok(ctx.logger.buffer.some(log => log.type === 'warn' && log.args.length === 1 &&
@@ -468,7 +461,7 @@ test(
           assert.deepEqual(await (await fetch(request(statusPath + '?snapshot=1'), owner)).json(), { agents: [] });
         }
         await plugin.dispose();
-        for (const path of ['/api/octopus/status', '/api/octopus/benchmarks', '/api/octopus/worktrees', '/api/octopus/runs']) {
+        for (const path of ['/api/octopus/status', '/api/octopus/worktrees', '/api/octopus/runs']) {
           assert.equal((await fetch(request(path), owner)).status, path === statusPath && variant === 'existing exact route' ? 200 : 404, path);
         }
       });
@@ -742,10 +735,11 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.match(simulation, /Preview local execution/);
       assert.match(simulation, /Routine task/);
       assert.match(simulation, /Repository development/);
-      await submit!(formEvent({ category: 'deep', depth: 'complex', resume: 'on', accountId: 'fixture' }));
+      assert.match(simulation, /name="cwd"/);
+      await submit!(formEvent({ category: 'deep', depth: 'complex', resume: 'on', accountId: 'fixture', cwd: 'project' }));
       assert.deepEqual(requests.pop(), {
         url: 'http://fixture.local/dsh/api/octopus/routing/preview',
-        body: { category: 'deep', depth: 'complex', requiresResume: true, accountId: 'fixture' },
+        body: { category: 'deep', depth: 'complex', requiresResume: true, accountId: 'fixture', cwd: 'project' },
       });
       const startMarkup = renderToStaticMarkup(React.createElement(taskForm!, { ...taskFormProps!, simulator: false,
         source: { sourceRunId: 'from-b', sessionId: 'project-b' }, sessionsById: { 'project-b': { displayTitle: 'Project B', cwd: '/repo/b' } } }));

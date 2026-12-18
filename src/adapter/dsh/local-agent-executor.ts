@@ -3,17 +3,13 @@ import type {
   AgyTimingPhase,
   DelegatedApprovalPolicy,
   LocalAgentContinuationMode,
-  LocalAgentRunEvidence,
 } from '../../core/agent-adapter.ts';
 import type {
   LocalAgentImageAttachment,
   LocalAgentStreamEvent,
-  LocalAgentWorktreeInfo,
   LocalPendingQuestion,
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId, NativeStorage } from '../../core/local-agents.ts';
-import type { OpenCodeExecutionTarget } from '../../core/opencode.ts';
-import type { NativeLoginIntent } from '../agents/types.ts';
 import type { AgyAcpMcpServerSpec } from './agy-transcript.ts';
 import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 
@@ -34,10 +30,7 @@ export interface LocalAgentBridgeBinding {
 
 export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 
-/** Single-use delivery at the user-message write boundary. Never serialize a body into a run. */
-export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: string) => Promise<T>) => Promise<T>;
-
-export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, NativeLoginIntent {
+export interface LocalAgentExecutionRequest {
   nativeStorage?: NativeStorage;
   inheritHostConfig?: boolean;
   stateDir?: string;
@@ -46,12 +39,6 @@ export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, Nat
   sessionTitle?: string;
   runId?: string;
   ownerSessionId?: string;
-  /** Last synchronous ownership check before writing an OpenCode prompt. */
-  checkOpenCodeTurn?: () => void;
-  /** Further narrow the anonymous read-only projection for a host edit proposal. */
-  openCodeDirect?: true;
-  openCodeNative?: LocalAgentWorktreeInfo;
-  openCodeProposal?: { path: string; sha256: string };
   onAgyPhase?: (phase: AgyTimingPhase) => void;
   requireTaskReport?: boolean;
   agent: LocalAgentId;
@@ -68,7 +55,6 @@ export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, Nat
   cliModel: string;
   cliEffort?: string;
   prompt: string;
-  turnSkill?: TurnSkill;
   images?: LocalAgentImageAttachment[];
   /** Separate system/developer instructions delivered via structured protocol channels. */
   systemInstructions?: string;
@@ -84,6 +70,8 @@ export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, Nat
   additionalReadRoots?: readonly string[];
   /** True when the owning DSH session explicitly grants `danger-full-access`. */
   hostFullAccess?: boolean;
+  /** Set only from the live DSH Auto preset, never from tool arguments or saved run evidence. */
+  codexAutoReview?: true;
   agyPermissionReview?: boolean;
   agyLiveTerminalPolicy?: LiveTerminalPolicy;
   timeoutMs: number;

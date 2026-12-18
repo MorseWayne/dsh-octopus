@@ -1,16 +1,12 @@
-import { BenchmarkBoard, useBenchmarks } from './BenchmarkBoard.tsx';
 import * as React from 'react';
 import { BUILTIN_LIST } from '../core/categories.ts';
-import { LOCAL_AGENT_IDS, automaticParticipation, effectiveLocalAgentsConfig, hasAutomaticOpenCodeModel, availableModelEfforts, openCodeAnonymous, localTurnWriteBoundary,
-  localAgentEnabled, localDiscoveryKey, scenarioPreviews, recommendScenarioRoutes, type LocalAgentsConfig } from '../core/local-agents.ts';
-import { nativeLoginModel } from '../core/opencode-login.ts';
-import { openCodeDescription } from '../core/opencode.ts';
+import { LOCAL_AGENT_IDS, automaticParticipation, effectiveLocalAgentsConfig, availableModelEfforts,
+  localAgentEnabled, localDiscoveryKey, recommendScenarioRoutes, type LocalAgentsConfig } from '../core/local-agents.ts';
 import { SCENARIO_GROUPS, type RouteEndpoint, type ScenarioRouteRule } from '../core/scenario-routing.ts';
 import { deriveAgentTabTitle } from './local-agent-tabs.ts';
 import { localStatusView } from './local-agent-status.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
-import { localModelOptions, modelOnly, openCodeIssue, openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
-import { mergeOpenCodeLoginStatus, useMergedLocalStatuses } from './opencode-login-client.ts';
+import { localModelOptions, modelOnly } from './route-models.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { RoutingDraft, RoutingEditor, ScenarioReplacePreview } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
@@ -48,42 +44,26 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
   React.useEffect(() => { void status.load(false); }, [status]);
   const config = effectiveLocalAgentsConfig(draft.localAgents);
   const saved = effectiveLocalAgentsConfig(savedAgents);
-  const savedOpenCodeEnabled = saved.agents.opencode?.enabled === true;
-  const { agents: mergedAgents, loginState, store: loginStore, sameOrigin } = useMergedLocalStatuses(discovery.agents, savedOpenCodeEnabled);
-  const busy = discovery.busy || (savedOpenCodeEnabled && loginState.busy);
-  const refreshModels = () => Promise.all([status.load(true), savedOpenCodeEnabled && sameOrigin && loginStore.refresh()]);
-  function currentAgents(snapshot: typeof discovery) {
-    const current = loginStore.snapshot().status;
-    if (snapshot === discovery && current === loginState.status) return mergedAgents;
-    return mergeOpenCodeLoginStatus(snapshot.agents, current, { savedEnabled: savedOpenCodeEnabled });
-  }
+  const busy = discovery.busy;
+  const refreshModels = () => status.load(true);
   function inputs(snapshot: typeof discovery) {
-    const merged = currentAgents(snapshot);
-    const available = (snapshot.error ? [] : merged ?? []).filter(s => localAgentEnabled(config, s.id, s.manifest));
+    const available = (snapshot.error ? [] : snapshot.agents ?? []).filter(s => localAgentEnabled(config, s.id, s.manifest));
     const failure = snapshot.error || (!snapshot.agents ? (locale === 'zh' ? '等待本机探测' : 'Waiting for local discovery') : undefined);
-    return [available, undefined, config, rows, draft.effortProfile, draft.scenarioRoutes, failure] as const;
+    return [available, undefined, config, undefined, draft.effortProfile, draft.scenarioRoutes, failure] as const;
   }
-  const benchmarks = useBenchmarks();
-  const rows = [...benchmarks.snapshot.terminal.rows, ...benchmarks.snapshot.frontier.rows];
   const conditions = inputs(discovery);
   const local = conditions[0];
-  const recommendations = scenarioPreviews(...conditions);
-  const options = localModelOptions(local, t);
+  const options = localModelOptions(local);
   const byValue = new Map(options.map(o => [o.value, o]));
   const modelOptions = {
     primary: [{ value:'', label:t('octopusAuto') }, ...byValue.values()],
     fallback: [{ value:'', label:t('routeNone') }, ...byValue.values()],
   };
   const participationHint = React.useId();
-  const ocAuto = config.agents.opencode?.enabled && automaticParticipation('opencode', config);
-  const ocStatus = local.find(s => s.id === 'opencode');
-  const ocIssue = ocAuto && !busy && !error && !loginState.error &&
-    ((ocStatus?.code !== 'opencode_model' && openCodeIssue(ocStatus, t)) ||
-      (!hasAutomaticOpenCodeModel(ocStatus) && t('routeOpenCodeExcluded')));
   function efforts(endpoint:RouteEndpoint | undefined) {
     if (!endpoint) return [];
     if (endpoint.channel !== 'local') return [];
-    const agentStatus = currentAgents(status.snapshot())?.find(s => s.id === endpoint.agent);
+    const agentStatus = status.snapshot().agents?.find(s => s.id === endpoint.agent);
     const model = agentStatus?.models.find(m => m.id === endpoint.model);
     return model && agentStatus ? availableModelEfforts(agentStatus, model, endpoint.accountId) ?? [] : [];
   }
@@ -102,7 +82,7 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
     const controller = new AbortController();
     active.current = controller;
     return () => controller.abort();
-  }, [status, benchmarks.snapshot, sourcesCurrent]);
+  }, [status, sourcesCurrent]);
   React.useLayoutEffect(() => {
     if (!replacePreview) return;
     previewRegion.current?.focus();
@@ -120,29 +100,24 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
     if (e.channel === 'dsh') return (locale === 'zh' ? '旧路由，需重选 · ' : 'Legacy, reselect · ') + e.provider + ' / ' + e.model;
     const executor = local.find(a => a.id === e.agent);
     const agentName = executor?.label ?? e.agent;
-    const isNative = e.agent === 'opencode' && !!executor?.models.some(m => m.id === e.model && nativeLoginModel(m));
     const accountSuffix = e.accountId
-      ? ' · ' + (e.agent === 'opencode' ? t('routeLegacyBinding') + ' · ' : '') +
-          displayAccount(e.accountId, executor?.accounts, t('octopusAccount'))
-      : (showAutoAccount ? ' · ' + t(e.agent === 'opencode' ? (isNative ? 'routeNativeLogin' : 'routeKeylessDefault') : 'scenarioPreviewAutoAccount') : '');
+      ? ' · ' + displayAccount(e.accountId, executor?.accounts, t('octopusAccount'))
+      : (showAutoAccount ? ' · ' + t('scenarioPreviewAutoAccount') : '');
     return agentName + ' / ' + e.model + accountSuffix;
   };
 
   const groupTitle = (id: string): string => SCENARIO_GROUPS.find(g => g.id === id)?.[locale] ?? id;
-  const actionDisabled = disabled || busy || actionBusy || Boolean(benchmarks.busy);
+  const actionDisabled = disabled || busy || actionBusy;
 
   async function suggest(mode: 'fill' | 'replace') {
     const signal = active.current!.signal;
     let snapshot = discovery;
-    let loginModels = JSON.stringify(loginState.status?.models);
     const load = async () => {
       await refreshModels();
       snapshot = status.snapshot();
-      loginModels = JSON.stringify(loginStore.snapshot().status?.models);
       return recommendScenarioRoutes(...inputs(snapshot));
     };
-    const current = () => !signal.aborted && sourcesCurrent() && status.snapshot() === snapshot &&
-      JSON.stringify(loginStore.snapshot().status?.models) === loginModels;
+    const current = () => !signal.aborted && sourcesCurrent() && status.snapshot() === snapshot;
     setActionBusy(true);
     setFillNotice(null);
     setReplacePreview(null);
@@ -199,12 +174,7 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
         const choices = executor && target ? namedOptions(executor, locale === 'zh', target.model) : [];
         const value = endpoint ? JSON.stringify(modelOnly(endpoint)) : '';
         const option = byValue.get(value);
-        const ocModel = target?.agent === 'opencode' && executor?.models.find(m => m.id === target.model);
-        const isNative = !!ocModel && nativeLoginModel(ocModel);
-        const needsKey = !!ocModel && !openCodeAnonymous(ocModel) && !isNative;
         const missing = !!endpoint && !option && !busy;
-        const mixed = id === '*' || id === 'scout-quick';
-        const boundary = localTurnWriteBoundary(config.writePolicy, id);
         const binding = target?.accountId;
         const stale = binding && !choices.some(c => c.value === binding);
         const title = t(key === 'primary' ? 'routePrimary' : 'routeFallback');
@@ -212,9 +182,7 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
         function pickModel(value: string) {
           if (value && binding) {
             const next = JSON.parse(value) as RouteEndpoint;
-            const nextExecutor = next.channel === 'local' ? local.find(a => a.id === next.agent) : undefined;
-            const nextModel = next.channel === 'local' ? nextExecutor?.models.find(m => m.id === next.model) : undefined;
-            if (next.channel === 'local' && next.agent === target?.agent && (!nextModel || !nativeLoginModel(nextModel))) {
+            if (next.channel === 'local' && next.agent === target?.agent) {
               value = JSON.stringify({ ...next, accountId: binding });
             }
           }
@@ -222,8 +190,6 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
         }
         function pickAccount(accountId: string) {
           if (!target) return;
-          // Clearing a legacy pin must not silently convert it into a paid native route.
-          if (isNative) { if (!accountId && binding) edit(key, ''); return; }
           edit(key, JSON.stringify({ ...modelOnly(target), ...(accountId && { accountId }) }));
         }
         return <div key={key} className="dtr-scenario-cell">
@@ -234,22 +200,15 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
             minMenuWidth={320} aria-invalid={missing || !!option?.disabled}
             options={modelOptions[key]}/>
           {missing && <small className="dtr-text-warn">{t('routeStaleModel')}</small>}
-          {ocModel && option && <small className="dtr-muted">
-            {openCodeModelDetail(ocModel, t, !!binding && !isNative)}
-          </small>}
-          {ocModel && option && !stale && <small className="dtr-muted">
-            {openCodeWriteHint(config, boundary, t, executor, ocModel, !!binding && !isNative)}
-            {mixed && boundary !== 'read-only' && ' ' + t('ocReadCategories')}
-          </small>}
           {!!choices.length && <OctopusSelect disabled={disabled || busy} size="sm"
-            aria-label={aria + ' · ' + t(target?.agent === 'opencode' ? 'routeLegacyBinding' : 'octopusAccount')} aria-invalid={!!stale || (needsKey && !binding)}
+            aria-label={aria + ' · ' + t('octopusAccount')} aria-invalid={!!stale}
             value={binding ?? ''} onChange={pickAccount} options={[
-              {value:'', disabled: needsKey, label: needsKey ? t('routeNeedsAccount') : isNative ? t('routeNativeDefault') : t(target?.agent === 'opencode' ? 'routeKeylessDefault' : 'scenarioPreviewAutoAccount')},
+              {value:'', label: t('scenarioPreviewAutoAccount')},
               ...(stale ? [{value:binding, label:displayAccount(binding, executor?.accounts,t('octopusAccount')),disabled:true}] : []),
               ...choices,
             ]}/>}
           {stale && <span className="dtr-text-warn" role="status">
-            {t(target?.agent === 'opencode' ? 'routeStaleBinding' : 'routeStaleAccount')}
+            {t('routeStaleAccount')}
             <button type="button" className="dtr-link" disabled={disabled} onClick={() => pickAccount('')}>
               {t('routeClearPin')}
             </button>
@@ -302,15 +261,8 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
         })}
       </div>
       <div className="dtr-muted" id={participationHint}>
-        {t('routeParticipationHint')}{config.agents.opencode?.enabled && ' ' + t('routeOpenCodeLimit')}
+        {t('routeParticipationHint')}
       </div>
-      {savedOpenCodeEnabled && loginState.error && !busy && <span role="alert" className="dtr-text-warn">
-        {loginState.error !== 'denied' && loginState.error !== 'failed'
-          ? openCodeDescription(loginState.error, locale === 'zh')
-          : locale === 'zh' ? '无法读取原生模型。请核对 DSH 所有者登录和 OpenCode 本机服务，再刷新模型。'
-          : 'Cannot load signed-in models. Check DSH owner sign-in and the local OpenCode service, then refresh models.'}
-      </span>}
-      {ocIssue && <span role="status" className="dtr-text-warn">OpenCode · {ocIssue}</span>}
     </fieldset>
     {(routes['*']?.primary || routes['*']?.fallback) && <p className="dtr-muted">{locale==='zh'?'已设置全局兜底模型。没有更具体的规则时使用该模型。':'A global fallback model is configured. It applies when no more specific rule matches.'}</p>}
     {fillNotice && <p role="status" className={fillNotice.tone === 'warn' ? 'dtr-warning' : 'dtr-muted'}>{fillNotice.text}</p>}
@@ -376,7 +328,6 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
         ? <span className="dtr-pill dtr-pill-muted">{t('disabledBadge')}</span>
         : undefined,
     ))}
-    <BenchmarkBoard collapsible locale={locale} source={benchmarks} local={local} recommendations={recommendations} disabled={disabled} effortProfile={draft.effortProfile} scenarioRoutes={draft.scenarioRoutes}/>
     <details className="dtr-advanced"><summary>{t('scenarioDetail')}</summary>
       {row('*',t('routeGlobal'))}
       {BUILTIN_LIST.map(c => c.id === 'code-review'

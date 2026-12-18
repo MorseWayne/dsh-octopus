@@ -45,7 +45,6 @@ import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktre
 import { coordinatorCommand, prepareCoordinator } from '../src/adapter/engines/agy/runtime/coordinator.ts';
 import { registerDelegation } from '../src/adapter/engines/agy/runtime/delegation.ts';
 import type { AcpSessionPool } from '../src/adapter/engines/agy/runtime/session-pool.ts';
-import { authorizeBridgeWorkspace } from '../src/adapter/engines/opencode/workspace.ts';
 
 // Minimal valid 1x1 PNG bytes for offline image_paths guard tests.
 const TINY_PNG = Buffer.from(
@@ -294,6 +293,8 @@ test('coordinator tool guard restricts broad-root/plan-mode shell via ctx.get(wo
   // Normal project keeps shell working outside plan mode and blocked inside plan mode.
   currentCwd = project;
   assert.equal(call('bash', { command: 'git status' }), undefined);
+  assert.match(call('bash', { command: 'pwd', workdir: join(fakeHome, '.ssh') }) ?? '', /workdir/);
+  assert.match(call('bash', { command: 'pwd', workdir: fakeHome }) ?? '', /workdir/);
   planActive = true;
   assert.match(call('bash', { command: 'git status' }) ?? '', /plan mode/);
 });
@@ -599,94 +600,6 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
   // Standard / normal project retains relative `src/../app` resolution via checkParent.
   sessionCwd = project;
   checkParent('read-only', join(project, 'src', '..', 'app'));
-});
-
-test('OpenCode native login prepareLogin accepts safe physical subproject under broad parent and revokes on parent cwd change', async t => {
-  const { fakeHome, stateDir, project, outside, opts } = makeTempLayout(t);
-  const escapeLink = join(fakeHome, 'link-out');
-  symlinkSync(outside, escapeLink);
-
-  const ctx = new Context();
-  t.after(() => ctx.fiber.dispose());
-  let sessionCwd = fakeHome;
-  const owner = {
-    id: 'main-root',
-    ctx,
-    session: { id: 'main-root', header: { cwd: fakeHome, agentPreset: COORDINATOR_PRESET } },
-  } as unknown as Agent;
-
-  ctx.provide('workingDirectory' as never, {
-    get: () => sessionCwd,
-    host: () => undefined,
-  } as never);
-  ctx.provide('agents' as never, {
-    get: (id: string) => (id === 'main-root' ? owner : undefined),
-    list: () => [owner],
-  } as never);
-  ctx.provide('sandboxPolicy' as never, {
-    resolve: () => ({ sessionId: 'main-root', mode: 'workspace-write', workspaceRoot: sessionCwd }),
-  } as never);
-  ctx.provide('octopusProtectedRoots', () => opts);
-
-  const tools = new LocalAgentTools(
-    ctx,
-    {
-      config: createDefaultRoutingConfig,
-      root: a => a === owner,
-      mode: () => 'coordinator',
-    },
-    {
-      stateDir,
-      protectedRoots: () => opts,
-    },
-  );
-  t.after(() => tools.stopMaintenanceTimers());
-
-  let recheckFn: (() => void) | undefined;
-  // Valid OpenCode native-login model metadata matching src/core/opencode-login.ts (`isNativeLoginModel`).
-  const nativeRow = {
-    id: 'anthropic/claude-sonnet-4',
-    label: 'Claude Sonnet 4',
-    efforts: [],
-    openCode: { origin: 'native' as const, anonymous: false, price: 'unknown' as const },
-  };
-  const fakeAdapter = {
-    nativeLogin: {
-      authorizeWorkspace: authorizeBridgeWorkspace,
-      createIntent: (_row: unknown, _auto: boolean, workspace: { path: string }, check: () => void) => {
-        recheckFn = check;
-        return { workspace, check };
-      },
-    },
-  };
-  t.mock.method(tools.adapterRegistry, 'get', () => fakeAdapter as never);
-
-  const prepareLogin = (cwd: string) =>
-    (tools as unknown as {
-      prepareLogin(
-        owner: Agent,
-        cwd: string,
-        status: { id: string; models: unknown[] },
-        model: string,
-        automatic: boolean,
-        policy: () => void,
-        options?: unknown,
-      ): Promise<unknown>;
-    }).prepareLogin(owner, cwd, { id: 'opencode', models: [nativeRow] }, nativeRow.id, false, () => {}, {});
-
-  await prepareLogin(project);
-  assert.ok(recheckFn);
-  recheckFn!();
-
-  // Mutating parent session cwd invalidates the login intent recheck.
-  sessionCwd = outside;
-  assert.throws(() => recheckFn!());
-  sessionCwd = fakeHome;
-
-  // Passing broad root itself, outside path, or symlink escape is rejected.
-  await assert.rejects(() => prepareLogin(fakeHome));
-  await assert.rejects(() => prepareLogin(outside));
-  await assert.rejects(() => prepareLogin(escapeLink));
 });
 
 test('AGY read-only delegation narrows broad parent to safe physical subproject and revokes on parent workspace-root/change', async t => {
@@ -1009,6 +922,9 @@ test('LocalAgentTools forwards parent danger-full-access as hostFullAccess and a
   } as never);
   ctx.provide('permissionPresets' as never, {
     current: () => currentPreset,
+  } as never);
+  ctx.provide('approval' as never, {
+    overrideOf: () => currentPreset === 'danger-full-access' ? 'never' : 'ask',
   } as never);
   ctx.provide('octopusProtectedRoots', () => opts);
 

@@ -3,12 +3,9 @@ import { resolveActiveRegistry } from '../core/active-registry.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
 import { scenarioRule } from '../core/scenario-routing.ts';
 import type { RoutingConfig } from '../core/routing-policy.ts';
-import { automaticParticipation, effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, localDiscoveryKey,
-  localTurnWriteBoundary, openCodeAnonymous, openCodeWriteAllowed, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
-import { mayUseNativeLogin, nativeLoginModel } from '../core/opencode-login.ts';
-import { zenGrantExpiresAt } from '../core/opencode.ts';
-import { localModelOptions, openCodeAccess, openCodeIssue, openCodeModelDetail, openCodeWriteHint, useZenGrantExpiry } from './route-models.ts';
-import { useMergedLocalStatuses } from './opencode-login-client.ts';
+import { effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, localDiscoveryKey,
+  localTurnWriteBoundary, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
+import { localModelOptions } from './route-models.ts';
 import {
   isLocalAgentRunLive,
   type LocalAgentPreviewSelection,
@@ -21,7 +18,6 @@ import { createWorktreeStorageView, previewWorkbenchRoute, startWorkbenchRun, Wo
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
 import { backToChat, openSharedToolsSettings, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
 import { leaveAgy, type AgyUnsavedGuard } from './features/agy/AgyConsoleSection.tsx';
-import { DispatchStats } from './RouteEvidence.tsx';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { WorkbenchIcon, WorkbenchModal } from './WorkbenchControls.tsx';
 import { nativeCleanupHint } from './NativeCleanupSelect.tsx';
@@ -29,7 +25,6 @@ import { AgentSessions } from './AgentSessions.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import {
   historySummary,
-  isOpenCodeEditWorktree,
   isRunPendingMerge,
 } from './worktree-state.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
@@ -76,8 +71,7 @@ function useAdapters(config: RoutingConfig) {
   React.useEffect(() => {
     void store.load(false);
   }, [store]);
-  const { agents } = useMergedLocalStatuses(state.agents, localCfg.agents.opencode?.enabled === true);
-  return { ...state, agents, store };
+  return { ...state, store };
 }
 
 export function OctopusIcon() {
@@ -220,25 +214,14 @@ export function TaskForm({
   const imagePicker = React.useRef<HTMLInputElement>(null);
   const [error, setError] = React.useState('');
   const [preview, setPreview] = React.useState<{
-    config: RoutingConfig; selection: LocalAgentPreviewSelection; grantUntil: number | undefined;
+    config: RoutingConfig; selection: LocalAgentPreviewSelection;
   }>();
   const clearFeedback = React.useCallback(() => {
     setPreview(undefined);
     setError('');
   }, []);
   const zh = t('language') === 'zh';
-  const ocStatus = agents.find(s => s.id === 'opencode');
-  const nextGrantExpiry = useZenGrantExpiry(!agent || agent === 'opencode' ? ocStatus : undefined);
-  const hasBinding = (model: string, id: string) =>
-    ocStatus && namedOptions(ocStatus, zh, model).some(a => a.value === id);
-  const grantUntil = (s: LocalAgentPreviewSelection) => s.agent === 'opencode' && s.accountId && ocStatus
-    ? zenGrantExpiresAt(ocStatus, s.accountId, s.model) : undefined;
-  // A late preview must still match the saved policy and the exact live grant.
-  const result = preview?.config === config ? preview.selection : undefined;
-  const selection = result?.agent === 'opencode' && (
-    (result.accountId && (!hasBinding(result.model, result.accountId) || preview?.grantUntil !== grantUntil(result))) ||
-    (result.nativeLogin && !ocStatus?.models.some(m => m.id === result.model && nativeLoginModel(m)))
-  ) ? undefined : result;
+  const selection = preview?.config === config ? preview.selection : undefined;
   // Keep the executor in the selection even when two adapters publish the same ID.
   const [pin, setPin] = React.useState<{ agent: string; id: string; label: string }>();
   const accounts = agents.flatMap(status => {
@@ -251,71 +234,42 @@ export function TaskForm({
   });
   const selected = pin && accounts.find(a => a.agent === pin.agent && a.id === pin.id);
   const modelOptions = React.useMemo(() => localModelOptions(
-    agents.filter(s => s.enabled && (!agent || s.id === agent)), t), [agent, agents, t, nextGrantExpiry]);
+    agents.filter(s => s.enabled && (!agent || s.id === agent))), [agent, agents]);
   const modelValue = model ? JSON.stringify({ channel: 'local', agent, model }) : '';
-  const ocModel = agent === 'opencode' ? ocStatus?.models.find(m => m.id === model && openCodeAccess(ocStatus, m)) : undefined;
-  const isNativeModel = !!ocModel && nativeLoginModel(ocModel);
-  const nativeReadOnly = isNativeModel && !ocModel?.openCode?.workspaceTool;
-  const modelIssue = agent === 'opencode' && (openCodeIssue(ocStatus, t) || (model && !ocModel && t('routeStaleModel')));
   const unavailable = !!pin && (!selected || agent !== pin.agent || !accountsReady);
-  const accountLabel = t(agent === 'opencode' ? 'routeLegacyBinding' : 'octopusAccount');
-  const chooseAgain = agent === 'opencode'
-    ? (zh ? '旧绑定不可用或属于其他执行器。请明确清除或更换选择。' : 'The binding is unavailable or belongs to another executor. Clear or change the selection.')
-    : zh ? '原账号不可用或与执行器不匹配。请重新选择账号或明确改回自动。'
+  const accountLabel = t('octopusAccount');
+  const chooseAgain = zh ? '原账号不可用或与执行器不匹配。请重新选择账号或明确改回自动。'
     : 'The selected account is unavailable or belongs to another executor. Choose an account or switch back to automatic.';
   const accountName = (executor: string, id: string) => displayAccount(id,
     agents.find(s => s.id === executor)?.accounts, t('octopusAccount'));
   const rule = scenarioRule(config.scenarioRoutes, selectedCategory);
   const policy = effectiveLocalAgentsConfig(config.localAgents);
-  const boundary = nativeReadOnly ? 'read-only' : mode || (strict ? 'read-only' : localTurnWriteBoundary(policy.writePolicy, selectedCategory));
-  const preferred = rule?.primary ?? rule?.fallback;
-  // The Host never appends an unbound copy of a pinned provider/model. Keep
-  // stale routes visible without blocking a matching primary or fallback.
   const matching = [rule?.primary, rule?.fallback].flatMap(e =>
     e?.channel === 'local' && (!agent || e.agent === agent) && (!model.trim() || e.model === model.trim()) ? [e] : []);
-  const candidates = matching.filter(e => e.agent !== 'opencode' || !e.accountId || !ocStatus || hasBinding(e.model, e.accountId));
-  const staleBinding = matching.length > 0 && !candidates.length;
   const paused = rule?.needsLocalTarget && !agent && !model.trim();
-  const blocked = staleBinding && !pin;
-  const active = agent === 'opencode' ? candidates[0] ?? matching[0] : preferred;
-  const ocRule = active?.channel === 'local' && active.agent === 'opencode' &&
-    (!model || active.model === model) ? active : undefined;
-  const showOpenCode = agent === 'opencode' || (!agent && !!ocRule);
-  const hintedModel = ocModel ?? ocStatus?.models.find(m => m.id === ocRule?.model);
-  const namedOpenCode = !isNativeModel && (!!pin || !!ocRule?.accountId);
-  const modeHint = (choice: LocalAgentWritePolicy) => showOpenCode && !modelIssue
-    ? openCodeWriteHint(policy, choice, t, ocStatus, hintedModel, namedOpenCode) : undefined;
-  const automaticOpenCode = automaticParticipation('opencode', policy);
-  const possibleNativeAuto = agent === 'opencode' && !model && boundary === 'read-only' &&
-    policy.agents.opencode?.enabled === true && mayUseNativeLogin(agent, model, rule, automaticOpenCode);
-  const savedPins = candidates.flatMap(endpoint => endpoint.accountId
+  const savedPins = matching.flatMap(endpoint => endpoint.accountId
     ? [endpoint.agent + ' · ' + accountName(endpoint.agent, endpoint.accountId)] : []);
-  const needsKey = !!ocModel && !openCodeAnonymous(ocModel) && !isNativeModel && !savedPins.length;
-  const defaultAccount = staleBinding ? t('routeStaleBinding') : savedPins.length ? (zh ? '遵循场景绑定' : 'Use scenario bindings')
-    : needsKey ? t('routeNeedsAccount') : isNativeModel ? t('routeNativeDefault')
-    : possibleNativeAuto ? `${t('octopusAuto')} · ${t('routeNativeCost')}`
-    : t(agent === 'opencode' ? 'routeKeylessDefault' : 'octopusAuto');
+  const defaultAccount = savedPins.length ? (zh ? '遵循场景绑定' : 'Use scenario bindings') : t('octopusAuto');
   const readable = (executor: string, value: string) => value.replace(/(?:cx|oc)-[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi,
     id => accountName(executor, id));
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (paused || blocked || modelIssue || (needsKey && !selected)) return;
+    if (paused) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const value = (key: string) => String(fields.get(key) ?? '').trim();
     const args: LocalAgentPreviewRequest = {};
-    for (const key of ['agent', 'accountId', 'model', 'effort', 'category', 'workload'] as const)
+    for (const key of ['agent', 'accountId', 'model', 'effort', 'category', 'workload', 'cwd'] as const)
       if (value(key)) args[key] = value(key);
     if (pin) {
-      if (unavailable || args.agent !== pin.agent || isNativeModel) { setError(chooseAgain); return; }
+      if (unavailable || args.agent !== pin.agent) { setError(chooseAgain); return; }
       args.accountId = pin.id;
     }
-    if (isNativeModel && !ocModel?.efforts.length) delete args.effort;
     const depth = value('depth');
     if (depth === 'complex' || depth === 'routine') args.depth = depth;
     // Only an explicit selection overrides the saved policy. A disabled selector
     // has no FormData entry; the controlled value also covers that case.
-    const selectedMode = nativeReadOnly || fields.has('strict') ? 'read-only' : (fields.get('writeMode') ?? mode);
+    const selectedMode = fields.has('strict') ? 'read-only' : (fields.get('writeMode') ?? mode);
     if (isLocalAgentWritePolicy(selectedMode)) args.writeMode = selectedMode;
     const approval = value('approvalPolicy');
     if (args.agent === 'agy' && (approval === 'auto' || approval === 'review' || approval === 'file-only')) args.approvalPolicy = approval;
@@ -325,13 +279,6 @@ export function TaskForm({
     if (!simulator && !value('prompt') && !attachments.images.length) { setError(t('octopusPrompt')); return; }
     if (attachments.readingImages) return;
     if (attachments.images.length) args.requiresImage = true;
-    if (args.requiresImage && agent === 'opencode') {
-      if (!isNativeModel || !ocModel?.imageInput) {
-        setError(zh ? '请选择支持图片的已登录 OpenCode 模型。'
-          : 'Choose a signed-in OpenCode model that supports image input.');
-        return;
-      }
-    }
     setBusy(true);
     setError('');
     setPreview(undefined);
@@ -339,29 +286,15 @@ export function TaskForm({
       if (simulator) {
         const { selection } = await previewWorkbenchRoute({
           ...args,
-          ...(ownerId ? { sessionId: ownerId } : {}),
+          ...(formOwner ? { sessionId: formOwner } : {}),
         });
-        setPreview({ config, selection, grantUntil: grantUntil(selection) });
+        setPreview({ config, selection });
       } else {
-        // A new signed-in task or direct write uses only the selected task's
-        // owner. A source run cannot supply a native thread or workspace.
-        const targetCategory = args.category ?? selectedCategory;
-        const targetRule = scenarioRule(config.scenarioRoutes, targetCategory);
-        const signedIn = !args.accountId &&
-          mayUseNativeLogin(args.agent, args.model, targetRule, automaticOpenCode);
-        const autoOpenCode = !agent && !preferred && automaticOpenCode;
-        const direct = boundary === 'workspace-write' && openCodeWriteAllowed(policy, boundary) && (showOpenCode || autoOpenCode);
-        const taskOwner = policy.agents.opencode?.enabled && (direct || signedIn) &&
-          sourceRun?.sessionId && sourceRun.runId === source?.sourceRunId &&
-          (!source.sessionId || source.sessionId === sourceRun.sessionId) && !isOpenCodeEditWorktree(sourceRun.worktree)
-          ? sourceRun.sessionId : undefined;
-        const sessionId = ownerId || taskOwner;
         const result = await startWorkbenchRun({
-          ...args, ...(sessionId ? { sessionId } : source),
+          ...args, ...(ownerId ? { sessionId: ownerId } : source),
           prompt: value('prompt'),
           ...(value('description') && { description: value('description') }),
           ...(attachments.images.length ? { images: attachments.images } : {}),
-          ...(value('cwd') ? { cwd: value('cwd') } : {}),
         });
         form.reset();
         attachments.clear();
@@ -404,35 +337,27 @@ export function TaskForm({
       </label>
       <label>
         {t('localAgentsFactModel')}
-        {simulator || agent === 'opencode' ? <>
+        {simulator ? <>
           <input type="hidden" name="model" value={model}/>
           <OctopusSelect aria-label={t('localAgentsFactModel')} disabled={busy} value={modelValue}
             searchable searchPlaceholder={t('searchModels')} emptyText={t('noModels')} allGroupsLabel={t('routeAllProviders')}
-            minMenuWidth={320} missingLabel={model} aria-invalid={!!modelIssue}
+            minMenuWidth={320} missingLabel={model}
             options={[{ value: '', label: t('octopusAuto') }, ...modelOptions]}
             onChange={value => {
               if (value) {
                 const endpoint = JSON.parse(value) as {agent:string; model:string};
                 setAgent(endpoint.agent);
                 setModel(endpoint.model);
-                const chosen = endpoint.agent === 'opencode' ? ocStatus?.models.find(m => m.id === endpoint.model) : undefined;
-                if (chosen && nativeLoginModel(chosen)) {
-                  if (pin?.agent === 'opencode') setPin(undefined);
-                  if (!chosen.openCode?.workspaceTool) setMode('read-only');
-                }
               } else setModel('');
               clearFeedback();
             }}/>
         </> : <input name="model" value={model} onChange={e => setModel(e.currentTarget.value)} placeholder={t('octopusAuto')} />}
-        {ocModel && <small>{openCodeModelDetail(ocModel, t, namedOpenCode)}</small>}
-        {modelIssue && <span role="alert">{modelIssue}</span>}
-        {needsKey && !selected && !blocked && <span role="alert">{t(accounts.length ? 'routeNeedsAccount' : 'routeNoAccount')}</span>}
       </label>
       {(accounts.length > 0 || pin || savedPins.length > 0) && <label>
         {accountLabel}
         <OctopusSelect
           aria-label={accountLabel}
-          aria-invalid={unavailable || blocked}
+          aria-invalid={unavailable}
           disabled={busy}
           value={pin ? JSON.stringify([pin.agent, pin.id]) : ''}
           onChange={value => {
@@ -443,7 +368,7 @@ export function TaskForm({
             clearFeedback();
           }}
           options={[
-            { value: '', label: defaultAccount, disabled: needsKey },
+            { value: '', label: defaultAccount },
             ...(pin && !selected ? [{ value: JSON.stringify([pin.agent, pin.id]), label: pin.label, disabled: true }] : []),
             ...accounts,
           ]}
@@ -454,23 +379,20 @@ export function TaskForm({
       </label>}
       <label>
         {t('localAgentsFactMode')}
-        <OctopusSelect name="writeMode" aria-label={t('localAgentsFactMode')} disabled={busy || strict || nativeReadOnly}
-          searchable={false} value={nativeReadOnly ? 'read-only' : mode}
+        <OctopusSelect name="writeMode" aria-label={t('localAgentsFactMode')} disabled={busy || strict}
+          searchable={false} value={mode}
           onChange={next => { setMode(isLocalAgentWritePolicy(next) ? next : ''); clearFeedback(); }}
           options={[
             { value: '', label: strict ? t('octopusStrict') : policy.writePolicy === 'workspace-write' ? t('octopusDefaultWrite')
               : t('octopusDefaultWrite') + ' · ' + executionLabel(localTurnWriteBoundary(policy.writePolicy, selectedCategory), t) },
             ...(['worktree', 'read-only', 'workspace-write'] as const).map(w => ({
-              value:w, label:executionLabel(w,t), detail:modeHint(w),
-              disabled: (w === 'workspace-write' && policy.writePolicy !== w) || (isNativeModel && w !== 'read-only' && (nativeReadOnly || w !== policy.writePolicy)),
+              value:w, label:executionLabel(w,t),
+              disabled: w === 'workspace-write' && policy.writePolicy !== w,
             })),
           ]}/>
         {policy.writePolicy === 'workspace-write' && <small>{zh
           ? '直接写入仅适用于标准会话。总控会话请用隔离工作树。'
           : 'Direct writes are for standard sessions only. Use a worktree with a coordinator.'}</small>}
-        {showOpenCode && !modelIssue && (boundary !== 'workspace-write' || mode) && <small>
-          OpenCode · {modeHint(boundary)}
-        </small>}
       </label>
     </>
   );
@@ -502,20 +424,17 @@ export function TaskForm({
             options={ownerChoices.map(id => ({ value: id, label: sessionsById?.[id]?.displayTitle || sessionsById?.[id]?.title || id,
               detail: [sessionsById?.[id]?.cwd, id].filter(Boolean).join(' · ') }))} />
         </label>}
+        {!simulator && !ownerChoices.length && <p>{formOwner ? `${t('octopusOwner')}: ${owner?.displayTitle || owner?.title || formOwner}`
+              : sourceRun ? t('octopusDirectOwner') : t('octopusAutoOwner')}</p>}
+        <label>{t('octopusCwd')}
+          <input name="cwd" placeholder={baseDir || t(formOwner ? 'octopusSessionDirectory' : 'octopusDirectDirectory')} />
+        </label>
         {!simulator && (
           <div>
-            {!ownerChoices.length && <p>{formOwner ? `${t('octopusOwner')}: ${owner?.displayTitle || owner?.title || formOwner}`
-              : sourceRun ? t('octopusDirectOwner') : t('octopusAutoOwner')}</p>}
-            <label>{t('octopusCwd')}
-              <input name="cwd" placeholder={baseDir || t(formOwner ? 'octopusSessionDirectory' : 'octopusDirectDirectory')} />
-            </label>
             <label>{t('sessionNewTitle')}<input name="description" maxLength={200}/></label>
             <label>{t('octopusGoal')}
             <textarea name="prompt" rows={3} placeholder={t('octopusPrompt')} onPaste={attachments.onPaste} onDragOver={event => { if (!busy) event.preventDefault(); }} onDrop={attachments.onDrop} /></label>
             {attachments.images.length > 0 && <ImageStrip images={attachments.images} t={t} onRemove={attachments.remove} />}
-            {agent === 'opencode' && attachments.images.length > 0 && <p>{zh
-              ? '将原图发送给所选模型，可能产生费用。仅本轮分析图片，不共享项目或工具，不续聊。'
-              : 'Sends original images to the selected model. Charges may apply. One turn only, without project access, tools or resume.'}</p>}
             {attachments.imageError && <span role="alert">{t('localAgentsImageInvalid')}</span>}
             <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={event => { void attachments.addImages(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} />
             <button type="button" disabled={busy || attachments.readingImages} onClick={() => imagePicker.current?.click()}>{t('localAgentsImageAdd')}</button>
@@ -578,8 +497,7 @@ export function TaskForm({
               {t('octopusStrict')}
             </label>
             <label>
-              <input key={`resume:${resetEpoch}:${isNativeModel ? 'no' : 'yes'}`} type="checkbox" name="resume"
-                disabled={busy || (isNativeModel && !ocStatus?.declared?.loadSession)} />
+              <input key={`resume:${resetEpoch}`} type="checkbox" name="resume" disabled={busy} />
               {t('octopusResume')}
             </label>
           </>
@@ -589,9 +507,7 @@ export function TaskForm({
             {pins}
             <label>
               {t('octopusEffort')}
-              {isNativeModel && !ocModel?.efforts.length
-                ? <input key={`effort-native:${resetEpoch}`} disabled value="" placeholder={t('routeDefaultEffort')} />
-                : <input key={`effort-default:${resetEpoch}`} name="effort" placeholder={t('octopusAuto')} />}
+              <input key={`effort-default:${resetEpoch}`} name="effort" placeholder={t('octopusAuto')} />
             </label>
             {agent === 'agy' && <label>
               {t('octopusApproval')}
@@ -617,15 +533,11 @@ export function TaskForm({
         {paused && <span role="alert">{zh
           ? '旧 DSH 路由已暂停。请指定本地代理，或在场景路由中确认新目标。'
           : 'This legacy DSH route is paused. Choose a local agent or confirm a replacement in Scenario routing.'}</span>}
-        {blocked && <span role="alert">{zh
-          ? '此场景的 OpenCode 旧绑定不可用。请在「场景路由」解除或修复旧绑定，或为本次任务另选模型或绑定。'
-          : 'The saved OpenCode binding is unavailable. Clear or repair it in Scenario routing, or choose a different model or binding for this task.'}</span>}
-        <button className="oct-primary" disabled={busy || unavailable || paused || blocked || !!modelIssue || (needsKey && !selected) || !categories.entries.length}>
+        <button className="oct-primary" disabled={busy || unavailable || paused || !categories.entries.length}>
           {busy ? '…' : t(simulator ? 'octopusSimulate' : 'octopusStart')}
         </button>
       </fieldset>
       {error && <p role="alert">{error}</p>}
-      {result?.nativeLogin && !selection && <p role="status">{t('routeStaleModel')}</p>}
       {selection && (
         <section aria-live="polite">
           <strong>
@@ -633,7 +545,6 @@ export function TaskForm({
               .filter(Boolean)
               .join(' · ')}
           </strong>
-          {selection.nativeLogin && <p>{t('routeNativeLogin')} · {t('routeNativeCost')}</p>}
           <p>{readable(selection.agent, executionLabel(selection.explanation.summary, t))}</p>
           <p>
             {executionLabel(selection.writeBoundary, t)} · {executionLabel(selection.approvalPolicy, t)}
@@ -845,7 +756,6 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
         </div>
         <div className="oct-filters">{(['all', 'live', 'changes'] as const).map(key => <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>{t(filterLabels[key])} <span>{(list.loading || list.error) && !currentRuns.length ? '—' : counts[key]}</span></button>)}</div>
         {list.error && <p role="alert">{list.error}</p>}{adapters.error && <p role="alert">{adapters.error}</p>}
-        <DispatchStats runs={currentRuns} loading={list.loading} error={list.error} t={t} />
         {!list.loading && !list.error && !groups.length && query && <p className="oct-no-matches">{t('octopusNoMatches')}</p>}
         {groups.map(group => {
           const fullGroup = allGroups.find(item => item.key === group.key) ?? group;
@@ -858,16 +768,15 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
               {fullGroup.settledDeletableIds.length > 0 && <button type="button" className="oct-group-clear oct-icon-button oct-icon-danger" aria-label={t('octopusClearSettled')} title={t('octopusClearSettled')} onClick={() => requestDelete({ kind: 'group', group: fullGroup })}><WorkbenchIcon name="trash"/></button>}
             </div>
             {expanded && <div className="oct-group-runs">{group.runs.map(run => {
-              const reviewOnly = isOpenCodeEditWorktree(run.worktree);
               const agentMergeSummary = historySummary(run.worktree, t);
-              const branchBadgeTitle = reviewOnly ? t('wtReviewOnlyLabel') : agentMergeSummary?.badge;
+              const branchBadgeTitle = agentMergeSummary?.badge;
               const showBranchIcon = isLocalAgentRunLive(run.phase)
                 ? run.worktree?.status === 'active'
-                : isRunPendingMerge(run) || (reviewOnly && run.worktree?.status === 'active');
+                : isRunPendingMerge(run);
               const tooltip = [
                 run.sessionTitle || run.description,
                 [run.agentLabel, run.model, run.effort].filter(Boolean).join(' · '),
-                reviewOnly ? t('wtReviewOnlyLabel') : executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : run.readOnly ? 'read-only' : 'workspace-write'), t),
+                executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : run.readOnly ? 'read-only' : 'workspace-write'), t),
                 formatRunDuration(run.durationMs ?? ((run.finishedAt ?? now) - run.startedAt)),
                 run.worktree?.branch,
                 agentMergeSummary ? [agentMergeSummary.badge, agentMergeSummary.detail].filter(Boolean).join(' · ') : '',
@@ -875,7 +784,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
               return <div key={run.runId} className="oct-run" data-selected={run.runId === selected}>
                 <button type="button" className="oct-run-main" aria-pressed={run.runId === selected} title={tooltip} onClick={() => openWorkbench('tasks', run.runId)}>
                   <span className="oct-run-dot" data-state={runDotState(run.phase, run.receipt)} data-unread={unread.unreadIds.has(run.runId)} title={phaseLabel(run.phase, t, run.receipt)} aria-label={phaseLabel(run.phase, t, run.receipt)}/><span className="oct-run-title">{run.sessionTitle || run.description}</span>
-                  <span className="oct-run-rest">{showBranchIcon && <span className="oct-branch-icon" data-agent-merge={agentMergeSummary?.status} data-review-only={reviewOnly ? 'true' : undefined} title={branchBadgeTitle} aria-label={branchBadgeTitle}><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
+                  <span className="oct-run-rest">{showBranchIcon && <span className="oct-branch-icon" data-agent-merge={agentMergeSummary?.status} title={branchBadgeTitle} aria-label={branchBadgeTitle}><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
                 </button>
                 <button type="button" className="oct-run-delete oct-icon-button oct-icon-danger" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={event => { event.stopPropagation(); requestDelete({ kind: 'run', run }); }}><WorkbenchIcon name="trash"/></button>
               </div>;

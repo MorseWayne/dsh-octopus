@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
@@ -17,7 +18,7 @@ import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
 import { decideDelegatedPermission } from '../src/adapter/acp/delegated-policy.ts';
 import { CREDENTIAL_STORE_ENV_KEYS } from '../src/adapter/engines/agy/runtime/account-credentials.ts';
 import { buildAccountEnv } from '../src/adapter/engines/agy/runtime/account-pool.ts';
-import { delegatedStateRoots } from '../src/adapter/engines/agy/runtime/session-cleanup.ts';
+import { delegatedStateRoots, withDelegatedShellBin } from '../src/adapter/engines/agy/runtime/session-cleanup.ts';
 import { NativeHarness, OfflineAdapter } from './helpers.ts';
 
 const peer = fileURLToPath(new URL('./fixtures/octopus-agy-peer.mjs', import.meta.url));
@@ -448,6 +449,28 @@ test('runtime state mounts skip symlinks at every level', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('the AGY shell helper mount refuses redirected paths and cannot undo nested masks', t => {
+  const base = mkdtempSync(join(tmpdir(), 'agy-private-bin-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const home = join(base, 'account'), workspace = join(base, 'workspace');
+  const store = join(home, '.gemini', 'antigravity-cli'), bin = join(store, 'bin');
+  mkdirSync(home);
+  mkdirSync(workspace);
+  const env = { HOME: home };
+  const roots = delegatedStateRoots(home, workspace, env);
+  assert.ok(!roots.includes(bin));
+  const argv = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--', 'agy', 'acp'];
+  assert.equal(withDelegatedShellBin(argv, home, [], env), argv);
+  assert.equal(withDelegatedShellBin(argv, home, roots, { HOME: workspace }), argv);
+  assert.throws(() => withDelegatedShellBin(argv, home, roots, {
+    ...env, ANTIGRAVITY_APP_DATA_DIR: join(bin, 'private'),
+  }), /Unsafe AGY/);
+  assert.throws(() => withDelegatedShellBin([argv[0]!, '--tmpfs', join(store, 'private'), ...argv.slice(1)],
+    home, roots, env), /protected mount/);
+  symlinkSync(workspace, bin);
+  assert.throws(() => withDelegatedShellBin(argv, home, roots, env), /Unsafe AGY/);
+});
+
 const installed = process.env.DSH_TEST_CLI_PACKAGE;
 test('installed DSH child enforces worktree and isolated runtime mounts with real bwrap', {
   skip: !installed && 'Set DSH_TEST_CLI_PACKAGE to the installed CLI package.json', timeout: 60_000,
@@ -508,6 +531,19 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
     const policy = engine.pool.policy(parent.session.id);
     assert.equal(policy.mode, 'workspace-write');
     const prepared = await ctx.sandbox.confine([peer, '--version'], policy);
+    const store = join(dir, 'acct-b', '.gemini', 'antigravity-cli');
+    const bin = join(store, 'bin');
+    rmSync(bin, { recursive: true });
+    const readOnly = () => engine.delegation!.runReadOnly({ parent, cwd: repo, model: 'gemini-pro',
+      accountId: 'acct-b', prompt: 'readonly shell injection', signal: AbortSignal.timeout(20_000) });
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await readOnly()).text, 'allowed');
+      assert.equal(existsSync(bin), false, 'a missing bin must stay absent on the host');
+    }
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'agentapi'), 'host helper');
+    assert.equal((await readOnly()).text, 'allowed');
+    assert.equal(readFileSync(join(bin, 'agentapi'), 'utf8'), 'host helper');
     const result = await engine.delegation.runWorktree({ parent, inWorktree: true, cwd: wt.path, model: 'gemini-pro',
       accountId: 'acct-b', prompt: 'phase3 kernel ' + repo, signal: AbortSignal.timeout(30_000) }, {
       validate() {
@@ -517,9 +553,10 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
       },
     });
     const outcomes = result.text.split(',');
-    assert.deepEqual(outcomes.slice(0, 2), ['ok', 'ok']);
+    assert.deepEqual(outcomes.slice(0, 3), ['ok', 'ok', 'ok']);
     assert.equal(outcomes.length, 8);
-    for (const outcome of outcomes.slice(2)) assert.match(outcome, /^(EROFS|EACCES)$/);
+    for (const outcome of outcomes.slice(3)) assert.match(outcome, /^(EROFS|EACCES)$/);
+    assert.equal(existsSync(join(bin, 'fixture')), false);
     assert.equal(readFileSync(join(wt.path, 'two'), 'utf8'), 'probe');
     assert.equal(readFileSync(join(dir, 'acct-b', '.gemini', 'antigravity-cli', 'conversations', 'kernel-check'), 'utf8'), 'probe');
     assert.equal(existsSync(join(repo, '.git', 'octopus-kernel-check')), false);

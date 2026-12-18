@@ -463,6 +463,11 @@ export class AcpClient {
     return this.request<SessionResumeResult>('session/resume', params, 30_000)
   }
 
+  // Older ACP peers expose session.models instead of a model config option.
+  sessionSetModel(params: { sessionId: string; modelId: string }): Promise<void> {
+    return this.request<void>('session/set_model', params, 15_000)
+  }
+
   sessionSetConfigOption(params: SessionSetConfigOptionParams): Promise<SessionSetConfigOptionResult> {
     return this.request<SessionSetConfigOptionResult>('session/set_config_option', params, 15_000)
   }

@@ -186,7 +186,7 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
   const stats = sessionOverview(items);
   const safe = items.filter(isSessionSafelyDeletable);
   const itemsToDelete = force ? items : safe;
-  const linked = itemsToDelete.some(item => item.threadId && (item.agent === 'codex' || item.agent === 'opencode' || item.agent === 'agy'));
+  const linked = itemsToDelete.some(item => item.threadId && (item.agent === 'codex' || item.agent === 'agy'));
   const deletion = { force, nativeCleanup: linked ? nativeCleanup : 'none' } as const;
   const estimate = force ? stats.totalBytes : stats.reclaimableBytes;
   const label = 'items' in dialog ? dialog.label : dialog.row.title;
@@ -385,7 +385,6 @@ export function AgentSessions(props: Props) {
     <div className="oct-sm-modes" role="group" aria-label={t('sessionStorageModes')}>
       <span><strong>Codex</strong> {t(isolatedCodex ? 'sessionIsolated' : 'sessionShared')}
         {!isolatedCodex && localAgentsConfig?.codexAutoArchive !== false && ' · ' + t('sessionAutoArchiveShort')}</span>
-      <span><strong>OpenCode</strong> {t((localAgentsConfig?.opencodeSessionStorage ?? 'isolated') === 'isolated' ? 'sessionIsolated' : 'sessionShared')}</span>
       <button type="button" disabled={busy} onClick={() => openWorkbench('agents')}>
         {t('sessionConfigure')}<WorkbenchIcon name="chevron"/>
       </button>
@@ -411,7 +410,7 @@ export function AgentSessions(props: Props) {
       <OctopusSelect aria-label={t('sessionAll')} value={agent} onChange={setAgent}
         variant="inline" size="sm" searchable={false} options={[
           { value: '', label: t('sessionAll') },
-          ...[...new Set(['codex', 'agy', 'opencode', ...rows.flatMap(row => row.agent ? [row.agent] : [])])]
+          ...[...new Set(['codex', 'agy', ...rows.flatMap(row => row.agent ? [row.agent] : [])])]
             .map(id => ({ value: id, label: formatLocalAgentLabel(id) })),
         ]}/>
       <div className="oct-filters" role="group" aria-label={t('sessionGroupBy')}>

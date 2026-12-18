@@ -2,7 +2,6 @@ import { runTelemetry, turnTelemetry, type LocalAgentRunTelemetry } from '../../
 import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason, type SessionSummary } from '../../core/agent-sessions.ts';
-import { openCodeMessage } from '../../core/opencode.ts';
 import { assessLocalDelivery, type LocalPendingQuestion, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
@@ -496,7 +495,7 @@ export class LocalAgentRunTracker {
         const restartDetail = committed ? `Recovered ${committed.status} turn after restart`
           : cancelled ? 'Cancellation requested before DSH restart' : 'Interrupted by DSH restart';
         const receipt: LocalTurnReceipt | undefined = wasLive
-          ? committed ? committed.receipt : { ...(cancelled && item.agent === 'opencode' && { code: 'opencode_cancelled' }), source: cancelled ? 'host_cancel' : 'host_restart', delivery: 'missing',
+          ? committed ? committed.receipt : { source: cancelled ? 'host_cancel' : 'host_restart', delivery: 'missing',
             acceptance: item.requireTaskReport ? 'incomplete' : 'not_requested', sideEffects: 'unknown' }
           : item.receipt;
         if (wasLive) {
@@ -868,9 +867,7 @@ export class LocalAgentRunTracker {
       rec.priorTelemetry = rec.snapshot.telemetry;
       rec.snapshot.telemetry = runTelemetry(rec.priorTelemetry, nextTurn)!;
     }
-    if (rec.snapshot.agent === 'opencode') {
-      delete rec.snapshot.continuationMode;
-    }
+    delete rec.snapshot.continuationMode;
     delete rec.snapshot.responsePreview;
     delete rec.snapshot.responseTruncated;
     delete rec.snapshot.responseTotalChars;
@@ -1151,10 +1148,6 @@ export class LocalAgentRunTracker {
     const now = Date.now();
     if (rec.cancelling && outcome.source !== 'host_cancel') {
       outcome = { phase: 'killed', source: 'host_cancel', error: 'Cancelled by owner' };
-    }
-    if (rec.snapshot.agent === 'opencode' && outcome.source === 'host_cancel') {
-      const error = openCodeMessage('opencode_cancelled');
-      outcome = { phase: 'killed', source: 'host_cancel', code: 'opencode_cancelled', error, phaseDetail: error };
     }
     delete rec.snapshot.cancelRequested;
     if (outcome.phase === 'completed') this.confirmTurnPrompt(runId, turn);
@@ -1541,7 +1534,6 @@ export class LocalAgentRunTracker {
     const cancelThisTurn = rec.cancel;
     if (!cancelThisTurn) return 'already-finished';
     if (rec.cancelling) return 'requested';
-    if (rec.snapshot.agent === 'opencode') reason = 'Cancelled by owner';
     rec.cancelling = true;
     rec.snapshot.cancelRequested = true;
     this.schedulePersist(runId, true);
@@ -1654,7 +1646,7 @@ export class LocalAgentRunTracker {
   }
 
   async batchEditSessions(action: SessionBatchResult['action'], targets: Array<{ runId: string; turn: number }>,
-    busy?: ReadonlySet<string>, force?: ForceForget): Promise<{ batch: SessionBatchResult; forgottenOpenCodeRunIds: string[]; forgotten?: NativeDescriptor[] }> {
+    busy?: ReadonlySet<string>, force?: ForceForget): Promise<{ batch: SessionBatchResult; forgotten?: NativeDescriptor[] }> {
     const batch: SessionBatchResult = { action, requested: 0, succeeded: 0, skipped: [], freedBytes: 0 };
     const forgotten: NativeDescriptor[] = [];
     const edits: SessionEdits = new Map();
@@ -1714,8 +1706,7 @@ export class LocalAgentRunTracker {
       }
       batch.succeeded = seen.size - batch.skipped.length;
       batch.freedBytes = this.commitSessionEdits(edits);
-      return { batch, forgottenOpenCodeRunIds: forgotten.filter(r => r.agent === 'opencode').map(r => r.runId),
-        ...(forgotten.length && { forgotten }) };
+      return { batch, ...(forgotten.length && { forgotten }) };
     } finally {
       for (const id of pending.keys()) this.sessionLocks.delete(id);
     }
@@ -1802,7 +1793,6 @@ export class LocalAgentRunTracker {
     const settled = [...this.records.values()]
       .filter(rec => rec.snapshot.runId !== protectId && !this.sessionLocks.has(rec.snapshot.runId) &&
         !(this.keepSession(rec.snapshot) && (rec.snapshot.worktree?.status === 'active' || rec.snapshot.queuedPrompts?.length)) &&
-        !(rec.snapshot.worktree?.openCodeEdit && rec.snapshot.worktree.status === 'active') &&
         !isLocalAgentRunLive(rec.snapshot.phase) && !(rec.snapshot.worktree && (pendingPublication(rec.snapshot.worktree) || hasCheckoutBackups(rec.snapshot.worktree))) &&
         !(rec.snapshot.worktree?.agentMerge && rec.snapshot.worktree.status === 'active') && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));

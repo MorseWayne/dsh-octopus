@@ -11,7 +11,6 @@ import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import { writePrivateJson } from './local-agent-turn-history.ts';
 import { CleanupIncomplete, markManualRetention, checkManualSource, commonGitDirectory, isStrictPhysicalChild, MergeDecisionRequired,
   recheckRootMerge, removeManualWorktree, verifyManagedWorktree, withManualCandidate } from './local-agent-worktree.ts';
-import { assertNativePublicationSettled, assertNoDirectPublication, hasNativeGuard, validateNativeCheckout } from './opencode-native-worktree.ts';
 import { localTargets, recordedTarget, targetHead, targetRef } from './smart-merge-target.ts';
 
 interface Host {
@@ -34,13 +33,12 @@ function identity(path: string) {
 
 function checkoutId(w: LocalAgentWorktreeInfo) {
   return digest(w.repoRoot, identity(w.repoRoot), w.path, w.directoryIdentity, w.branch, w.baseBranch,
-    w.baseCommit, w.baselineCommit, w.openCodeNative, w.setup);
+    w.baseCommit, w.baselineCommit, undefined, w.setup);
 }
 
 function reason(error: unknown) {
   if (error instanceof CheckoutConflict) return 'checkout_conflict';
   if (error instanceof Error && /cannot lock ref|Unable to create .*\.lock/.test(error.message)) return 'git_lock_busy';
-  if (error instanceof Error && error.message.startsWith('OpenCode native worktree rejected')) return 'native_verification_failed';
   if (error instanceof Error && /^[a-z_]+$/.test(error.message)) return error.message;
   return 'verification_failed';
 }
@@ -51,7 +49,7 @@ function select(host: Host, member: ManualMember, mode: 'merge' | 'cleanup' | 'r
   const run = host.tracker.get(runId, false);
   const wt = run?.worktree;
   if (!run || !sessionId || run.sessionId !== sessionId || run.turns !== turn || run.sessionArchived ||
-      !wt || wt.openCodeEdit || wt.handedOffToRunId || wt.acknowledgedWithoutProof ||
+      !wt || wt.handedOffToRunId || wt.acknowledgedWithoutProof ||
       !wt.directoryIdentity || dirname(wt.path) !== host.baseDir || wt.branch !== 'octopus/' + basename(wt.path))
     throw new Error('selection_stale');
   if (isLocalAgentRunLive(run.phase) || run.queuedPrompts?.length) throw new Error('run_busy');
@@ -72,14 +70,6 @@ function select(host: Host, member: ManualMember, mode: 'merge' | 'cleanup' | 'r
         !isDeepStrictEqual(settled.receipt, run.receipt) || !isDeepStrictEqual(settled.agentMerge, receipt))
       throw new Error('run_ineligible');
   }
-  if (wt.openCodeNative) {
-    if (run.readOnly || run.phase !== 'completed' || run.evidence?.writeBoundary !== 'worktree' ||
-        (basename(wt.path) !== runId && !run.handoffFromRunId) ||
-        run.receipt?.source !== 'worker' || run.receipt.policyDenials ||
-        !isDeepStrictEqual(host.tracker.turnResult(runId, turn)?.evidence, run.evidence) ||
-        (run.agent === 'opencode' && (!run.threadId || run.threadId !== run.evidence.threadId)))
-      throw new Error('native_unauthorized');
-  } else if (hasNativeGuard(wt.path)) throw new Error('native_unauthorized');
   if (host.tracker.hasOtherWorktreeOwner(runId, wt))
     throw new Error('checkout_has_another_owner');
   host.tracker.assertRunPersisted(runId);
@@ -117,12 +107,11 @@ async function bind(host: Host, member: ManualMember, mode: Parameters<typeof se
     scope = next;
   }
   if (!isStrictPhysicalChild(host.baseDir, wt.path)) throw new Error('checkout_changed');
-  const seal = assertNativePublicationSettled(wt);
   // Some legacy reverts and local-edit backups outlive an explicitly cleaned
   // source. Only the recorded target checkout may be touched in that case.
   const old = wt.agentMerge;
   const targetPlan = old?.revertSync ?? old?.checkoutSync;
-  const targetOnly = mode === 'recover' && wt.status === 'merged' && !wt.openCodeNative && !old?.manual &&
+  const targetOnly = mode === 'recover' && wt.status === 'merged' && !old?.manual &&
     (old?.cleanup === 'removed' || !!wt.directoryRemovedAt) &&
     ((!!targetPlan?.checkout && !!targetPlan.identity) || unsentRevertWait(wt));
   const sameSource = () => targetOnly ? !lstatSync(wt.path, { throwIfNoEntry: false })
@@ -133,7 +122,6 @@ async function bind(host: Host, member: ManualMember, mode: Parameters<typeof se
   } else {
     const active = { ...wt, status: 'active' as const };
     await verifyManagedWorktree(active);
-    if (wt.openCodeNative) await validateNativeCheckout(active);
   }
   const common = await commonGitDirectory(wt.repoRoot);
   const repoId = digest(common, identity(common));
@@ -147,10 +135,6 @@ async function bind(host: Host, member: ManualMember, mode: Parameters<typeof se
     const paths = [wt.repoRoot, common, ...(path ? [path] : [])];
     scope.check(paths);
     for (const p of paths) accessSync(p, constants.W_OK);
-    assertNoDirectPublication(wt.repoRoot);
-    // Native removal creates its own journal after the last source check.
-    // The removal path validates the seal again in the quarantined directory.
-    if (mode !== 'cleanup') assertNativePublicationSettled(wt, seal);
   }
   check();
   function change(next: LocalAgentWorktreeInfo) {

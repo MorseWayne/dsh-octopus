@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import {
+  CODEX_PROBE_TIMEOUT_MS,
   isCodexVerificationUrl,
   parseCodexOAuthUrl,
   type AccountAction,
@@ -32,15 +33,20 @@ const identityResponse = z.object({
   userId: z.string().trim().min(1).max(512).nullish(),
 });
 
+export class CodexSignedOutError extends Error {}
+
 export async function readCodexIdentity(rpc: CodexConnection) {
-  const { account, userId } = identityResponse.parse(await rpc.call('account/read', { refreshToken: false }));
+  const response = await rpc.call('account/read', { refreshToken: false });
+  if (response.account === null && response.requiresOpenaiAuth === true)
+    throw new CodexSignedOutError('Codex account is signed out');
+  const { account, userId } = identityResponse.parse(response);
   return fingerprint(JSON.stringify([userId ?? null, account.email.toLowerCase(), account.workspaceName ?? null]));
 }
 
 export async function inspectCodex<T>(command: string, home: string, signal: AbortSignal,
   inspect: (rpc: CodexConnection) => Promise<T>, inheritHostConfig = true, enforceManagedConfig = true) {
   signal.throwIfAborted();
-  const rpc = connectCodex({ command, cwd: home, signal, timeoutMs: 12_000, inheritHostConfig, enforceManagedConfig }, () => {}, home);
+  const rpc = connectCodex({ command, cwd: home, signal, timeoutMs: CODEX_PROBE_TIMEOUT_MS, inheritHostConfig, enforceManagedConfig }, () => {}, home);
   try { return await Promise.race([rpc.failure, rpc.initialize().then(() => inspect(rpc))]); }
   finally { await rpc.close(); }
 }

@@ -1,4 +1,3 @@
-import { OpenCodeFailure } from '../../core/opencode.ts';
 import { LocalTurnFailure, type LocalPendingQuestion, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -141,7 +140,7 @@ export class LocalAgentTurnDriver {
         const message = cause instanceof Error ? cause.message : String(cause);
         const source = abort.signal.aborted ? 'host_cancel' : err instanceof LocalTurnFailure ? err.source : 'host';
         const saved = this.tracker.finish(runId, {
-          source, ...(err instanceof OpenCodeFailure ? { code: err.code } : {}),
+          source,
           ...(err instanceof LocalTurnFailure ? { policyDenials: err.policyDenials } : {}),
           phase: source === 'host_cancel' || source === 'peer_cancel' ? 'killed' : 'failed', error: message, phaseDetail: truncateRunText(message, 180),
         }, turn);

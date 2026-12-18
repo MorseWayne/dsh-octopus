@@ -1,5 +1,3 @@
-import { MODEL_BENCHMARKS, MODEL_EVIDENCE } from './model-evidence.ts';
-
 export type AtlasFamily =
   | 'GPT'
   | 'Gemini'
@@ -52,7 +50,6 @@ export interface AtlasModel {
   source: string;
   updated: string;
   routes: readonly { provider: string; model: string }[];
-  measurements: readonly { suite: string; effort: string; score: number; source?: string }[];
   notes?: { zh: string; en: string };
 }
 
@@ -68,40 +65,8 @@ const coreCoding = ['deep', 'debugging', 'backend-data', 'code-review'] as const
 const routine = ['quick', 'scout', 'verification-automation', 'writing', 'visual-engineering'] as const;
 const routineText = ['quick', 'scout', 'verification-automation', 'writing'] as const;
 
-const measurements = (id: string): AtlasModel['measurements'] => {
-  const fromBench = MODEL_BENCHMARKS.filter(c => c.model === id);
-  const rows: { suite: string; effort: string; score: number; source?: string }[] = [];
-  const seen = new Set<string>();
-  const push = (suite: string, effort: string, score: number | null, source: string) => {
-    if (score === null) return;
-    const key = `${suite}\0${effort}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    rows.push({ suite, effort, score, source });
-  };
-  for (const c of fromBench) {
-    const b = c.benchmark;
-    push('FrontierCode-AA 2.0', c.effort, b.codingPct, b.source);
-    push('Terminal-Bench 4.1', c.effort, b.terminalPct, b.source);
-    push('AA Intelligence Index v5.0.2', c.effort, b.index, b.source);
-  }
-  for (const c of MODEL_EVIDENCE.filter(e => e.model === id)) {
-    const b = c.benchmark;
-    if (!b) continue;
-    push('FrontierCode-AA 2.0', c.effort, b.codingPct, b.source);
-    push('Terminal-Bench 4.1', c.effort, b.terminalPct, b.source);
-    push('AA Intelligence Index v5.0.2', c.effort, b.index, b.source);
-  }
-  return rows;
-};
-
 const routes = (providers: readonly string[], model: string) => providers.map(provider => ({ provider, model }));
-const modelTasks = (id: string, fallback: readonly string[]): readonly string[] => {
-  const collected = new Set<string>(fallback);
-  for (const b of MODEL_BENCHMARKS) if (b.model === id) for (const s of b.strengths) collected.add(s);
-  for (const e of MODEL_EVIDENCE) if (e.model === id) for (const s of e.strengths) collected.add(s);
-  return [...collected];
-};
+const modelTasks = (_id: string, fallback: readonly string[]): readonly string[] => [...new Set(fallback)];
 
 // --- Google Gemini (Antigravity, Gemini CLI, GitHub Copilot, Google AI) ---
 const geminiProviders = ['google', 'google-ai', 'google-vertex', 'antigravity', 'antigravity-acp', 'gemini-cli', 'aisub2api', 'sub2api'] as const;
@@ -123,7 +88,7 @@ function gemini(
     id, label: 'Gemini ' + label, family: 'Gemini', stage, tasks, image: true, context: 1_048_576, efforts,
     subscriptions, ...(aliases ? { aliases } : {}),
     source: `https://aistudio.google.com/docs/models/${id}`, updated: checked,
-    routes: routes(providers, id), measurements: measurements(id), notes: { zh, en },
+    routes: routes(providers, id), notes: { zh, en },
   };
 }
 
@@ -313,7 +278,6 @@ const gpts: AtlasModel[] = gptSpecs.map(({ fallbackTasks, ...spec }) => ({
   updated: checked,
   tasks: modelTasks(spec.id, fallbackTasks ?? []),
   routes: routes(spec.subscriptions?.includes('github-copilot') ? gptCopilotProviders : gptCodexProviders, spec.id),
-  measurements: measurements(spec.id),
 }));
 
 // --- Anthropic Claude (Claude Pro/Max / Claude Code, Antigravity paid, GitHub Copilot, Kiro) ---
@@ -350,7 +314,6 @@ function claude(
     source: `https://platform.claude.com/docs/en/models/${slug}/overview`,
     updated: checked,
     routes: routes(providers, id),
-    measurements: measurements(id),
     notes: { zh, en },
   };
 }
@@ -416,7 +379,7 @@ const groks: AtlasModel[] = [
     image: true, context: 500_000, efforts: fourEffort,
     subscriptions: ['github-copilot'], aliases: ['grok-4-7'],
     source: 'https://docs.x.ai/docs/models', updated: checked,
-    routes: routes(grokProviders, 'grok-4.7'), measurements: measurements('grok-4.7'),
+    routes: routes(grokProviders, 'grok-4.7'),
     notes: {
       zh: 'xAI 最新主力多模态型号（500K 上下文），SuperGrok、GitHub Copilot GA 与 sub2api 渠道可用。',
       en: 'Latest xAI multimodal flagship (500K context); available via SuperGrok, GitHub Copilot GA and subscription gateways.',
@@ -428,7 +391,7 @@ const groks: AtlasModel[] = [
     image: true, context: 500_000, efforts: fourEffort,
     subscriptions: ['github-copilot'], aliases: ['grok-4-6'],
     source: 'https://docs.x.ai/docs/models', updated: checked,
-    routes: routes(grokProviders, 'grok-4.6'), measurements: measurements('grok-4.6'),
+    routes: routes(grokProviders, 'grok-4.6'),
     notes: {
       zh: 'xAI 上一代 500K 多模态型号，GitHub Copilot GA 与 SuperGrok 仍在役（本库暂无 AA v5.0.2 分数）。',
       en: 'Previous 500K multimodal Grok still active on GitHub Copilot GA and SuperGrok (no AA v5.0.2 score).',
@@ -440,7 +403,7 @@ const groks: AtlasModel[] = [
     image: true, context: 500_000, efforts: medium,
     subscriptions: ['github-copilot'], aliases: ['grok-4-5'],
     source: 'https://docs.x.ai/docs/models', updated: checked,
-    routes: routes(grokProviders, 'grok-4.5'), measurements: measurements('grok-4.5'),
+    routes: routes(grokProviders, 'grok-4.5'),
     notes: {
       zh: 'xAI 500K 多模态型号，GitHub Copilot GA 与 sub2api 常见在役型号。',
       en: 'Active 500K multimodal Grok model available on GitHub Copilot GA and subscription proxies.',
@@ -456,7 +419,7 @@ const maiModels: AtlasModel[] = [
     tasks: [...coreCoding], image: true, context: 1_050_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['github-copilot'],
     source: 'https://docs.github.com/en/copilot/reference/ai-models/supported-models', updated: checked,
-    routes: routes(copilotOnlyProviders, 'mai-code-2'), measurements: measurements('mai-code-2'),
+    routes: routes(copilotOnlyProviders, 'mai-code-2'),
     notes: {
       zh: '微软自研编程模型，GitHub Copilot GA 专属供应；Copilot 未暴露独立推理档位参数。',
       en: 'Microsoft coding model generally available in GitHub Copilot; Copilot does not document independent effort levels.',
@@ -467,7 +430,7 @@ const maiModels: AtlasModel[] = [
     tasks: [...routine], image: true, context: 1_050_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['github-copilot'],
     source: 'https://docs.github.com/en/copilot/reference/ai-models/supported-models', updated: checked,
-    routes: routes(copilotOnlyProviders, 'mai-code-2-flash'), measurements: measurements('mai-code-2-flash'),
+    routes: routes(copilotOnlyProviders, 'mai-code-2-flash'),
     notes: {
       zh: '微软自研快速编程型号，GitHub Copilot GA 供应。',
       en: 'Fast Microsoft coding variant generally available in GitHub Copilot.',
@@ -478,7 +441,7 @@ const maiModels: AtlasModel[] = [
     tasks: [...routine], image: true, context: 256_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['github-copilot'],
     source: 'https://docs.github.com/en/copilot/reference/ai-models/supported-models', updated: checked,
-    routes: routes(copilotOnlyProviders, 'mai-code-1.1-flash'), measurements: measurements('mai-code-1.1-flash'),
+    routes: routes(copilotOnlyProviders, 'mai-code-1.1-flash'),
     notes: {
       zh: '上一代微软 Copilot 快速编程型号（256K 窗口），仍在 Copilot GA 供应。',
       en: 'Earlier Microsoft Copilot fast coding model (256K context), still GA on GitHub Copilot.',
@@ -503,7 +466,7 @@ const cnModels: AtlasModel[] = [
     image: false, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'],
     source: 'https://docs.bigmodel.cn/cn/coding-plan/overview', updated: checked,
-    routes: routes(glmProviders, 'glm-5.3'), measurements: measurements('glm-5.3'),
+    routes: routes(glmProviders, 'glm-5.3'),
     notes: {
       zh: '智谱 Coding Plan 旗舰推理编码模型（1M 上下文，仅文本输入，不支持看图）；需要看图请用 GLM-5.3-Flash。',
       en: 'Zhipu Coding Plan flagship reasoning model (1M context, text-only). Use GLM-5.3-Flash for image inputs.',
@@ -515,7 +478,7 @@ const cnModels: AtlasModel[] = [
     image: true, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'],
     source: 'https://docs.bigmodel.cn/cn/coding-plan/overview', updated: checked,
-    routes: routes(glmProviders, 'glm-5.3-flash'), measurements: measurements('glm-5.3-flash'),
+    routes: routes(glmProviders, 'glm-5.3-flash'),
     notes: {
       zh: '智谱 Coding Plan 多模态高速型号（1M 上下文，支持文本与图像输入），适合前端、视觉理解与轻量高频任务。',
       en: 'Multimodal fast Zhipu Coding Plan model (1M context, text + image) for frontend, visual analysis and high-volume tasks.',
@@ -526,7 +489,7 @@ const cnModels: AtlasModel[] = [
     tasks: [...coreCoding], image: null, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['glm-5.2[1m]'],
     source: 'https://docs.bigmodel.cn/cn/coding-plan/overview', updated: checked,
-    routes: routes(glmProviders, 'glm-5.2'), measurements: measurements('glm-5.2'),
+    routes: routes(glmProviders, 'glm-5.2'),
     notes: {
       zh: '智谱 Coding Plan 与阿里云百炼聚合套餐在役型号（支持 1M 上下文）；本库暂无 AA v5.0.2 分数。',
       en: 'Active model on Zhipu Coding Plan and Alibaba Bailian Token Plan (1M context); no AA v5.0.2 score bundled.',
@@ -537,7 +500,7 @@ const cnModels: AtlasModel[] = [
     tasks: [...coreCoding], image: null, context: 200_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['glm-5-turbo'],
     source: 'https://docs.bigmodel.cn/cn/coding-plan/overview', updated: checked,
-    routes: routes(glmProviders, 'glm-5'), measurements: measurements('glm-5'),
+    routes: routes(glmProviders, 'glm-5'),
     notes: {
       zh: '智谱 Coding Plan 与云厂商聚合套餐常见基础在役型号（含 glm-5-turbo 别名）。',
       en: 'Widely served GLM-5 base model across Zhipu Coding Plan and cloud Coding Plans (includes glm-5-turbo alias).',
@@ -548,7 +511,7 @@ const cnModels: AtlasModel[] = [
     tasks: ['debugging', 'backend-data', 'writing'], image: null, context: 200_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'],
     source: 'https://docs.bigmodel.cn/cn/coding-plan/overview', updated: checked,
-    routes: routes(glmProviders, 'glm-4.7'), measurements: measurements('glm-4.7'),
+    routes: routes(glmProviders, 'glm-4.7'),
     notes: {
       zh: '上一代兼容型号，智谱与阿里云百炼等 Coding Plan 仍在供应。',
       en: 'Previous-generation compatibility model still served on Zhipu and Bailian Coding Plans.',
@@ -562,7 +525,7 @@ const cnModels: AtlasModel[] = [
     image: true, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['kimi-k3.1-pro-highspeed'],
     source: 'https://platform.moonshot.cn/docs/overview', updated: checked,
-    routes: routes(kimiProviders, 'kimi-k3.1-pro'), measurements: measurements('kimi-k3.1-pro'),
+    routes: routes(kimiProviders, 'kimi-k3.1-pro'),
     notes: {
       zh: '月之暗面 Kimi Coding Plan 最新旗舰（1M 多模态上下文），AA Terminal-Bench 4.1 达 68.2%，长代码库连续推理能力突出。',
       en: 'Moonshot Kimi Coding Plan flagship (1M multimodal context) with 68.2% on Terminal-Bench 4.1.',
@@ -574,7 +537,7 @@ const cnModels: AtlasModel[] = [
     image: true, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['github-copilot', 'cn-coding-plan'], aliases: ['kimi-k3-256k'],
     source: 'https://platform.moonshot.cn/docs/overview', updated: checked,
-    routes: routes(kimiCopilotProviders, 'kimi-k3'), measurements: measurements('kimi-k3'),
+    routes: routes(kimiCopilotProviders, 'kimi-k3'),
     notes: {
       zh: 'GitHub Copilot GA 与国产多平台 Coding Plan 在役型号（1M 多模态；AA 已由 K3.1 Pro 接替，本库无 v5.0.2 分数）。',
       en: 'Active on GitHub Copilot GA and domestic Coding Plans (1M multimodal; superseded on AA v5.0.2 by K3.1 Pro).',
@@ -586,7 +549,7 @@ const cnModels: AtlasModel[] = [
     image: true, context: 262_144, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'],
     source: 'https://platform.moonshot.cn/docs/overview', updated: checked,
-    routes: routes(kimiProviders, 'kimi-k2.5'), measurements: measurements('kimi-k2.5'),
+    routes: routes(kimiProviders, 'kimi-k2.5'),
     notes: {
       zh: '256K 多模态经典在役型号，广泛包含在阿里云百炼、火山方舟等标准 Coding Plan 套餐中。',
       en: '256K multimodal model widely included in standard Bailian, Volcengine and Kimi Coding Plans.',
@@ -600,7 +563,7 @@ const cnModels: AtlasModel[] = [
     image: true, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['minimax-m3'],
     source: 'https://platform.minimaxi.com/document/CodingPlan', updated: checked,
-    routes: routes(minimaxProviders, 'MiniMax-M3'), measurements: measurements('MiniMax-M3'),
+    routes: routes(minimaxProviders, 'MiniMax-M3'),
     notes: {
       zh: 'MiniMax Coding/Token Plan 1M 多模态主力型号，吞吐快、成本低；终端 Agent 基准分偏低，更适合轻量编写与多模态任务。',
       en: 'MiniMax Coding/Token Plan 1M multimodal model with fast output; lower terminal benchmark, better suited to routine/multimodal tasks.',
@@ -611,7 +574,7 @@ const cnModels: AtlasModel[] = [
     tasks: [...routine], image: true, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['MiniMax-M3.1-Flash', 'minimax-m3.1-flash', 'minimax-m3.1-flash-preview'],
     source: 'https://platform.minimaxi.com/document/CodingPlan', updated: checked,
-    routes: routes(minimaxProviders, 'MiniMax-M3.1-Flash-Preview'), measurements: measurements('MiniMax-M3.1-Flash-Preview'),
+    routes: routes(minimaxProviders, 'MiniMax-M3.1-Flash-Preview'),
     notes: {
       zh: 'MiniMax Coding Plan 新一代 1M 上下文多模态预览型号，支持可调思考深度（本库暂无 AA v5.0.2 分数）。',
       en: 'Next-generation MiniMax Coding Plan 1M multimodal preview model (no AA v5.0.2 score bundled yet).',
@@ -622,7 +585,7 @@ const cnModels: AtlasModel[] = [
     tasks: [...routineText, 'debugging'], image: null, context: 204_800, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['MiniMax-M2.7-highspeed', 'minimax-m2.7'],
     source: 'https://platform.minimaxi.com/document/CodingPlan', updated: checked,
-    routes: routes(minimaxProviders, 'MiniMax-M2.7'), measurements: measurements('MiniMax-M2.7'),
+    routes: routes(minimaxProviders, 'MiniMax-M2.7'),
     notes: {
       zh: 'MiniMax Coding Plan 在役主力（含 highspeed 极速版，204.8K 上下文）。',
       en: 'Active MiniMax Coding Plan model (including highspeed tier, 204.8K context).',
@@ -633,7 +596,7 @@ const cnModels: AtlasModel[] = [
     tasks: [...routineText], image: null, context: 204_800, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['MiniMax-M2.5-highspeed', 'minimax-m2.5'],
     source: 'https://platform.minimaxi.com/document/CodingPlan', updated: checked,
-    routes: routes(minimaxProviders, 'MiniMax-M2.5'), measurements: measurements('MiniMax-M2.5'),
+    routes: routes(minimaxProviders, 'MiniMax-M2.5'),
     notes: {
       zh: '广泛兼容 MiniMax 官方与阿里云百炼等 Coding Plan 的经典高性价比型号（含 highspeed 版）。',
       en: 'Widely available MiniMax model across MiniMax and Bailian Coding Plans (includes highspeed variant).',
@@ -647,7 +610,7 @@ const cnModels: AtlasModel[] = [
     image: true, context: 984_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'],
     source: 'https://help.aliyun.com/zh/model-studio/coding-plan', updated: checked,
-    routes: routes(qwenProviders, 'qwen4-max'), measurements: measurements('qwen4-max'),
+    routes: routes(qwenProviders, 'qwen4-max'),
     notes: {
       zh: '阿里云百炼通义千问旗舰（984K 多模态窗口），AA 综合指数 43、Terminal-Bench 4.1 达 47.5%。',
       en: 'Alibaba Bailian Qwen flagship (984K multimodal context) with AA Index 43 and 47.5% on Terminal-Bench 4.1.',
@@ -658,7 +621,7 @@ const cnModels: AtlasModel[] = [
     tasks: [...coreCoding, 'writing'], image: null, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['qwen3.8-max-0902'],
     source: 'https://help.aliyun.com/zh/model-studio/coding-plan', updated: checked,
-    routes: routes(qwenProviders, 'qwen3.8-max'), measurements: measurements('qwen3.8-max'),
+    routes: routes(qwenProviders, 'qwen3.8-max'),
     notes: {
       zh: '阿里云百炼 Token Plan / Coding Plan 在役 1M 旗舰型号（本库暂无 AA v5.0.2 分数）。',
       en: 'Active 1M-context model on Alibaba Bailian Token/Coding Plan (no AA v5.0.2 score bundled).',
@@ -669,7 +632,7 @@ const cnModels: AtlasModel[] = [
     tasks: [...routine, 'debugging'], image: true, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'],
     source: 'https://help.aliyun.com/zh/model-studio/coding-plan', updated: checked,
-    routes: routes(qwenProviders, 'qwen3.7-plus'), measurements: measurements('qwen3.7-plus'),
+    routes: routes(qwenProviders, 'qwen3.7-plus'),
     notes: {
       zh: '阿里云百炼 Coding Plan 日常主力多模态型号（1M 上下文，支持图片理解）。',
       en: 'Everyday multimodal model on Alibaba Bailian Coding Plan (1M context with image input).',
@@ -680,7 +643,7 @@ const cnModels: AtlasModel[] = [
     tasks: ['debugging', 'backend-data', 'verification-automation', 'quick'], image: false, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['qwen3-coder-next'],
     source: 'https://help.aliyun.com/zh/model-studio/coding-plan', updated: checked,
-    routes: routes(qwenProviders, 'qwen3-coder-plus'), measurements: measurements('qwen3-coder-plus'),
+    routes: routes(qwenProviders, 'qwen3-coder-plus'),
     notes: {
       zh: '通义代码专用型号（纯文本 1M 窗口），在百炼 Coding Plan 与 Qwen Code 订阅渠道广泛可用。',
       en: 'Dedicated Qwen coding model (text-only 1M context) widely available in Bailian Coding Plan and Qwen Code.',
@@ -694,7 +657,7 @@ const cnModels: AtlasModel[] = [
     image: true, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['deepseek-flash', 'DeepSeek-V4.1-Flash-1017'],
     source: 'https://api-docs.deepseek.com/', updated: checked,
-    routes: routes(deepseekProviders, 'deepseek-v4.1-flash'), measurements: measurements('deepseek-v4.1-flash'),
+    routes: routes(deepseekProviders, 'deepseek-v4.1-flash'),
     notes: {
       zh: 'DeepSeek 1M 上下文多模态高速主力（官方别名 deepseek-flash），火山方舟与百炼升级套餐亦供应，AA 性价比突出。',
       en: 'DeepSeek 1M multimodal fast model (official alias deepseek-flash), also served in Volcengine/Bailian Coding Plans.',
@@ -706,7 +669,7 @@ const cnModels: AtlasModel[] = [
     image: false, context: 1_000_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['deepseek-v4', 'DeepSeek-V4-Pro-0813'],
     source: 'https://api-docs.deepseek.com/', updated: checked,
-    routes: routes(deepseekProviders, 'deepseek-v4-pro'), measurements: measurements('deepseek-v4-pro'),
+    routes: routes(deepseekProviders, 'deepseek-v4-pro'),
     notes: {
       zh: 'DeepSeek V4 Pro 全尺寸推理模型（1M 上下文，仅文本输入），在 DeepSeek 平台与火山方舟/百炼套餐供应。',
       en: 'Full-size DeepSeek V4 Pro reasoning model (1M context, text-only) served on DeepSeek and domestic Coding Plans.',
@@ -717,7 +680,7 @@ const cnModels: AtlasModel[] = [
     tasks: ['quick', 'scout', 'writing', 'unspecified'], image: false, context: null, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'],
     source: 'https://api-docs.deepseek.com/', updated: checked,
-    routes: routes(deepseekProviders, 'deepseek-chat'), measurements: measurements('deepseek-chat'),
+    routes: routes(deepseekProviders, 'deepseek-chat'),
     notes: {
       zh: 'DeepSeek 官方向后兼容标准对话端点别名；实际后端版本与窗口以当前服务声明为准。',
       en: 'Official DeepSeek backward-compatible chat endpoint alias; underlying snapshot and context follow live service.',
@@ -728,7 +691,7 @@ const cnModels: AtlasModel[] = [
     tasks: ['deep', 'backend-data', 'debugging', 'code-review', 'ultrabrain'], image: false, context: null, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'],
     source: 'https://api-docs.deepseek.com/', updated: checked,
-    routes: routes(deepseekProviders, 'deepseek-reasoner'), measurements: measurements('deepseek-reasoner'),
+    routes: routes(deepseekProviders, 'deepseek-reasoner'),
     notes: {
       zh: 'DeepSeek 官方向后兼容深度推理端点别名；实际后端版本与窗口以当前服务声明为准。',
       en: 'Official DeepSeek backward-compatible reasoning endpoint alias; underlying snapshot and context follow live service.',
@@ -742,7 +705,7 @@ const cnModels: AtlasModel[] = [
     image: true, context: 256_000, efforts: [], effortStatus: 'unverified',
     subscriptions: ['cn-coding-plan'], aliases: ['doubao-seed-2.0-code'],
     source: 'https://www.volcengine.com/docs/82379', updated: checked,
-    routes: routes(doubaoProviders, 'doubao-seed-code'), measurements: measurements('doubao-seed-code'),
+    routes: routes(doubaoProviders, 'doubao-seed-code'),
     notes: {
       zh: '火山方舟 Coding Plan 自研编程模型（256K 上下文，支持图像/UI 图转代码，含 2.0 别名）；本库暂无 AA v5.0.2 分数。',
       en: 'Volcengine Coding Plan coding model (256K context, image/UI-to-code support; includes 2.0 alias). No AA v5.0.2 score bundled.',

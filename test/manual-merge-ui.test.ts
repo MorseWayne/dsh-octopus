@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import type { ManualMember } from '../src/core/manual-merge.ts';
-import { makeRun, makeWorktree, makeOpenCodeEditWorktree } from './fixtures/opencode-ui.ts';
+import { makeRun, makeWorktree } from './fixtures/opencode-ui.ts';
 import { loadStatefulUiBundle } from './fixtures/stateful-ui.ts';
 import { makeT } from './native-ui-helpers.ts';
 import { historySummary, manualMember } from '../src/ui/worktree-state.ts';
@@ -268,7 +268,7 @@ test('historical waits are selectable, acknowledged trees and sync journals rema
   const pending = { status: 'processing' as const, turn: 1, stage: 'checking' as const, reason: 'waiting_for_root' };
   const legacy = { ...a, worktree: { ...a.worktree!, agentMerge: pending } };
   assert.ok(manualMember(legacy));
-  for (const w of [makeOpenCodeEditWorktree(), { ...a.worktree!, acknowledgedWithoutProof: true },
+  for (const w of [{ ...a.worktree!, acknowledgedWithoutProof: true },
     { ...a.worktree!, agentMerge: { ...pending, plannedCommit: commit } }])
     assert.equal(manualMember({ ...a, worktree: w }), undefined);
   assert.equal(historySummary({ ...a.worktree!, acknowledgedWithoutProof: true }, t)?.badge, t('mmAcknowledged'));

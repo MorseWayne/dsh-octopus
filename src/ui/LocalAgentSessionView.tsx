@@ -1,12 +1,8 @@
-import { formatOpenCodeDiagnostic, isOpenCodeCode, isPaidZenModel } from '../core/opencode.ts';
-import { WorktreeHistory, worktreeHistoryStyles } from './WorktreeMergeNotice.tsx';
+import { WorktreeHistory } from './WorktreeMergeNotice.tsx';
 import { ManualMergeButton } from './ManualMerge.tsx';
 import { pendingPublication } from '../core/local-agent-runs.ts';
-import { getActiveWorktreeAction, sameReviewTree, isOpenCodeEditWorktree, releaseWorktreeAction,
-  subscribeWorktreeAction, tryAcquireWorktreeAction } from './worktree-state.ts';
 import { SessionMetrics, useDismissibleDetails } from './features/runs/SessionMetrics.tsx';
-import { RouteEvidence, methods as routeMethods } from './RouteEvidence.tsx';
-import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
+import { executionLabel, phaseLabel, routeMethods, runDotState } from './octopus-labels.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import type { DelegatedApprovalPolicy } from '../core/agent-adapter.ts';
 import * as React from 'react';
@@ -50,12 +46,10 @@ import {
   parseLocalAgentRunAddress,
   useLocalAgentRunDetail,
 } from './local-agent-runs-client.ts';
-import { availableModelEfforts, openCodeAnonymous } from '../core/local-agents.ts';
-import { nativeLoginModel } from '../core/opencode-login.ts';
-import { displayAccount, namedOptions } from './account-options.ts';
-import { openCodeAccess, openCodeModelDetail, suggestedHandoffTarget, useZenGrantExpiry } from './route-models.ts';
+import { availableModelEfforts } from '../core/local-agents.ts';
+import { displayAccount } from './account-options.ts';
+import { suggestedHandoffTarget } from './route-models.ts';
 import { createStatusView } from './local-agent-status.ts';
-import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import { useRunDraft } from './run-drafts.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
@@ -128,14 +122,12 @@ export interface LocalAgentSessionInnerProps {
 }
 
 
-const SessionStatus = React.memo(function SessionStatus({ item, t }: {
+const SessionStatus = React.memo(function SessionStatus({ item }: {
   item: Extract<LocalAgentTranscriptItem, { kind: 'status' }>; t: Translate;
 }) {
   return <div className="dtr-sv-status" data-tone={item.tone ?? 'neutral'}>
     <span>▸ {item.title}</span>
-    {item.detail && <span className="dtr-sv-status-detail">
-      {isOpenCodeCode(item.code) ? formatOpenCodeDiagnostic(item.code, item.detail, t('language') === 'zh') : item.detail}
-    </span>}
+    {item.detail && <span className="dtr-sv-status-detail">{item.detail}</span>}
   </div>;
 });
 
@@ -259,7 +251,6 @@ export function LocalAgentSessionInner({
   const { draft, setDraft, sendDraft, pending, error: draftError } = useRunDraft(runId);
   const [steeringQueued, setSteeringQueued] = React.useState(false);
   const sending = pending === 'send';
-  const openCode = run?.agent === 'opencode';
   const steering = pending === 'steer' || steeringQueued;
   const draftInputRef = React.useRef<HTMLTextAreaElement | null>(null);
   React.useLayoutEffect(() => {
@@ -276,16 +267,12 @@ export function LocalAgentSessionInner({
   const discovery = React.useSyncExternalStore(inventory.subscribe, inventory.snapshot, inventory.snapshot);
   const rawAgentStatuses = discovery.agents ?? emptyStatuses;
   React.useEffect(() => { void inventory.load(false); }, [inventory]);
-  const savedOpenCodeEnabled = rawAgentStatuses.find(s => s.id === 'opencode')?.enabled;
-  const { agents: mergedStatuses, loginState, sameOrigin } = useMergedLocalStatuses(rawAgentStatuses, savedOpenCodeEnabled);
-  const agentStatuses = mergedStatuses ?? rawAgentStatuses;
+  const agentStatuses = rawAgentStatuses;
   const [selectedModel, setSelectedModel] = React.useState('');
-  const [paidResume, setPaidResume] = React.useState<{ runId: string; accountId: string; model: string; turn: number }>();
   const [selectedEffort, setSelectedEffort] = React.useState('');
   const [handoffOpen, setHandoffOpen] = React.useState(false);
   const [handoffTarget, setHandoffTarget] = React.useState<LocalAgentId>('');
   const [handoffModel, setHandoffModel] = React.useState('');
-  const [handoffAccount, setHandoffAccount] = React.useState('');
   const [handoffEffort, setHandoffEffort] = React.useState('');
   const [handoffApproval, setHandoffApproval] = React.useState<DelegatedApprovalPolicy | ''>('');
   const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(false);
@@ -301,18 +288,11 @@ export function LocalAgentSessionInner({
   const pinnedRef = React.useRef(true);
 
   const live = run ? isLocalAgentRunLive(run.phase) : false;
-  const reviewOnlyWorktree = isOpenCodeEditWorktree(run?.worktree);
-  const directOpenCode = openCode && !run?.evidence?.openCodeGrant?.nativeLogin && !run?.worktree &&
-    (run?.evidence?.writeBoundary === 'workspace-write' || (!run?.evidence?.writeBoundary && run?.readOnly === false));
-  const nativeOpenCodeRun = openCode && run?.evidence?.openCodeGrant?.nativeLogin === true;
-  const nativeAllowed = sameOrigin && !!run?.model && !!loginState.status?.models.includes(run.model);
-  const canSteer = !openCode;
-  const effectiveCanResume = Boolean(run?.canResume) && !reviewOnlyWorktree && !directOpenCode &&
-    (!nativeOpenCodeRun || (nativeAllowed && run?.phase === 'completed' && !!run.threadId && run.threadId === run.evidence?.threadId));
-  const canViewWorktreeDiff = !reviewOnlyWorktree || run?.phase === 'completed';
+  const canSteer = true;
+  const effectiveCanResume = Boolean(run?.canResume);
+  const canViewWorktreeDiff = true;
 
   const sendReviewFollowUp = React.useCallback(async (promptText: string): Promise<{ ok: true } | { ok: false; error: string }> => {
-    if (isOpenCodeEditWorktree(run?.worktree)) return { ok: false, error: t('wtReviewOnlyLabel') };
     pinnedRef.current = true;
     setResumeError(null);
     const res = await resume(promptText);
@@ -321,7 +301,7 @@ export function LocalAgentSessionInner({
       return { ok: false, error: res.error };
     }
     return { ok: true };
-  }, [resume, run?.worktree, t]);
+  }, [resume]);
 
   const closeReviewViews = React.useCallback(() => {
     setDiffOpen(false);
@@ -360,7 +340,6 @@ export function LocalAgentSessionInner({
     setHandoffApproval('');
     setHandoffShareWorktree(false);
     setHandoffModel('');
-    setHandoffAccount('');
     setHandoffEffort('');
   }, [run?.agent, run?.runId, run?.turns, rawAgentStatuses, handoffOpen]);
 
@@ -394,20 +373,12 @@ export function LocalAgentSessionInner({
   });
 
   const handleSendFollowUp = async () => {
-    if (directOpenCode || (nativeOpenCodeRun && !nativeAllowed) || isOpenCodeEditWorktree(run?.worktree)) return;
     const text = draft.trim();
     if ((!text && !images.length) || sending || steering || readingImages) return;
     if (!live && !effectiveCanResume) return;
     setResumeError(null);
     if (!live) pinnedRef.current = true;
-    // Only the explicit paid option names the original account. The default
-    // "keep" option and queued prompts must not synthesize a billing request.
-    const paid = openCode && paidResume && paidResume.runId === run?.runId && paidResume.turn === (run.turns ?? 1) &&
-      paidResume.accountId === run.accountId && paidResume.model === selectedModel &&
-      currentAgentModels.some(m => m.id === selectedModel && isPaidZenModel(m));
-    const options = { ...(!nativeOpenCodeRun && overrideOptions()), ...(images.length ? { images } : {}),
-      ...(paid && !live && { accountId: paidResume.accountId }) };
-    if (paidResume) { setPaidResume(undefined); setSelectedModel(''); }
+    const options = { ...overrideOptions(), ...(images.length ? { images } : {}) };
     const res = await sendDraft('send', () => live
       ? queueAction({ action: 'enqueue', prompt: text, ...options })
       : resume(text, options));
@@ -415,7 +386,7 @@ export function LocalAgentSessionInner({
   };
 
   const handleSteerNow = async (overridePrompt?: string, itemId?: string, itemModel?: string, itemEffort?: string, itemImages?: LocalAgentImageAttachment[]) => {
-    if (!canSteer || isOpenCodeEditWorktree(run?.worktree)) return;
+    if (!canSteer) return;
     const text = (overridePrompt ?? draft).trim();
     const activeImages = overridePrompt !== undefined ? itemImages ?? [] : images;
     if ((!text && !activeImages.length) || sending || steering || readingImages) return;
@@ -445,21 +416,14 @@ export function LocalAgentSessionInner({
   const currentAgentStatus = run?.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
   // Handoff does not export a native session to another task.
   const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
-  const handoffOpenCode = handoffTargetStatus?.id === 'opencode' ? handoffTargetStatus : undefined;
-  useZenGrantExpiry(openCode ? currentAgentStatus : handoffOpen ? handoffOpenCode : undefined);
-  const handoffKeys = handoffOpenCode && handoffModel ? namedOptions(handoffOpenCode, t('language') === 'zh', handoffModel) : [];
-  const requiresKey = !!handoffOpenCode?.models.some(m => m.id === handoffModel && !nativeLoginModel(m) && !openCodeAnonymous(m));
-  const invalidKey = handoffOpenCode && !handoffModel ? true : handoffAccount ? !handoffKeys.some(k => k.value === handoffAccount) : requiresKey;
-  const canTransferWorktree = run?.worktree?.status === 'active' && !reviewOnlyWorktree && !pendingPublication(run.worktree) &&
-    (handoffOpenCode ? handoffOpenCode.models.some(m => m.id === handoffModel && m.openCode?.workspaceTool)
-      : handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true);
+  const canTransferWorktree = run?.worktree?.status === 'active' && !pendingPublication(run.worktree) &&
+    handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true;
   const handleConfirmHandoff = async () => {
-    if (!run || live || handoffBusy || !handoffTarget || invalidKey || isOpenCodeEditWorktree(run.worktree)) return;
+    if (!run || live || handoffBusy || !handoffTarget) return;
     setHandoffBusy(true);
     setHandoffError(null);
     const res = await handoff({
       targetAgent: handoffTarget,
-      ...(handoffAccount && {accountId: handoffAccount}),
       ...(handoffModel ? { model: handoffModel } : {}),
       ...(handoffEffort ? { effort: handoffEffort } : {}),
       ...(handoffNote.trim() ? { prompt: handoffNote.trim() } : {}),
@@ -522,7 +486,7 @@ export function LocalAgentSessionInner({
     ? t(routeMethods[mode as keyof typeof routeMethods]) : undefined;
   const modelSpec = run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : undefined;
   const account = run.accountId && displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'));
-  const workspace = run.worktree ? (reviewOnlyWorktree ? t('wtReviewOnlyLabel') : 'Worktree')
+  const workspace = run.worktree ? 'Worktree'
     : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag');
   const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? run.updatedAt) - run.startedAt);
   const reviewVerdict = run.review?.status === 'reviewed'
@@ -533,24 +497,18 @@ export function LocalAgentSessionInner({
   const hasUserItemInTranscript = transcript.some(item => item.kind === 'user');
   const activeStep = transcript.some(item => item.kind === 'tool' ? item.status === 'running'
     : (item.kind === 'thinking' || item.kind === 'message') && item.streaming);
-  const currentAgentModels = nativeOpenCodeRun ? [] : currentAgentStatus?.models.filter(m => !openCode ||
-    (!nativeLoginModel(m) && (!isPaidZenModel(m) || (!live && m.id === run.model && m.id === run.cliModel)) &&
-      availableModelEfforts(currentAgentStatus, m, run.accountId))) ?? [];
+  const currentAgentModels = currentAgentStatus?.models.filter(m =>
+    Boolean(availableModelEfforts(currentAgentStatus, m, run.accountId))) ?? [];
   const activeModelId = selectedModel || run.model || '';
   const activeModelEntry = currentAgentModels.find(m => m.id === activeModelId);
   const currentEfforts = activeModelEntry?.efforts ?? [];
 
   const readyHandoffAgents = agentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
-  const handoffModels = handoffTargetStatus?.models.filter(m => !handoffOpenCode || (nativeLoginModel(m) && openCodeAccess(handoffOpenCode, m))) ?? [];
+  const handoffModels = handoffTargetStatus?.models ?? [];
   const handoffModelEntry = handoffModels.find(m => m.id === handoffModel);
   const handoffEfforts = handoffModelEntry?.efforts ?? [];
   const queuedPrompts = run.queuedPrompts ?? [];
-  const checkingLogin = nativeOpenCodeRun && sameOrigin && !nativeAllowed &&
-    (discovery.busy || (!discovery.agents && !discovery.error) || (savedOpenCodeEnabled && !loginState.loaded) || loginState.busy) &&
-    (live || (run.canResume && run.phase === 'completed' &&
-      !!run.threadId && run.threadId === run.evidence?.threadId));
-  const showComposer = !directOpenCode && !reviewOnlyWorktree &&
-    (effectiveCanResume || checkingLogin || (live && (!nativeOpenCodeRun || nativeAllowed)));
+  const showComposer = effectiveCanResume || live;
   const worktreeDiff = review.diffData;
 
   const inspector = run.worktree ? (
@@ -593,7 +551,7 @@ export function LocalAgentSessionInner({
           <span className="dtr-sv-dot" role="img" aria-label={phaseLabel(run.phase, t, run.receipt)} data-state={runDotState(run.phase, run.receipt)} />
           <span className="dtr-sv-title" title={run.description}>{run.sessionTitle || run.description}</span>
           <div className="dtr-sv-actions">
-            {!live && !reviewOnlyWorktree && readyHandoffAgents.length > 0 && (
+            {!live && readyHandoffAgents.length > 0 && (
               <button
                 type="button"
                 className="dtr-sv-btn"
@@ -651,9 +609,8 @@ export function LocalAgentSessionInner({
             <div className="oct-routing-tray oct-session-meta">
               <p>{[phaseLabel(run.phase, t, run.receipt), agentName, modelSpec, workspace].filter(Boolean).join(' · ')}</p>
               {(parentSessionTitle || run.sessionId) && <p>{t('octopusParentSession')} · {parentSessionTitle || run.sessionId}</p>}
-              {account && <p>{t(openCode ? 'routeLegacyBinding' : 'octopusAccount')} · {account}</p>}
+              {account && <p>{t('octopusAccount')} · {account}</p>}
               {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
-              <RouteEvidence decision={run.routeDecision} t={t} />
               {run.background && <p>{t('localAgentsBackgroundTag')}</p>}
               {reviewVerdict && <p>✓ {reviewVerdict}{run.review?.reviewer ? ` (${run.review.reviewer})` : ''}</p>}
               {(worktreeDiff || run.evidence?.changedFiles) && <p>{t('octopusFileCount', { count: worktreeDiff?.files.length ?? run.evidence?.changedFiles?.length ?? 0 })}</p>}
@@ -670,7 +627,7 @@ export function LocalAgentSessionInner({
 
       </div>
 
-      {handoffOpen && !live && !reviewOnlyWorktree && (
+      {handoffOpen && !live && (
         <div className="dtr-sv-handoff-bar">
           <div className="dtr-sv-wt-row" style={{ fontWeight: 550 }}>
             <span>{t('localAgentsHandoffTitle')}</span>
@@ -690,7 +647,6 @@ export function LocalAgentSessionInner({
                 setHandoffShareWorktree(false);
                 setHandoffApproval('');
                 setHandoffModel('');
-                setHandoffAccount('');
                 setHandoffEffort('');
               }}
               options={agentStatuses.map(({ id, label, enabled }) => ({
@@ -705,8 +661,7 @@ export function LocalAgentSessionInner({
               variant="inline"
               size="sm"
               minMenuWidth={240}
-              searchable={handoffOpenCode ? true : 'auto'}
-              allGroupsLabel={handoffOpenCode && t('routeAllProviders')}
+              searchable="auto"
               searchPlaceholder={t('searchModels')}
               emptyText={t('noModels')}
               aria-label={t('localAgentsModelLabel')}
@@ -719,21 +674,11 @@ export function LocalAgentSessionInner({
                 { value: '', label: t('localAgentsHandoffModelAuto') },
                 ...handoffModels.map(m => ({
                   value: m.id,
-                  label: handoffOpenCode ? m.id : m.label,
-                  group: handoffOpenCode && m.id.split('/')[0],
-                  detail: handoffOpenCode ? openCodeModelDetail(m,t) : m.label === m.id ? undefined : m.id,
+                  label: m.label,
+                  detail: m.label === m.id ? undefined : m.id,
                 })),
               ]}
             />
-
-            {(handoffKeys.length > 0 || invalidKey) && <OctopusSelect
-              variant="inline" size="sm" aria-label={t('routeLegacyBinding')} aria-invalid={invalidKey}
-              value={handoffAccount} onChange={setHandoffAccount} disabled={handoffBusy}
-              missingLabel={t('routeStaleBinding')}
-              options={[
-                {value:'', disabled:requiresKey, label:requiresKey ? t(handoffKeys.length ? 'routeNeedsAccount' : 'routeNoAccount') : t('routeKeylessDefault')},
-                ...handoffKeys,
-              ]}/>}
             {handoffModel && handoffEfforts.length > 0 && (
               <OctopusSelect
                 className="dtr-sv-select"
@@ -786,7 +731,7 @@ export function LocalAgentSessionInner({
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-primary"
-              disabled={handoffBusy || !handoffTarget || invalidKey}
+              disabled={handoffBusy || !handoffTarget}
               onClick={() => { void handleConfirmHandoff(); }}
             >
               {handoffBusy ? t('localAgentsHandoffBusy') : t('localAgentsHandoffConfirm')}
@@ -929,7 +874,7 @@ export function LocalAgentSessionInner({
                   <button
                     type="button"
                     className="dtr-sv-btn"
-                    disabled={openCode || steering}
+                    disabled={steering}
                     onClick={() => { void handleSteerNow(item.prompt, item.id, item.model, item.effort, item.images); }}
                   >
                     {t('localAgentsQueueSteer')}
@@ -986,16 +931,13 @@ export function LocalAgentSessionInner({
                   variant="compact"
                   size="sm"
                   minMenuWidth={250}
-                  searchable={openCode ? true : 'auto'}
-                  allGroupsLabel={openCode ? t('routeAllProviders') : undefined}
+                  searchable="auto"
                   searchPlaceholder={t('searchModels')}
                   emptyText={t('noModels')}
                   aria-label={t('localAgentsModelLabel')}
                   value={selectedModel}
                   onChange={next => {
                     setSelectedModel(next);
-                    setPaidResume(openCode && run.accountId && currentAgentModels.some(m => m.id === next && isPaidZenModel(m))
-                      ? { runId: run.runId, accountId: run.accountId, model: next, turn: run.turns ?? 1 } : undefined);
                     setSelectedEffort('');
                   }}
                   options={[
@@ -1006,11 +948,8 @@ export function LocalAgentSessionInner({
                     },
                     ...currentAgentModels.map(m => ({
                       value: m.id,
-                      label: openCode ? m.id : m.label,
-                      group: openCode ? m.id.split('/')[0] : undefined,
-                      detail: openCode ? [openCodeModelDetail(m,t,!!run.accountId), isPaidZenModel(m) && run.accountId &&
-                        displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'))].filter(Boolean).join(' · ')
-                        : m.label === m.id ? undefined : m.id,
+                      label: m.label,
+                      detail: m.label === m.id ? undefined : m.id,
                     })),
                   ]}
                 />
@@ -1045,7 +984,7 @@ export function LocalAgentSessionInner({
                   <button aria-label={sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')} title={sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}
                     type="button"
                     className="dtr-sv-btn dtr-sv-btn-primary"
-                    disabled={checkingLogin || sending || steering || readingImages || (!draft.trim() && !images.length)}
+                    disabled={sending || steering || readingImages || (!draft.trim() && !images.length)}
                     onClick={() => { void handleSendFollowUp(); }}
                   >
                     <span className="dtr-send-label">{sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}</span><SendArrow/>
@@ -1054,9 +993,7 @@ export function LocalAgentSessionInner({
                     type="button"
                     className="dtr-sv-btn"
                     aria-label={steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}
-                    title={openCode ? (t('language') === 'zh'
-                      ? '在本轮下一次模型调用前补充文字。若本轮已结束，不会自动重发。'
-                      : 'Send text before the next model call in this turn. No automatic retry if the turn ends.') : t('localAgentsQueueSteer')}
+                    title={t('localAgentsQueueSteer')}
                     disabled={!canSteer || sending || steering || readingImages || (!draft.trim() && !images.length)}
                     onClick={() => { void handleSteerNow(); }}
                   >
@@ -1068,7 +1005,7 @@ export function LocalAgentSessionInner({
                 <button aria-label={sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')} title={sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-primary"
-                  disabled={checkingLogin || sending || readingImages || (!draft.trim() && !images.length)}
+                  disabled={sending || readingImages || (!draft.trim() && !images.length)}
                   onClick={() => { void handleSendFollowUp(); }}
                 >
                   <span className="dtr-send-label">{sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}</span><SendArrow/>
@@ -1089,8 +1026,6 @@ export function LocalAgentSessionInner({
                 : run.phase === 'killed'
                   ? t('localAgentsFooterKilled')
                   : t('localAgentsFooterFailed')}
-            {directOpenCode && ' · ' + t('ocDirectEnd')}
-            {nativeOpenCodeRun && !reviewOnlyWorktree && !live && !effectiveCanResume && ' · ' + t('ocNativeNoResume')}
           </span>
           {run.threadId && (
             <span className="dtr-sv-status-detail" title={run.threadId}>

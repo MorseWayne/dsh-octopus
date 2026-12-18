@@ -1,9 +1,8 @@
-import { assertNativePublicationSettled, validateNativeCheckout } from "../opencode-native-worktree.ts";
 import { closeSync, constants, openSync, readSync, existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, join, posix, resolve, sep, win32 } from "node:path";
 import { safeSlice, type LocalAgentDiffFile, type LocalAgentDiffResponse, type LocalAgentFileDiffResponse, type LocalAgentWorktreeInfo } from "../../../core/local-agent-runs.ts";
 import { isGeneratedDiffPath } from "../../../core/diff-view-model.ts";
-import { execFileAsync, MAX_DIFF_CHARS, MAX_SINGLE_FILE_DIFF_CHARS, MAX_SINGLE_FILE_DIFF_FORCE_CHARS, MAX_UNTRACKED_FILE_BYTES, MAX_UNTRACKED_FORCE_BYTES, GIT_TIMEOUT_MS, runGit, runGitCheckIgnore, isWithinRoot, nativeGitEnv, nativeGitFlags, runNativeGit, verifyManagedWorktree } from "./git-primitives.ts";
+import { execFileAsync, MAX_DIFF_CHARS, MAX_SINGLE_FILE_DIFF_CHARS, MAX_SINGLE_FILE_DIFF_FORCE_CHARS, MAX_UNTRACKED_FILE_BYTES, MAX_UNTRACKED_FORCE_BYTES, GIT_TIMEOUT_MS, runGit, runGitCheckIgnore, isWithinRoot } from "./git-primitives.ts";
 
 function parseNameStatusCode(code: string): LocalAgentDiffFile['status'] {
   const c = code.charAt(0).toUpperCase();
@@ -138,14 +137,11 @@ function inspectUntracked(root: string, path: string, byteLimit: number, patch: 
   return { file, diff, tooLarge, missing };
 }
 
-async function trackedPatch(root: string, base: string, paths: string[], limit: number, native = false) {
+async function trackedPatch(root: string, base: string, paths: string[], limit: number) {
   const args = ['-c', 'core.quotepath=false', '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', base, '--', ...paths];
   let patch: string;
   try {
-    patch = (await execFileAsync(native ? '/usr/bin/git' : 'git',
-      native ? [...nativeGitFlags, ...args.slice(0, 4), '--no-textconv', ...args.slice(4)] : args,
-      { cwd: root, ...(native && { env: nativeGitEnv }), timeout: GIT_TIMEOUT_MS,
-      encoding: 'utf8', maxBuffer: 4 * (limit + 1) })).stdout;
+    patch = (await execFileAsync('git', args, { cwd: root, timeout: GIT_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 4 * (limit + 1) })).stdout;
   } catch (err) {
     const failure = err as NodeJS.ErrnoException & { stdout: string };
     if (failure.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw err;
@@ -181,23 +177,15 @@ export async function collectChangeManifest(
 export async function getLocalAgentWorktreeDiff(
   runId: string, info: LocalAgentWorktreeInfo, options: { mode?: 'summary' | 'full' } = {},
 ): Promise<LocalAgentDiffResponse> {
-  const publication = assertNativePublicationSettled(info);
   const mode = options.mode ?? 'full';
   const result: LocalAgentDiffResponse = { runId, worktree: { ...info }, files: [], diff: '', truncated: false, hasChanges: false, mode };
   if (info.status !== 'active' || !existsSync(info.path)) return result;
-  if (info.openCodeNative) {
-    await verifyManagedWorktree(info);
-    await validateNativeCheckout(info);
-  }
   const base = info.baselineCommit || info.baseCommit;
   const files = await collectChangeManifest(info.path, base,
-    args => info.openCodeNative ? runNativeGit(info.path, args) : runGit(info.path, args), () => activeLinkedSymlinks(info));
+    args => runGit(info.path, args), () => activeLinkedSymlinks(info));
   result.files = files.sort((a, b) => a.path.localeCompare(b.path));
   result.hasChanges = result.files.length > 0;
-  if (mode === 'summary') {
-    assertNativePublicationSettled(info, publication);
-    return result;
-  }
+  if (mode === 'summary') return result;
 
   // Batch tracked paths, spending the shared legacy budget on source (including untracked source) first.
   for (const generated of [false, true]) {
@@ -205,7 +193,7 @@ export async function getLocalAgentWorktreeDiff(
     const tracked = group.filter(file => file.status !== 'untracked');
     for (let i = 0; i < tracked.length && !result.truncated; i += 64) {
       const paths = tracked.slice(i, i + 64).flatMap(file => file.oldPath ? [file.oldPath, file.path] : [file.path]);
-      const part = await trackedPatch(info.path, base, paths, MAX_DIFF_CHARS - result.diff.length, info.openCodeNative);
+      const part = await trackedPatch(info.path, base, paths, MAX_DIFF_CHARS - result.diff.length);
       result.diff += part.diff;
       result.truncated = part.truncated;
     }
@@ -221,19 +209,13 @@ export async function getLocalAgentWorktreeDiff(
     if (result.truncated) break;
   }
   if (result.truncated) result.diff += `\n… (diff truncated at ${MAX_DIFF_CHARS} chars)`;
-  assertNativePublicationSettled(info, publication);
   return result;
 }
 
 async function readFileDiff(info: LocalAgentWorktreeInfo, base: string, path: string, force: boolean): Promise<Omit<LocalAgentFileDiffResponse, 'runId'>> {
-  assertNativePublicationSettled(info);
   const missing = { path, status: 'modified' as const, additions: 0, deletions: 0, diff: '', binary: false, truncated: false, missing: true };
   if (info.status !== 'active' || !existsSync(info.path) || activeLinkedSymlinks(info).has(path)) return missing;
-  if (info.openCodeNative) {
-    await verifyManagedWorktree(info);
-    await validateNativeCheckout(info);
-  }
-  const git = (args: string[]) => (info.openCodeNative ? runNativeGit : runGit)(info.path, ['--literal-pathspecs', ...args]);
+  const git = (args: string[]) => runGit(info.path, ['--literal-pathspecs', ...args]);
   const others = await git(['ls-files', '--others', '--exclude-standard', '-z', '--', path]);
   const limit = force ? MAX_SINGLE_FILE_DIFF_FORCE_CHARS : MAX_SINGLE_FILE_DIFF_CHARS;
   if (others.stdout.split('\0').includes(path)) {
@@ -252,7 +234,7 @@ async function readFileDiff(info: LocalAgentWorktreeInfo, base: string, path: st
   const paths = file.oldPath ? [file.oldPath, path] : [path];
   const [stats, patch] = await Promise.all([
     git(['diff', '--numstat', '-z', base, '--', ...paths]),
-    trackedPatch(info.path, base, paths, limit, info.openCodeNative),
+    trackedPatch(info.path, base, paths, limit),
   ]);
   applyNumstat(files, stats.stdout);
   return { ...file, ...patch, binary: !!file.binary, tooLarge: patch.truncated };
@@ -263,17 +245,15 @@ const inFlightFileDiffs = new Map<string, ReturnType<typeof readFileDiff>>();
 export async function getLocalAgentWorktreeFileDiff(
   runId: string, info: LocalAgentWorktreeInfo, filePath: string, options: { force?: boolean } = {},
 ): Promise<LocalAgentFileDiffResponse> {
-  const publication = assertNativePublicationSettled(info);
   const path = normalizeDiffPath(info.path, filePath);
   const base = info.baselineCommit || info.baseCommit;
   const force = options.force === true;
-  const key = JSON.stringify([info.path, base, path, force, publication]);
+  const key = JSON.stringify([info.path, base, path, force]);
   let pending = inFlightFileDiffs.get(key);
   if (!pending) {
     pending = readFileDiff(info, base, path, force).finally(() => inFlightFileDiffs.delete(key));
     inFlightFileDiffs.set(key, pending);
   }
   const diff = await pending;
-  assertNativePublicationSettled(info, publication);
   return { runId, ...diff };
 }

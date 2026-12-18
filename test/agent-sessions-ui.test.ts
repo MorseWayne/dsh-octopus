@@ -397,10 +397,10 @@ test('current modes link to agents and historical storage controls the Codex des
     fixtures[0]!, { ...fixtures[1]!, nativeStorage: 'isolated' as const },
     { ...fixtures[2]!, accountId: 'cx-fixture' }, { ...fixtures[3]!, threadId: 'invalid' },
   ];
-  const h = await harness(ctx, 'en', rows, { codexSessionStorage: 'isolated', opencodeSessionStorage: 'shared' });
+  const h = await harness(ctx, 'en', rows, { codexSessionStorage: 'isolated' });
   const html = h.render().html;
   assert.match(html, /Codex<\/strong> Isolated/);
-  assert.match(html, /OpenCode<\/strong> Shared/);
+  assert.doesNotMatch(html, /OpenCode<\/strong>/);
   assert.doesNotMatch(html, /Auto-archive/);
   assert.equal(html.match(/data-tone="isolated"/g)?.length, 1);
   for (const row of rows) {
@@ -415,7 +415,7 @@ test('current modes link to agents and historical storage controls the Codex des
 test('standalone sessions show isolated storage by default', async ctx => {
   const h = await harness(ctx);
   assert.match(h.render().html, /Codex<\/strong> Isolated/);
-  assert.match(h.render().html, /OpenCode<\/strong> Isolated/);
+  assert.doesNotMatch(h.render().html, /OpenCode<\/strong>/);
   h.click('Delete First');
   assert.equal(h.control(h.t('sessionCleanupLabel'), 'picker').value, 'archive');
   assert.match(h.render().html, /Archive linked Codex threads and permanently delete/);
@@ -466,12 +466,11 @@ test('only eligible targets show the native cleanup selector, including after fo
     nativeCleanup: 'none', force: false });
 });
 
-test('Chinese mode summary, OpenCode delete warning and failure receipt use localized copy', async ctx => {
-  const h = await harness(ctx, 'zh', [{ ...fixtures[0]!, agent: 'opencode', nativeStorage: 'isolated' }],
-    { codexSessionStorage: 'shared', opencodeSessionStorage: 'isolated', nativeCleanupOnForget: 'none' },
+test('Chinese mode summary, AGY delete warning and failure receipt use localized copy', async ctx => {
+  const h = await harness(ctx, 'zh', [{ ...fixtures[0]!, agent: 'agy' }],
+    { codexSessionStorage: 'shared', nativeCleanupOnForget: 'none' },
     [{ archived: 0, deleted: 0, failed: 1, unsupported: 0, skipped: 0 }]);
   assert.match(h.render().html, /共享 · 自动归档/);
-  assert.match(h.render().html, /OpenCode<\/strong> 独立隔离/);
   h.click(h.t('sessionDeleteRow', { name: 'First' }));
   assert.match(h.render().html, /保留外部原生会话/);
   h.pick('外部原生会话处理方式', 'delete');
@@ -499,19 +498,16 @@ for (const locale of ['en', 'zh'] as const) test(locale + ' storage settings are
   const control = (label: string, tag = 'picker') => render().controls.find(c => c.tag === tag && c.props['aria-label'] === label)!.props;
   const html = render().html;
   assert.ok(html.indexOf('dtr-session-storage') >= 0 && html.indexOf('dtr-session-storage') < html.indexOf('dtr-advanced'));
-  assert.ok(html.includes(t('sessionCodexIsolatedHint')) && html.includes(t('sessionOpenCodeIsolatedHint')));
+  assert.ok(html.includes(t('sessionCodexIsolatedHint')));
   assert.ok(html.includes(t('sessionCodexManagedHint')));
-  assert.ok(html.includes('SQLite'));
+  assert.doesNotMatch(html, /opencodeSessionStorage/);
   const prefix = () => render().controls.find(c => c.props.id === 'test-codex-prefix')!.props;
   assert.equal(prefix().value, '🐙');
   prefix().onChange({ currentTarget: { value: '' } });
-  for (const field of ['sessionCodexStorage', 'sessionOpenCodeStorage'] as const) {
-    assert.equal(control(t(field)).value, 'isolated');
-    control(t(field)).onChange('shared');
-  }
+  assert.equal(control(t('sessionCodexStorage')).value, 'isolated');
+  control(t('sessionCodexStorage')).onChange('shared');
   assert.ok(render().html.includes(t('sessionCodexSharedHint')));
-  assert.ok(render().html.includes(t('sessionOpenCodeSharedHint')));
-  for (const inheritField of ['sessionInheritCodex', 'sessionInheritAgy', 'sessionInheritOpenCode'] as const) {
+  for (const inheritField of ['sessionInheritCodex', 'sessionInheritAgy'] as const) {
     assert.equal(control(t(inheritField), 'input').checked, true);
   }
   const toggle = control(t('sessionAutoArchive'), 'input');
@@ -521,10 +517,10 @@ for (const locale of ['en', 'zh'] as const) test(locale + ' storage settings are
   control(t('sessionCleanupDefault')).onChange('delete');
   assert.ok(render().html.includes(t('sessionCleanupDeleteHint')));
   assert.deepEqual({ ...localAgents }, { ...savedAgents, codexTitlePrefix: '', codexSessionStorage: 'shared',
-    opencodeSessionStorage: 'shared', codexAutoArchive: false, nativeCleanupOnForget: 'delete' });
+    codexAutoArchive: false, nativeCleanupOnForget: 'delete' });
   const locked = render(true).controls;
-  for (const id of ['test-codex-prefix', 'test-auto-archive', 'test-codexSessionStorage', 'test-opencodeSessionStorage',
-    'test-codexInheritHostConfig', 'test-agyInheritHostConfig', 'test-opencodeInheritHostConfig']) {
+  for (const id of ['test-codex-prefix', 'test-auto-archive', 'test-codexSessionStorage',
+    'test-codexInheritHostConfig', 'test-agyInheritHostConfig']) {
     assert.ok(locked.find(c => c.props.id === id)?.props.disabled, id);
   }
   assert.ok(locked.find(c => c.props['aria-label'] === t('sessionCleanupDefault'))?.props.disabled);
@@ -554,7 +550,7 @@ test('Workbench passes saved storage to Sessions and describes the configured cl
   ctx.after(() => { unsubscribe(); unbind(); h.resetHooks(); });
   await ctx.waitFor(() => assert.equal(channel.getSnapshot().runs.length, 1));
   const config = { ...h.exports.createDefaultRoutingConfig(), localAgents: {
-    ...createDefaultLocalAgentsConfig(), opencodeSessionStorage: 'isolated', nativeCleanupOnForget: 'delete',
+    ...createDefaultLocalAgentsConfig(), codexSessionStorage: 'shared', nativeCleanupOnForget: 'delete',
   } };
   const render = () => h.render(h.exports.OctopusWorkbench, { t, config, renderEditor: () => null });
   const click = (label: string) => {
@@ -570,5 +566,5 @@ test('Workbench passes saved storage to Sessions and describes the configured cl
   assert.ok(render().html.includes(t('sessionCleanupNoneHint')));
   click(t('octopusClose'));
   h.exports.openWorkbench('sessions');
-  assert.match(render().html, /OpenCode<\/strong> Isolated/);
+  assert.match(render().html, /Codex<\/strong> Shared/);
 });

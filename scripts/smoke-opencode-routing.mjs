@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { NativeHarness, safeRouting } from '../test/helpers.ts';
-import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { createDefaultLocalAgentsConfig, createOpenCodeGenericAcpConfig } from '../src/core/local-agents.ts';
 
 const mode = process.argv[2];
 const modes = ['--probe', '--live', '--bridge-denial'];
@@ -36,6 +36,7 @@ async function run() {
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
   local.agents.codex.enabled = local.agents.agy.enabled = false;
   local.agents.opencode = { enabled: true, ...(mode === '--bridge-denial' && { command: '/nonexistent/octopus-smoke-opencode' }) };
+  local.customAcpAgents = [createOpenCodeGenericAcpConfig(local.agents.opencode.command)];
   const host = await NativeHarness.create({routing});
   try {
     const cwd = join(host.directory, 'synthetic-project');
@@ -47,28 +48,24 @@ async function run() {
       constraints: { requiresStrictReadOnly: true }, run_in_background: false };
     if (mode === '--bridge-denial') {
       await expectRefusal(nativeCall(host, owner, 'local_agent_delegate', {
-        ...args, cwd, prompt: 'Read the board', constraints: { requiresMcpBridge: true },
-      }), /opencode_denied/);
+        ...args, cwd, prompt: 'Read the board', sharedContext: true,
+      }), /sharedContext|Unsupported|not allowed/);
       console.log('PASS: retired board bridge refused before discovery.');
       return;
     }
-    await probe(host, owner);
+    await probe(host, owner, mode === '--live' ? model : undefined);
     if (mode === '--live') await witnessContinuation(host, owner, cwd, args);
   } finally { await host.close(); }
 }
 
-async function probe(host, owner, selectedModel = model) {
+async function probe(host, owner, selectedModel) {
   stage = 'OpenCode sandbox probe';
   const status = await nativeCall(host, owner, 'local_agent_status', { refresh: true });
   const open = status.agents.find(({ id }) => id === 'opencode');
   check(open?.enabled && open.available, safeFailure(new Error(open?.error ?? '')));
-  check(open.models.some(({ id }) => id === selectedModel), 'Anonymous model missing from the catalog: ' + selectedModel);
-  const httpListed = open.manifest?.supportsMcpBridge?.includes('http');
-  console.log(`Native delegate registered; OpenCode ${open.version ?? ''} catalog advertises ${selectedModel} (${open.models.length} models).`);
-  // The production discovery adapter adds HTTP only after a separate sandbox observes initialize/tools/list.
-  console.log(httpListed ? 'OpenCode sandbox probe completed HTTP initialize and tools/list [probe].'
-    : 'OpenCode sandbox probe did not verify HTTP tools/list.');
-
+  check(open.models?.length, 'No models available via ACP');
+  if (selectedModel) check(open.models.some(({ id }) => id === selectedModel), 'Requested model missing from the catalog');
+  console.log(`OpenCode ${open.version ?? ''} advertised ${open.models.length} models via ACP. HTTP MCP advertised: ${open.verifiedMcpBridge === 'http'}.`);
 }
 
 // Use the same DSH batch pipeline and declaration snapshot as a model step. A
@@ -125,9 +122,7 @@ function safeFailure(error) {
   if (/Untrusted OpenCode runtime file: \/usr\/bin\/bwrap\b/.test(detail)) return '/usr/bin/bwrap failed the production trust check';
   if (/OpenCode sandbox\/ACP exited .*bwrap:/.test(detail)) return 'The OS refused to start the inner OpenCode bubblewrap sandbox';
   if (/listen EPERM|listen EACCES/.test(detail)) return 'The OS blocked the local MCP listener';
-  if (/OpenCode requires Linux x86-64/.test(detail)) return 'OpenCode requires Linux x86-64';
   if (/Configured opencode executable|CLI not detected/.test(detail)) return 'OpenCode executable unavailable';
-  if (/OpenCode ACP requires version 2.5.1 and protocol 1/.test(detail)) return 'OpenCode ACP did not advertise version 2.5.1 and protocol 1';
   if (/Requested OpenCode model unavailable|OpenCode did not confirm the requested model|No supported anonymous OpenCode model/.test(detail))
     return 'OpenCode did not advertise or confirm the required model';
   if (/handshake failed|HTTP MCP transport unavailable/.test(detail)) return 'OpenCode HTTP MCP handshake failed';

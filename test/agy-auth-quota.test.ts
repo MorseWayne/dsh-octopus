@@ -553,3 +553,50 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
     'unverified',
   );
 });
+
+test('only upstream location errors suspend the affected AGY account, and manual resets clear the status', t => {
+  const accounts = new MultiAccountPool({ accounts: [{ id: 'one' }, { id: 'two' }] });
+  const config = resolveConfig({ enabled: true, geoFenceMode: 'block' });
+  const pool = new AcpSessionPool({
+    accountProvider: accounts,
+    getConfig: () => config,
+    resolveBin: () => peer,
+    readPolicy: () => ({ sessionId: 'fixture', workspaceRoot: tmpdir(), mode: 'read-only', approval: 'never', preset: 'custom' }),
+    prepareArgv: async argv => argv,
+  });
+  t.after(() => pool.dispose());
+  const status = (id: string) => pool.getAccountHealthSnapshots().find(item => item.id === id)?.egress;
+  const rejected = new Error('400 FAILED_PRECONDITION: User location is not supported for the API use.');
+  pool.reportAccountFailure('one', 'model', new Error('400 invalid input'));
+  assert.equal(status('one'), undefined);
+  pool.reportAccountFailure('one', 'model', rejected);
+  const observation = status('one')!;
+  assert.equal(observation.probeSource, 'runtime-400');
+  assert.equal(observation.expiresAt - observation.checkedAt, 60_000);
+  assert.equal(observation.country, null);
+  assert.equal(observation.ipMasked, null);
+  assert.equal(status('two'), undefined);
+  pool.clearAccountCooldown('one');
+  assert.equal(status('one'), undefined);
+  pool.reportAccountFailure('one', 'model', rejected);
+  config.geoFenceMode = 'warn';
+  pool.onGeoPolicyChanged();
+  assert.equal(status('one'), undefined);
+  pool.reportAccountFailure('two', 'model', rejected);
+  assert.equal(status('two'), undefined);
+});
+
+test('quota transport keeps authorization on approved Google endpoints, limits responses and refuses redirects', async t => {
+  const { fetchViaEnvProxy } = await import('../src/adapter/engines/agy/runtime/env-http-fetch.ts');
+  const headers = { Authorization: 'Bearer fixture' };
+  const url = 'https://www.googleapis.com/oauth2/v2/userinfo';
+  const mock = t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    assert.equal(init.redirect, 'manual');
+    return new Response('fixture', { status: 302, headers: { Location: 'https://example.invalid' } });
+  });
+  await assert.rejects(fetchViaEnvProxy({ url: url + '/other', headers }), /不允许/);
+  assert.equal(mock.mock.callCount(), 0);
+  assert.deepEqual(await fetchViaEnvProxy({ url, headers }), { statusCode: 302, body: 'fixture' });
+  assert.equal(mock.mock.callCount(), 1);
+  await assert.rejects(fetchViaEnvProxy({ url, headers, maxBytes: 3 }), /大小上限/);
+});

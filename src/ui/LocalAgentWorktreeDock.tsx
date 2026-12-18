@@ -4,7 +4,7 @@ import { canOpenLocalAgentRunInSidebar, discardLocalAgentWorktree, openLocalAgen
 import { ManualMergeButton } from './ManualMerge.tsx';
 import { pendingFor, pendingMerges, subscribePending } from './pending-merge.ts';
 import { WorktreeHistory, worktreeHistoryStyles } from './WorktreeMergeNotice.tsx';
-import { getActiveWorktreeAction, hasPendingWorktree, hasReviewOnlyWorktree, isOpenCodeEditWorktree, manualMergeBlockCopy,
+import { getActiveWorktreeAction, hasPendingWorktree, manualMergeBlockCopy,
   manualMergeBlockReason, releaseWorktreeAction, subscribeWorktreeAction, tryAcquireWorktreeAction } from './worktree-state.ts';
 import type { Translate } from './settings-copy.ts';
 
@@ -545,17 +545,16 @@ function TrashIcon() {
   );
 }
 
-export function WorktreeActions({ run, t, discard = false, disabled = false, reviewOnlyLabel = true, onView }: {
-  run: PendingRun; t: Translate; discard?: boolean; disabled?: boolean; reviewOnlyLabel?: boolean; onView?: () => void;
+export function WorktreeActions({ run, t, discard = false, disabled = false, onView }: {
+  run: PendingRun; t: Translate; discard?: boolean; disabled?: boolean; onView?: () => void;
 }) {
   const read = () => getActiveWorktreeAction(run.runId);
   const busy = React.useSyncExternalStore(subscribeWorktreeAction, read, read);
   React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
   const [confirm, setConfirm] = React.useState(false);
   const [error, setError] = React.useState('');
-  const reviewOnly = isOpenCodeEditWorktree(run.worktree);
   const pending = pendingFor(run);
-  const blockReason = !reviewOnly && !pending ? manualMergeBlockReason(run) : undefined;
+  const blockReason = !pending ? manualMergeBlockReason(run) : undefined;
   const blockInfo = blockReason ? manualMergeBlockCopy(blockReason, run, t) : undefined;
   const locked = disabled || !!busy || pendingPublication(run.worktree) || !!run.queuedPrompts?.length;
   const discardPrompt = t('wtDiscardPrompt', { branch: run.worktree.branch });
@@ -573,7 +572,6 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, rev
   };
   return <>
     <div className="wt-actions" aria-busy={!!busy}>
-      {reviewOnly && reviewOnlyLabel && <span className="wt-pill" data-review-only="true">{t('wtReviewOnlyLabel')}</span>}
       {confirm ? <div className="wt-confirm-group">
         <span className="wt-confirm-prompt" title={discardPrompt}>{discardPrompt}</span>
         <button type="button" className="wt-destructive" disabled={locked} onClick={() => void remove()}>
@@ -583,10 +581,10 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, rev
           <span>{t('localAgentsWorktreeCancel')}</span>
         </button>
       </div> : <>
-        {(!reviewOnly || run.phase === 'completed') && <button type="button" className="wt-view"
+        <button type="button" className="wt-view"
           disabled={!onView && !canOpenLocalAgentRunInSidebar()} onClick={onView ?? (() => openLocalAgentRunInSidebar(run.runId, 'diff'))}>
           <DiffIcon /><span>{t('wtViewDiff')}</span>
-        </button>}
+        </button>
         <ManualMergeButton run={run} t={t} className="wt-merge" disabled={locked} icon={<MergeIcon />}/>
         {blockInfo && (
           <span
@@ -598,7 +596,7 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, rev
             {blockInfo.label}
           </span>
         )}
-        {(discard || reviewOnly || run.worktree.openCodeNative) && <button type="button" className="wt-discard" disabled={locked}
+        {discard && <button type="button" className="wt-discard" disabled={locked}
           onClick={() => setConfirm(true)}>
           <TrashIcon /><span>{t(busy === 'discard' ? 'octopusDeleting' : 'wtDiscard')}</span>
         </button>}
@@ -612,9 +610,8 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, rev
 function PendingWorktreeRow({ run, t, disabled, onView }: {
   run: PendingRun; t: Translate; disabled: boolean; onView?: (() => void) | undefined;
 }) {
-  const reviewOnly = isOpenCodeEditWorktree(run.worktree);
   const titleText = run.description.trim() || run.runId;
-  const canView = (!reviewOnly || run.phase === 'completed') && (!!onView || canOpenLocalAgentRunInSidebar());
+  const canView = !!onView || canOpenLocalAgentRunInSidebar();
   const openDiff = onView ?? (() => openLocalAgentRunInSidebar(run.runId, 'diff'));
   const branch = run.worktree.branch || run.runId;
   const baseBranch = run.worktree.baseBranch && run.worktree.baseBranch !== branch ? run.worktree.baseBranch : '';
@@ -650,7 +647,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
 }) {
   const { runs, error } = useLocalAgentRuns(sessionId);
   const scoped = runs.filter(r => r.sessionId === sessionId && !r.sessionArchived);
-  const pending = scoped.filter((r): r is PendingRun => hasPendingWorktree(r) || hasReviewOnlyWorktree(r));
+  const pending = scoped.filter(hasPendingWorktree);
   const history = scoped.filter(r => r.worktree && !pending.includes(r as PendingRun) &&
     (r.worktree.agentMerge || r.worktree.status === 'merged'));
   if (!pending.length && !history.length) return null;
@@ -661,7 +658,6 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
         className="wt-task wt-task-single"
         key={pending[0]!.runId + '/' + pending[0]!.turns}
         data-run-id={pending[0]!.runId}
-        data-review-only={isOpenCodeEditWorktree(pending[0]!.worktree) || undefined}
       >
         <PendingWorktreeRow
           run={pending[0]!}
@@ -680,8 +676,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
           </span>
           <span className="wt-panel-chev" aria-hidden="true"><ChevronIcon /></span>
         </summary>
-        <ul>{pending.map(run => <li className="wt-task" key={run.runId + '/' + run.turns} data-run-id={run.runId}
-          data-review-only={isOpenCodeEditWorktree(run.worktree) || undefined}>
+        <ul>{pending.map(run => <li className="wt-task" key={run.runId + '/' + run.turns} data-run-id={run.runId}>
           <PendingWorktreeRow
             run={run}
             t={t}

@@ -2,8 +2,6 @@ import { SCENARIO_GROUPS, scenarioRule, type ScenarioRouteRule, type EffortProfi
 import { BUILTINS, BUILTIN_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, isBuiltinId } from './categories.ts';
 import type { BuiltinId } from './categories.ts';
 import { parseLocalAgentsConfig, type LocalAgentsConfig } from './local-agents.ts';
-import { isOpenCodeModelRef } from './opencode.ts';
-import { loginModel } from './opencode-login.ts';
 import { fingerprintNormalized } from './routing-fingerprint.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
 export * from './scenario-routing.ts';
@@ -178,12 +176,7 @@ function parseEndpoint(input: unknown, path: string): RouteEndpoint {
   if (row.channel !== 'local') fail(path, 'invalid channel');
   onlyFields(row, ['channel', 'agent', 'model', 'accountId'], path);
   const agent = exactId(row.agent, 64, path);
-  let model: string;
-  if (agent === 'opencode') {
-    if (!isOpenCodeModelRef(row.model) && !(row.accountId === undefined && loginModel(row.model)))
-      fail(modelPath, 'expected an exact OpenCode model identifier');
-    model = row.model;
-  } else model = exactId(row.model, 128, modelPath);
+  const model = exactId(row.model, 200, modelPath);
   return { channel: 'local', agent, model,
     ...(row.accountId === undefined ? {} : {accountId: exactId(row.accountId, 128, path)}) };
 }
@@ -344,13 +337,11 @@ export function resolveRoutingConfig(input: unknown): RoutingConfig {
   for (const [id, rule] of Object.entries(routes)) {
     if (rule.primary?.channel !== 'dsh' && rule.fallback?.channel !== 'dsh') continue;
     const local = [rule.primary, rule.fallback].find(endpoint => endpoint?.channel === 'local');
-    // Never turn a backup that may spend on a signed-in or named account into a
-    // primary on upgrade. Keep its exact tuple visible for explicit confirmation.
-    const review = rule.primary?.channel === 'dsh' && local?.agent === 'opencode'
-      && (local.accountId !== undefined || loginModel(local.model));
     routes[id] = {
       ...(local && { primary: local }),
-      ...((!local || review) && { needsLocalTarget: true }),
+      // A former OpenCode fallback can now use a paid ACP provider. Keep it
+      // visible for confirmation instead of silently making it the primary.
+      ...((!local || rule.primary?.channel === 'dsh' && local.agent === 'opencode') && { needsLocalTarget: true }),
       ...(rule.effort && { effort: rule.effort }),
     };
   }

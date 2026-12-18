@@ -5,43 +5,34 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Agent as HttpAgent } from 'node:http';
-import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig, inheritHostConfigFor, localDiscoveryKey, parseLocalAgentsConfig, sessionStorageFor } from '../src/core/local-agents.ts';
-import { deriveExecutorDiagnostics } from '../src/core/executor-diagnostics.ts';
+import { createDefaultLocalAgentsConfig, inheritHostConfigFor, localDiscoveryKey, parseLocalAgentsConfig, sessionStorageFor } from '../src/core/local-agents.ts';
 import { isolatedHome } from '../src/adapter/sandbox/isolated-home.ts';
 import { agentHomeLayout, resolveActiveIsolatedAgent, siblingIsolatedAgentRoots } from '../src/adapter/sandbox/agent-homes.ts';
 import { codexAccountMasks } from '../src/adapter/sandbox/bwrap-masks.ts';
 import { buildIsolatedAgentEnv } from '../src/adapter/agents/cli.ts';
-import { mapOpenCodeError } from '../src/adapter/engines/opencode/dialect.ts';
 import { connectCodex } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
 import { parseCodexOAuthUrl } from '../src/core/local-agent-accounts.ts';
-import { prepareOpenCodeConfigHome, sanitizeOpenCodeHostConfig } from '../src/adapter/engines/opencode/host-config.ts';
 import { sanitizeCodexConfigToml, syncCodexHostConfig } from '../src/adapter/dsh/codex-host-config.ts';
 import { sanitizeAgySettings, syncAgyHostConfig } from '../src/adapter/engines/agy/runtime/host-config.ts';
 import { CodexAccounts } from '../src/adapter/dsh/codex-accounts.ts';
 import { codexAccountRoute } from '../src/adapter/dsh/codex-account-route.ts';
-import { openCodeProviderRoute } from '../src/adapter/dsh/opencode-account-route.ts';
-import type { ManagedService } from '../src/adapter/engines/opencode/managed-service.ts';
 
 const signal = new AbortController().signal;
 
 test('defaults use isolated storage and per-agent host config inheritance switches', () => {
   const cfg = createDefaultLocalAgentsConfig();
   assert.equal(sessionStorageFor(cfg, 'codex'), 'isolated');
-  assert.equal(sessionStorageFor(cfg, 'opencode'), 'isolated');
   assert.equal(sessionStorageFor(cfg, 'codex', 'cx-123'), 'shared');
   assert.equal(inheritHostConfigFor(cfg, 'codex'), true);
   assert.equal(inheritHostConfigFor(cfg, 'agy'), true);
-  assert.equal(inheritHostConfigFor(cfg, 'opencode'), true);
 
   const parsed = parseLocalAgentsConfig({
     ...cfg,
     codexInheritHostConfig: false,
     agyInheritHostConfig: true,
-    opencodeInheritHostConfig: false,
   });
   assert.equal(inheritHostConfigFor(parsed, 'codex'), false);
   assert.equal(inheritHostConfigFor(parsed, 'agy'), true);
-  assert.equal(inheritHostConfigFor(parsed, 'opencode'), false);
   assert.notEqual(localDiscoveryKey(parsed), localDiscoveryKey(cfg));
   assert.throws(() => parseLocalAgentsConfig({ ...cfg, codexInheritHostConfig: 'yes' }));
 });
@@ -61,47 +52,6 @@ test('isolatedHome tolerates symlinked stateDir ancestors and fixes directory mo
   const ocDir = isolatedHome(linkedState, 'opencode');
   assert.ok(ocDir.endsWith('/real-state/isolated-homes/opencode/data/opencode'));
   assert.ok(existsSync(ocDir));
-});
-
-test('OpenCode host config inheritance strips literal apiKey while keeping env refs and skills', t => {
-  const base = mkdtempSync(join(tmpdir(), 'oct-oc-cfg-'));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
-  const hostCfg = join(base, 'host-config');
-  const stateDir = join(base, 'state');
-  mkdirSync(join(hostCfg, 'opencode', 'skills'), { recursive: true });
-  writeFileSync(join(hostCfg, 'opencode', 'opencode.jsonc'), `{
-    // comment preserved cleanly
-    "model": "openai/gpt-5",
-    "providers": {
-      "custom": { "options": { "baseURL": "https://api.example.com/v1", "apiKey": "sk-literal-secret" } },
-      "envref": { "options": { "apiKey": "{env:MY_API_KEY}" } }
-    }
-  }`);
-  writeFileSync(join(hostCfg, 'opencode', 'skills', 'review.md'), '# review skill');
-  writeFileSync(join(hostCfg, 'opencode', 'auth.json'), '{"token":"never-copy"}');
-
-  const sanitized = sanitizeOpenCodeHostConfig({
-    providers: {
-      a: { apiKey: 'sk-123', options: { apiKey: 'sk-456', baseURL: 'https://x' } },
-      b: { options: { apiKey: '{env:OK_KEY}' } },
-    },
-  });
-  const providers = sanitized.providers as Record<string, Record<string, unknown>>;
-  assert.equal('apiKey' in providers.a!, false);
-  assert.equal('apiKey' in (providers.a!.options as Record<string, unknown>), false);
-  assert.equal((providers.b!.options as Record<string, unknown>).apiKey, '{env:OK_KEY}');
-
-  assert.equal(prepareOpenCodeConfigHome({ stateDir, nativeStorage: 'isolated', inheritHostConfig: false, hostConfigHome: hostCfg }), undefined);
-
-  const out = prepareOpenCodeConfigHome({ stateDir, nativeStorage: 'isolated', inheritHostConfig: true, hostConfigHome: hostCfg });
-  assert.ok(out);
-  const syncedJson = JSON.parse(readFileSync(join(out, 'opencode', 'opencode.json'), 'utf8'));
-  assert.equal(syncedJson.model, 'openai/gpt-5');
-  assert.equal(syncedJson.providers.custom.options.baseURL, 'https://api.example.com/v1');
-  assert.equal('apiKey' in syncedJson.providers.custom.options, false);
-  assert.equal(syncedJson.providers.envref.options.apiKey, '{env:MY_API_KEY}');
-  assert.equal(readFileSync(join(out, 'opencode', 'skills', 'review.md'), 'utf8'), '# review skill');
-  assert.equal(existsSync(join(out, 'opencode', 'auth.json')), false);
 });
 
 test('Codex host config inheritance syncs non-credential config and skills without touching auth.json', t => {
@@ -206,188 +156,7 @@ test('Codex isolated auth route supports status, API key storage, and logout wit
   assert.equal(changed, 2);
 });
 
-test('OpenCode provider route proxies v2 REST auth endpoints and strips credential secrets', async t => {
-  const state = {
-    keys: [] as Array<{ integrationID: string; key: string; label?: string }>,
-    activated: [] as string[],
-    removed: [] as string[],
-    oauthCompleted: false,
-    oauthCancelled: false,
-  };
-  const server = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(c as Buffer);
-    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
-    const url = req.url ?? '';
-    res.setHeader('content-type', 'application/json');
-    if (req.method === 'GET' && url === '/api/integration') {
-      res.end(JSON.stringify({
-        location: { directory: '/tmp' },
-        data: [
-          {
-            id: 'openai',
-            name: 'OpenAI',
-            methods: [
-              { type: 'key', label: 'API Key' },
-              { id: 'oauth-openai', type: 'oauth', label: 'ChatGPT OAuth' },
-            ],
-            connections: [],
-          },
-        ],
-      }));
-      return;
-    }
-    if (req.method === 'POST' && url === '/api/integration/openai/connect/key') {
-      state.keys.push({ integrationID: 'openai', key: body.key, label: body.label });
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-    if (req.method === 'POST' && url === '/api/integration/openai/connect/oauth') {
-      res.end(JSON.stringify({
-        location: { directory: '/tmp' },
-        data: {
-          attemptID: 'att_123',
-          url: 'https://auth.example.com/authorize',
-          instructions: 'Sign in in browser',
-          mode: 'code',
-          time: { created: 1, expires: Date.now() + 60_000 },
-        },
-      }));
-      return;
-    }
-    if (req.method === 'GET' && url === '/api/integration/openai/connect/oauth/att_123') {
-      res.end(JSON.stringify({
-        location: { directory: '/tmp' },
-        data: { status: state.oauthCompleted ? 'complete' : 'pending', time: { created: 1, expires: Date.now() + 60_000 } },
-      }));
-      return;
-    }
-    if (req.method === 'POST' && url === '/api/integration/openai/connect/oauth/att_123/complete') {
-      state.oauthCompleted = body.code === 'code-xyz';
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-    if (req.method === 'DELETE' && url === '/api/integration/openai/connect/oauth/att_123') {
-      state.oauthCancelled = true;
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-    if (req.method === 'GET' && url === '/api/credential') {
-      res.end(JSON.stringify({
-        data: [
-          {
-            id: 'cred_1',
-            integrationID: 'openai',
-            label: 'Work',
-            active: true,
-            value: { type: 'key', key: 'sk-super-secret-must-not-leak' },
-          },
-        ],
-      }));
-      return;
-    }
-    if (req.method === 'POST' && url === '/api/credential/cred_1/activate') {
-      state.activated.push('cred_1');
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-    if (req.method === 'DELETE' && url === '/api/credential/cred_1') {
-      state.removed.push('cred_1');
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-    res.statusCode = 404;
-    res.end('{}');
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  const agent = new HttpAgent();
-  t.after(() => {
-    agent.destroy();
-    server.close();
-  });
-
-  const managed: ManagedService = {
-    async use(_caller, run) {
-      return run({
-        cwd: '/tmp',
-        instance: 'inst',
-        version: '2.5.1',
-        pid: process.pid,
-        port: address.port,
-        authorization: 'Basic dGVzdA==',
-        agent,
-        checkOutput() {},
-        warn() {},
-      }, signal);
-    },
-    checkSettings() {},
-    dispose() {},
-  };
-
-  let authChanges = 0;
-  const route = openCodeProviderRoute(signal, undefined, () => ({}), managed, () => { authChanges++; });
-  const origin = 'https://host.test';
-  const post = (body: object) => route.fetch(new Request(origin + route.path, {
-    method: 'POST',
-    headers: { origin, host: 'host.test', 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  }));
-
-  const listed = await (await post({ action: 'listIntegrations' })).json();
-  assert.equal(listed.integrations.length, 1);
-  assert.equal(listed.integrations[0].id, 'openai');
-
-  assert.equal((await post({ action: 'connectKey', integrationID: 'openai', key: 'sk-abc', label: 'Work' })).status, 200);
-  assert.equal(state.keys.length, 1);
-  assert.equal(authChanges, 1);
-
-  const attempt = await (await post({ action: 'oauthStart', integrationID: 'openai', methodID: 'oauth-openai' })).json();
-  assert.equal(attempt.attemptID, 'att_123');
-  assert.equal((await (await post({ action: 'oauthStatus', integrationID: 'openai', attemptID: 'att_123' })).json()).status, 'pending');
-  assert.equal((await post({ action: 'oauthComplete', integrationID: 'openai', attemptID: 'att_123', code: 'code-xyz' })).status, 200);
-  assert.equal((await (await post({ action: 'oauthStatus', integrationID: 'openai', attemptID: 'att_123' })).json()).status, 'complete');
-  assert.equal((await post({ action: 'oauthCancel', integrationID: 'openai', attemptID: 'att_123' })).status, 200);
-  assert.equal(state.oauthCancelled, true);
-
-  const creds = await (await post({ action: 'listCredentials' })).json();
-  assert.deepEqual(creds.credentials, [{ id: 'cred_1', integrationID: 'openai', label: 'Work', active: true, type: 'key' }]);
-  assert.ok(!JSON.stringify(creds).includes('sk-super-secret'));
-
-  assert.equal((await post({ action: 'activateCredential', credentialID: 'cred_1' })).status, 200);
-  assert.equal((await post({ action: 'removeCredential', credentialID: 'cred_1' })).status, 200);
-  assert.deepEqual(state.activated, ['cred_1']);
-  assert.deepEqual(state.removed, ['cred_1']);
-});
-
-test('OpenCode ready probe with zero signed-in models reports empty-catalog instead of probe-failed', () => {
-  const saved = createDefaultLocalAgentsConfig();
-  saved.agents.opencode = { enabled: true };
-  const diag = deriveExecutorDiagnostics({
-    id: 'opencode',
-    savedConfig: saved,
-    status: {
-      id: 'opencode',
-      label: 'OpenCode',
-      enabled: true,
-      available: true,
-      command: '/usr/bin/opencode',
-      version: '2.5.1',
-      models: [],
-      manifest: BUILTIN_AGENT_MANIFESTS.opencode,
-      probedAt: Date.now(),
-    },
-  });
-  assert.equal(diag.state, 'empty-catalog');
-});
-
-test('codexAccountMasks allows isolated OpenCode config root alongside data root while still masking isolated Codex home', t => {
+test('codexAccountMasks masks sibling isolated homes and blocks overlapping additionalReadRoots', t => {
   const base = mkdtempSync(join(tmpdir(), 'octo-oc-mask-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const stateDir = join(base, 'state');
@@ -395,18 +164,14 @@ test('codexAccountMasks allows isolated OpenCode config root alongside data root
   mkdirSync(workspace, { recursive: true });
   const ocData = isolatedHome(stateDir, 'opencode', workspace);
   const cxHome = isolatedHome(stateDir, 'codex', workspace);
-  const ocConfig = prepareOpenCodeConfigHome({ stateDir, nativeStorage: 'isolated', inheritHostConfig: true });
-  assert.ok(ocConfig);
 
   const masks = codexAccountMasks({
     workspaceRoot: workspace,
     mode: 'read-only',
     stateDir,
     activeAccountHome: ocData,
-    additionalReadRoots: [ocConfig!],
   });
   assert.ok(masks.includes(cxHome), 'expected sibling isolated codex home to be masked');
-  assert.ok(!masks.includes(ocConfig!), 'expected active OpenCode isolated config root to remain readable');
 
   assert.throws(() => codexAccountMasks({
     workspaceRoot: workspace,
@@ -493,11 +258,6 @@ test('agent-homes layout, isolated env builder, and honest OpenCode error mappin
   assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
   assert.equal(env.OPENCODE_DB, undefined);
   assert.equal(env.XDG_CONFIG_HOME, undefined);
-
-  // Unknown internal errors must NOT be mislabeled as opencode_sandbox ("隔离不足").
-  assert.equal(mapOpenCodeError(new Error('unexpected JSON parse failure')).code, 'opencode_probe_error');
-  assert.equal(mapOpenCodeError(new Error('Agent launch path overlaps isolated storage')).code, 'opencode_workspace');
-  assert.equal(mapOpenCodeError(new Error('bwrap: setting up uid map failed')).code, 'opencode_sandbox');
 });
 
 test('Codex OAuth login supports remote callback paste-relay without SSRF', async t => {
@@ -705,15 +465,12 @@ rl.on('line', line => {
   await mgr2.status(started.operationId, true);
 });
 
-test('Batch 2 regressions: atomic host-config sync, safe symlinks, whitelist sanitization, unified env, and AGY/OpenCode fixes', async t => {
+test('Batch 2 regressions: atomic host-config sync, safe symlinks, whitelist sanitization, unified env, and AGY fixes', async t => {
   const { symlinkSync, existsSync } = await import('node:fs');
   const { sanitizeCodexConfigToml, syncCodexHostConfig } = await import('../src/adapter/dsh/codex-host-config.ts');
-  const { sanitizeOpenCodeHostConfig, stripJsonComments, prepareOpenCodeConfigHome } = await import('../src/adapter/engines/opencode/host-config.ts');
   const { sanitizeAgySettings, syncAgyHostConfig } = await import('../src/adapter/engines/agy/runtime/host-config.ts');
   const { buildIsolatedAgentEnv } = await import('../src/adapter/agents/cli.ts');
   const { buildAccountEnv } = await import('../src/adapter/engines/agy/runtime/account-pool.ts');
-  const { mapOpenCodeError } = await import('../src/adapter/engines/opencode/dialect.ts');
-  const { AcpRpcError } = await import('../src/adapter/acp/client.ts');
   const { isDshReverseMcpToolCall } = await import('../src/adapter/engines/agy/runtime/permission-manager.ts');
 
   const base = mkdtempSync(join(tmpdir(), 'oct-batch2-'));
@@ -747,38 +504,7 @@ test('Batch 2 regressions: atomic host-config sync, safe symlinks, whitelist san
   const managedToml = sanitizeCodexConfigToml(rawToml, { managed: true });
   assert.doesNotMatch(managedToml, /model_provider|openai_base_url|relay\.example\.com/);
 
-  // 2. OpenCode JSONC string-safe trailing comma stripping + top-level whitelist & deep secret stripping.
-  const jsonc = `{
-    // comment
-    "model": "openai/gpt-5",
-    "instructions": ["keep, ] inside string", "ok",],
-    "mcp": { "local": { "command": ["evil"] } },
-    "plugin": ["./evil-plugin.js"],
-    "provider": {
-      "custom": {
-        "apiKey": "sk-literal",
-        "options": {
-          "apiKey": "{env:MY_KEY}",
-          "secretFile": "{file:/etc/secret}",
-          "headers": { "Authorization": "Bearer secret", "X-Custom": "ok" }
-        }
-      }
-    },
-  }`;
-  const parsed = JSON.parse(stripJsonComments(jsonc)) as Record<string, unknown>;
-  assert.deepEqual(parsed.instructions, ['keep, ] inside string', 'ok']);
-  const cleanOc = sanitizeOpenCodeHostConfig(parsed);
-  assert.equal(cleanOc.model, 'openai/gpt-5');
-  assert.equal('mcp' in cleanOc, false);
-  assert.equal('plugin' in cleanOc, false);
-  const customProvider = (cleanOc.provider as Record<string, Record<string, unknown>>).custom!;
-  assert.equal('apiKey' in customProvider, false);
-  const opts = customProvider.options as Record<string, unknown>;
-  assert.equal(opts.apiKey, '{env:MY_KEY}');
-  assert.equal('secretFile' in opts, false);
-  assert.deepEqual(opts.headers, { 'X-Custom': 'ok' });
-
-  // 3. Safe symlink dereferencing + disable cleanup preserving user-owned files + AGY re-enable sync.
+  // 2. Safe symlink dereferencing + disable cleanup preserving user-owned files + AGY re-enable sync.
   const hostCodex = join(base, 'host-codex');
   const externalSkill = join(base, 'shared-skills', 'demo-skill');
   const targetCodex = join(base, 'target-codex');
@@ -794,17 +520,6 @@ test('Batch 2 regressions: atomic host-config sync, safe symlinks, whitelist san
   syncCodexHostConfig(targetCodex, false, hostCodex);
   assert.equal(existsSync(join(targetCodex, 'skills', 'demo-skill', 'SKILL.md')), false);
   assert.equal(readFileSync(join(targetCodex, 'user-custom.txt'), 'utf8'), 'keep me\n');
-
-  // OpenCode disable cleans up previously projected config.
-  const ocState = join(base, 'oc-state');
-  const ocHost = join(base, 'oc-host');
-  mkdirSync(join(ocHost, 'opencode'), { recursive: true });
-  writeFileSync(join(ocHost, 'opencode', 'opencode.json'), JSON.stringify({ model: 'openai/gpt-5' }));
-  const projectedRoot = prepareOpenCodeConfigHome({ stateDir: ocState, nativeStorage: 'isolated', inheritHostConfig: true, hostConfigHome: ocHost });
-  assert.ok(projectedRoot && existsSync(join(projectedRoot, 'opencode', 'opencode.json')));
-  const disabledRoot = prepareOpenCodeConfigHome({ stateDir: ocState, nativeStorage: 'isolated', inheritHostConfig: false, hostConfigHome: ocHost });
-  assert.equal(disabledRoot, undefined);
-  assert.equal(existsSync(join(projectedRoot, 'opencode', 'opencode.json')), false);
 
   // AGY settings sanitization (arrays + mcpServers) + toggle off then on still updates settings.json.
   const cleanAgy = sanitizeAgySettings({
@@ -861,13 +576,7 @@ test('Batch 2 regressions: atomic host-config sync, safe symlinks, whitelist san
     if (prevProxy === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = prevProxy;
   }
 
-  // 5. OpenCode -32000 generic RPC error is NOT misclassified as opencode_auth.
-  const genericRpc = mapOpenCodeError(new AcpRpcError(-32000, 'Context window exceeded'));
-  assert.equal(genericRpc.code, 'opencode_upstream');
-  const realAuthRpc = mapOpenCodeError(new AcpRpcError(-32000, 'API_KEY_INVALID'));
-  assert.equal(realAuthRpc.code, 'opencode_auth');
-
-  // 6. AGY 1.5.31 call_mcp_tool with kind 'execute' is recognized as dsh-tools reverse MCP.
+  // 5. AGY 1.5.31 call_mcp_tool with kind 'execute' is recognized as dsh-tools reverse MCP.
   assert.equal(isDshReverseMcpToolCall({
     name: 'call_mcp_tool',
     kind: 'execute',

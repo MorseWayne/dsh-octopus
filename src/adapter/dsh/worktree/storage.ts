@@ -1,14 +1,12 @@
-import { assertNativePublicationSettled, hasNativeGuard } from "../opencode-native-worktree.ts";
 import { verifyPublishedPlan, assertResolverGitConfig, checkoutFields } from "../checkout-sync.ts";
 import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { closeSync, fstatSync, constants, openSync, readSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { PreparationRefused } from "../../../core/dispatch-receipt.ts";
 import { isLocalAgentRunLive, isMergeOid, pendingPublication, hasCheckoutBackups, currentStorageOwner, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo, type WorktreeCleanupResult, type WorktreeStorageClassification, type WorktreeStorageItem, type WorktreeStorageSnapshot } from "../../../core/local-agent-runs.ts";
 import { RECONCILE_GIT_TIMEOUT_MS, MAX_COPY_TOTAL_ENTRIES, MAX_ABSORPTION_FILE_BYTES, MAX_DIR_SCAN_DEPTH, MAX_DIR_SCAN_ENTRIES, MAX_STORAGE_HASH_BYTES, WORKTREE_BRANCH_PREFIX, type WorktreeReconcileOutcome, type WorktreeStorageScanOptions, type WorktreeCleanupEntryInput, type WorktreeCleanupOptions, runGit, runGitBuffer, runGitOk, sanitizeWorktreeId, isWithinRoot, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
-import { workspaceGitFlags, assertCleanupAllowed, withWorktreePathLock, assertSoleBranchCheckout, type CleanupCheck, removeNativeCheckout, inspectIntegratedWorktree, checkManualSource, removeIntegratedWorktree } from "./manual-ops.ts";
+import { workspaceGitFlags, assertCleanupAllowed, withWorktreePathLock, assertSoleBranchCheckout, type CleanupCheck, inspectIntegratedWorktree, checkManualSource, removeIntegratedWorktree } from "./manual-ops.ts";
 import { resolveBaseBranchRef, areCommitsPatchEquivalent, summarizeDiffFiles, collectChangedFilesAgainst, reconcileLocalAgentWorktree } from "./reconcile.ts";
 
 export function computeDirectorySizeBytes(dirPath: string): number {
@@ -400,7 +398,6 @@ function cleanupToken(item: WorktreeStorageItem, runs: readonly LocalAgentRunSna
   const stat = lstatSync(item.path, { bigint: true, throwIfNoEntry: false });
   if (!stat?.isDirectory() || stat.dev + '/' + stat.ino !== item.directoryIdentity || realpathSync(item.path) !== item.path) return;
   const run = item.runId ? runs.find(r => r.runId === item.runId) : undefined;
-  if (run?.worktree?.openCodeNative) assertNativePublicationSettled(run.worktree);
   return createHash('sha256').update(JSON.stringify([digest, item.id, item.path, item.directoryIdentity, String(stat.birthtimeNs),
     item.repoRoot, item.branch, item.runId, item.sessionId, item.runTurn, item.runPhase, item.worktreeStatus,
     item.classification, item.safeToAutoClean, item.hasChanges, item.changedFilesCount, run?.worktree?.baseCommit,
@@ -446,7 +443,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
       entries = await readdir(baseDir, { withFileTypes: true, encoding: 'utf8' });
     } catch { /* unreadable baseDir */ }
     const repos: OrphanRepositories = new Map();
-    const dirs = entries.filter(entry => !entry.isSymbolicLink() && entry.isDirectory() && !entry.name.startsWith('.opencode-publish-') && !entry.name.startsWith('.manual-cleanup-'));
+    const dirs = entries.filter(entry => !entry.isSymbolicLink() && entry.isDirectory() && !entry.name.startsWith('.manual-cleanup-'));
     const rows = await mapStorage(dirs, async (entry): Promise<WorktreeStorageItem> => {
       const dirName = entry.name;
       const dirPath = join(baseDir, dirName);
@@ -532,7 +529,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
   // Surface settled active runs whose directory is already missing from disk so callers can reconcile/clean them.
   for (const run of options.runs) {
     const wt = run.worktree;
-    if (!wt || wt.openCodeEdit || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) continue;
+    if (!wt || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) continue;
     const resolvedPath = resolve(wt.path);
     if (seenPaths.has(resolvedPath) || existsSync(resolvedPath)) continue;
     seenPaths.add(resolvedPath);
@@ -657,12 +654,9 @@ function storageCleanupWorktree(item: WorktreeStorageItem, run?: LocalAgentRunSn
 export async function removeSafeStorageItem(item: WorktreeStorageItem, baseDir: string, run?: LocalAgentRunSnapshot,
   checkExpiry?: () => void, readRuns: () => readonly LocalAgentRunSnapshot[] = () => run ? [run] : []) {
   assertCleanupAllowed(baseDir, item.path);
-  if (!run?.worktree?.openCodeNative && hasNativeGuard(item.path))
-    throw new PreparationRefused('Native worktree requires its original managed receipt.');
   if (run?.worktree && pendingPublication(run.worktree)) throw new Error('publication_pending');
   const info = storageCleanupWorktree(item, run);
   if (info) {
-    assertNativePublicationSettled(info);
     if (checkExpiry) {
       // A merged checkout can outlive its run record. The independent age
       // policy may reclaim an unused orphan, never backfill a merge cleanup.
@@ -671,12 +665,6 @@ export async function removeSafeStorageItem(item: WorktreeStorageItem, baseDir: 
       const [head, creation] = log.stdout.trimEnd().split('\0');
       if (!head || creation !== 'branch: Created from ' + head) throw new Error('orphan_has_branch_history');
       info.mergedSourceCommit = head;
-    }
-    // Native removal also checks its signed inventory after quarantine, when
-    // the original path is no longer available for this comparison.
-    if (info.openCodeNative) {
-      await recheckStorageSelection(item, readRuns);
-      return removeIntegratedWorktree(info, baseDir, checkExpiry);
     }
     return removeIntegratedWorktree(info, baseDir, async () => {
       await recheckStorageSelection(item, readRuns);
@@ -693,7 +681,6 @@ export async function removeSafeStorageItem(item: WorktreeStorageItem, baseDir: 
 export async function cleanupWorktreeEntry(entry: WorktreeCleanupEntryInput, baseDir: string, check: CleanupCheck = () => {}): Promise<void> {
   return withWorktreePathLock(entry.path, async () => {
     const resolvedTarget = resolve(entry.path);
-    if (hasNativeGuard(resolvedTarget)) throw new PreparationRefused('Native worktree requires its original managed receipt.');
     const insideBase = isStrictPhysicalChild(baseDir, resolvedTarget);
     if (!insideBase) throw new Error('Refusing cleanup outside managed storage');
     const repoExists = Boolean(entry.repoRoot && existsSync(entry.repoRoot));
@@ -791,14 +778,12 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
       const checkOwner = () => {
         if (!token || item.cleanupToken !== token || !currentStorageOwner(item, readRuns())) throw new Error('selection_stale');
       };
-      let native = false;
       try {
         checkOwner();
-        let info: LocalAgentWorktreeInfo | undefined;
         if (item.runId) {
           const run = readRuns().find(run => run.runId === item.runId);
           if (!run?.worktree || pendingPublication(run.worktree) || hasCheckoutBackups(run.worktree) || isLocalAgentRunLive(run.phase) || run.worktree.path !== item.path) throw new Error('run_changed');
-          info = run.worktree;
+          const info = run.worktree;
           if (info.agentMerge?.revertedBy) throw new Error('reverted_by_user');
           if (info.acknowledgedWithoutProof || info.agentMerge?.outcome === 'ai_covered') throw new Error('ai_covered_retained');
           if (info.agentMerge?.manual) {
@@ -808,19 +793,11 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
             freedBytes += item.sizeBytes;
             continue;
           }
-          native = info.openCodeNative === true;
           if (existsSync(item.path) && existsSync(run.worktree.repoRoot)) await verifyManagedWorktree({ ...run.worktree, status: 'active' });
         }
         checkOwner();
         assertCleanupAllowed(options.baseDir, item.path);
-        if (native && info) {
-          await withWorktreePathLock(info.path, async () => {
-            await recheckStorageSelection(item, readRuns);
-            await removeNativeCheckout(info!, options.baseDir, checkOwner, false);
-          });
-          if (await runGitOk(info.repoRoot, ['show-ref', '--verify', '--quiet', '--', 'refs/heads/' + info.branch]))
-            throw new Error(`Could not remove worktree branch ${info.branch}`);
-        } else await cleanupWorktreeEntry(
+        await cleanupWorktreeEntry(
           {
             path: item.path,
             branch: item.branch,

@@ -1,5 +1,4 @@
 import { targetHead, targetRef } from './smart-merge-target.ts';
-import { assertNoDirectPublication } from './opencode-native-worktree.ts';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -199,7 +198,6 @@ export async function assertResolverGitConfig(cwd: string) {
 }
 
 async function checkIdle(repo: string, ref?: string, preparedHead = false) {
-  assertNoDirectPublication(repo);
   await assertResolverGitConfig(repo);
   const [dir, branch] = await checkoutFields(repo, [
     ['--absolute-git-dir'], ...(ref ? [['--git-path', ref]] : []),
@@ -454,7 +452,6 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
   const guard = () => {
     authorize();
     authorizeCheckout?.(checkout);
-    assertNoDirectPublication(checkout);
     if (identity(checkout) !== plan.identity) throw new Error('checkout_changed');
   };
   const ensureTarget = async () => {
@@ -622,7 +619,6 @@ export async function restoreCheckoutBackups(repo: string, plan: CheckoutSync,
     await checkCheckout(repo, root, ref, plan.commit);
     await authorize(root);
     if (identity(root) !== plan.identity) throw new Error('checkout_changed');
-    assertNoDirectPublication(root);
   };
   await check();
   const restore = plan.files.filter(f => f.result === 'merged' && f.before && !equal(f.before, f.after))

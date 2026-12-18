@@ -735,26 +735,6 @@ describe('local-only profile migration', () => {
     editor.dispose();
   });
 
-  it('retains a potentially billable OpenCode fallback without activating it after unrelated saves', async () => {
-    for (const endpoint of [
-      {channel:'local',agent:'opencode',model:'studio/chat'} as const,
-      {channel:'local',agent:'opencode',model:'opencode/paid',accountId:'oc-'+'a'.repeat(32)} as const,
-    ]) {
-      const initial = { ...createDefaultRoutingConfig(),scenarioRoutes:{ engineering:{primary:dsh,fallback:endpoint} } };
-      const form = new FakeForm({routing:initial});
-      const editor = new RoutingEditor(form);
-      const pending = {primary:endpoint, needsLocalTarget:true};
-      assert.deepEqual(editor.getSnapshot().draft!.scenarioRoutes!.engineering, pending);
-      editor.editBehavior({guidance:false});
-      assert.ok(await editor.save());
-      assert.deepEqual(scenarioRule(form.state.value!.routing!.scenarioRoutes,'deep'), {needsLocalTarget:true});
-      editor.setScenarioRule('engineering',{primary:endpoint});
-      assert.ok(await editor.save());
-      assert.deepEqual(scenarioRule(form.state.value!.routing!.scenarioRoutes,'deep'), {primary:endpoint});
-      editor.dispose();
-    }
-  });
-
   it('only carries forward active fixed bindings and respects more specific local rules', () => {
     const cfg = createDefaultRoutingConfig();
     cfg.defaultTarget = {mode:'explicit',provider:'old',model:'old'};
@@ -774,13 +754,13 @@ describe('local-only profile migration', () => {
 
 describe('session storage and native cleanup routing settings', () => {
   const defaults = {
-    codexSessionStorage: 'isolated', opencodeSessionStorage: 'isolated',
-    codexInheritHostConfig: true, agyInheritHostConfig: true, opencodeInheritHostConfig: true,
+    codexSessionStorage: 'isolated',
+    codexInheritHostConfig: true, agyInheritHostConfig: true,
     codexAutoArchive: true, nativeCleanupOnForget: 'archive',
   } as const;
   const changed = {
-    codexSessionStorage: 'shared', opencodeSessionStorage: 'shared',
-    codexInheritHostConfig: false, agyInheritHostConfig: false, opencodeInheritHostConfig: false,
+    codexSessionStorage: 'shared',
+    codexInheritHostConfig: false, agyInheritHostConfig: false,
     codexAutoArchive: false, nativeCleanupOnForget: 'delete',
   } as const;
   for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) {

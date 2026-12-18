@@ -4,7 +4,7 @@ export const MAX_CUSTOM_ACP_AGENTS = 8;
 export const MAX_CUSTOM_ACP_ARGS = 32;
 export const MAX_CUSTOM_ACP_ENV_ALLOWLIST = 32;
 
-const RESERVED_BUILTIN_IDS = new Set(['codex', 'agy', 'opencode']);
+const RESERVED_BUILTIN_IDS = new Set(['codex', 'agy']);
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const UNSAFE_TEXT = /[\p{Cc}\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
@@ -46,6 +46,20 @@ export interface GenericAcpTemplate {
  * Zero engine-specific code: every template runs through the exact same GenericAcpAdapter.
  */
 export const GENERIC_ACP_TEMPLATES: readonly GenericAcpTemplate[] = Object.freeze([
+  {
+    templateId: 'opencode',
+    name: 'OpenCode (ACP)',
+    descriptionEn: 'OpenCode CLI over standard ACP stdio (opencode acp), with a separate session database.',
+    descriptionZh: 'OpenCode 开源编程代理，通过标准 ACP 协议（opencode acp）接入，使用独立的会话数据库。',
+    config: {
+      id: 'opencode',
+      label: 'OpenCode',
+      command: 'opencode',
+      args: ['acp'],
+      atlasProvider: 'opencode',
+      mcpBridge: 'http',
+    },
+  },
   {
     templateId: 'gemini-cli',
     name: 'Gemini CLI (ACP)',
@@ -212,4 +226,15 @@ export function parseGenericAcpAgents(input: unknown, basePath = 'routing.localA
 export function genericAcpConfigFingerprint(agents: readonly GenericAcpAgentConfig[] | undefined): string {
   if (!agents?.length) return '';
   return JSON.stringify([...agents].sort((a, b) => a.id.localeCompare(b.id, 'en')));
+}
+
+export function createOpenCodeGenericAcpConfig(command?: string): GenericAcpAgentConfig {
+  const preset = GENERIC_ACP_TEMPLATES.find(t => t.templateId === 'opencode')!.config;
+  const trimmed = command?.trim();
+  return {
+    ...preset,
+    command: trimmed || preset.command,
+    args: [...preset.args],
+    ...(preset.envAllowlist ? { envAllowlist: [...preset.envAllowlist] } : {}),
+  };
 }

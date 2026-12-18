@@ -33,7 +33,7 @@ import {
   OAUTH_TOKENS, OAUTH_STORES, UNIFIED_SESSION, UNIFIED_TOKEN, oauthRevision, readCliSettings, readSelectedOAuth,
 } from './account-credentials.ts'
 import { replaceAuthLeaves, type AuthLeaf } from './account-auth-transaction.ts'
-import { fetchViaEnvProxy } from './egress-guard.ts'
+import { fetchViaEnvProxy } from './env-http-fetch.ts'
 
 const MAX_ACCOUNTS_FILE_BYTES = 128 * 1024
 const MAX_MANAGED_ACCOUNTS = 32

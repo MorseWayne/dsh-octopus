@@ -9,14 +9,12 @@ import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   DELEGATED_APPROVAL_POLICIES,
   effectiveHostCapabilitiesConfig,
-  hostMcpBridgeKind,
   isDelegatedApprovalPolicy,
   routeSummary,
   type AgentCapabilityManifest,
   type DelegatedApprovalPolicy,
   type LocalAgentId,
   type LocalAgentSelectionResult,
-  type LocalAgentStatus,
   type LocalAgentWritePolicy,
   type LocalAgentsConfig,
   type TaskConstraints,
@@ -31,15 +29,6 @@ import {
   type LocalAgentImageAttachment,
   type LocalAgentRunSnapshot,
 } from '../../core/local-agent-runs.ts';
-import {
-  isPaidZenModel,
-  openCodeExplicitTarget,
-  openCodeMessage,
-  openCodeModelAvailable,
-  openCodePairMatches,
-  type OpenCodeExecutionTarget,
-} from '../../core/opencode.ts';
-import type { scenarioRule } from '../../core/scenario-routing.ts';
 import type { ProtectedRootOptions } from '../sandbox/paths.ts';
 import {
   isAncestorOfProtectedRoot,
@@ -56,47 +45,13 @@ export const READ_ONLY_BOUNDARY =
 export const WORKTREE_BOUNDARY =
   'Execution policy: ISOLATED GIT WORKTREE. You are working inside a dedicated Git worktree branch; you may safely edit files and run checks here. Do not push to remotes or modify files outside this worktree directory.';
 
-export const EDIT_ONLY_WORKTREE_ERROR = {
-  ok: false,
-  status: 409,
-  error: 'OpenCode edit worktrees are only available for user review and discard.',
-} as const;
-
-// Reconstruct intent only from the original inputs and the current saved rule.
-// A ranked result, prior run or serialized preview cannot request billing.
-export function billingTarget(
-  status: LocalAgentStatus,
-  target: { accountId?: string; model: string; cliModel: string },
-  request: { accountId?: string; model?: string },
-  rule: ReturnType<typeof scenarioRule>,
-  current: () => boolean,
-  original?: LocalAgentRunSnapshot,
-): OpenCodeExecutionTarget {
-  const { accountId, model } = target;
-  if (status.id !== 'opencode' || !status.models.some(row => row.id === model && isPaidZenModel(row))) return {};
-  if (!accountId || target.cliModel !== model || !openCodeModelAvailable(status, model, accountId) ||
-      !openCodePairMatches(accountId, model, request.accountId, request.model?.trim(), rule))
-    throw new PreparationRefused(openCodeMessage('opencode_denied'));
-  if (original && (!original.threadId || original.accountId !== accountId || original.model !== model ||
-      original.cliModel !== model || original.evidence?.accountId !== accountId || original.evidence.threadId !== original.threadId))
-    throw new PreparationRefused(openCodeMessage('opencode_session_mismatch'));
-  return openCodeExplicitTarget(accountId, model, current);
-}
-
 export function retainWorktree(run: LocalAgentRunSnapshot): boolean {
-  return run.worktree?.openCodeNative === true || !!run.receipt && (run.requireTaskReport === true || run.phase === 'killed' || run.receipt.source === 'host_policy' || (!!run.agent && run.phase === 'failed'));
+  return !!run.receipt && (run.requireTaskReport === true || run.phase === 'killed' || run.receipt.source === 'host_policy' || (!!run.agent && run.phase === 'failed'));
 }
 
 export function resumeBlocker(run: LocalAgentRunSnapshot): string | undefined {
   if (run.worktree?.status === 'active' && isWorktreeClosedForResume(run.worktree))
     return 'Worktree checkout sync is incomplete. Recover it before resuming this task.';
-  if (run.agent === 'opencode') {
-    if (run.evidence?.writeBoundary === 'workspace-write' && !run.evidence.openCodeGrant?.nativeLogin) return 'OpenCode direct writes require a new task for each turn.';
-    if (!run.threadId) return openCodeMessage('opencode_session_missing');
-    if (!run.cwd) return openCodeMessage('opencode_workspace');
-    if (!run.sessionId || (run.evidence?.threadId && run.threadId !== run.evidence.threadId))
-      return openCodeMessage('opencode_session_mismatch');
-  }
   if (run.worktree && isWorktreeClosedForResume(run.worktree)) return 'The worktree is closed.';
   if (!canResumeLocalAgentRun(run)) return 'No agent was selected before interruption.';
   if (run.worktree?.status === 'active' && !statSync(run.worktree.path, { throwIfNoEntry: false })?.isDirectory())
@@ -215,17 +170,12 @@ export function parseExplicitReadPaths(
 }
 
 export function checkRequiredBridgePolicy(
-  executor: LocalAgentId | undefined,
+  _executor: LocalAgentId | undefined,
   cfg: LocalAgentsConfig,
-  manifest?: AgentCapabilityManifest,
+  _manifest?: AgentCapabilityManifest,
 ) {
   const policy = effectiveHostCapabilitiesConfig(cfg.hostCapabilities);
-  if (!policy.enabled) throw new PreparationRefused(executor === 'opencode'
-    ? '[opencode_denied] Required MCP bridge is disabled in settings. Check shared tools in the owning session.'
-    : 'Required MCP bridge is disabled in settings.');
-  if (executor === 'opencode' && hostMcpBridgeKind(executor, manifest) !== 'shared') {
-    throw new PreparationRefused('[opencode_denied] OpenCode requires explicit sharedContext consent. A generic MCP request cannot grant access.');
-  }
+  if (!policy.enabled) throw new PreparationRefused('Required MCP bridge is disabled in settings.');
 }
 
 export function checkWriteBoundary(constraints: TaskConstraints | undefined, mode: LocalAgentWritePolicy): void {
@@ -280,7 +230,6 @@ export function sameRunBinding(a: LocalAgentRunSnapshot, b: LocalAgentRunSnapsho
     a.evidence?.writeBoundary === b.evidence?.writeBoundary && a.evidence?.approvalPolicy === b.evidence?.approvalPolicy &&
     a.worktree?.status === b.worktree?.status && a.worktree?.path === b.worktree?.path &&
     a.worktree?.repoRoot === b.worktree?.repoRoot && a.worktree?.branch === b.worktree?.branch &&
-    a.worktree?.openCodeNative === b.worktree?.openCodeNative &&
     a.worktree?.directoryIdentity === b.worktree?.directoryIdentity;
 }
 
@@ -292,13 +241,8 @@ export function directWorkspaceIdentity(cwd: string) {
 
 export function checkDirectWorkspace(run: LocalAgentRunSnapshot) {
   if (run.worktree || !run.cwdIdentity) return;
-  try {
-    if (!run.cwd || directWorkspaceIdentity(run.cwd) !== run.cwdIdentity)
-      throw new PreparationRefused('The original workspace directory was replaced.');
-  } catch (error) {
-    if (run.agent === 'opencode') throw new PreparationRefused(openCodeMessage('opencode_workspace'));
-    throw error;
-  }
+  if (!run.cwd || directWorkspaceIdentity(run.cwd) !== run.cwdIdentity)
+    throw new PreparationRefused('The original workspace directory was replaced.');
 }
 
 export function resolveWorkingDirectory(ctx: Context, agent: Agent | undefined, requestedCwd?: unknown): string {

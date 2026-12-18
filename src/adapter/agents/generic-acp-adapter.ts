@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type { AgentCapabilityManifest } from '../../core/agent-adapter.ts';
+import { sanitizeDiagnosticText } from '../../core/agy-sanitize.ts';
 import type { GenericAcpAgentConfig } from '../../core/generic-acp.ts';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../../core/local-agents.ts';
 import { AcpClient } from '../acp/client.ts';
@@ -17,6 +18,7 @@ import {
 } from '../acp/protocol.ts';
 import { runAcpDelegatedTurn } from '../acp/turn-runner.ts';
 import { meetsMinimumVersion } from '../acp/version.ts';
+import { isWithinDirectory } from '../sandbox/paths.ts';
 import { createAgentConfinement } from '../sandbox/confinement.ts';
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { envForLocalAgent, resolveLocalAgentCommand } from './cli.ts';
@@ -38,6 +40,25 @@ const SAFE_BASE_ENV_KEYS = [
 ] as const;
 
 const SAFE_READ_ONLY_MODES = new Set(['default', 'plan']);
+
+function runtimeStateEnv(spec: GenericAcpAgentConfig, command: string, stateRoot: string): NodeJS.ProcessEnv {
+  const cacheDir = join(stateRoot, 'cache');
+  const stateDir = join(stateRoot, 'state');
+  const isOpenCode = spec.id === 'opencode' || /^opencode(?:\.exe)?$/i.test(basename(command));
+  return {
+    XDG_CACHE_HOME: cacheDir,
+    XDG_STATE_HOME: stateDir,
+    TMPDIR: '/tmp',
+    ...(isOpenCode
+      ? {
+          OPENCODE_CLIENT: 'acp',
+          OPENCODE_DISABLE_AUTOUPDATE: '1',
+          OPENCODE_ENABLE_QUESTION_TOOL: 'false',
+          OPENCODE_DB: join(stateDir, 'opencode.db'),
+        }
+      : {}),
+  };
+}
 
 export interface GenericAcpAdapterOptions {
   readonly confinement?: AgentConfinement | undefined;
@@ -221,7 +242,8 @@ export function createGenericAcpAdapter(
 
       try {
         await mkdir(probeWorkspace, { recursive: true });
-        await mkdir(probeState, { recursive: true, mode: 0o700 });
+        await mkdir(join(probeState, 'cache'), { recursive: true, mode: 0o700 });
+        await mkdir(join(probeState, 'state'), { recursive: true, mode: 0o700 });
         const confined = await confinement.prepare(
           [command, ...spec.args],
           {
@@ -242,11 +264,7 @@ export function createGenericAcpAdapter(
           args: argv,
           cwd: confined.cwd,
           label: spec.id,
-          env: buildGenericAcpEnv(spec, command, baseEnv, {
-            XDG_CACHE_HOME: probeState,
-            XDG_STATE_HOME: probeState,
-            TMPDIR: '/tmp',
-          }),
+          env: buildGenericAcpEnv(spec, command, baseEnv, runtimeStateEnv(spec, command, probeState)),
           defaultTimeoutMs: probeTimeoutMs,
           clientInfo: { name: 'octopus', version: '3' },
         });
@@ -270,28 +288,26 @@ export function createGenericAcpAdapter(
           image: init.agentCapabilities?.promptCapabilities?.image === true,
         };
 
-        let sessionInfo: SessionNewResult | undefined;
-        let sessionError: unknown;
+        // defaultModel can fill a missing catalog, never a failed session/new.
+        let sessionInfo: SessionNewResult;
         try {
           sessionInfo = await client.sessionNew({ cwd: confined.cwd, mcpServers: [] });
+          if (typeof sessionInfo?.sessionId !== 'string' || !sessionInfo.sessionId.trim())
+            throw new Error('ACP session/new did not return a sessionId');
         } catch (err) {
-          // Some ACP peers require provider auth only on session/new; fall back only when defaultModel is configured.
-          sessionInfo = undefined;
-          sessionError = err;
-        }
-        signal.throwIfAborted();
-        if (!sessionInfo && !spec.defaultModel?.trim()) {
-          const msg = sessionError instanceof Error ? sessionError.message : String(sessionError ?? 'session/new failed');
-          const signedOut = /\b(?:auth|login|sign.?in|unauthorized|401|api.?key|credential)\b/i.test(msg);
+          signal.throwIfAborted();
+          const msg = err instanceof Error ? err.message : String(err);
+          const signedOut = /\b(?:auth(?:entication)?|log.?in|sign.?in|unauthorized|401|api.?key|credentials?)\b/i.test(msg);
           return {
             ...base,
             manifest: buildManifest(),
             command,
             ...(version ? { version } : {}),
             ...(signedOut ? { signedIn: false, unavailableReason: 'signed-out' as const } : {}),
-            error: msg.slice(0, 240),
+            error: sanitizeDiagnosticText(msg, 240),
           };
         }
+        signal.throwIfAborted();
 
         const models = extractAcpModels(sessionInfo, spec.defaultModel).map(m => ({
           ...m,
@@ -314,7 +330,7 @@ export function createGenericAcpAdapter(
           ...base,
           manifest: buildManifest(),
           command,
-          error: err instanceof Error ? err.message.slice(0, 240) : String(err),
+          error: sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 240),
         };
       } finally {
         signal.removeEventListener('abort', onAbort);
@@ -344,22 +360,47 @@ export function createGenericAcpAdapter(
         ...(spec.minimumVersion ? { minimumVersion: spec.minimumVersion } : {}),
         clientInfo: { name: 'octopus', version: '3' },
 
+        verifyHandshake(init) {
+          if (request.requiresMcpBridge && (!request.capabilityBridge || spec.mcpBridge === 'none' || !supportsMcpHttp(init)))
+            throw new Error(`${spec.label} cannot provide the required HTTP MCP bridge`);
+          if ((request.requiresImage || request.images?.length) && init.agentCapabilities?.promptCapabilities?.image !== true)
+            throw new Error(`${spec.label} does not support image input in this session`);
+        },
+
         async buildLaunch(input): Promise<AcpDialectLaunch> {
-          const runTemp = await mkdtemp(join(tmpdir(), `octo-acp-run-${spec.id}-`));
-          const runState = join(runTemp, 'state');
-          await mkdir(runState, { recursive: true, mode: 0o700 });
+          // Managed worktrees are siblings of acp-agents under stateDir. Keep
+          // the session database across turns without ever putting it in the checkout.
+          const base = adapterOptions.stateDir?.trim();
+          let runTemp: string | undefined;
+          let runState: string;
+          if (base && !isWithinDirectory(base, realCwd)) {
+            const container = join(resolve(base), 'acp-agents');
+            if (isWithinDirectory(realCwd, container)) {
+              throw new Error('ACP workspace overlaps private session storage');
+            }
+            runState = join(container, spec.id);
+            for (const path of [container, runState]) {
+              await mkdir(path, { recursive: true, mode: 0o700 });
+              if (!(await lstat(path)).isDirectory()) throw new Error('Unsafe ACP session storage');
+            }
+          } else {
+            runTemp = await mkdtemp(join(tmpdir(), `octo-acp-run-${spec.id}-`));
+            runState = join(runTemp, 'state');
+          }
+          for (const name of ['cache', 'state']) {
+            const path = join(runState, name);
+            await mkdir(path, { recursive: true, mode: 0o700 });
+            if (!(await lstat(path)).isDirectory()) throw new Error('Unsafe ACP session storage');
+          }
           return {
             command: [command, ...spec.args],
-            env: buildGenericAcpEnv(spec, command, baseEnv, {
-              XDG_CACHE_HOME: runState,
-              XDG_STATE_HOME: runState,
-              TMPDIR: '/tmp',
-            }),
+            env: buildGenericAcpEnv(spec, command, baseEnv, runtimeStateEnv(spec, command, runState)),
             confinement: {
               sessionId: request.runId ?? `acp-${spec.id}`,
               mode: input.mode,
               workspaceRoot: realCwd,
               engineWritableRoots: [runState],
+              ...(!runTemp && { activeAccountHome: runState }),
               ...(input.additionalReadRoots?.length ? { additionalReadRoots: input.additionalReadRoots } : {}),
               ...(input.hostFullAccess ? { hostFullAccess: true } : {}),
               executablePath: command,
@@ -367,7 +408,9 @@ export function createGenericAcpAdapter(
               gitWritePolicy: 'safe-commit',
             },
             cleanup: async () => {
-              await rm(runTemp, { recursive: true, force: true }).catch(() => {});
+              if (runTemp) {
+                await rm(runTemp, { recursive: true, force: true }).catch(() => {});
+              }
             },
           };
         },
@@ -393,24 +436,35 @@ export function createGenericAcpAdapter(
           const modelOpt = findConfigOption(options, 'model');
           if (modelOpt && input.model && modelOpt.currentValue !== input.model) {
             const supported = flattenOptionValues(modelOpt).some(v => v.value === input.model);
-            if (supported) {
-              const updated = await client.sessionSetConfigOption({
-                sessionId,
-                configId: modelOpt.id,
-                value: input.model,
-              });
-              if (updated.configOptions) options = updated.configOptions;
+            if (!supported) throw new Error(`${spec.label} no longer advertises model ${input.model}`);
+            const updated = await client.sessionSetConfigOption({
+              sessionId,
+              configId: modelOpt.id,
+              value: input.model,
+            });
+            if (updated.configOptions) options = updated.configOptions;
+            if (findConfigOption(options, 'model')?.currentValue !== input.model) {
+              throw new Error(`${spec.label} did not confirm model ${input.model}`);
             }
+          } else if (!modelOpt && session.models && input.model && input.model !== session.models.currentModelId) {
+            if (!session.models.availableModels.some(entry => entry.modelId === input.model)) {
+              throw new Error(`${spec.label} no longer advertises model ${input.model}`);
+            }
+            await client.sessionSetModel({ sessionId, modelId: input.model });
+          } else if (!modelOpt && !session.models && input.model && input.model !== (spec.defaultModel?.trim() || 'default')) {
+            throw new Error(`${spec.label} no longer advertises model ${input.model}`);
           }
           const thoughtOpt = findConfigOption(options, 'thought_level');
-          if (thoughtOpt && input.effort && thoughtOpt.currentValue !== input.effort) {
-            const supported = flattenOptionValues(thoughtOpt).some(v => v.value === input.effort);
-            if (supported) {
-              await client.sessionSetConfigOption({
-                sessionId,
-                configId: thoughtOpt.id,
-                value: input.effort,
-              });
+          if (input.effort && thoughtOpt?.currentValue !== input.effort) {
+            if (!thoughtOpt || !flattenOptionValues(thoughtOpt).some(v => v.value === input.effort))
+              throw new Error(`${spec.label} no longer advertises effort ${input.effort}`);
+            const updated = await client.sessionSetConfigOption({
+              sessionId,
+              configId: thoughtOpt.id,
+              value: input.effort,
+            });
+            if (findConfigOption(updated.configOptions, 'thought_level')?.currentValue !== input.effort) {
+              throw new Error(`${spec.label} did not confirm effort ${input.effort}`);
             }
           }
         },

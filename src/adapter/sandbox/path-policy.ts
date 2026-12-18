@@ -98,7 +98,7 @@ export function resolveRealPath(targetPath: string, baseDir?: string): string | 
 }
 
 export function isCanonicalCodexAccountPath(real: string, stateDir?: string, includeParents = false): boolean {
-  if (/(?:^|\/)\.dsh\/storages\/octopus\/(?:codex-accounts|isolated-homes)(?:\/|$)/i.test(real.split(path.sep).join('/'))) return true;
+  if (/(?:^|\/)\.dsh\/storages\/octopus\/(?:codex-accounts|isolated-homes|acp-agents)(?:\/|$)/i.test(real.split(path.sep).join('/'))) return true;
   const userHome = canonicalOrLexical(os.homedir());
   return codexAccountRoots(stateDir).some(root => {
     const existing = canonicalIfExists(root);
@@ -229,7 +229,7 @@ function toProtectedRootOptions(
 }
 
 const STATIC_PROTECTED_DSH_RE =
-  /(?:^|\/)\.dsh\/(?:agy-acp|storages\/octopus\/(?:codex-accounts|isolated-homes|agy-acp|session-context))(?:\/|$)/i;
+  /(?:^|\/)\.dsh\/(?:agy-acp|storages\/octopus\/(?:codex-accounts|isolated-homes|acp-agents|agy-acp|session-context))(?:\/|$)/i;
 
 /**
  * Checks whether `target` equals or falls inside any protected credential/account/session-context
@@ -518,9 +518,10 @@ export function validateExplicitReadPaths(
   const opts = toProtectedRootOptions(stateDirOrOptions);
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const entry of value) {
+  const missing: string[] = [];
+  for (const [index, entry] of value.entries()) {
     if (typeof entry !== 'string' || !entry.trim() || entry.length > MAX_READ_PATH_CHARS || entry.includes('\0')) {
-      throw new Error('Each entry in read_paths must be a non-empty path string.');
+      throw new Error(`read_paths[${index}] must be a non-empty path string.`);
     }
     const trimmed = entry.trim();
     const resolvedInput = path.isAbsolute(trimmed) ? trimmed : path.resolve(baseDir, trimmed);
@@ -530,10 +531,11 @@ export function validateExplicitReadPaths(
       real = realpathSync.native(resolvedInput);
       st = statSync(real);
     } catch {
-      throw new Error('read_paths entry does not exist or is unreadable.');
+      missing.push(`read_paths[${index}]`);
+      continue;
     }
     if (!st.isFile() && !st.isDirectory()) {
-      throw new Error('read_paths entry must be a regular file or directory.');
+      throw new Error(`read_paths[${index}] must be a regular file or directory.`);
     }
     const blocked = opts?.hostFullAccess
       ? isPluginInternalProtectedPath(real, opts, true)
@@ -541,13 +543,16 @@ export function validateExplicitReadPaths(
         isSessionContextPath(real, opts?.stateDir) ||
         isAncestorOfProtectedRoot(real, opts, true);
     if (blocked) {
-      throw new Error('read_paths entry points to a protected, sensitive, or overly broad path and is not permitted.');
+      throw new Error(`read_paths[${index}] points to a protected, sensitive, or overly broad path and is not permitted.`);
     }
     const key = normalizePathCase(real);
     if (!seen.has(key)) {
       seen.add(key);
       out.push(real);
     }
+  }
+  if (missing.length) {
+    throw new Error(`${missing.join(', ')} ${missing.length === 1 ? 'does not exist or is' : 'do not exist or are'} unreadable. Verify the paths or omit optional entries.`);
   }
   return out;
 }

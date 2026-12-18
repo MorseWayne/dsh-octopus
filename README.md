@@ -54,9 +54,15 @@ Open **Dispatch Center → Workbench** to see which agent and model took the tas
 | How you want to work | Mode | Who does the work |
 | --- | --- | --- |
 | Work directly with your assistant and bring in help when needed | **Standard** | The assistant keeps its development tools and delegates only when you ask. |
-| Give the assistant a goal and let it split, assign, and review the work | **Octopus Coordinator** | The coordinator plans, spot-checks, and reviews. It delegates implementation and broad research to local agents. Direct file editing, bulk search, native subagents, workflows and `job_*` controls are unavailable. |
+| Give the assistant a goal and let it split, assign, and review the work | **Octopus Coordinator** | The coordinator can edit files directly, delegate independent tasks in parallel and review the results. |
 
-**Coordinator shell access.** DSH provides `bash` on Linux hosts. The coordinator may use it only for light checks, Git operations (status, commit, push, tag), builds and releases in the main workspace. It must never use shell commands to change code or bypass delegation. This usage rule is part of the coordinator instructions. DSH applies its usual sandbox and approval settings to commands.
+**When the main assistant uses Auto**, Octopus reads the owning session's current permission preset on each new task, resume and handoff. AGY and generic ACP apply the turn's tool policy. Stricter AGY settings still apply. Workspace `.env` files may be readable, so keep private secrets outside the workspace in protected storage.
+
+Codex uses [native Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review) inside the outer Linux sandbox. Look for `Codex native auto-review enabled` in the task transcript. Eligible requests, such as commands matching a Codex `prompt` rule, go to the reviewer. Already permitted actions run directly. Approval cannot expand the worktree's write boundary.
+
+If Codex does not confirm the reviewer, Octopus stops before submitting the prompt. Check your CLI version and workspace policy. Without an outer sandbox, Octopus keeps the native Codex sandbox, disables escalation with `never` and displays a warning.
+
+**Automatic routing** selects the executor. **Write policy** sets the writable area. Switching the main assistant to Auto leaves agent participation unchanged.
 
 Open **Dispatch Center → Work style → Default mode for new sessions**:
 
@@ -64,7 +70,9 @@ Open **Dispatch Center → Work style → Default mode for new sessions**:
 - **Use it for new sessions:** Select **Octopus Coordinator**. DSH saves this choice immediately, without saving unrelated drafts or changing existing sessions.
 - **Already sent a message?** The mode is locked. Select the default you want, then choose **Start a new session in …**. If another DSH preset is the default, Octopus displays it without replacing it.
 
-**Octopus Coordinator** routes new `local_agent_delegate` calls by task category, difficulty, minimum required capabilities and saved rules. The model cannot pin an agent, account, model or reasoning effort. To choose the executor yourself, use **Workbench → New task** or explicitly request delegation in **Standard** mode. Enabling automatic routing alone does not trigger delegation in Standard mode.
+**At your home directory**, the coordinator offers the host shell only in DSH Auto or Full Access. Auto submits the command to DSH for review. Approved commands run directly on the host. Full Access skips this review. Plan mode disables shell commands and file edits. Other broad or protected directories remain unavailable as coordinator shell working directories.
+
+In a project, **Octopus Coordinator** only needs a `prompt` for `local_agent_delegate`. From your home directory, specify a physical subproject in `cwd` for new tasks and route previews. Omit the agent and model for automatic routing. The coordinator can use `agent`, `model` and `effort` for an explicit user request. You can also choose them in **Workbench → New task**.
 
 ## Parallel edits
 
@@ -83,12 +91,12 @@ Send this to the coordinator:
 <details>
 <summary>Write policies, uncommitted changes, and merge scope</summary>
 
-- **Read-only** is the default policy. `scout` and `code-review` default to read-only. In plan mode, the coordinator can delegate only read-only research and cannot start edits or merge. Shell commands are blocked throughout plan mode, including pending entry and exit.
-- **Isolated branch (Worktree)** starts from `HEAD` by default. If the fix depends on local edits, enable **Copy uncommitted changes into new worktrees** before dispatch, or commit the baseline first. You can configure shared ignored directories and setup commands. OpenCode uses read-only dependency snapshots.
+- **Isolated worktrees are the default for edits.** Scout and code review default to read-only. Read-only and planning sessions narrow standard delegation to read-only.
+- **Isolated branch (Worktree)** starts from `HEAD` by default. If the fix depends on local edits, enable **Copy uncommitted changes into new worktrees** before dispatch, or commit the baseline first. You can configure shared ignored directories and setup commands.
 - **Direct workspace write** is for eligible Standard sessions. Coordinator edits use isolated worktrees even when the global policy permits direct writes.
 - A batch can include up to 100 eligible worktrees from sessions you control. One repository (the same Git common directory) and one local branch make one group. Each group produces **one squash commit**. Submit other groups separately. Conflicts, overlapping local edits, partial staging or changed snapshots block the whole group before the branch moves.
 - Check the suggested branch. Octopus looks for a local branch matching the cached `origin/HEAD`, then an unambiguous `main` or `master`. You can select another existing local branch. Octopus excludes its work branches and never fetches, switches branches or pushes during a merge.
-- Ordinary and native OpenCode worktrees use the same manual flow. Single-file proposals are review or discard only. The merge runs Git safety checks without calling models or running project scripts. Run tests separately. If the reply is lost, choose **Check merge result**. Check the target history and use **Refresh & reconcile** in Worktrees. Recovery can finish a recorded checkout sync only after verifying publication. It never resubmits the commit.
+- The merge runs Git safety checks without calling models or running project scripts. Run tests separately. If the reply is lost, choose **Check merge result**. Check the target history and use **Refresh & reconcile** in Worktrees. Recovery can finish a recorded checkout sync only after verifying publication. It never resubmits the commit.
 - **Automatically clean up worktrees after future manual merges** is off by default. Change it in Work style or the success dialog. It saves immediately, independently of other edits and storage cleanup. Cleanup checks the batch receipt, target commit and source state. Changed or unverifiable worktrees stay in place. Retry only retained items. Inspect partial cleanup in task history.
 
 </details>
@@ -101,20 +109,19 @@ Open **Dispatch Center → Agents & accounts**. “Local” means the machine ru
 | --- | --- | --- |
 | **Codex CLI** | Keep your CLI login or custom provider. Add separate ChatGPT accounts under **Manage accounts**. | When accounts are equally suitable, Octopus prefers your CLI login. Enter device codes only on the OpenAI sign-in page. Removing a managed account deletes its local credentials and Codex sessions. |
 | **Embedded Antigravity (AGY)** | Sign in under **Manage accounts** and check the 5-hour and 7-day quota windows by model group. | AGY can run a delegated task or provide the main chat model. Using AGY as coordinator has additional requirements below. |
-| **OpenCode** | Install the official Linux x64 CLI **2.5.0** or **2.5.1** and sign in to OpenCode as the DSH user. DSH starts a private local service on demand and stops it after 60 seconds of inactivity. Owners can **View providers** before enabling and saving dispatch. | Use a full `provider/model` ID. Similar model names can represent different accounts or billing arrangements. Only signed-in models are supported, not anonymous catalogs or legacy bindings. |
+| **OpenCode and other ACP agents** | Under **Generic ACP Agents**, add **+ OpenCode (ACP)**, check the `opencode acp` command and save. | Initially available by explicit selection or a saved scenario. Select **Auto route** to include it in automatic dispatch. |
 
-### OpenCode: project search versus shared DSH tools
+### OpenCode setup and migration
 
-- **Explore code.** Use `requiresDirectoryListing` to list files or `requiresWorkspaceSearch` to find literal text. Neither requires a shell or shared DSH tools.
-- **Run read-only commands.** Request `requiresShell: true` for this turn. The signed-in model must support workspace tools, the CLI must support HTTP MCP, and the host must pass a live isolation probe. With turn authorization, OpenCode provides `/bin/sh` with `cat`, `ls`, `find`, `grep`, `sed`, `head`, `tail`, `wc` and `sort`. Commands see only a filtered read-only project snapshot and private scratch space, with no network, Git metadata or installed dependencies. They never fall back to the host shell.
-- **Share DSH resources.** In a **Standard** main session, name OpenCode and its model to request `sharedContext: true` for approved skills, Mnemon resources and allowlisted MCP tools or `skillName` for one text skill. An eligible read-only task already bound to OpenCode can also request sharing on resume via `constraints.requiresMcpBridge`, including in Coordinator mode. Each turn needs approval. Request the read-only shell in a separate turn. External MCP calls require separate confirmation.
-- **Images and proposals.** You can paste images into **Workbench → New task**. The coordinator can pass generic `image_paths`. To send an approved project PNG specifically to OpenCode or request a single-file proposal with `editPaths`, name OpenCode in a **Standard** main session.
+Previously enabled OpenCode entries migrate to a generic ACP preset with their command and routing preferences. Verify model IDs and credentials. The preset uses a separate session database. Migration leaves existing provider bindings and login databases in place and does not forward provider API keys from the host environment. See the [OpenCode guide (中文)](docs/opencode.zh.md).
 
-See the [OpenCode guide and troubleshooting table (中文)](docs/opencode.zh.md). A real task may send prompts, source excerpts, images, or tool results to the selected provider and consume quota or incur charges. An offline command sandbox does not mean the model runs offline.
+Refresh agent status after saving to check model, image and HTTP MCP support. For tasks requiring DSH tools, configure **Shared tools** and request `constraints.requiresMcpBridge`. A real dispatch can send code, images and tool output to the provider and incur charges.
 
 ### AGY: main chat versus delegated tasks
 
-- **As coordinator:** Enable embedded AGY and go to **Manage accounts → Bridge configuration → Reverse MCP bridge for AGY main chat**. You also need Linux `bwrap` and an isolated managed account with file-backed credentials. Octopus does not fall back to unrestricted AGY if isolation fails. Run `/octo doctor` for diagnostics.
+AGY reacts to upstream location errors by pausing the affected account for 60 seconds by default. Octopus makes no separate IP or geolocation checks.
+
+- **As coordinator:** Enable embedded AGY and go to **Manage accounts → Engine & Bridge → Reverse MCP bridge for AGY main chat**. You also need Linux `bwrap` and an isolated managed account with file-backed credentials. Octopus does not fall back to unrestricted AGY if isolation fails. Run `/octo doctor` for diagnostics.
 - **Host shell through AGY.** AGY calls `mcp_dsh-tools_dsh_discover_tools` to inspect the shell declared for the current step and `mcp_dsh-tools_dsh_call_tool` to invoke it. It uses `call_mcp_tool` on `dsh-tools` only if the host proxies these tools. DSH enforces the same plan mode guard. AGY native commands, direct edits, native subagents and other MCP servers stay disabled.
 - **As a worker:** Configure DSH tools for Codex and AGY under **Agents & accounts → Shared tools**. Grants are scoped to the turn. Saving a narrower policy blocks revoked calls and withholds outstanding results.
 - **Wrong account or catalog?** Sign in again on the intended account card and verify the Google email on the authorization page. To refresh models, expand **Bridge configuration** and use the refresh button in the model and reasoning section. Refreshing does not switch identities.
@@ -129,16 +136,16 @@ See the [OpenCode guide and troubleshooting table (中文)](docs/opencode.zh.md)
 
 **Preview a route.** Use **Scenario routing → Preview local execution** or `/octo preview debugging` to check saved settings without running inference. Capabilities, available accounts, quotas and effort levels can affect selection. After a failure, check the original receipt. A fallback rule never replays a submitted request.
 
-**Inspect a dispatch.** The task shows the initial dispatch source, selection method and reasons for excluding candidates. Missing evidence on older records appears as unknown. Workbench statistics count each retained, recent, unarchived `runId` once across sessions. Resumes and handoffs are counted separately. Maintenance tasks are excluded.
+**Inspect a dispatch** in the task record to see its source, selection method and excluded candidates.
 
-**Return to a task.** In **Sessions**, search by project, agent, title, model or ID. Select a title to open its history. Restore archived sessions before resuming. **Worktrees** shows pending changes and cleanup status. Deleting a session removes its Octopus history and attachments. By default, Octopus also tries to archive the linked Codex thread or delete the linked OpenCode or AGY session. You can override this in the Sessions confirmation dialog. Review any worktree removal warnings before confirming.
+**Return to a task.** In **Sessions**, search by project, agent, title, model or ID. Select a title to open its history. Restore archived sessions before resuming. **Worktrees** shows pending changes and cleanup status. Deleting a session removes its Octopus history and attachments. By default, Octopus also tries to archive the linked Codex thread or delete the linked AGY session. You can override this in the Sessions confirmation dialog. Review any worktree removal warnings before confirming.
 
 <details>
-<summary>Categories, benchmarks, and session retention</summary>
+<summary>Categories, accounts and session retention</summary>
 
 - Octopus includes 13 task categories and supports custom ones. **Fill empty scenarios** preserves existing selections. **Preview replacements** shows changes before you apply them to the draft and save.
-- [FrontierCode](https://cognition.com/data/frontier-code-2.0/data.json) informs repository implementation tasks. [Terminal-Bench](https://github.com/harbor-framework/terminal-bench/tree/main/leaderboard/submissions) informs terminal tasks in development and debugging. Manual refresh updates a local cache. Only a clear lead among comparable combinations changes automatic ranking. Missing scores never count as zero. See the [source audit (中文)](docs/benchmark-source-audit.zh.md).
-- In **Agents & accounts → Session Storage & Native Cleanup**, choose shared or isolated storage for new Codex CLI and OpenCode sessions. Existing sessions keep their original location. Isolated homes require a separate sign-in or an API key in the environment. Shared Codex threads are automatically archived by default after a successful turn with no queued follow-ups and restored on resume.
+- Automatic routing checks the saved primary and fallback first. Without a saved chain, it checks eligible exceptions and category preferences, using the default model to break ties. Routing requires no online benchmarks.
+- In **Agents & accounts → Session Storage & Native Cleanup**, choose shared or isolated storage for new Codex CLI sessions. Existing sessions keep their original location. Isolated homes require a separate sign-in or an API key in the environment. Shared Codex threads are automatically archived by default after a successful turn with no queued follow-ups and restored on resume.
 - Codex task titles default to a 🐙 prefix, which you can change or clear in the same settings. Title sync reads an existing native title or fills a blank one. Archiving in Codex can affect child threads; restoring affects only the selected thread. AGY and OpenCode renames and archives are local to Octopus.
 - With persistent storage, bound, renamed, or archived sessions beyond the 40 recent runs load on demand. Each record retains up to 32 turn results and 240 transcript items. Octopus does not scan private conversations to recover purged history.
 
@@ -168,7 +175,7 @@ Use `local_agent_status` to inspect capabilities and active session concurrency,
 | Automatic routing is on, but the assistant does the work itself | Check `/octo status`. Ask explicitly in Standard mode or start a Coordinator session for proactive delegation. |
 | Changing the default didn't change my chat | Only new sessions inherit the default. You can switch a single blank session before sending its first message. |
 | The CLI isn't found, or a listed model can't take the task | Run `/octo doctor`. Check the executable on the DSH host, sign-in, quota, and required tools. A catalog listing does not confirm authorization for this turn. |
-| An OpenCode workspace tool failed | Check the task card's error code for an invalid request, authorization check, or execution error. Don't broaden write permissions as a first step. See the [diagnostics (中文)](docs/opencode.zh.md). |
+| OpenCode cannot start a task | Verify the ACP command, model ID, credentials and sandbox. See the [setup guide (中文)](docs/opencode.zh.md). |
 | A task finished but the checkout looks unchanged | Check the write policy and selected local branch. Review an isolated worktree and explicitly confirm its merge. A branch without a checkout only updates its Git ref. |
 
 ## Installation and upgrades

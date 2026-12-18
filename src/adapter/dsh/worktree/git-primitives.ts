@@ -1,8 +1,7 @@
-import { assertNativeMount, assertNativePublicationSettled } from "../opencode-native-worktree.ts";
 import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { devNull } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { PreparationRefused } from "../../../core/dispatch-receipt.ts";
 import type { CleanupSelection, LocalAgentRunSnapshot, LocalAgentWorktreeInfo, WorktreeReconcileState, WorktreeStorageItem } from "../../../core/local-agent-runs.ts";
@@ -75,7 +74,6 @@ export interface WorktreeCreateOptions {
   authorizeRepo?: (repoRoot: string) => void;
   protectedRoots?: ProtectedRootOptions | undefined;
   requireNewDirectory?: boolean;
-  openCodeNative?: boolean;
   worktreeSyncUncommitted?: boolean;
   worktreeBaseDir?: string;
   sharedDirs?: readonly string[];
@@ -178,54 +176,16 @@ export function runNativeGit(cwd: string, args: string[]) {
   });
 }
 
-export async function checkNativeRepository(cwd: string) {
-  if (realpathSync.native(cwd) !== cwd || !lstatSync(join(cwd, '.git'), { throwIfNoEntry: false })?.isDirectory() ||
-      lstatSync(join(cwd, '.worktreeinclude'), { throwIfNoEntry: false }) ||
-      lstatSync(join(cwd, '.git/objects/info/alternates'), { throwIfNoEntry: false }))
-    throw new PreparationRefused('OpenCode native writes require a physical primary Git root without worktree setup or alternate objects.');
-  assertNativeMount(cwd, true);
-  assertNativeMount(join(cwd, '.git'), true);
-  assertNativeMount(join(cwd, '.git/config'), false);
-  const config = lstatSync(join(cwd, '.git/config'));
-  if (!config.isFile() || config.nlink !== 1 || config.size > 128 * 1024)
-    throw new PreparationRefused('OpenCode native writes require an ordinary local Git config.');
-  const keys = (await runNativeGit(cwd, ['config', '--local', '--no-includes', '--name-only', '-z', '--list'])).stdout;
-  const safe = /^(?:core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|autocrlf|safecrlf|symlinks|hookspath)|user\.(?:name|email)|commit\.gpgsign|remote\..+\.(?:url|fetch|pushurl)|branch\..+\.(?:remote|merge))$/i;
-  if (keys.split('\0').some(key => key && !safe.test(key)))
-    throw new PreparationRefused('The Git repository config contains unsupported keys for OpenCode native writes.');
-}
-
-
 export function directoryIdentity(path: string): string {
   const stat = lstatSync(path, { bigint: true });
   return stat.dev + '/' + stat.ino;
 }
 
 export async function verifyManagedWorktree(info: LocalAgentWorktreeInfo): Promise<void> {
-  assertNativePublicationSettled(info);
   if (realpathSync.native(info.path) !== info.path) throw new PreparationRefused('Worktree directory is no longer physical.');
   const identity = directoryIdentity(info.path);
   if (info.directoryIdentity && info.directoryIdentity !== identity) throw new PreparationRefused('Worktree directory was replaced.');
-  if (info.openCodeNative) {
-    if (!info.directoryIdentity || info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path))
-      throw new PreparationRefused('Expected the original native worktree identity and branch.');
-    assertNativeMount(info.path, true);
-    await checkNativeRepository(info.repoRoot);
-    const pointer = join(info.path, '.git');
-    const st = lstatSync(pointer);
-    if (!st.isFile() || st.nlink !== 1 || st.size > 4096) throw new PreparationRefused('Managed Git pointer changed.');
-    assertNativeMount(pointer, false);
-    const dir = readFileSync(pointer, 'utf8').trimEnd();
-    const destination = 'gitdir: ' + join(info.repoRoot, '.git/worktrees', basename(info.path));
-    if (dir !== destination) throw new PreparationRefused('Managed Git pointer changed.');
-    const backlink = join(destination.slice('gitdir: '.length), 'gitdir');
-    assertNativeMount(backlink, false);
-    const registered = lstatSync(backlink);
-    if (!registered.isFile() || registered.nlink !== 1 || registered.size > 4096 ||
-        readFileSync(backlink, 'utf8').trimEnd() !== pointer)
-      throw new PreparationRefused('Managed Git registration points to another checkout.');
-  }
-  const list = await (info.openCodeNative ? runNativeGit : runGit)(info.repoRoot, ['worktree', 'list', '--porcelain', '-z']);
+  const list = await runGit(info.repoRoot, ['worktree', 'list', '--porcelain', '-z']);
   const owners = list.stdout.split('\0\0').filter(record => record.split('\0').includes('branch refs/heads/' + info.branch));
   if (info.status !== 'active' || !owners.some(row => row.split('\0')[0] === 'worktree ' + info.path) ||
       directoryIdentity(info.path) !== identity) throw new PreparationRefused('Managed worktree registration changed.');

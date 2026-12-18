@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { deriveExecutorDiagnostics } from '../src/core/executor-diagnostics.ts';
 import { createDefaultLocalAgentsConfig, type LocalAgentStatus } from '../src/core/local-agents.ts';
 import {
-  AccountRequestError, accountURL, canGrantZenBilling, codexActiveLogin, codexCompleteCallback,
+  AccountRequestError, accountURL, codexActiveLogin, codexCompleteCallback,
   codexLoginHint, codexLoginStatus, deviceRequest, manageAccounts, trustedSettingsOrigin,
 } from '../src/ui/account-client.ts';
 import { affectedRules, codexReadyChannel, displayAccount, namedOptions } from '../src/ui/account-options.ts';
@@ -18,8 +18,7 @@ const status: LocalAgentStatus = {
   command: '/fixture/opencode', models: [{ id: model, label: 'Big Pickle', efforts: [] }], probedAt: 123,
   accounts: [{ accountId, label: 'Studio', explicitOnly: true }],
 };
-const list = { accounts: [], limit: 16, canGrantPaid: true };
-const access = { status, live: true, savedEnabled: true, list, expiresAt: undefined };
+const list = { accounts: [], limit: 16 };
 
 test('Codex readiness distinguishes local and managed sign-ins, including an exhausted local identity', () => {
   const cli = { ...status, id: 'codex', signedIn: true, accounts: [] };
@@ -70,28 +69,19 @@ test('only allowlisted Codex start conflicts carry a localized action, never a s
   for (code of [secret, 'constructor', 'account_isolation_busy ']) await blocked(deviceRequest({ action: 'start' }));
 });
 
-test('account endpoints require a same-origin base, Zen billing approval also needs a trusted origin and a live saved probe', () => {
+test('account endpoints require a same-origin base and settings distinguish secure and loopback origins', () => {
   assert.equal(accountURL('codex', origin + '/host/', origin).href, origin + '/host/api/octopus/accounts/codex');
   for (const url of ['https://settings.test.evil/', 'file:///test/', 'https://user@settings.test', 'http://settings.test'])
-    assert.throws(() => accountURL('opencode', url, origin));
+    assert.throws(() => accountURL('codex', url, origin));
   for (const url of [origin, 'http://[::1]:9080', 'http://127.0.0.1', 'http://localhost:9100'])
-    assert.equal(canGrantZenBilling(access, url), true);
-  assert.equal(canGrantZenBilling(access, 'http://192.168.31.130:3080'), false);
+    assert.equal(trustedSettingsOrigin(url), true);
+  assert.equal(trustedSettingsOrigin('http://192.168.31.130:3080'), false);
   for (const url of ['null', 'http://host.test', 'http://localhost.attacker.test', 'http://127.0.0.1.invalid',
     'http://[::]', 'http://0.0.0.0', 'http://10.0.0.1', 'https://user@settings.test', 'file:///tmp'])
     assert.equal(trustedSettingsOrigin(url), false);
-  for (const patch of [{ savedEnabled: false }, { live: false }, { expiresAt: 1 }, { status: undefined },
-    { list: undefined }, { list: { ...list, canGrantPaid: false } }]) {
-    assert.equal(canGrantZenBilling({ ...access, ...patch }, origin), false);
-  }
-  for (const patch of [{ id: 'codex' }, { command: '' }, { enabled: false }, { available: false },
-    { version: '1.9.0' }, { models: [] }, { models: [{ id: 'other', label: 'Other', efforts: [] }] }]) {
-    assert.equal(canGrantZenBilling({ ...access, status: { ...status, ...patch } }, origin), false);
-  }
-  assert.equal(canGrantZenBilling({ ...access, status: { ...status, version: '2.5.2' } }, origin), true);
 });
 
-test('OpenCode rejects obsolete requests before fetch and drops private maintenance response fields', async t => {
+test('Codex rejects obsolete requests before fetch and drops private maintenance response fields', async t => {
   const previous = ['document', 'location'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   t.after(() => {
     for (const [name, descriptor] of previous) {
@@ -106,7 +96,7 @@ test('OpenCode rejects obsolete requests before fetch and drops private maintena
   const add = { action: 'add' as const, apiKey: secret, label: 'Work' };
   const calls: string[] = [];
   const mock = t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
-    assert.equal(url.href, origin + '/host/api/octopus/accounts/opencode');
+    assert.equal(url.href, origin + '/host/api/octopus/accounts/codex');
     assert.equal(init.method, 'POST');
     assert.equal(init.mode, 'same-origin');
     assert.equal(init.credentials, 'same-origin');
@@ -121,15 +111,14 @@ test('OpenCode rejects obsolete requests before fetch and drops private maintena
   for (const obsolete of [add, { action: 'previewLocal', authorize: true },
     { action: 'bindLocal', label: 'Work', token: 'a'.repeat(48), acceptCharges: true },
     { action: 'list', apiKey: secret }, { action: 'rename', accountId, label: 'Work', token: secret }]) {
-    for (const agent of ['codex', 'opencode'] as const)
-      await assert.rejects(manageAccounts(agent, obsolete as never, signal, access), { status: 400 });
+    await assert.rejects(manageAccounts('codex', obsolete as never, signal), { status: 400 });
   }
   assert.equal(mock.mock.callCount(), 0);
-  const result = await manageAccounts('opencode', { action: 'list' }, signal);
+  const result = await manageAccounts('codex', { action: 'list' }, signal);
   assert.ok(!JSON.stringify(result).includes(secret));
-  await manageAccounts('opencode', { action: 'rename', accountId, label: 'Other' }, signal);
-  await manageAccounts('opencode', { action: 'setEnabled', accountId, enabled: false }, signal);
-  await assert.rejects(manageAccounts('opencode', { action: 'remove', accountId }, signal),
+  await manageAccounts('codex', { action: 'rename', accountId, label: 'Other' }, signal);
+  await manageAccounts('codex', { action: 'setEnabled', accountId, enabled: false }, signal);
+  await assert.rejects(manageAccounts('codex', { action: 'remove', accountId }, signal),
     (e: Error) => !e.message.includes(secret));
   assert.deepEqual(calls, ['list', 'rename', 'setEnabled', 'remove']);
 });
@@ -138,7 +127,7 @@ test('explicit-only keys can be named without asserting login, implicit IDs and 
   const cfg = createDefaultLocalAgentsConfig();
   cfg.agents.opencode = { enabled: true };
   const summary = deriveExecutorDiagnostics({ id: 'opencode', status, savedConfig: cfg });
-  assert.equal(summary.accountMode, 'passwordless');
+  assert.equal(summary.accountMode, 'unknown');
   assert.equal(summary.accountSummary.unknown, 1);
   assert.equal(summary.accountSummary.usable, 0);
   assert.equal(summary.accountSummary.signedOut, 0);

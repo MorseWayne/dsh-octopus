@@ -1,9 +1,8 @@
 import { reviewTarget } from "../smart-merge-target.ts";
-import { assertNativePublicationSettled, validateNativeCheckout } from "../opencode-native-worktree.ts";
 import { closeSync, constants, openSync, readSync, existsSync, lstatSync, readlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { LocalAgentDiffFile, LocalAgentWorktreeInfo } from "../../../core/local-agent-runs.ts";
-import { execFileAsync, RECONCILE_GIT_TIMEOUT_MS, MAX_ABSORPTION_CHECK_FILES, MAX_ABSORPTION_FILE_BYTES, type WorktreeReconcileOutcome, runGit, runGitBuffer, runGitOk, isWithinRoot, verifyManagedWorktree } from "./git-primitives.ts";
+import { execFileAsync, RECONCILE_GIT_TIMEOUT_MS, MAX_ABSORPTION_CHECK_FILES, MAX_ABSORPTION_FILE_BYTES, type WorktreeReconcileOutcome, runGit, runGitBuffer, runGitOk, isWithinRoot } from "./git-primitives.ts";
 import { activeLinkedSymlinks, gitPathspecWithExcludes, collectChangeManifest } from "./diff.ts";
 import { withMergeWorkspace, reviewPlan } from "./manual-ops.ts";
 
@@ -185,11 +184,6 @@ export function collectChangedFilesAgainst(
 }
 
 export async function reconcileLocalAgentWorktree(info: LocalAgentWorktreeInfo): Promise<WorktreeReconcileOutcome> {
-  const publication = assertNativePublicationSettled(info);
-  if (info.openCodeNative && info.status === 'active' && existsSync(info.path)) {
-    await verifyManagedWorktree(info);
-    await validateNativeCheckout(info);
-  }
   let outcome: WorktreeReconcileOutcome;
   try { outcome = await inspectWorktreeChanges(info); }
   catch (error) {
@@ -197,14 +191,11 @@ export async function reconcileLocalAgentWorktree(info: LocalAgentWorktreeInfo):
     if (!info.agentMerge || !(error instanceof Error) || !['target_changed', 'invalid_target'].includes(error.message)) throw error;
     outcome = { state: 'pending_changes', hasChanges: true, detail: error.message };
   }
-  assertNativePublicationSettled(info, publication);
   if (outcome.state !== 'merged_external') return outcome;
   try {
     const plan = await withMergeWorkspace(info.repoRoot, true, opts => reviewPlan(info, opts));
-    assertNativePublicationSettled(info, publication);
     if (plan.external) return { ...outcome, branchMerged: true, sourceCommit: plan.worker, targetCommit: plan.main };
   } catch { /* File-copy and patch-equivalence observations alone cannot close a run. */ }
-  assertNativePublicationSettled(info, publication);
   return { ...outcome, state: 'pending_changes', hasChanges: true, branchMerged: false, detail: 'Committed integration could not be verified' };
 }
 

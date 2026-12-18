@@ -4,7 +4,7 @@ import { sharedToolsSummary } from './HostCapabilitiesSection.tsx';
 import type { Translate } from './settings-copy.ts';
 import { formatSharedToolsAgentLabel } from './shared-tools-status.ts';
 
-export type AgentToolTabId = 'codex' | 'agy' | 'opencode' | 'shared' | (string & {});
+export type AgentToolTabId = 'codex' | 'agy' | 'shared' | (string & {});
 export type AgentTabTone = 'ready' | 'warn' | 'err' | 'muted';
 
 export interface AgentToolTabItem {
@@ -17,7 +17,7 @@ export interface AgentToolTabItem {
   summary?: ExecutorDiagnosticSummary;
 }
 
-const PREFERRED_AGENT_ORDER: readonly LocalAgentId[] = ['codex', 'agy', 'opencode'];
+const PREFERRED_AGENT_ORDER: readonly LocalAgentId[] = ['codex', 'agy'];
 
 export function orderedAgentTabIds(agentIds: readonly LocalAgentId[]): LocalAgentId[] {
   const present = new Set(agentIds);
@@ -35,7 +35,6 @@ export function deriveAgentTabTitle(id: LocalAgentId, status: LocalAgentStatus |
   switch (id) {
     case 'codex': return t('localAgentsTabShortCodex');
     case 'agy': return t('localAgentsTabShortAgy');
-    case 'opencode': return t('localAgentsTabShortOpenCode');
     default: return formatSharedToolsAgentLabel(id, status);
   }
 }

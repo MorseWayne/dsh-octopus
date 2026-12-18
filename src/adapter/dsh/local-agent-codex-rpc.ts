@@ -1,4 +1,5 @@
 import { tokenCount } from '../../core/local-agent-telemetry.ts';
+import { LocalTurnFailure } from '../../core/local-turn-failure.ts';
 import { existsSync } from 'node:fs';
 import { isolatedHome } from '../sandbox/isolated-home.ts';
 import { resolveHostCodexHome, syncCodexHostConfig } from './codex-host-config.ts';
@@ -68,12 +69,24 @@ function deferred<T>() {
 }
 
 function replyToServer(method: string): Fields {
+  // Codex handles native reviews internally. An RPC that still asks this
+  // client for permission has no automatic grant, even in DSH Auto.
   switch (method) {
     case 'item/fileChange/requestApproval':
     case 'item/commandExecution/requestApproval': return { result: { decision: 'decline' } };
+    case 'item/permissions/requestApproval': return { result: { permissions: {}, scope: 'turn' } };
     case 'mcpServer/elicitation/request': return { result: { action: 'cancel' } };
     case 'item/tool/requestUserInput': return { result: { answers: {} } };
     default: return { error: { code: -32601, message: 'Unsupported server request' } };
+  }
+}
+
+/** Fixed diagnostics are safe to surface even for a managed account. */
+export class CodexAutoReviewError extends LocalTurnFailure {
+  constructor(denials = 0) {
+    super('host_policy', denials
+      ? 'Codex auto-review denied an action and the turn did not finish. Check the task transcript.'
+      : 'Codex did not confirm on-request with auto_review. Check the CLI version and workspace approval policy.', denials);
   }
 }
 
@@ -448,6 +461,7 @@ export function codexUsage(tokenUsage: Fields, resumed: boolean, baseline: Recor
 export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<CodexRpcExecutionResult> {
   if (req.accountId !== req.managed?.accountId) throw new Error('Codex account unavailable');
   if (req.signal.aborted) throw new Error('Codex execution cancelled before start');
+  if (req.codexAutoReview && req.hostFullAccess) throw new Error('Conflicting Codex session permissions');
   const startedAt = Date.now();
   const prefix = (req.turnIndex ?? 1) > 1 ? `t${req.turnIndex}-` : '';
   let threadId = '';
@@ -473,17 +487,41 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     emit({ kind: 'status', id, at: Date.now(), title, tone });
   }
   const transcript = createTranscript(emit);
+  // Keep commands, reviewer rationale and arbitrary peer strings out of status records.
+  const reviews = new Map<string, { id: string; done: boolean }>();
+  let policyDenials = 0;
+  function reviewEvent(p: Fields, done: boolean) {
+    const key = string(p.reviewId);
+    if (!key || key.length > 256 || p.threadId !== threadId || p.turnId !== turnId) return;
+    const record = reviews.get(key) ?? { id: 'codex-review-' + (reviews.size + 1), done: false };
+    if (record.done) return;
+    reviews.set(key, record);
+    record.done = done;
+    if (!done) return status(record.id, 'Codex auto-review in progress');
+    switch (fields(p.review).status) {
+      case 'approved': return status(record.id, 'Codex auto-review approved');
+      case 'denied':
+        policyDenials++;
+        return status(record.id, 'Codex auto-review denied', 'warning');
+      case 'timedOut': return status(record.id, 'Codex auto-review timed out', 'warning');
+      case 'aborted': return status(record.id, 'Codex auto-review aborted', 'warning');
+      default: return status(record.id, 'Codex auto-review result unknown', 'warning');
+    }
+  }
   function notify(method: string, p: Fields) {
     if (!threadId || (p.threadId && p.threadId !== threadId)) return;
     // A single stdout chunk can contain the turn/start response and all its events.
     if (startingTurn) { early.push([method, p]); return; }
     if (!active || (p.turnId && p.turnId !== turnId)) return;
-    if (method === 'turn/completed') {
+    if (autoReview && (method === 'item/autoApprovalReview/started' || method === 'item/autoApprovalReview/completed')) {
+      reviewEvent(p, method === 'item/autoApprovalReview/completed');
+    } else if (method === 'turn/completed') {
       const turn = fields(p.turn);
       if (turn.id && turn.id !== turnId) return;
       active = false;
       transcript.flush();
       if (turn.status === 'completed') completed.resolve();
+      else if (turn.status === 'interrupted' && policyDenials) completed.reject(new CodexAutoReviewError(policyDenials));
       else completed.reject(new Error(string(fields(turn.error).message) || `Codex turn ${turn.status ?? 'failed'}`));
     } else if (method === 'thread/tokenUsage/updated') {
       const tokenUsage = fields(p.tokenUsage);
@@ -520,6 +558,8 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     );
     const [bin, ...argv] = confined.argv;
     if (!bin) throw new Error('Confined Codex launch command is empty');
+    if (confined.backend !== 'bwrap' || confined.enforcement !== 'full')
+      throw new Error('Codex requires full Linux sandbox enforcement');
     launchPlan = {
       ...launchPlan,
       command: bin,
@@ -528,6 +568,12 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     };
     externallyConfined = true;
   }
+  // An approved action can escape Codex's own sandbox. Only allow a reviewer
+  // when the independent outer sandbox still enforces the delegated boundary.
+  const autoReview = req.codexAutoReview && externallyConfined;
+  const approval = autoReview
+    ? { approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' } as const
+    : { approvalPolicy: 'never' } as const;
   const rpc = connectCodex(req, notify, req.managed?.home, launchPlan);
   const input = codexUserInput;
   async function execute() {
@@ -552,7 +598,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
 
     const priority = fastApplied ? { serviceTier: 'priority' } : {};
     const effectiveDevInstructions = rewriteBridgeLabel(req.developerInstructions);
-    const threadParams = { cwd: req.cwd, model: req.cliModel, approvalPolicy: 'never',
+    const threadParams = { cwd: req.cwd, model: req.cliModel, ...approval,
       sandbox: req.allowWrite ? 'workspace-write' : 'read-only', ...(config ? { config } : {}), ...priority };
     const start = () => rpc.call('thread/start', { ...threadParams,
       ...(effectiveDevInstructions ? { developerInstructions: effectiveDevInstructions } : {}) });
@@ -595,8 +641,16 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     threadId = requiredId(opened.thread, 'thread');
     if ((req.requireOriginalThread || (req.managed && continuationMode === 'resumed')) && threadId !== req.resumeThreadId)
       throw new Error('Repair requires the original thread.');
-    event({ kind: 'meta', summary: 'Codex thread ready', threadId });
+    // Older servers may silently discard unknown options. Check the effective
+    // thread policy before submitting the prompt, including recovery starts.
+    if (autoReview && (opened.approvalPolicy !== approval.approvalPolicy || opened.approvalsReviewer !== 'auto_review'))
+      throw new CodexAutoReviewError();
+    event({ kind: 'meta', summary: 'Codex thread ready', threadId,
+      ...(req.codexAutoReview && { adapterEvidence: { ...approval } }) });
     status('codex-init', 'Codex session initialized');
+    if (autoReview) status('codex-review-mode', 'Codex native auto-review enabled');
+    else if (req.codexAutoReview) status('codex-review-mode',
+      'Codex auto-review unavailable without the outer sandbox. Approval requests are disabled.', 'warning');
     if (req.fastMode) status('codex-fast', fastApplied ? 'Codex Fast mode enabled (priority)' :
       'Codex Fast mode skipped: selected model does not advertise priority tier', fastApplied ? 'info' : 'warning');
     if (bridge) {
@@ -616,7 +670,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
         ? { type: 'workspaceWrite' as const, writableRoots: [req.cwd, ...worktreeGitRoots], ...(configuredNetworkAccess ? { networkAccess: true } : {}) }
         : { type: 'readOnly' as const };
     const result = await rpc.call('turn/start', { threadId, input: input(prompt, req.images), model: req.cliModel,
-      ...(req.cliEffort ? { effort: req.cliEffort } : {}), approvalPolicy: 'never',
+      ...(req.cliEffort ? { effort: req.cliEffort } : {}), ...approval,
       sandboxPolicy,
       ...priority, ...(req.fastMode === false ? { serviceTierForTurn: 'default' } : {}),
     });
@@ -656,8 +710,10 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       } finally { clearTimeout(timer); }
     }
     const response = transcript.response();
+    if (!response && policyDenials) throw new CodexAutoReviewError(policyDenials);
     if (!response) throw new Error('Codex completed without a text response');
-    return { response, threadId, fastApplied, continuationMode, durationMs: Date.now() - startedAt, ...(usage ? { usage } : {}) };
+    return { response, threadId, fastApplied, continuationMode, durationMs: Date.now() - startedAt, ...(usage ? { usage } : {}),
+      ...(policyDenials && { policyDenials }) };
   }
   try {
     const outcome = await Promise.race([execute(), rpc.failure]);
@@ -675,5 +731,9 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       finally { clearTimeout(timer); }
     }
     return outcome;
+  } catch (error) {
+    if (autoReview && !turnId && error instanceof RpcError && /approvals?[_ ]?reviewer|auto_review/i.test(error.message))
+      throw new CodexAutoReviewError();
+    throw error;
   } finally { active = false; await rpc.close(); }
 }

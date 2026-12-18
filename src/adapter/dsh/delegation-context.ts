@@ -111,7 +111,7 @@ export async function resolveInspectedWorktree(
     throw new PreparationRefused(`Cannot inspect worktree for run "${inspectRunId}": run not found in this session.`);
   }
   const wt = target.worktree;
-  if (!wt || wt.status !== 'active' || wt.openCodeEdit || wt.directoryRemovedAt) {
+  if (!wt || wt.status !== 'active' || wt.directoryRemovedAt) {
     throw new PreparationRefused(`Run "${inspectRunId}" does not have an active managed worktree to inspect.`);
   }
   if (!existsSync(wt.path)) {

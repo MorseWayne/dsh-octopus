@@ -1,5 +1,7 @@
 # 模型选用依据：非 API 订阅在役模型能力库与评测快照
 
+> 历史资料。当前版本已移除在线跑分与榜单面板，自动选路规则见[本地派单架构](ARCHITECTURE.md)。
+
 随包资料分为三层：**静态能力库**记录各家主流非 API 订阅渠道在役模型的公开规格、所属订阅与生命周期；**模型级公开评测表**记录按精确「模型 + 推理档位」核验的同口径外部基准；**渠道特有覆盖卡**记录渠道级窗口上限、个人套餐可用性差异和本地路由先验。核对日期：**2026-12-02**（证据版本 `2026-12-02.1`）。全部数据来自公开官方文档与独立评测页面，运行与派单时**零联网**，且绝不代表当前登录账号可用名单或 DSH 会话授权清单。
 
 ## 收录范围：五大主流非 API 订阅渠道在役模型
@@ -28,14 +30,14 @@
 ## 跨渠道共享规则与安全边界
 
 - **模型级资料跨订阅渠道共享**：无论用户通过官方订阅适配器（`openai-codex`、`antigravity-acp`、`claude-code`、`github-copilot`）还是自定义网关/国产套餐渠道（如 `aisub2api`、`sub2api`、`glm-coding`、`bailian` 或自定义名称）接入，只要**精确模型 ID（或官方精确别名）**一致，能力图谱与智能选模均共享其公开产品规格与同档位 AA 公开跑分；绝不做子串或模糊猜测。
-- **渠道特有约束始终优先**：若某具体渠道在 [model-evidence.ts](<../src/core/model-evidence.ts>) 中记录了更低上下文上限或套餐限制（例如 Antigravity 对 `Gemini 4 Neon` 标注上限为 **512K**，而非 API 1M；个人 Antigravity 套餐不含 `Gemini 4 Argon` 与 `Gemini 3.8 Flash`），仍严格按该渠道约束生效。
+- **渠道特有约束始终优先**：若某具体渠道在 旧版 `model-evidence.ts` 中记录了更低上下文上限或套餐限制（例如 Antigravity 对 `Gemini 4 Neon` 标注上限为 **512K**，而非 API 1M；个人 Antigravity 套餐不含 `Gemini 4 Argon` 与 `Gemini 3.8 Flash`），仍严格按该渠道约束生效。
 - **永不越权或虚构能力**：跨渠道共享资料**绝不**授予会话权限，也不代替宿主目录实时核验。每次派单仍要求：1) 位于当前会话授权名单；2) 渠道目录实时列出该模型与精确档位；3) 若任务要求传图或最小上下文，以宿主适配器实时声明能力为准；4) 历史阶段（`historical`）模型不进入自动提名；5) 未测到的档位绝不借用同模型其他档位的跑分。
 
 ## 主评测口径：Artificial Analysis v5.0.2（2026-12-02 核对）
 
 全部公开数值取自 **Artificial Analysis Intelligence Index v5.0.2** 同口径对比页与详情页，涵盖三项严格隔离的独立指标：**AA Intelligence Index v5.0.2**（综合指数）、**FrontierCode-AA 2.0**（仓库级软件工程 %）与 **Terminal-Bench 4.1**（终端 Agent 编程 %）。美元/任务与分钟/任务均为 AA 外部基准负载估计，**不是**本地订阅额度或真实交付时间；本地 `costUsdPerTask` 与 `durationSeconds` 一律保持 `null`。
 
-下表汇总各主力模型代表档位的同口径核对结果（完整全档位明细见 [model-evidence.ts](<../src/core/model-evidence.ts>) 的 `MODEL_BENCHMARKS`）：
+下表汇总各主力模型代表档位的同口径核对结果（完整全档位明细见 旧版 `model-evidence.ts` 的 `MODEL_BENCHMARKS`）：
 
 | 家族与型号 | 核验档位 | AA 综合指数 | FrontierCode-AA 2.0 | Terminal-Bench 4.1 | API 参考价（输入/输出 $/M） | 基准美元 / 任务 | 基准分钟 / 任务 |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -76,5 +78,5 @@
 ## 如何维护
 
 1. 新增或更新订阅模型时，先核验官方订阅/退役页面与精确模型 ID，再核对 AA 同一主版本（当前 v5.0.2）的同档位对比页；缺失分数必须留 `null`。
-2. 产品规格与所属订阅改 [capability-atlas.ts](<../src/core/capability-atlas.ts>)，模型级同口径跑分与渠道特有覆盖改 [model-evidence.ts](<../src/core/model-evidence.ts>)，场景路由推荐改 [scenario-routing.ts](<../src/core/scenario-routing.ts>)，并同步版本号与本文。
+2. 产品规格与所属订阅改 [capability-atlas.ts](<../src/core/capability-atlas.ts>)，模型级同口径跑分与渠道特有覆盖改 旧版 `model-evidence.ts`，场景路由推荐改 [scenario-routing.ts](<../src/core/scenario-routing.ts>)，并同步版本号与本文。
 3. 每次更新后在项目目录运行 `npm run check`（依次执行类型检查、全部单元测试与本地 `lib/` 产物构建），沿用本地 `link:` 安装方式更新插件即可。

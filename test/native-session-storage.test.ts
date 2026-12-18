@@ -22,15 +22,13 @@ const target = (runId: string) => ({ runId, turn: 1 });
 test('routing preserves omissions, validates storage and cleanup strictly, and invalidates both discovery modes', () => {
   const raw = createDefaultLocalAgentsConfig();
   const normalized = resolveRoutingConfig({ ...createDefaultRoutingConfig(), localAgents: raw }).localAgents!;
-  for (const key of ['codexSessionStorage', 'opencodeSessionStorage', 'codexAutoArchive', 'nativeCleanupOnForget']) {
+  for (const key of ['codexSessionStorage', 'codexAutoArchive', 'nativeCleanupOnForget']) {
     assert.ok(!Object.hasOwn(normalized, key));
     for (const bad of [null, 1, {}, 'unsafe']) assert.throws(() => parseLocalAgentsConfig({ ...raw, [key]: bad }));
   }
-  for (const key of ['codexSessionStorage', 'opencodeSessionStorage']) {
-    assert.equal(localDiscoveryKey({ ...raw, [key]: 'isolated' }), localDiscoveryKey(raw));
-    assert.notEqual(localDiscoveryKey({ ...raw, [key]: 'shared' }), localDiscoveryKey(raw));
-  }
-  const config = parseLocalAgentsConfig({ ...raw, codexSessionStorage: 'isolated', opencodeSessionStorage: 'isolated',
+  assert.equal(localDiscoveryKey({ ...raw, codexSessionStorage: 'isolated' }), localDiscoveryKey(raw));
+  assert.notEqual(localDiscoveryKey({ ...raw, codexSessionStorage: 'shared' }), localDiscoveryKey(raw));
+  const config = parseLocalAgentsConfig({ ...raw, codexSessionStorage: 'isolated',
     nativeCleanupOnForget: 'none', codexAutoArchive: false });
   assert.equal(config.nativeCleanupOnForget, 'none');
   assert.equal(config.codexAutoArchive, false);
@@ -44,20 +42,17 @@ function fixture(t: TestContext) {
   mkdirSync(cwd);
   const local = createDefaultLocalAgentsConfig();
   local.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled: false };
-  local.agents.opencode = { enabled: true, command: process.execPath };
   local.agents.codex.command = process.execPath;
   const routing = { ...createDefaultRoutingConfig(), localAgents: local };
   const calls: LocalAgentExecutionRequest[] = [];
   const edits: NativeSessionRequest[] = [];
   const probes: Array<NativeStorage | undefined> = [];
-  const adapters = (['codex', 'opencode', 'agy'] as const).map((id): AgentAdapter => ({
+  const adapters = (['codex', 'agy'] as const).map((id): AgentAdapter => ({
     manifest: BUILTIN_AGENT_MANIFESTS[id],
     async probe(entry, options) {
       probes.push(options?.nativeStorage);
-      const model = id === 'opencode' ? 'opencode/big-pickle' : 'model';
       return { id, label: id, enabled: entry.enabled, command: process.execPath, available: true, probedAt: Date.now(),
-        models: [{ id: model, label: model, efforts: [] }],
-        ...(id === 'opencode' && { version: '2.5.1', declared: { loadSession: true, resume: true, fork: false, image: false, httpMcp: true } }) };
+        models: [{ id: 'model', label: 'model', efforts: [] }] };
     },
     async executeTurn(req) {
       calls.push(req);
@@ -89,10 +84,11 @@ function fixture(t: TestContext) {
   return { cwd, stateDir, local, registry, tools, tracker, calls, edits, probes, storagePath, settled };
 }
 
-for (const agent of ['codex', 'opencode'] as const) for (const original of ['shared', 'isolated'] as const) {
-  test(agent + ' dispatch and resume pin ' + original + ' across a global toggle', async t => {
+for (const original of ['shared', 'isolated'] as const) {
+  test('codex dispatch and resume pin ' + original + ' across a global toggle', async t => {
     const { local, tools, tracker, calls, probes, cwd } = fixture(t);
-    const key = agent === 'codex' ? 'codexSessionStorage' : 'opencodeSessionStorage';
+    const agent = 'codex' as const;
+    const key = 'codexSessionStorage' as const;
     local[key] = original;
     const start = await tools.startRunFromUi({ cwd, agent, category: 'scout', prompt: 'inspect' });
     assert.ok(start.ok, JSON.stringify(start));
@@ -175,10 +171,10 @@ test('forget, batch and Workbench cleanup follow committed deletions, distinguis
   assert.equal(edits.length, 11);
   assert.ok(edits.slice(1).every(e => e.action === 'delete'));
   local.nativeCleanupOnForget = 'archive';
-  const workbench = settled('workbench', 'opencode', 'isolated');
+  const workbench = settled('workbench', 'agy', 'shared');
   assert.ok((await tools.routeActions().delete!(workbench)).ok);
   assert.equal(edits.at(-1)?.action, 'delete');
-  assert.equal(edits.at(-1)?.nativeStorage, 'isolated');
+  assert.equal(edits.at(-1)?.nativeStorage, 'shared');
   assert.equal(tracker.get(workbench), undefined);
   await sessions({ action: 'forget', ...target(settled('agy-native', 'agy')) }, signal);
   assert.equal(edits.at(-1)?.action, 'delete');
@@ -220,8 +216,7 @@ test('Codex native errors distinguish unsupported, absent and busy, and archived
 
 test('handoff captures new target storage while preserving the source binding', async t => {
   const { tools, tracker, calls, local, cwd } = fixture(t);
-  local.opencodeSessionStorage = 'shared';
-  const source = await tools.startRunFromUi({ agent: 'opencode', cwd, category: 'scout', prompt: 'read' });
+  const source = await tools.startRunFromUi({ agent: 'agy', cwd, category: 'scout', prompt: 'read' });
   assert.ok(source.ok);
   await t.waitFor(() => assert.ok(tracker.turnResult(source.runId, 1)));
   local.codexSessionStorage = 'isolated';
@@ -269,7 +264,6 @@ test('AGY only deletes an unreserved delegated session on the original named lea
   } as never);
   t.after(() => pool.dispose());
   Object.assign(pool, {
-    assertEgressAllowed: async () => {},
     newClient: async () => ({
       client: { isRunning: true, request: (...args: unknown[]) => requests.push(args), dispose() {} },
       initResult: { agentCapabilities: { sessionCapabilities: { delete: supported } } },
@@ -283,34 +277,6 @@ test('AGY only deletes an unreserved delegated session on the original named lea
   assert.equal(await remove(), 'deleted');
   assert.deepEqual(requests, [['session/delete', { sessionId: 'thread' }, 1000]]);
   assert.equal(releases, 2);
-});
-
-test('OpenCode login catalog and leases are invalidated on mode changes; bound projections remain separate', async () => {
-  const { createNativeLogin, loginPreviewCurrent } = await import('../src/adapter/engines/opencode/native-login.ts');
-  const { createManagedService } = await import('../src/adapter/engines/opencode/managed-service.ts');
-  const command = () => process.execPath;
-  let mode: NativeStorage = 'shared';
-  const login = createNativeLogin(command, () => false, undefined, createManagedService(command), () => mode);
-  const base = { id: 'opencode', enabled: true, label: 'OpenCode', command: command(), version: '2.6.3',
-    available: true, probedAt: Date.now(), models: [] };
-  const read = login.providerReader(async (_signal, _observe, publish) => {
-    publish?.(new Map([['openai/' + mode, 'openai']]));
-    return { sources: [] } as never;
-  });
-  try {
-    await read(signal);
-    const original = login.project(base).models[0]!;
-    assert.equal(original.id, 'openai/shared');
-    const current = loginPreviewCurrent(original);
-    assert.ok(current());
-    mode = 'isolated';
-    login.checkSettings();
-    assert.equal(current(), false);
-    assert.equal(login.project(base).models.length, 0);
-    await read(signal);
-    assert.equal(login.project(base).models[0]?.id, 'openai/isolated');
-    assert.equal(login.project(base, undefined, 'shared').models.length, 0);
-  } finally { login.dispose(); }
 });
 
 test('legacy unmarked cold sessions resolve to shared even with isolation enabled', async t => {

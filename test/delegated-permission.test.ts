@@ -488,6 +488,8 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
   assert.throws(() => validateExplicitReadPaths([agyToken], worktree), /protected, sensitive, or overly broad/);
   assert.throws(() => validateExplicitReadPaths([skillEnv], worktree), /protected, sensitive, or overly broad/);
   assert.throws(() => validateExplicitReadPaths([join(base, 'does-not-exist.md')], worktree), /does not exist/);
+  assert.throws(() => validateExplicitReadPaths([skillDir, 'missing-first', singleFile, 'missing-last'], worktree),
+    error => error instanceof Error && /read_paths\[1\], read_paths\[3\]/.test(error.message) && !error.message.includes('missing-first'));
   if (process.platform !== 'win32') {
     assert.equal(isProtectedExternalReadPath('/'), true);
     assert.equal(isProtectedExternalReadPath('/etc/passwd'), true);

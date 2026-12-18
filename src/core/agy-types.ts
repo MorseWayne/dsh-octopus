@@ -103,9 +103,9 @@ export interface AccountEgressSnapshot {
   country: string | null
   /** Masked egress IP (e.g. "203.0.113.*" / "2001:db8::*") to avoid exposing full public IP. */
   ipMasked: string | null
-  /** Actual outbound routing mode used for this probe. */
+  /** Proxy configuration at the time of the upstream rejection. */
   proxyMode: 'proxy' | 'direct'
-  /** Probe source identifier, e.g. "google-aistudio" | "google-cloudcode" | "runtime-400". */
+  /** The current runtime only reports upstream region rejections (runtime-400). */
   probeSource: string | null
   checkedAt: number
   expiresAt: number
@@ -252,7 +252,7 @@ export interface PluginConfig {
   mcpToolPolicy?: McpToolPolicyConfig
   /** Opt-in: feed sampled account quotas into MultiAccountPool scheduler weights (default: false). */
   quotaAwareScheduling: boolean
-  /** Local egress geo-fence protection policy (default: 'block'). */
+  /** Cooldown policy after an upstream location rejection (default: 'block'). */
   geoFenceMode: GeoFenceMode
   /** Optional multi-account pool profiles (Phase 3). */
   accounts: AccountProfileConfig[]
@@ -457,7 +457,7 @@ export interface AccountProvider {
   /** Acquire only this profile's environment, without invoking model selection or changing stickiness. */
   acquireQuotaLease?(accountId: string, signal?: AbortSignal): Promise<AccountLease & { requiresFileCredentialMode?: boolean; directQuotaHome?: string }>
   leaseAccount?(accountId: string, model: string, signal: AbortSignal): Promise<AccountLease & { requiresFileCredentialMode?: boolean }>
-  /** Read effective environment for egress probing without mutating lease counters or stickiness. */
+  /** Read effective proxy configuration without mutating lease counters or stickiness. */
   getAccountEnv?(accountId: string): NodeJS.ProcessEnv | undefined
   markGeoBlocked?(accountId: string, untilMs: number, reason?: string): void
   clearGeoBlock?(accountId?: string): void

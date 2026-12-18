@@ -51,7 +51,6 @@ import { resolveAgyBin } from './runtime/bin.ts'
 import { ConfigStore } from './runtime/config-store.ts'
 import { CredentialSlotLeaseManager } from './runtime/credential-lease.ts'
 import { formatAgyStatusReport, runAgyDoctor } from './runtime/doctor.ts'
-import { EgressGuard } from './runtime/egress-guard.ts'
 import { AgyInstaller } from './runtime/env-setup.ts'
 import { hostPermissions, type PermissionHost, type QuestionService, type SessionAgent } from './runtime/host-permissions.ts'
 import { createNativeAutoReviewer } from './runtime/native-auto-review.ts'
@@ -430,7 +429,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   }
 
   const runs = new AcpRunStore()
-  const egressGuard = new EgressGuard({ log })
   const sessionIndex = new SessionIndex(storeOptions('sessions.json'))
   sessionIndex.load()
   const usageStore = new UsageStore(storeOptions('usage.json'))
@@ -440,7 +438,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     getConfig: () => cfg,
     resolveBin: () => resolveAgyBin(cfg.agyBin),
     accountProvider: multiAccountPool,
-    egressGuard,
     sessionIndex,
     ...permissions,
     isMcpBridgeActive: () => bridges.size > 0,

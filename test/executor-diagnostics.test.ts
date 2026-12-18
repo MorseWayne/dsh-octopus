@@ -73,12 +73,7 @@ test('deriveExecutorDiagnostics distinguishes all health states, freshness, path
   assert.equal(codexDisabled.nextAction, 'enable-agent');
   assert.equal(codexDisabled.affectedBindings.total, 2);
 
-  const opencodeDefaultOff = deriveExecutorDiagnostics({ id: 'opencode', savedConfig: saved });
-  assert.equal(opencodeDefaultOff.state, 'disabled');
-  assert.equal(opencodeDefaultOff.detailKind, 'disabled-default');
-
   saved.agents.codex = { enabled: true };
-  saved.agents.opencode = { enabled: true };
 
   const checking = deriveExecutorDiagnostics({ id: 'codex', savedConfig: saved, probeMeta: { busy: true } });
   assert.equal(checking.state, 'checking');
@@ -133,7 +128,7 @@ test('deriveExecutorDiagnostics distinguishes all health states, freshness, path
   assert.equal(identityUnknown.state, 'identity-unknown');
   assert.equal(identityUnknown.accountMode, 'unknown');
   assert.equal(identityUnknown.modelCount, 1);
-  assert.equal(identityUnknown.nextAction, 'codex-login');
+  assert.equal(identityUnknown.nextAction, 'refresh-detection');
 
   const signedOut = deriveExecutorDiagnostics({
     id: 'codex',
@@ -141,6 +136,7 @@ test('deriveExecutorDiagnostics distinguishes all health states, freshness, path
     status: { ...readyCodexLocal, available: false, signedIn: false, unavailableReason: 'signed-out' },
   });
   assert.equal(signedOut.state, 'signed-out');
+  assert.equal(signedOut.nextAction, 'codex-login');
   assert.equal(signedOut.detailKind, 'codex-signed-out');
 
   const missingCli = deriveExecutorDiagnostics({
@@ -160,40 +156,6 @@ test('deriveExecutorDiagnostics distinguishes all health states, freshness, path
   });
   assert.equal(invalidPath.state, 'invalid-path');
   assert.equal(invalidPath.nextAction, 'edit-command-path');
-
-  const openCodeWin = deriveExecutorDiagnostics({
-    id: 'opencode',
-    savedConfig: saved,
-    status: {
-      id: 'opencode',
-      label: 'OpenCode',
-      enabled: true,
-      available: false,
-      models: [],
-      manifest: BUILTIN_AGENT_MANIFESTS.opencode,
-      probedAt: 1000,
-      error: 'Built-in OpenCode requires Linux x86-64',
-    },
-  });
-  assert.equal(openCodeWin.state, 'confinement-unavailable');
-  assert.equal(openCodeWin.detailKind, 'opencode-platform-unsupported');
-  assert.equal(openCodeWin.accountMode, 'passwordless');
-
-  const openCodeReady = deriveExecutorDiagnostics({
-    id: 'opencode',
-    savedConfig: saved,
-    status: {
-      id: 'opencode',
-      label: 'OpenCode',
-      enabled: true,
-      available: true,
-      version: '2.5.1', models: [{ id: 'opencode/big-pickle', label: 'Big Pickle', efforts: [] }],
-      manifest: BUILTIN_AGENT_MANIFESTS.opencode,
-      probedAt: 1000,
-    },
-  });
-  assert.equal(openCodeReady.state, 'ready');
-  assert.equal(openCodeReady.accountMode, 'passwordless');
 
   const baseSnap = makeAgySnapshot();
   const agyMissingBin = deriveExecutorDiagnostics({
@@ -280,7 +242,6 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   const cfg = createDefaultLocalAgentsConfig();
   cfg.agents.agy = { enabled: true, command: '/stale/legacy/agy' };
   cfg.agents.codex = { enabled: true };
-  cfg.agents.opencode = { enabled: true };
   cfg.exceptions = [{ scope: 'custom-audit', agent: 'codex', model: 'gpt-5' }];
   const draft = makeDraft({
     localAgents: cfg,
@@ -309,16 +270,6 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
       accounts: [],
       models: [],
       manifest: BUILTIN_AGENT_MANIFESTS.agy,
-      probedAt: 1000,
-    },
-    {
-      id: 'opencode',
-      label: 'OpenCode',
-      enabled: true,
-      available: false,
-      models: [],
-      manifest: BUILTIN_AGENT_MANIFESTS.opencode,
-      error: 'Built-in OpenCode requires Linux x86-64',
       probedAt: 1000,
     },
   ];
@@ -350,17 +301,17 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   };
   assert.match(tabHtml(enHtml, 'codex'), /aria-selected="true"/);
   assert.match(tabHtml(enHtml, 'agy'), /aria-selected="false"/);
-  assert.match(tabHtml(enHtml, 'opencode'), /aria-selected="false"/);
   assert.match(tabHtml(enHtml, 'shared'), /aria-selected="false"/);
   assert.match(enHtml, /Codex — Identity unknown/);
   assert.match(enHtml, /AGY — No account/);
-  assert.match(enHtml, /OpenCode — Isolation blocked/);
   assert.match(enHtml, /Shared tools — 2 core groups/);
   assert.match(enHtml, /class="dtr-local-list"/);
   assert.match(enHtml, /data-agent-id="codex"[^>]*data-agent-state="identity-unknown"/);
   assert.doesNotMatch(enHtml, /data-agent-id="opencode"|data-agent-id="agy"/);
   assert.match(enHtml, /Identity unknown/);
   assert.match(enHtml, /Account: identity unconfirmed/);
+  assert.match(enHtml, />Re-check now<\/button>/);
+  assert.doesNotMatch(enHtml, /Add Codex account|Next: sign in via the Codex panel/);
   assert.doesNotMatch(enHtml, /Signed in/);
   assert.match(enHtml, /Impacts .*Exception: Audit Spec/);
   assert.doesNotMatch(enHtml, /class="dtr-local-path-readonly"/);
@@ -397,27 +348,9 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   const cleaned = changes[0] as { agents: Record<string, { command?: string }> };
   assert.equal(cleaned.agents.agy?.command, undefined, 'Clicking removal must clear legacy override');
 
-  const enOpenCodeHtml = mod.render(React.createElement(LocalAgentsPanel, {
-    t: makeT('en'),
-    locale: 'en',
-    draft,
-    savedAgents: cfg,
-    disabled: false,
-    instance: 't1-oc',
-    view: 'agents',
-    initialToolTab: 'opencode',
-    agyStatus: agySnapshot,
-    statusSnapshot: { agents: statuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
-    onChange: () => {},
-  }));
-  assert.match(enOpenCodeHtml, /data-agent-id="opencode"/);
-  assert.doesNotMatch(enOpenCodeHtml, /strict read-only sandbox/);
-  assert.match(enOpenCodeHtml, /isolation cannot be relaxed/);
-
   const zhReadyStatuses: LocalAgentStatus[] = [
     { ...statuses[0]!, available: true },
     { ...statuses[1]!, available: true, signedIn: true, models: [{ id: 'gemini-3', label: 'Gemini 3', efforts: ['high'] }] },
-    { ...statuses[2]!, available: true, version: '2.5.1', models: [{ id: 'opencode/big-pickle', label: 'Big Pickle', efforts: [] }] },
   ];
   const zhReadyAgy = makeAgySnapshot({
     accounts: [
@@ -446,7 +379,6 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   }));
   assert.match(zhCodexHtml, /账号：自定义提供方/);
   assert.match(zhCodexHtml, /AGY — 1\/1 可用/);
-  assert.match(zhCodexHtml, /OpenCode — 已就绪/);
 
   const zhAgyHtml = mod.render(React.createElement(LocalAgentsPanel, {
     t: makeT('zh'),
@@ -463,41 +395,6 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
     onChange: () => {},
   }));
   assert.match(zhAgyHtml, /账号：1\/1 个可用/);
-
-  const zhOpencodeHtml = mod.render(React.createElement(LocalAgentsPanel, {
-    t: makeT('zh'),
-    locale: 'zh',
-    draft,
-    savedAgents: cfg,
-    disabled: false,
-    instance: 't2-oc',
-    view: 'agents',
-    initialToolTab: 'opencode',
-    agyStatus: zhReadyAgy,
-    statusSnapshot: { agents: zhReadyStatuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
-    onChange: () => {},
-  }));
-  assert.doesNotMatch(zhOpencodeHtml, /免密使用/);
-  assert.doesNotMatch(zhOpencodeHtml, /仅严格只读沙箱/);
-  assert.match(zhOpencodeHtml, /查看供应商.*Octopus 可派单模型.*OpenCode 高级参数/);
-  assert.doesNotMatch(zhOpencodeHtml, /自动调度|写入策略|单文件编辑/);
-
-  const enReadyOpencodeHtml = mod.render(React.createElement(LocalAgentsPanel, {
-    t: makeT('en'),
-    locale: 'en',
-    draft,
-    savedAgents: cfg,
-    disabled: false,
-    instance: 't2-oc-en',
-    view: 'agents',
-    initialToolTab: 'opencode',
-    agyStatus: zhReadyAgy,
-    statusSnapshot: { agents: zhReadyStatuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
-    onChange: () => {},
-  }));
-  assert.doesNotMatch(enReadyOpencodeHtml, /Read-only text/);
-  assert.match(enReadyOpencodeHtml, /View providers.*Advanced settings for OpenCode/);
-  assert.doesNotMatch(enReadyOpencodeHtml, /Automatic routing|File write policy|single-file edits/);
 });
 
 test('AgyAcpSettingsSection, AgyAccountsTab, AgyConfigTab, and leaveAgy wire sections and guard contract cleanly', async () => {
@@ -692,129 +589,44 @@ test('LocalAgentStatusToolView shows failure reason for unavailable enabled exec
   assert.match(html, /Not signed in/);
   assert.match(html, /Codex account status timed out before identity could be confirmed/);
   assert.match(html, /AGY has no active account/);
-  assert.match(html, /opencode_handshake.*2\.0\.0/);
   assert.doesNotMatch(html, /sk-synthetic/);
 });
 
-test('the delegate card recognizes the DSH error envelope and renders the host diagnostic without raw error text', async () => {
-  const mod = await loadNativeUiModule('src/ui/LocalAgentToolViews.tsx');
-  const view = mod.exports.LocalAgentDelegateToolView as React.ComponentType<Record<string, unknown>>;
-  const failure = { runId: 'lar-123456789abc', turn: 2, status: 'failed', error: 'sk-synthetic-diagnostic',
-    receipt: { code: 'opencode_rate_limit', source: 'upstream', delivery: 'missing' } };
-  for (const locale of ['en', 'zh'] as const) {
-    const html = mod.render(React.createElement(view, {
-      phase: 'result', t: makeT(locale), useDisclosure: () => ({ expanded: true, toggle() {} }),
-      block: { isError: true, call: { argsRaw: '{"agent":"opencode"}' },
-        content: [{ type: 'text', text: 'Error: ' + JSON.stringify(failure) }] },
-    }));
-    assert.match(html, /opencode_rate_limit/);
-    assert.match(html, locale === 'zh' ? /检查额度/ : /Check quota/);
-    assert.doesNotMatch(html, /sk-synthetic/);
-  }
-});
-
-test('All agents show the global write policy and OpenCode retains per-model editing support', async () => {
+test('All built-in agents show the global write policy and preserve autoParticipate toggles', async () => {
   const ui = await loadNativeUiModule('src/ui/LocalAgentsPanel.tsx');
-  const card = await loadNativeUiModule('src/ui/LocalAgentToolViews.tsx');
   const saved = createDefaultLocalAgentsConfig();
   saved.writePolicy = 'worktree';
-  saved.agents.opencode = {enabled:true, command:'/fixture/opencode'};
   let draft = structuredClone(saved);
-  const status:LocalAgentStatus = {
-    id:'opencode', label:'OpenCode', enabled:true, available:true, version:'2.5.1', probedAt:Date.now(),
-    manifest:BUILTIN_AGENT_MANIFESTS.opencode,
-    declared:{image:false, fork:false, loadSession:false, resume:false, httpMcp:false},
-    models:[{id:'opencode/fixture',label:'Fixture',efforts:[],imageInput:false,
-      openCode:{anonymous:true,price:'free',nativeChat:true}},
-      {id:'opencode/listed',label:'Catalog only',efforts:[],openCode:{anonymous:false,price:'paid',origin:'zen'}}],
-  };
-  const summary = deriveExecutorDiagnostics({id:'opencode',status,savedConfig:saved});
-  assert.equal(summary.models[0]?.openCode?.nativeChat,true);
   const t = makeT('zh');
-  const render = (view = 'basics', initialToolTab = 'opencode') =>
+  const render = (view = 'basics', initialToolTab = 'codex') =>
     ui.render(React.createElement(ui.exports.LocalAgentsPanel as React.ComponentType<Record<string,unknown>>, {
       t, locale:'zh', instance:'oc-access', draft:makeDraft({localAgents:draft}), savedAgents:saved,
       disabled:false, view, initialToolTab, agyStatus:makeAgySnapshot(), renderAgyConsole: () => null,
-      statusSnapshot:{agents:[status], checkedAt:Date.now(), fresh:true, busy:false},
+      statusSnapshot:{agents:[], checkedAt:Date.now(), fresh:true, busy:false},
       onChange:(next:typeof saved) => { draft=next; },
     }));
   const enable = () => (ui.controls.find(c=>c.props.role==='switch')!.props.onClick as ()=>void)();
-  for (const id of ['codex','agy','opencode']) {
+  for (const id of ['codex','agy']) {
     const accounts = render('agents', id);
     assert.ok(accounts.includes('data-account-toggle="'+id+'"'));
     assert.match(accounts, /class="dtr-agent-advanced"/);
     assert.doesNotMatch(accounts, /data-write-agent|data-write-grant|data-auto-agent|参与自动调度/);
-    if (id !== 'opencode') {
-      draft.agents[id]!.autoParticipate = false;
-      render('agents', id);
-      enable();
-      render('agents', id);
-      enable();
-      assert.deepEqual(draft.agents[id], {enabled:true, autoParticipate:false});
-    }
+    draft.agents[id]!.autoParticipate = false;
+    render('agents', id);
+    enable();
+    render('agents', id);
+    enable();
+    assert.deepEqual(draft.agents[id], {enabled:true, autoParticipate:false});
   }
   const first = render();
-  assert.equal(first.match(/data-write-agent=/g)?.length,3);
-  assert.equal(first.match(/跟随全局策略（隔离分支）/g)?.length,3);
-  assert.equal(first.match(/派单状态：/g)?.length,3);
+  assert.equal(first.match(/data-write-agent=/g)?.length,2);
+  assert.equal(first.match(/跟随全局策略（隔离分支）/g)?.length,2);
+  assert.equal(first.match(/派单状态：/g)?.length,2);
   assert.doesNotMatch(first, /data-write-grant|尚未授权/);
   draft.writePolicy='workspace-write';
-  assert.equal(render().match(/保存后生效 · 跟随全局策略（直接写入）/g)?.length,3);
+  assert.equal(render().match(/保存后生效 · 跟随全局策略（直接写入）/g)?.length,2);
   draft.writePolicy='read-only';
-  assert.equal(render().match(/跟随全局策略（只读）/g)?.length,3);
-  draft.agents.opencode!.autoParticipate = true;
-  render('agents');
-  enable();
-  assert.deepEqual({...draft.agents.opencode},{enabled:false,command:'/fixture/opencode'});
-  render('agents');
-  enable();
-  assert.deepEqual({...draft.agents.opencode},{enabled:true,command:'/fixture/opencode'});
-  const html=card.render(React.createElement(card.exports.LocalAgentStatusToolView as React.ComponentType<Record<string,unknown>>, {
-    t,phase:'result',block:{isError:false,content:[{type:'text',text:JSON.stringify({agents:[status]})}]},
-    useDisclosure:()=>({expanded:true,toggle:()=>{}}),
-  }));
-  assert.match(html,/opencode\/fixture.*免密.*免费.*支持写入/);
-});
-
-test('OpenCode quota exhaustion surfaces sanitized upstream detail in delegate card and quota-exhausted in diagnostics', async () => {
-  const mod = await loadNativeUiModule('src/ui/LocalAgentToolViews.tsx');
-  const view = mod.exports.LocalAgentDelegateToolView as React.ComponentType<Record<string, unknown>>;
-  const failure = {
-    runId: 'lar-402000000001',
-    turn: 1,
-    status: 'failed',
-    error: "[opencode_quota] OpenCode provider quota exhausted (HTTP 402). — You've reached your monthly Google AI Ultra allowance (key sk-secret1234567890)",
-    receipt: { code: 'opencode_quota', source: 'upstream', delivery: 'missing' },
-  };
-  for (const locale of ['en', 'zh'] as const) {
-    const html = mod.render(React.createElement(view, {
-      phase: 'result', t: makeT(locale), useDisclosure: () => ({ expanded: true, toggle() {} }),
-      block: { isError: true, call: { argsRaw: '{"agent":"opencode"}' },
-        content: [{ type: 'text', text: 'Error: ' + JSON.stringify(failure) }] },
-    }));
-    assert.match(html, /opencode_quota/);
-    assert.match(html, locale === 'zh' ? /配额已耗尽/ : /quota exhausted/);
-    assert.match(html, /monthly Google AI Ultra allowance/);
-    assert.doesNotMatch(html, /sk-secret1234567890/);
-  }
-
-  const saved = createDefaultLocalAgentsConfig();
-  saved.agents.opencode = { enabled: true, command: '/fixture/opencode' };
-  const exhaustedStatus: LocalAgentStatus = {
-    id: 'opencode',
-    label: 'OpenCode',
-    enabled: true,
-    available: true,
-    version: '2.5.1',
-    probedAt: Date.now(),
-    manifest: BUILTIN_AGENT_MANIFESTS.opencode,
-    declared: { image: true, fork: false, loadSession: true, resume: true, httpMcp: true },
-    models: [{ id: 'google-ai-plan/gemini-4-neon', label: 'google-ai-plan/gemini-4-neon', efforts: ['high'], imageInput: true,
-      openCode: { origin: 'native', anonymous: false, price: 'unknown', workspaceTool: true } }],
-    quota: { status: 'exhausted', windows: [], probedAt: Date.now(), resetsAt: Date.now() + 60_000 },
-  };
-  const diag = deriveExecutorDiagnostics({ id: 'opencode', status: exhaustedStatus, savedConfig: saved });
-  assert.equal(diag.state, 'quota-exhausted');
+  assert.equal(render().match(/跟随全局策略（只读）/g)?.length,2);
 });
 
 test('AGY diagnostics use orthogonal isAgyAccountAuthenticated instead of quota presence', () => {
