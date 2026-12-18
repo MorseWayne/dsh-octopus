@@ -12,7 +12,8 @@ import type { HostSandboxConfine } from '../sandbox/types.ts';
 import { createAccountCodexAdapter } from '../agents/codex-account-adapter.ts';
 import { createGenericAcpAdapter } from '../agents/generic-acp-adapter.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
-import { isWithinRoots } from '../sandbox/path-policy.ts';
+import type { ProtectedRootOptions } from '../sandbox/paths.ts';
+import { classifyWorkspaceRoot, isWithinRoots } from '../sandbox/path-policy.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
 import { createManagedService } from '../engines/opencode/managed-service.ts';
 import { createNativeLogin } from '../engines/opencode/native-login.ts';
@@ -80,6 +81,7 @@ export class OctopusRouter {
   private readonly customAcpEntries = new Map<string, { fingerprint: string; adapter: AgentAdapter }>();
   private customAcpDigest = '';
   private readonly syncCustomAcpAdapters: () => void;
+  private readonly protectedRootOptions: () => ProtectedRootOptions;
   constructor(ctx: Context, configuration: Config, dependencies?: AdapterOptions & {
     coverage?: HostToolCoverage;
     localAgentDiscovery?: LocalAgentDiscovery;
@@ -95,11 +97,17 @@ export class OctopusRouter {
     if (usingDefaultStateDir) {
       migrateLegacyOctopusState(dshHome, stateDir, ctx.logger);
     }
+    const rawAgyStorageDir =
+      typeof configuration.agyAcp?.storageDir === 'string' && configuration.agyAcp.storageDir.trim()
+        ? resolve(configuration.agyAcp.storageDir)
+        : undefined;
     const inheritHostConfig = (agent: 'codex' | 'agy' | 'opencode') =>
       () => inheritHostConfigFor(readRoutingConfig(configuration).localAgents, agent);
     const confinement = createAgentConfinement({
       hostSandbox: () => ctx.get('sandbox') as HostSandboxConfine | undefined,
       stateDir,
+      ...(rawAgyStorageDir ? { agyStorageDir: rawAgyStorageDir } : {}),
+      accountHomes: () => (this.agyEngine?.active ? this.agyEngine.pool.getAccountHomes() : []),
     });
     this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, stateDir, {
       confinement,
@@ -116,6 +124,12 @@ export class OctopusRouter {
         ? { prepareDefaultStorageDir: target => { migrateLegacyAgyStorage(join(dshHome, 'agy-acp'), target, ctx.logger); } }
         : {}),
     });
+    this.protectedRootOptions = () => ({
+      stateDir,
+      ...(rawAgyStorageDir ? { agyStorageDir: rawAgyStorageDir } : {}),
+      ...(this.agyEngine.active ? { accountHomes: this.agyEngine.pool.getAccountHomes() } : {}),
+    });
+    ctx.provide('octopusProtectedRoots', this.protectedRootOptions);
     const effectiveCoverage = dependencies?.coverage ?? hostToolCoverage(ctx);
     const checkIsolated = () => this.checkCodexLogin(join(stateDir, 'isolated-homes'));
     this.codexAccounts = new CodexAccounts(stateDir, () => {
@@ -222,6 +236,7 @@ export class OctopusRouter {
       adapterRegistry,
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
+      protectedRoots: this.protectedRootOptions,
       policy: configuration.localAgentExecution,
       coverage: effectiveCoverage,
       ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
@@ -258,13 +273,16 @@ export class OctopusRouter {
   private checkCodexLogin(store: string) {
     const wd = this.ctx.get('workingDirectory');
     const roots = new Set<string>();
+    const coordinatorRoots = new Set<string>();
     const add = (root?: string) => { if (root) roots.add(resolve(root)); };
+    const addCoordinator = (root?: string) => { if (root) coordinatorRoots.add(resolve(root)); };
     add(wd?.defaultDirectory ?? process.cwd());
     for (const agent of this.ctx.agents.list()) {
       if (wd?.host?.(agent.session)) continue;
-      add(wd?.get?.(agent.session));
-      add(agent.session.header.cwd);
-      add((agent.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: agent.session })?.workspaceRoot);
+      const target = sessionMode(this.ctx, agent) === 'coordinator' ? addCoordinator : add;
+      target(wd?.get?.(agent.session));
+      target(agent.session.header.cwd);
+      target((agent.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: agent.session })?.workspaceRoot);
     }
     for (const run of this.localAgents.tracker.list()) {
       if (!isLocalAgentRunLive(run.phase)) continue;
@@ -277,12 +295,21 @@ export class OctopusRouter {
       add(this.agyEngine.getConfig().workspaceRoot);
     }
     const userHome = resolve(homedir());
+    const opts = this.protectedRootOptions();
     for (const root of roots) {
       // Refuse when a workspace is inside the credential store, or when the store is placed
       // inside a project workspace (but allow the standard ~/.dsh/storages/octopus under $HOME).
       if (isWithinRoots([root], store)) throw new CodexLoginBlocked('unsafe_account_location');
       if (root !== userHome && root !== '/' && isWithinRoots([store], root)) {
         throw new CodexLoginBlocked('unsafe_account_location');
+      }
+    }
+    for (const root of coordinatorRoots) {
+      if (isWithinRoots([root], store)) throw new CodexLoginBlocked('unsafe_account_location');
+      if (isWithinRoots([store], root)) {
+        if (root !== userHome && classifyWorkspaceRoot(root, { ...opts, requirePhysical: false }) !== 'coordination-root') {
+          throw new CodexLoginBlocked('unsafe_account_location');
+        }
       }
     }
   }

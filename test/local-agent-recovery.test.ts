@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
 import { createDefaultLocalAgentsConfig, type LocalAgentId, type LocalAgentStatus } from '../src/core/local-agents.ts';
@@ -93,7 +96,7 @@ test('expired host snapshot is shown during panel refresh, even on a cold mount'
   assert.equal(probes,4);
 });
 
-test('registered local delegate recovers without opening settings and distinguishes pre-start from post-start failures', async () => {
+test('registered local delegate recovers without opening settings and distinguishes pre-start from post-start failures', async t => {
   const h = await NativeHarness.create();
   try {
     await h.unloadRouter();
@@ -104,7 +107,9 @@ test('registered local delegate recovers without opening settings and distinguis
     let outcome: Outcome = 'timeout', runs = 0, probes = 0, fail = false;
     const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id => {probes++;return status(id,outcome);}});
     await discovery.probeAll(cfg.localAgents); // Prior negative observation, still within its five minutes.
-    const router = new TeamRouter(h.ctx, {routing:createVolatile(cfg),stateDir:`${h.directory}/recovery`} as never, {
+    const stateDir = mkdtempSync(join(tmpdir(), 'dsh-la-recovery-'));
+    t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+    const router = new TeamRouter(h.ctx, {routing:createVolatile(cfg),stateDir} as never, {
       localAgentDiscovery:discovery, localAgentRunner:async () => {
         runs++; if (fail) throw Error('ACP ended without a text response');
         return {response:'ok', durationMs:1};

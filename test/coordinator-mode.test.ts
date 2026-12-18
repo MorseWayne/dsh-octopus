@@ -45,7 +45,9 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   cfg.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy: 'workspace-write' };
   cfg.behavior.guidance = false;
   cfg.builtins.scout = { enabled: false };
-  const router = new TeamRouter(ctx, { routing: createVolatile(cfg), stateDir: join(h.directory, 'state'),
+  const stateDir = mkdtempSync(join(tmpdir(), 'dsh-coord-mode-state-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const router = new TeamRouter(ctx, { routing: createVolatile(cfg), stateDir,
     agyAcp: {}, localAgentExecution: DEFAULT_LOCAL_EXECUTION });
   t.after(() => router.stop());
   await router.start();

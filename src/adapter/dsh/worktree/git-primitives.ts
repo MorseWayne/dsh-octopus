@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { PreparationRefused } from "../../../core/dispatch-receipt.ts";
 import type { CleanupSelection, LocalAgentRunSnapshot, LocalAgentWorktreeInfo, WorktreeReconcileState, WorktreeStorageItem } from "../../../core/local-agent-runs.ts";
+import type { ProtectedRootOptions } from "../../sandbox/paths.ts";
 
 export const execFileAsync = promisify(execFile);
 
@@ -72,6 +73,7 @@ export interface WorktreeCleanupOptions {
 export interface WorktreeCreateOptions {
   /** The Git root can be broader than the requested working directory. */
   authorizeRepo?: (repoRoot: string) => void;
+  protectedRoots?: ProtectedRootOptions | undefined;
   requireNewDirectory?: boolean;
   openCodeNative?: boolean;
   worktreeSyncUncommitted?: boolean;

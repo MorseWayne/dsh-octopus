@@ -104,8 +104,10 @@ function accountMaskOptions(spec: ConfinementSpec) {
     workspaceRoot: spec.workspaceRoot,
     mode: spec.mode,
     stateDir: spec.stateDir,
+    agyStorageDir: spec.agyStorageDir,
     hostHome: spec.hostHome,
     activeAccountHome: spec.activeAccountHome,
+    accountHomes: spec.accountHomes,
     executablePath: spec.executablePath,
     additionalWritableRoots: spec.engineWritableRoots,
     additionalReadRoots: spec.additionalReadRoots,
@@ -247,6 +249,8 @@ export function augmentLinuxBwrapArgv(argv: string[], spec: ConfinementSpec): st
 export interface AgentConfinementDeps {
   readonly hostSandbox?: HostSandboxConfine | (() => HostSandboxConfine | undefined) | undefined;
   readonly stateDir?: string | undefined;
+  readonly agyStorageDir?: string | undefined;
+  readonly accountHomes?: (() => readonly string[]) | readonly string[] | undefined;
 }
 
 /**
@@ -256,6 +260,8 @@ export interface AgentConfinementDeps {
  */
 export function createAgentConfinement(deps: AgentConfinementDeps = {}): AgentConfinement {
   const resolveHostSandbox = () => typeof deps.hostSandbox === 'function' ? deps.hostSandbox() : deps.hostSandbox;
+  const resolveAccountHomes = () =>
+    typeof deps.accountHomes === 'function' ? deps.accountHomes() : deps.accountHomes;
   return {
     canConfine(): boolean {
       return Boolean(resolveHostSandbox()) || probeStandaloneBwrap();
@@ -265,9 +271,13 @@ export function createAgentConfinement(deps: AgentConfinementDeps = {}): AgentCo
       spec: ConfinementSpec,
       signal?: AbortSignal,
     ): Promise<ConfinedLaunch> {
+      const depHomes = resolveAccountHomes() ?? [];
+      const mergedHomes = [...new Set([...depHomes, ...(spec.accountHomes ?? [])])];
       const effectiveSpec: ConfinementSpec = {
         ...spec,
         ...(spec.stateDir === undefined && deps.stateDir !== undefined ? { stateDir: deps.stateDir } : {}),
+        ...(spec.agyStorageDir === undefined && deps.agyStorageDir !== undefined ? { agyStorageDir: deps.agyStorageDir } : {}),
+        ...(mergedHomes.length ? { accountHomes: mergedHomes } : {}),
       };
       let argv: string[];
       let enforcement: 'full' | 'partial' = 'full';

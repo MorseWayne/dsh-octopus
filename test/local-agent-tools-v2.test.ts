@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
@@ -57,8 +58,8 @@ async function fixture(t: TestContext, opts: { coordinator?: boolean; isAgy?: bo
   });
   const gates = new Map<string, ReturnType<typeof Promise.withResolvers<string>>>();
   const steered: string[] = [];
-  const stateDir = join(h.directory, 'state');
-  mkdirSync(stateDir, { recursive: true });
+  const stateDir = mkdtempSync(join(tmpdir(), 'dsh-la-v2-state-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const router = new TeamRouter(
     h.ctx,
     {

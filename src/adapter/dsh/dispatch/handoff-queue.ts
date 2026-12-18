@@ -147,6 +147,7 @@ export interface HandoffQueueHost {
     originatingStep: undefined,
     task: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
     approvalPolicy?: DelegatedApprovalPolicy,
+    parentWorkspace?: string,
   ): Promise<T>;
   runFreshTurn(
     runId: string,
@@ -578,7 +579,7 @@ function commitHandoff(
         ...fastOpts,
         ...(bridge ? { capabilityBridge: bridge } : {}),
       });
-    }, approvalPolicy);
+    }, approvalPolicy, transferredWorktree?.repoRoot);
     if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined) {
       host.tracker.updateMeta(newRunId, {
         ...(appliedPolicy ? { appliedPolicy } : {}),

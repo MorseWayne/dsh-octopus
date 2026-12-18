@@ -51,6 +51,13 @@ export function isWithinDirectory(child: string, parent: string): boolean {
   return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`));
 }
 
+export interface ProtectedRootOptions {
+  readonly stateDir?: string | undefined;
+  readonly hostHome?: string | undefined;
+  readonly agyStorageDir?: string | undefined;
+  readonly accountHomes?: readonly (string | undefined)[] | undefined;
+}
+
 function octopusStateDirs(stateDir?: string, hostHome = os.homedir()): string[] {
   const custom = process.env.DSH_HOME?.trim();
   const states = [path.join(hostHome, '.dsh', 'storages', 'octopus')];
@@ -72,8 +79,8 @@ export function sessionContextRoots(stateDir?: string, hostHome = os.homedir()):
   return octopusStateDirs(stateDir, hostHome).map(dir => path.resolve(dir, 'session-context'));
 }
 
-/** Protected AGY account storage roots across default DSH home, custom DSH_HOME, stateDir, and env overrides. */
-export function agyAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
+/** Protected AGY account storage roots across default DSH home, custom DSH_HOME, stateDir, agyStorageDir, and env overrides. */
+export function agyAccountRoots(stateDir?: string, hostHome = os.homedir(), agyStorageDir?: string): string[] {
   const customDsh = process.env.DSH_HOME?.trim();
   const customAccounts = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim();
   const roots = [
@@ -86,8 +93,12 @@ export function agyAccountRoots(stateDir?: string, hostHome = os.homedir()): str
   if (stateDir) {
     roots.push(path.join(stateDir, 'agy-acp'));
   }
+  if (agyStorageDir?.trim()) {
+    roots.push(agyStorageDir.trim());
+  }
   if (customAccounts) {
-    roots.push(path.dirname(path.resolve(customAccounts)));
+    const resolvedAccountsFile = path.resolve(customAccounts);
+    roots.push(path.dirname(resolvedAccountsFile));
   }
   return [...new Set(roots.map(dir => path.resolve(dir)))];
 }
@@ -100,16 +111,161 @@ export function codexAccountRoots(stateDir?: string, hostHome = os.homedir()): s
   ])];
 }
 
+export const HOST_CREDENTIAL_DIR_RELS = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  path.join('.config', 'gh'),
+  '.codex',
+  path.join('.local', 'share', 'opencode'),
+  '.gemini',
+  '.claude',
+] as const;
+
+export const HOST_CREDENTIAL_FILE_RELS = [
+  '.npmrc',
+  '.netrc',
+  '.pypirc',
+  '.git-credentials',
+  '.bashrc',
+  '.bash_profile',
+  '.zshrc',
+  '.zprofile',
+  '.profile',
+] as const;
+
+/** Host-level credential and agent config directories beneath the user's HOME (or XDG_DATA_HOME). */
+export function hostCredentialDirs(hostHome = os.homedir()): string[] {
+  const dirs: string[] = [];
+  if (hostHome) {
+    for (const rel of HOST_CREDENTIAL_DIR_RELS) {
+      dirs.push(path.join(hostHome, rel));
+    }
+  }
+  const xdgData = process.env.XDG_DATA_HOME?.trim();
+  if (xdgData) {
+    dirs.push(path.join(xdgData, 'opencode'));
+  }
+  return [...new Set(dirs.map(dir => path.resolve(dir)))];
+}
+
+/**
+ * Exact internal runtime container directories (`~/.dsh`, `$DSH_HOME`, `<stateDir>`, etc.) that must never
+ * be used directly as a workspace root, while still permitting specific managed children such as
+ * `<stateDir>/worktrees/<id>` or `~/.dsh/skills/<name>`.
+ */
+export function exactProtectedContainerDirs(options?: ProtectedRootOptions): string[] {
+  const hostHome = options?.hostHome ?? os.homedir();
+  const customDsh = process.env.DSH_HOME?.trim();
+  const containers: string[] = [];
+  if (hostHome) {
+    const dsh = path.join(hostHome, '.dsh');
+    containers.push(dsh, path.join(dsh, 'storages'), path.join(dsh, 'storages', 'octopus'));
+  }
+  if (customDsh) {
+    containers.push(customDsh, path.join(customDsh, 'storages'), path.join(customDsh, 'storages', 'octopus'));
+  }
+  if (options?.stateDir?.trim()) {
+    containers.push(options.stateDir.trim());
+  }
+  return [...new Set(containers.map(dir => path.resolve(dir)))];
+}
+
+/**
+ * Unified set of protected credential, account, and internal session-context subtree roots across
+ * default/custom DSH_HOME, stateDir, agyAcp.storageDir, active/known account HOMEs, Codex/isolated stores,
+ * session-context, and host credential directories. Never infers arbitrary grandparent directories.
+ */
+export function protectedSubtreeRoots(options?: ProtectedRootOptions): string[] {
+  const hostHome = options?.hostHome ?? os.homedir();
+  const roots: string[] = [
+    ...codexAccountRoots(options?.stateDir, hostHome),
+    ...agyAccountRoots(options?.stateDir, hostHome, options?.agyStorageDir),
+    ...sessionContextRoots(options?.stateDir, hostHome),
+    ...hostCredentialDirs(hostHome),
+  ];
+  for (const rawAccountHome of options?.accountHomes ?? []) {
+    const trimmed = rawAccountHome?.trim();
+    if (!trimmed) continue;
+    roots.push(path.resolve(trimmed));
+  }
+  return [...new Set(roots.map(dir => path.resolve(dir)))];
+}
+
+function entryExistsFailClosed(target: string): boolean {
+  try {
+    lstatSync(target);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
+}
+
+/**
+ * Checks whether a protected storage directory exists and contains any entries (or is a non-directory /
+ * unreadable entry, failing closed). Distinguishes real populated stores from empty/uncreated config candidates.
+ */
+export function storeRootInUse(root: string): boolean {
+  let st;
+  try {
+    st = lstatSync(root);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
+  if (!st.isDirectory()) return true;
+  try {
+    const dir = opendirSync(root, { bufferSize: 1 });
+    try {
+      return dir.readSync() !== null;
+    } finally {
+      dir.closeSync();
+    }
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Protected subtree roots that actually contain sensitive/runtime data on disk (or fail closed when
+ * unreadable). Used to identify broad ancestor roots without misclassifying ordinary projects that merely
+ * hold an empty config-candidate directory.
+ */
+export function activeProtectedSubtreeRoots(
+  options?: ProtectedRootOptions,
+  includeSessionContext = true,
+): string[] {
+  const hostHome = options?.hostHome ?? os.homedir();
+  const active: string[] = [];
+  for (const root of [
+    ...codexAccountRoots(options?.stateDir, hostHome),
+    ...agyAccountRoots(options?.stateDir, hostHome, options?.agyStorageDir),
+    ...(includeSessionContext ? sessionContextRoots(options?.stateDir, hostHome) : []),
+  ]) {
+    if (storeRootInUse(root)) active.push(root);
+  }
+  for (const dir of hostCredentialDirs(hostHome)) {
+    if (entryExistsFailClosed(dir)) active.push(dir);
+  }
+  for (const rawAccountHome of options?.accountHomes ?? []) {
+    const trimmed = rawAccountHome?.trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(trimmed);
+    if (entryExistsFailClosed(resolved)) active.push(resolved);
+  }
+  const customAccountsFile = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim();
+  if (customAccountsFile) {
+    const resolvedFile = path.resolve(customAccountsFile);
+    if (entryExistsFailClosed(resolvedFile)) active.push(resolvedFile);
+  }
+  return [...new Set(active.map(dir => path.resolve(dir)))];
+}
+
 // Reservations, disabled identities and unfinished removals all have entries.
 // Never infer emptiness from the enabled account list or from a failed read.
 export function codexStoreInUse(root: string): boolean {
-  const st = lstatSync(root, { throwIfNoEntry: false });
-  if (!st) return false;
-  if (!st.isDirectory()) return true;
-  const dir = opendirSync(root, { bufferSize: 1 });
-  try {
-    return dir.readSync() !== null;
-  } finally {
-    dir.closeSync();
-  }
+  return storeRootInUse(root);
 }

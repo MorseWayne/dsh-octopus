@@ -1016,10 +1016,21 @@ export class AcpSessionPool extends EventEmitter {
     return this.deps.prepareArgv(argv, normalizeFilePolicy(policy), signal)
   }
 
+  getAccountHomes(): string[] {
+    const homes: string[] = []
+    for (const state of this.accountStates()) {
+      const dir = this.accountProvider.getProfile?.(state.id)?.homeDir?.trim()
+      if (dir) homes.push(dir)
+    }
+    return [...new Set(homes)]
+  }
+
   private fallbackConfinement?: AgentConfinement
   private get confinement(): AgentConfinement {
     return this.deps.confinement ?? (this.fallbackConfinement ??= createAgentConfinement({
       stateDir: this.deps.stateDir,
+      agyStorageDir: this.deps.agyStorageDir,
+      accountHomes: () => this.getAccountHomes(),
       hostSandbox: {
         confine: async (command, policy, signal) => ({
           argv: await this.prepareArgv([...command], policy, signal),
@@ -1067,7 +1078,9 @@ export class AcpSessionPool extends EventEmitter {
         mode: policy.mode,
         workspaceRoot: policy.workspaceRoot,
         stateDir: this.deps.stateDir,
+        agyStorageDir: this.deps.agyStorageDir,
         activeAccountHome: home ?? activeAccountHome,
+        accountHomes: this.getAccountHomes(),
         executablePath: bin,
         engineWritableRoots,
         additionalReadRoots: delegation.additionalReadRoots,
@@ -1077,11 +1090,13 @@ export class AcpSessionPool extends EventEmitter {
       argv = launch.argv
     } else {
       argv = await this.prepareArgv(coordinator ? [...command] : command, policy, signal)
-      argv = maskCodexAccounts(argv, command, {
-        stateDir: this.deps.stateDir, workspaceRoot: policy.workspaceRoot, mode: policy.mode,
-        activeAccountHome, executablePath: bin, additionalReadRoots: delegation?.additionalReadRoots,
-        ...(process.platform === 'linux' && hasPrivateTmpMount(argv, '/tmp') && { privateTmpRoot: '/tmp' }),
-      }, !!delegation)
+      if (!coordinator) {
+        argv = maskCodexAccounts(argv, command, {
+          stateDir: this.deps.stateDir, agyStorageDir: this.deps.agyStorageDir, workspaceRoot: policy.workspaceRoot, mode: policy.mode,
+          activeAccountHome, executablePath: bin, additionalReadRoots: delegation?.additionalReadRoots,
+          ...(process.platform === 'linux' && hasPrivateTmpMount(argv, '/tmp') && { privateTmpRoot: '/tmp' }),
+        }, !!delegation)
+      }
     }
     delegation?.validate()
     signal.throwIfAborted()
@@ -1093,7 +1108,13 @@ export class AcpSessionPool extends EventEmitter {
     if (!coordinator && profile?.source === 'managed' && profile.homeDir &&
         (env?.HOME !== resolve(profile.homeDir) || inspectAccountAuthStatus(profile) !== 'logged_in'))
       throw new Error('无法确认托管账号登录身份，请重新登录或接管当前凭据')
-    const isolated = coordinator ? prepareCoordinator(coordinator, argv, policy.workspaceRoot, profile, env) : undefined
+    const isolated = coordinator
+      ? prepareCoordinator(coordinator, argv, policy.workspaceRoot, profile, env, {
+          stateDir: this.deps.stateDir,
+          agyStorageDir: this.deps.agyStorageDir,
+          accountHomes: this.getAccountHomes(),
+        })
+      : undefined
     if (isolated) argv = isolated.argv
     let [exe, ...args] = argv
     if (!coordinator && process.platform === 'linux' && this.traceSession === policy.sessionId) {

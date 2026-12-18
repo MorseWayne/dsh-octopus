@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { PreparationRefused } from "../../../core/dispatch-receipt.ts";
 import { safeSlice, type LocalAgentWorktreeInfo, type LocalAgentWorktreeSetupSummary } from "../../../core/local-agent-runs.ts";
 import { normalizeWorktreeRelativePath } from "../../../core/local-agents.ts";
+import { classifyWorkspaceRoot, resolveRealPath } from "../../sandbox/path-policy.ts";
 import { SETUP_COMMAND_TIMEOUT_MS, MAX_WORKTREEINCLUDE_BYTES, MAX_WORKTREEINCLUDE_ENTRIES, MAX_COPY_TOTAL_BYTES, MAX_COPY_TOTAL_ENTRIES, WORKTREE_BRANCH_PREFIX, DEFAULT_WORKTREE_SHARED_DIRS, type WorktreeCreateOptions, runGit, runGitCheckIgnore, sanitizeWorktreeId, isWithinRoot, runNativeGit, checkNativeRepository, directoryIdentity, verifyManagedWorktree } from "./git-primitives.ts";
 import { ensureGitAuthorFlags, discardLocalAgentWorktree } from "./manual-ops.ts";
 
@@ -406,11 +407,26 @@ export async function createLocalAgentWorktree(
     throw new PreparationRefused('Worktree isolation could not resolve the Git repository root or HEAD commit.');
   }
 
+  const repoClass = classifyWorkspaceRoot(repoRoot, { ...options.protectedRoots, requirePhysical: false });
+  if (repoClass !== 'project') {
+    throw new PreparationRefused(
+      repoClass === 'coordination-root'
+        ? '源 Git 仓库根目录包含受保护存储或范围过宽（如主目录 dotfiles 仓），禁止在此创建 worktree。请指定独立的子项目 Git 仓库目录。'
+        : '源 Git 仓库根目录不可校验或位于受保护/系统目录，无法创建隔离 worktree。',
+    );
+  }
   options.authorizeRepo?.(repoRoot);
   const safeId = sanitizeWorktreeId(runId);
   const rootDir = resolve(options.worktreeBaseDir ?? join(tmpdir(), 'dsh-octopus-worktrees'));
-  if (native && (isWithinRoot(repoRoot, rootDir) || isWithinRoot(rootDir, repoRoot)))
-    throw new PreparationRefused('OpenCode native worktree storage must be separate from the source repository.');
+  const realRepo = resolveRealPath(repoRoot) ?? resolve(repoRoot);
+  const realRootDir = resolveRealPath(rootDir) ?? rootDir;
+  if (isWithinRoot(realRepo, realRootDir) || isWithinRoot(realRootDir, realRepo)) {
+    throw new PreparationRefused(
+      native
+        ? 'OpenCode native worktree storage must be separate from the source repository.'
+        : 'Worktree 存储目录与源 Git 仓库重叠，已拒绝创建嵌套 worktree。请确保目标目录是独立的项目 Git 仓库。',
+    );
+  }
   mkdirSync(rootDir, { recursive: true, ...(native && { mode: 0o700 }) });
   if (native && realpathSync.native(rootDir) !== rootDir)
     throw new PreparationRefused('OpenCode native worktree storage must be physical.');

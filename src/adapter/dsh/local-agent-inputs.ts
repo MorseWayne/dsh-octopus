@@ -40,7 +40,9 @@ import {
   type OpenCodeExecutionTarget,
 } from '../../core/opencode.ts';
 import type { scenarioRule } from '../../core/scenario-routing.ts';
+import type { ProtectedRootOptions } from '../sandbox/paths.ts';
 import {
+  isAncestorOfProtectedRoot,
   isProtectedExternalReadPath,
   isSessionContextPath,
   validateExplicitReadPaths,
@@ -146,13 +148,14 @@ export function loadImagePathsAsAttachments(
   value: unknown,
   baseDir: string,
   existingCount = 0,
-  stateDir?: string,
+  stateDirOrOptions?: string | ProtectedRootOptions,
 ): LocalAgentImageAttachment[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new PreparationRefused('image_paths must be an array of local image file paths.');
   if (existingCount + value.length > MAX_LOCAL_AGENT_IMAGES) {
     throw new PreparationRefused(`At most ${MAX_LOCAL_AGENT_IMAGES} images may be attached per turn.`);
   }
+  const protectedOpts = typeof stateDirOrOptions === 'string' ? { stateDir: stateDirOrOptions } : stateDirOrOptions;
   const attachments: LocalAgentImageAttachment[] = [];
   for (const entry of value) {
     if (typeof entry !== 'string' || !entry.trim() || entry.length > 4096 || entry.includes('\0')) {
@@ -171,7 +174,11 @@ export function loadImagePathsAsAttachments(
     if (!st.isFile()) {
       throw new PreparationRefused('image_paths entry must be a regular image file.');
     }
-    if (isProtectedExternalReadPath(real, stateDir) || isSessionContextPath(real, stateDir)) {
+    if (
+      isProtectedExternalReadPath(real, protectedOpts) ||
+      isSessionContextPath(real, protectedOpts?.stateDir) ||
+      isAncestorOfProtectedRoot(real, protectedOpts, true)
+    ) {
       throw new PreparationRefused('image_paths entry points to a protected or sensitive location and is not permitted.');
     }
     if (st.size <= 0 || st.size > MAX_LOCAL_AGENT_IMAGE_BYTES) {
@@ -193,9 +200,13 @@ export function loadImagePathsAsAttachments(
   return validateLocalAgentImages(attachments);
 }
 
-export function parseExplicitReadPaths(raw: unknown, baseDir: string, stateDir?: string): string[] {
+export function parseExplicitReadPaths(
+  raw: unknown,
+  baseDir: string,
+  stateDirOrOptions?: string | ProtectedRootOptions,
+): string[] {
   try {
-    return validateExplicitReadPaths(raw, baseDir, stateDir);
+    return validateExplicitReadPaths(raw, baseDir, stateDirOrOptions);
   } catch (err) {
     throw new PreparationRefused(err instanceof Error ? err.message : 'Invalid read_paths.');
   }

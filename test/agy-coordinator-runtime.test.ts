@@ -13,7 +13,7 @@ import { hostPermissions } from '../src/adapter/engines/agy/runtime/host-permiss
 import { canFinishConfinedTurn, policyKey, type FilePolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts'
 import { AcpSessionPool } from '../src/adapter/engines/agy/runtime/session-pool.ts'
 import { SessionIndex } from '../src/adapter/engines/agy/runtime/session-index.ts'
-import { confirmsDefault, coordinatorModeDrift } from '../src/adapter/engines/agy/runtime/coordinator.ts'
+import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from '../src/adapter/engines/agy/runtime/coordinator.ts'
 
 const options = [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }, { optionId: 'no', name: 'No', kind: 'reject_once' }]
 const signal = new AbortController().signal
@@ -510,4 +510,100 @@ test('auxiliary and delegated prompts keep their original invocation even under 
     assert.deepEqual(params.mcpServers, [])
     assert.ok(!Object.hasOwn(params, '_meta'))
   }
+})
+
+test('coordinator allows ancestor coordination root with atomic masks and splits diagnostic errors without leaking secrets', sandbox, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'octopus-coord-home-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fakeHome = join(root, 'fake-home')
+  const stateDir = join(fakeHome, '.dsh', 'storages', 'octopus')
+  const agyRoot = join(stateDir, 'agy-acp')
+  const account = join(agyRoot, 'accounts', 'secret-acct-id')
+  const sibling = join(agyRoot, 'accounts', 'sibling-acct')
+  const externalAccount = join(root, 'external-host-profile-b')
+  const codexRoot = join(stateDir, 'codex-accounts')
+  const sessionCtx = join(stateDir, 'session-context')
+  const store = join(account, '.gemini', 'antigravity-cli')
+  mkdirSync(store, { recursive: true, mode: 0o700 })
+  mkdirSync(sibling, { recursive: true, mode: 0o700 })
+  mkdirSync(join(externalAccount, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 })
+  mkdirSync(codexRoot, { recursive: true, mode: 0o700 })
+  mkdirSync(sessionCtx, { recursive: true, mode: 0o700 })
+  mkdirSync(join(fakeHome, '.ssh'), { recursive: true, mode: 0o700 })
+  writeFileSync(join(fakeHome, '.npmrc'), '//registry/:_authToken=fixture\n', { mode: 0o600 })
+  const token = join(store, 'antigravity-oauth-token')
+  writeFileSync(token, JSON.stringify({ token: { refresh_token: 'offline-fixture-secret' } }), { mode: 0o600 })
+
+  const stat = fs.lstatSync
+  const mockStat = t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof stat>) => {
+    const info = stat(...args)
+    if (info && ['/', '/usr', '/usr/bin', '/usr/bin/bwrap'].includes(String(args[0]))) Object.assign(info, { uid: 0 })
+    return info
+  })
+  syncBuiltinESMExports()
+  t.after(() => { mockStat.mock.restore(); syncBuiltinESMExports() })
+
+  const cmd = coordinatorCommand(process.execPath)
+  const baseArgv = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--', ...cmd.command]
+  const env = { HOME: account, PATH: '/usr/bin:/bin' }
+  const profile: AccountProfileConfig = { id: 'secret-acct-id', homeDir: account, source: 'managed' }
+
+  const prepared = prepareCoordinator(cmd, baseArgv, fakeHome, profile, env, {
+    stateDir,
+    hostHome: fakeHome,
+    accountHomes: [account, externalAccount],
+  })
+  t.after(() => prepared.cleanup())
+
+  const roTokenIdx = prepared.argv.indexOf(token)
+  assert.ok(roTokenIdx > 0 && prepared.argv[roTokenIdx - 1] === '--ro-bind')
+  for (const maskedDir of [agyRoot, externalAccount, codexRoot, sessionCtx, join(fakeHome, '.ssh')]) {
+    const idx = prepared.argv.indexOf(maskedDir)
+    assert.ok(idx > 0 && idx < roTokenIdx, `expected ${maskedDir} masked before auth leaf bind`)
+    assert.equal(prepared.argv[idx - 1], '--tmpfs')
+    assert.equal(prepared.argv[idx + 1], '--remount-ro')
+  }
+  assert.ok(prepared.argv.includes(join(fakeHome, '.npmrc')))
+
+  // Distinct diagnostic reasons without leaking account ID or token paths
+  assert.throws(
+    () => prepareCoordinator(cmd, baseArgv, fakeHome, { id: 'secret-acct-id', source: 'host' }, env, { stateDir, hostHome: fakeHome }),
+    /\[account_home_missing\]/,
+  )
+  assert.throws(
+    () => prepareCoordinator(cmd, baseArgv, fakeHome, profile, { HOME: fakeHome, PATH: '/usr/bin:/bin' }, { stateDir, hostHome: fakeHome }),
+    /\[account_env_mismatch\]/,
+  )
+  assert.throws(
+    () => prepareCoordinator(cmd, baseArgv, '/', profile, env, { stateDir, hostHome: fakeHome }),
+    err => {
+      assert.ok(err instanceof Error)
+      assert.match(err.message, /\[workspace_system_root\]/)
+      assert.doesNotMatch(err.message, /secret-acct-id|offline-fixture-secret/)
+      return true
+    },
+  )
+  assert.throws(
+    () => prepareCoordinator(cmd, baseArgv, account, profile, env, { stateDir, hostHome: fakeHome }),
+    err => {
+      assert.ok(err instanceof Error)
+      assert.match(err.message, /\[workspace_inside_protected\]/)
+      assert.doesNotMatch(err.message, /secret-acct-id|offline-fixture-secret/)
+      return true
+    },
+  )
+  const linkWs = join(root, 'link-ws')
+  symlinkSync(fakeHome, linkWs)
+  assert.throws(
+    () => prepareCoordinator(cmd, baseArgv, linkWs, profile, env, { stateDir, hostHome: fakeHome }),
+    /\[workspace_unverifiable\]/,
+  )
+  // Executable inside a protected storage root must fail closed rather than silently skipping the mask.
+  const badBin = join(agyRoot, 'fake-agy')
+  writeFileSync(badBin, '#!/bin/sh\n', { mode: 0o700 })
+  const badCmd = coordinatorCommand(badBin)
+  assert.throws(
+    () => prepareCoordinator(badCmd, ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--', ...badCmd.command], fakeHome, profile, env, { stateDir, hostHome: fakeHome }),
+    /\[isolation_conflict\]/,
+  )
 })

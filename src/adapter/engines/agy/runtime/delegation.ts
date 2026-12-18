@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { lstatSync, realpathSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
+import type { ProtectedRootOptions } from '../../../sandbox/paths.ts'
+import { classifyWorkspaceRoot, hasSensitiveTargetInRoots } from '../../../sandbox/path-policy.ts'
 import { resolveLinkedWorktreeGit } from '../../../sandbox/worktree-git.ts'
 import { isWithinRoots, policyKey, type SessionPolicy } from './permission-manager.ts'
 import type { AcpSessionPool, DelegatedTurnOptions } from './session-pool.ts'
@@ -80,6 +82,8 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
     const parentId = parent.session.id
     const controller = new AbortController()
     const scoped = AbortSignal.any([signal, controller.signal, lifetime.signal])
+    const protectedOpts = () =>
+      (ctx.get('octopusProtectedRoots') as (() => ProtectedRootOptions) | undefined)?.()
     const policy = (owner: Agent, allowParentReadOnlyInWorktree = false): SessionPolicy => {
       scoped.throwIfAborted()
       if (ctx.agents.get(owner.session.id) !== owner) throw new Error('Delegation requires a live local Agent')
@@ -91,6 +95,17 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
         const blockReadOnlyParent = !(inWorktree && allowParentReadOnlyInWorktree)
         if ((blockReadOnlyParent && p.mode === 'read-only') || (!inWorktree && !isWithinRoots([cwd], p.workspaceRoot, p.additionalWritableRoots)))
           throw new Error('Delegated workspace is outside the parent write policy')
+      } else if (owner === parent && mode === 'read-only') {
+        const opts = protectedOpts()
+        if (classifyWorkspaceRoot(cwd, { ...opts, requirePhysical: true }) !== 'project') {
+          throw new Error('Delegation requires a safe physical project directory')
+        }
+        if (
+          p.workspaceRoot !== cwd &&
+          (!isWithinRoots([cwd], p.workspaceRoot) || hasSensitiveTargetInRoots([cwd], p.workspaceRoot))
+        ) {
+          throw new Error('Delegated read-only workspace must stay within the parent workspace without sensitive segments')
+        }
       } else if (p.workspaceRoot !== cwd) {
         throw new Error('Delegation requires the exact physical session cwd')
       }

@@ -429,7 +429,7 @@ test('discovery caches probes, supports forced refresh, and exposes no-store JSO
   assert.equal(probeCalls, 6);
 });
 
-test('local_agent_status and local_agent_delegate integrate with TeamRouter, read-only boundary, and reviewer switching', async () => {
+test('local_agent_status and local_agent_delegate integrate with TeamRouter, read-only boundary, and reviewer switching', async t => {
   const h = await NativeHarness.create();
   try {
     await h.unloadRouter();
@@ -450,9 +450,11 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     });
     await discovery.probeAll(cfg.localAgents);
 
+    const stateDir = mkdtempSync(join(tmpdir(), 'dsh-local-routes-'));
+    t.after(() => rmSync(stateDir, { recursive: true, force: true }));
     const router = new TeamRouter(
       h.ctx,
-      { routing: createVolatile(cfg), stateDir: `${h.directory}/local-routes` } as never,
+      { routing: createVolatile(cfg), stateDir } as never,
       {
         localAgentDiscovery: discovery,
         localAgentRunner: async req => {
@@ -718,7 +720,7 @@ test('tool presentation formats readable call and result cards for status, foreg
   assert.match((doneCard?.content?.[0] as { text?: string })?.text ?? '', /All good\./);
 });
 
-test('local CLI turns use one roster, route results to the owner and isolate follow-ups', { timeout: 15000 }, async () => {
+test('local CLI turns use one roster, route results to the owner and isolate follow-ups', { timeout: 15000 }, async t => {
   const h = await NativeHarness.create();
   try {
     await h.unloadRouter();
@@ -734,7 +736,9 @@ test('local CLI turns use one roster, route results to the owner and isolate fol
 
     const gates = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
     const long = '分'.repeat(24 * 1024 - 1) + '🚀后半段';
-    const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: `${h.directory}/local-runs`,
+    const stateDir = mkdtempSync(join(tmpdir(), 'dsh-local-runs-'));
+    t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+    const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir,
       localAgentExecution: { maxConcurrentPerSession: 1, wakeOnResult: true } } as never, {
       localAgentDiscovery: discovery,
       localAgentRunner: async req => {
@@ -1236,7 +1240,7 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
   }
 });
 
-test('local_agent_delegate auto-detaches slow foreground runs and emits non-destructive stall notices', { timeout: 15000 }, async () => {
+test('local_agent_delegate auto-detaches slow foreground runs and emits non-destructive stall notices', { timeout: 15000 }, async t => {
   const h = await NativeHarness.create();
   try {
     await h.unloadRouter();
@@ -1246,11 +1250,13 @@ test('local_agent_delegate auto-detaches slow foreground runs and emits non-dest
     await discovery.probeAll(cfg.localAgents);
 
     const gate = Promise.withResolvers<void>();
+    const stateDir = mkdtempSync(join(tmpdir(), 'dsh-detach-stall-'));
+    t.after(() => rmSync(stateDir, { recursive: true, force: true }));
     const router = new TeamRouter(
       h.ctx,
       {
         routing: createVolatile(cfg),
-        stateDir: `${h.directory}/detach-stall-runs`,
+        stateDir,
         localAgentExecution: {
           wakeOnResult: true,
           foregroundDetachMs: 40,

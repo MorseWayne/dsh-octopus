@@ -9,8 +9,8 @@ import { agyReadOnlyGuidance, availableOperations, operationParameters, required
 import { taskReportPrompt } from '../../core/local-turn-receipt.ts';
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 import { randomUUID } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { manageSession } from './agent-sessions.ts';
@@ -45,7 +45,18 @@ import {
   type WorktreeStorageSnapshot, type LocalAgentImageAttachment, validateLocalAgentImages,
 } from '../../core/local-agent-runs.ts';
 import {
-  isCodexAccountPath, isProtectedExternalReadPath, isWithinRoots, sanitizeAdditionalReadRoots,
+  isSensitivePathSegment,
+  isSubpath,
+  type ProtectedRootOptions,
+} from '../sandbox/paths.ts';
+import {
+  classifyWorkspaceRoot,
+  isAncestorOfProtectedRoot,
+  isCodexAccountPath,
+  isInsideProtectedRoot,
+  isProtectedExternalReadPath,
+  isWithinRoots,
+  sanitizeAdditionalReadRoots,
 } from '../sandbox/path-policy.ts';
 import {
   DELEGATED_APPROVAL_POLICIES,
@@ -198,6 +209,7 @@ export class LocalAgentTools {
   readonly sessionContext: SessionContextStore;
   private readonly runner: LocalAgentRunner;
   private readonly stateDir: string | undefined;
+  private readonly protectedRootsProvider: (() => ProtectedRootOptions) | undefined;
   private readonly worktreeBaseDir: string | undefined;
   private readonly registry = new LocalToolRegistry();
   private readonly lifetime = new AbortController();
@@ -216,6 +228,7 @@ export class LocalAgentTools {
     access: LocalAgentAccess,
     dependencies?: AdapterOptions & {
       stateDir?: string;
+      protectedRoots?: () => ProtectedRootOptions;
       discovery?: LocalAgentDiscovery;
       runner?: LocalAgentRunner;
       tracker?: LocalAgentRunTracker;
@@ -226,6 +239,7 @@ export class LocalAgentTools {
     this.ctx = ctx;
     this.access = access;
     this.stateDir = dependencies?.stateDir;
+    this.protectedRootsProvider = dependencies?.protectedRoots;
     this.sessionContext = new SessionContextStore(this.stateDir);
     this.benchmarks = dependencies?.stateDir ? new BenchmarkStore(dependencies.stateDir) : undefined;
     const shared = dependencies?.discovery?.adapterRegistry;
@@ -337,14 +351,100 @@ export class LocalAgentTools {
     }
   }
 
-  private checkWorkspace(cwd: string) {
+  private protectedRootOptions(): ProtectedRootOptions {
+    const provided = this.protectedRootsProvider?.() ??
+      (this.ctx.get('octopusProtectedRoots') as (() => ProtectedRootOptions) | undefined)?.();
+    if (!provided) return this.stateDir ? { stateDir: this.stateDir } : {};
+    return {
+      ...(this.stateDir && !provided.stateDir ? { stateDir: this.stateDir } : {}),
+      ...provided,
+    };
+  }
+
+  private checkWorkspace(cwd: string, requireExisting = false) {
     if (this.stateDir) {
       const reserved = join(this.stateDir, 'opencode-edit-lar-');
       if (resolve(cwd).startsWith(reserved) || (existsSync(cwd) && realpathSync.native(cwd).startsWith(reserved)))
         throw new PreparationRefused(editOnly.error);
     }
-    if (isCodexAccountPath(cwd, this.stateDir, true))
+    const opts = this.protectedRootOptions();
+    const effectiveStateDir = opts.stateDir ?? this.stateDir;
+    const resolved = resolve(cwd);
+    if (existsSync(resolved)) {
+      const cls = classifyWorkspaceRoot(resolved, { ...opts, requirePhysical: false });
+      if (cls === 'coordination-root') {
+        throw new PreparationRefused(
+          '当前目录包含受保护存储或范围过宽，不能直接作为子代理工作区。请显式指定安全的子项目目录 cwd（如具体仓库或项目子目录）后再派单。',
+        );
+      }
+      if (cls === 'inside-protected') {
+        if (isCodexAccountPath(cwd, effectiveStateDir, false)) {
+          throw new PreparationRefused('Workspace overlaps protected Codex account storage. Choose a separate project directory.');
+        }
+        throw new PreparationRefused('目标目录位于受保护的账号凭据或内部存储目录内，请选择独立的项目目录。');
+      }
+      if (cls === 'system-root') {
+        throw new PreparationRefused('不支持将系统根目录或系统目录作为子代理工作区，请指定具体的项目目录。');
+      }
+      if (cls === 'unverifiable') {
+        throw new PreparationRefused('目标工作目录不可校验或不是目录，请指定真实存在的本地物理项目目录。');
+      }
+    } else {
+      if (isCodexAccountPath(cwd, effectiveStateDir, true)) {
+        throw new PreparationRefused('Workspace overlaps protected Codex account storage. Choose a separate project directory.');
+      }
+      if (isInsideProtectedRoot(resolved, opts)) {
+        throw new PreparationRefused('目标目录位于受保护的账号凭据或内部存储目录内，请选择独立的项目目录。');
+      }
+      if (isAncestorOfProtectedRoot(resolved, opts)) {
+        throw new PreparationRefused(
+          '当前目录包含受保护存储或范围过宽，不能直接作为子代理工作区。请显式指定安全的子项目目录 cwd（如具体仓库或项目子目录）后再派单。',
+        );
+      }
+      if (requireExisting) {
+        throw new PreparationRefused('目标工作目录不存在或无法校验，请指定真实存在的本地物理项目目录。');
+      }
+    }
+    if (isCodexAccountPath(cwd, effectiveStateDir, true))
       throw new PreparationRefused('Workspace overlaps protected Codex account storage. Choose a separate project directory.');
+  }
+
+  private checkBroadParentSubproject(parentRoot: string, workspace: string, opts: ProtectedRootOptions) {
+    const resolvedParent = resolve(parentRoot);
+    const resolvedWorkspace = resolve(workspace);
+    let realParent: string;
+    let realWorkspace: string;
+    try {
+      realParent = realpathSync.native(resolvedParent);
+    } catch {
+      throw new PreparationRefused('当前会话工作目录不可校验，请切换到有效的本地物理目录后重试。');
+    }
+    try {
+      const lst = lstatSync(resolvedWorkspace);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) {
+        throw new PreparationRefused('子代理工作区 cwd 必须是真实物理目录，不允许软链接或非目录路径。请指定安全的子项目目录。');
+      }
+      realWorkspace = realpathSync.native(resolvedWorkspace);
+      if (realWorkspace !== resolvedWorkspace) {
+        throw new PreparationRefused('子代理工作区 cwd 包含软链接路径，已拒绝逃逸风险。请传入真实的物理子项目路径。');
+      }
+    } catch (err) {
+      if (err instanceof PreparationRefused) throw err;
+      throw new PreparationRefused('指定的子项目目录 cwd 不存在或不可访问，请传入真实存在的物理子项目目录。');
+    }
+    if (classifyWorkspaceRoot(realWorkspace, { ...opts, requirePhysical: true }) !== 'project') {
+      throw new PreparationRefused(
+        '当前会话目录包含受保护存储或范围过宽，不能授予整个宽根或敏感目录。请显式指定安全的子项目目录 cwd 后再派单。',
+      );
+    }
+    if (!isSubpath(realWorkspace, realParent)) {
+      throw new PreparationRefused('当前会话处于宽根协调模式，子代理 cwd 必须是当前目录下的物理子项目，不支持指向外部路径。');
+    }
+    const rel = relative(realParent, realWorkspace);
+    const parts = rel.split(sep).filter(Boolean);
+    if (!parts.length || parts.some(seg => seg === '.' || seg === '..' || seg.startsWith('.') || isSensitivePathSegment(seg))) {
+      throw new PreparationRefused('指定的子目录包含隐藏或敏感路径段，不能作为子代理工作区。请选择普通项目子目录。');
+    }
   }
 
   private coordinator(owner?: Agent) {
@@ -361,6 +461,12 @@ export class LocalAgentTools {
       throw new PreparationRefused('The owning session changed.');
     if (this.ctx.get('workingDirectory')?.host?.(owner.session))
       throw new PreparationRefused('Local delegation requires a local session workspace.');
+    const opts = this.protectedRootOptions();
+    const parentRoot = resolveWorkingDirectory(this.ctx, owner);
+    if (parentRoot && existsSync(resolve(parentRoot)) &&
+        classifyWorkspaceRoot(resolve(parentRoot), { ...opts, requirePhysical: false }) === 'coordination-root') {
+      this.checkBroadParentSubproject(parentRoot, workspace, opts);
+    }
     const policy = (owner.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: owner.session });
     if (this.coordinator(owner) && boundary !== 'read-only') {
       if (boundary !== 'worktree') throw new PreparationRefused('Coordinator edits require an isolated worktree.');
@@ -380,7 +486,7 @@ export class LocalAgentTools {
     checkNativeSetup(config);
     if (!owner || !(owner.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: owner.session }))
       throw new PreparationRefused('OpenCode native writes require the owning local session and its host write policy.');
-    if (isProtectedExternalReadPath(cwd, this.stateDir))
+    if (isProtectedExternalReadPath(cwd, this.protectedRootOptions()))
       throw new PreparationRefused('OpenCode native writes require an eligible source repository.');
     this.checkParent(owner, 'worktree', cwd);
   }
@@ -388,7 +494,7 @@ export class LocalAgentTools {
   private checkDirectOpenCodeParent(owner: Agent | undefined, config: LocalAgentsConfig, cwd: string) {
     if (config.writePolicy !== 'workspace-write' || !this.stateDir || !owner ||
         !(owner.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: owner.session }) ||
-        isProtectedExternalReadPath(cwd, this.stateDir) || isWithinRoots([this.stateDir], cwd) ||
+        isProtectedExternalReadPath(cwd, this.protectedRootOptions()) || isWithinRoots([this.stateDir], cwd) ||
         isWithinRoots([cwd], this.stateDir))
       throw new PreparationRefused('OpenCode direct writes require the direct workspace write policy, a local owning session with a write policy, and separate managed storage.');
     this.checkParent(owner, 'workspace-write', cwd);
@@ -501,7 +607,7 @@ export class LocalAgentTools {
 
   private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: TurnRequest, coldRecovery = false,
     attempts: AgyAttemptTiming[] = [], onSubmission?: () => void) {
-    this.checkWorkspace(request.cwd);
+    this.checkWorkspace(request.cwd, true);
     const approvalPolicy = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
     const evidence: LocalAgentRunEvidence = {
       approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
@@ -732,9 +838,10 @@ export class LocalAgentTools {
     originatingStep?: ToolStep,
     opened?: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>,
     sessionContextDir?: string,
+    parentWorkspace?: string,
   ): Promise<T> {
     const { bridge, supplement, additionalReadRoots } = opened ?? await this.openTurnBridge(
-      executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, requiresMcpBridge, originatingStep, sessionContextDir);
+      executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, requiresMcpBridge, originatingStep, sessionContextDir, parentWorkspace);
     try {
       return await fn(bridge, supplement, additionalReadRoots);
     } finally {
@@ -744,7 +851,7 @@ export class LocalAgentTools {
 
   private async openTurnBridge(executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
     cwd: string, readOnlyRun: boolean, explicitReadPaths?: readonly string[], approvalPolicy?: DelegatedApprovalPolicy,
-    requiresMcpBridge = false, originatingStep?: ToolStep, sessionContextDir?: string) {
+    requiresMcpBridge = false, originatingStep?: ToolStep, sessionContextDir?: string, parentWorkspace?: string) {
     const manifest = this.adapterRegistry.get(executor).manifest;
     this.checkWorkspace(cwd);
     const bridgeKind = hostMcpBridgeKind(executor, manifest);
@@ -761,7 +868,7 @@ export class LocalAgentTools {
       const explicit = explicitReadPaths ?? [];
       const skillRoots = bridge?.skillReadRoots ?? [];
       const hostContextRoots = mountableContextDir ? [mountableContextDir] : [];
-      const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots, ...hostContextRoots], cwd, 80, this.stateDir);
+      const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots, ...hostContextRoots], cwd, 80, this.protectedRootOptions());
       // Only discovered skill/context roots are optional. A requested root must still resolve to the validated path.
       if (explicit.some((path, i) => path !== additionalReadRoots[i]))
         throw new PreparationRefused('Additional read paths changed during preflight.');
@@ -793,6 +900,7 @@ export class LocalAgentTools {
       const auditedRoot = owner ? this.coverage?.auditedRoot?.(owner) : undefined;
       const session = owner?.session;
       const command = localCfg.agents[executor]?.command;
+      const authTarget = parentWorkspace ?? cwd;
       bridge = await startLocalAgentCapabilityBridge({
         ctx: this.ctx,
         ...(owner ? { agent: owner } : {}),
@@ -809,7 +917,10 @@ export class LocalAgentTools {
           if (owner?.session !== session || root?.root !== auditedRoot?.root ||
               !localAgentEnabled(current, executor, liveManifest) || current.agents[executor]?.command !== command ||
               hostMcpBridgeKind(executor, liveManifest) !== 'shared') return;
-          this.checkParent(owner, 'read-only', cwd);
+          // Revalidate parent authority against the source repository (`repoRoot`) for managed worktrees,
+          // while separately checking the checkout path itself.
+          this.checkParent(owner, 'read-only', authTarget);
+          if (authTarget !== cwd) this.checkWorkspace(cwd);
           return effectiveHostCapabilitiesConfig(current.hostCapabilities);
         },
       });
@@ -1201,6 +1312,7 @@ export class LocalAgentTools {
 
   private worktreeCreateOptions(config: LocalAgentsConfig) {
     return {
+      protectedRoots: this.protectedRootOptions(),
       ...(this.worktreeBaseDir ? { worktreeBaseDir: this.worktreeBaseDir } : {}),
       worktreeSyncUncommitted: config.worktreeSyncUncommitted === true,
       ...(config.worktreeSharedDirs !== undefined ? { sharedDirs: config.worktreeSharedDirs } : {}),
@@ -1253,7 +1365,7 @@ export class LocalAgentTools {
         }
         const worktree = recreated ?? run.worktree;
         const cwd = worktree?.path ?? plan.cwd;
-        const readPaths = options.readPaths?.length ? parseExplicitReadPaths(options.readPaths, cwd, this.stateDir) : [];
+        const readPaths = options.readPaths?.length ? parseExplicitReadPaths(options.readPaths, cwd, this.protectedRootOptions()) : [];
         if (worktree) {
           await verifyManagedWorktree(worktree);
           if (worktree.openCodeNative) await validateNativeCheckout(worktree, signal);
@@ -1294,7 +1406,7 @@ export class LocalAgentTools {
         plan.recheck();
         const capabilities = opened = await this.openTurnBridge(plan.agent, owner, plan.localCfg, cwd,
           plan.boundary === 'read-only', readPaths, plan.approval, options.constraints?.requiresMcpBridge, launch.originatingStep,
-          resolvedResumeContext?.sessionReadRoot);
+          resolvedResumeContext?.sessionReadRoot, worktree?.repoRoot ?? plan.cwd);
         // Recheck after all asynchronous preparation, before consuming any queued input.
         launch.skill?.check();
         plan.recheck();
@@ -1435,7 +1547,10 @@ export class LocalAgentTools {
         originatingStep: undefined,
         task: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
         approvalPolicy?: DelegatedApprovalPolicy,
-      ) => this.withTurnCapabilityBridge(executor, owner, localCfg, cwd, readOnly, originatingStep, task, approvalPolicy),
+        parentWorkspace?: string,
+      ) => this.withTurnCapabilityBridge(
+        executor, owner, localCfg, cwd, readOnly, originatingStep, task, approvalPolicy, false, undefined, undefined, undefined, parentWorkspace,
+      ),
       runFreshTurn: (
         runId: string,
         worktree: LocalAgentWorktreeInfo | undefined,
@@ -1740,10 +1855,22 @@ export class LocalAgentTools {
     if (!root || !row || !nativeLoginModel(row) || !nativeLogin?.authorizeWorkspace || !nativeLogin?.createIntent)
       throw new PreparationRefused(openCodeMessage('opencode_denied'));
     try {
+      const opts = this.protectedRootOptions();
       const canonical = realpathSync.native(root);
-      const workspace = await nativeLogin.authorizeWorkspace(root, cwd);
-      if (isProtectedExternalReadPath(canonical, this.stateDir) || isProtectedExternalReadPath(workspace.path, this.stateDir))
+      const rootClass = classifyWorkspaceRoot(canonical, { ...opts, requirePhysical: true });
+      if (rootClass !== 'project' && rootClass !== 'coordination-root') {
         throw new Error();
+      }
+      const workspace = await nativeLogin.authorizeWorkspace(root, cwd);
+      if (
+        classifyWorkspaceRoot(workspace.path, { ...opts, requirePhysical: true }) !== 'project' ||
+        isProtectedExternalReadPath(workspace.path, opts.stateDir ?? this.stateDir, opts)
+      ) {
+        throw new Error();
+      }
+      if (rootClass === 'coordination-root' && (!isSubpath(workspace.path, canonical) || realpathSync.native(cwd) !== resolve(cwd))) {
+        throw new Error();
+      }
       const local = effectiveLocalAgentsConfig(this.access.config().localAgents);
       const setup = options?.write && local.writePolicy === 'worktree' ? {
         ...(local.worktreeSharedDirs !== undefined && {sharedDirs:local.worktreeSharedDirs}),
@@ -1754,9 +1881,16 @@ export class LocalAgentTools {
         if (this.lifetime.signal.aborted || (category && !resolveActiveRegistry(this.access.config()).byId.has(category)))
           throw new OpenCodeFailure('opencode_workspace_guard');
         this.checkParent(owner, 'read-only', cwd);
-        const root = this.ctx.get('workingDirectory')?.get(owner.session);
-        if (!root || realpathSync.native(root) !== canonical || realpathSync.native(cwd) !== workspace.path)
+        const liveOpts = this.protectedRootOptions();
+        const currentRoot = this.ctx.get('workingDirectory')?.get(owner.session);
+        if (
+          !currentRoot ||
+          realpathSync.native(currentRoot) !== canonical ||
+          realpathSync.native(cwd) !== workspace.path ||
+          classifyWorkspaceRoot(workspace.path, { ...liveOpts, requirePhysical: true }) !== 'project'
+        ) {
           throw new OpenCodeFailure('opencode_workspace');
+        }
       }, { ...options, ...(setup && {setup}) });
     } catch (error) {
       throw new PreparationRefused(openCodeMessage(error instanceof OpenCodeFailure ? error.code : 'opencode_workspace'));
@@ -1821,10 +1955,34 @@ export class LocalAgentTools {
     const description = routeArgs.description?.trim() || (prompt.trim().split(/\r?\n/, 1)[0]?.slice(0, 80) || 'Image');
     validateDelegateArgs({ category: cat.id, prompt: prompt || (images.length ? 'Image' : ''), description });
     const explicitFast = routeArgs.fast;
+    const parentWorkingDir = resolveWorkingDirectory(this.ctx, caller);
+    const parentIsBroad = Boolean(
+      caller &&
+      parentWorkingDir &&
+      existsSync(resolve(parentWorkingDir)) &&
+      classifyWorkspaceRoot(resolve(parentWorkingDir), { ...this.protectedRootOptions(), requirePhysical: false }) === 'coordination-root',
+    );
+    if (!inspectedTarget && routeArgs.cwd !== undefined) {
+      if (typeof routeArgs.cwd !== 'string' || /[\x00\uD800-\uDFFF]/u.test(routeArgs.cwd)) {
+        throw new PreparationRefused('无效的 cwd 参数：请传入有效的本地项目目录路径。');
+      }
+      if (parentIsBroad) {
+        const rawSegments = process.platform === 'win32' ? routeArgs.cwd.split(/[\\/]+/) : routeArgs.cwd.split(/\/+/);
+        if (!routeArgs.cwd.length || routeArgs.cwd.trim() !== routeArgs.cwd || /[\x00-\x1f\x7f]/u.test(routeArgs.cwd)) {
+          throw new PreparationRefused('当前会话处于宽根协调模式，请传入不包含空白或控制字符的真实子项目路径 cwd。');
+        }
+        if (rawSegments.includes('..')) {
+          throw new PreparationRefused('当前会话处于宽根协调模式，子代理 cwd 不允许包含 ".." 路径遍历段，请直接传入目标子项目路径。');
+        }
+      }
+    }
     const baseCwd = inspectedTarget
       ? inspectedTarget.worktree.path
-      : resolve(resolveWorkingDirectory(this.ctx, caller), routeArgs.cwd?.trim() || '.');
-    const explicitReadPaths = routeArgs.readPaths?.length ? parseExplicitReadPaths(routeArgs.readPaths, baseCwd, this.stateDir) : [];
+      : resolve(parentWorkingDir, routeArgs.cwd?.trim() || '.');
+    if (inspectedTarget) this.checkWorkspace(inspectedTarget.worktree.path, true);
+    this.checkWorkspace(inspectedTarget?.worktree.repoRoot ?? baseCwd, true);
+    this.checkParent(caller, writeBoundary, inspectedTarget?.worktree.repoRoot ?? baseCwd);
+    const explicitReadPaths = routeArgs.readPaths?.length ? parseExplicitReadPaths(routeArgs.readPaths, baseCwd, this.protectedRootOptions()) : [];
     const contextInput = {
       ...(routeArgs.context ? { context: routeArgs.context } : {}),
       ...(routeArgs.focusFiles?.length ? { focusFiles: routeArgs.focusFiles } : {}),
@@ -1837,8 +1995,6 @@ export class LocalAgentTools {
     if (contextInput.briefs?.length || contextInput.contextFromRuns?.length) {
       resolveTurnDelegatedContext(caller ? String(caller.id) : undefined, this.tracker, this.sessionContext, contextInput, false);
     }
-    if (inspectedTarget) this.checkWorkspace(inspectedTarget.worktree.path);
-    this.checkParent(caller, writeBoundary, inspectedTarget?.worktree.repoRoot ?? baseCwd);
     const { selection, chosenStatus, billing } = await prepare(signal);
     const { agent: finalAgent, model: finalModel, effort: finalEffort, cliModel: finalCliModel, cliEffort: finalCliEffort } = selection;
     if (args.agent || args.accountId || explicitFast !== undefined) markRequested(selection);
@@ -1920,7 +2076,8 @@ export class LocalAgentTools {
       // A required direct bridge must be usable before reserving a turn or saving images.
       opened = constraints.requiresMcpBridge && !requestedWorktree
         ? await this.openTurnBridge(finalAgent, caller, localCfg, baseCwd, !initialAllowWrite,
-          explicitReadPaths, approvalPolicy, constraints.requiresMcpBridge, originatingStep, resolvedContext.sessionReadRoot) : undefined;
+          explicitReadPaths, approvalPolicy, constraints.requiresMcpBridge, originatingStep, resolvedContext.sessionReadRoot,
+          inspectedTarget?.worktree.repoRoot ?? baseCwd) : undefined;
     } catch (error) {
       disposeUiHandle();
       throw error;
@@ -2123,7 +2280,8 @@ export class LocalAgentTools {
         if (!direct) return run();
         const common = await commonGitDirectory(baseCwd).catch(() => join(baseCwd, '.git'));
         return this.withWorktreeWrites([baseCwd, 'git:' + common], run);
-      }, approvalPolicy, constraints.requiresMcpBridge, originatingStep, opened, resolvedContext.sessionReadRoot);
+      }, approvalPolicy, constraints.requiresMcpBridge, originatingStep, opened, resolvedContext.sessionReadRoot,
+        worktreeInfo?.repoRoot ?? inspectedTarget?.worktree.repoRoot ?? baseCwd);
 
       if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
         this.tracker.updateMeta(runId, {
@@ -2348,6 +2506,7 @@ export class LocalAgentTools {
       maintenance: this.maintenance,
       coverage: this.coverage,
       stateDir: this.stateDir,
+      protectedRoots: () => this.protectedRootOptions(),
       lifetime: this.lifetime,
       uiRootHandles: this.uiRootHandles,
       config: () => this.access.config(),

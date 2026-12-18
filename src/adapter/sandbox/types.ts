@@ -23,14 +23,28 @@ export interface DelegatedBwrapMaskOptions {
   workspaceRoot: string;
   mode: 'read-only' | 'workspace-write' | 'danger-full-access';
   stateDir?: string | undefined;
+  agyStorageDir?: string | undefined;
   hostHome?: string | undefined;
   activeAccountHome?: string | undefined;
+  accountHomes?: readonly string[] | undefined;
   executablePath?: string | undefined;
   additionalWritableRoots?: readonly string[] | undefined;
   additionalReadRoots?: readonly string[] | undefined;
   privateTmpRoot?: string | undefined;
   /** Recursive workspace scan to mask `.env*` files inside confined bwrap runs (default: true; set false to opt out). */
   maskWorkspaceEnv?: boolean | undefined;
+}
+
+export interface CoordinatorBwrapMaskOptions {
+  readonly stateDir?: string | undefined;
+  readonly agyStorageDir?: string | undefined;
+  readonly hostHome?: string | undefined;
+  readonly accountHome: string;
+  readonly accountHomes?: readonly string[] | undefined;
+  readonly executablePath: string;
+  readonly privateRoot: string;
+  readonly privateTmpRoot?: string | undefined;
+  readonly preMountedUnderTmp?: readonly string[] | undefined;
 }
 
 export interface ConfinementSpec {
@@ -47,6 +61,10 @@ export interface ConfinementSpec {
   readonly executablePath?: string | undefined;
   /** Octopus state directory used to mask sibling managed account stores (e.g. codex-accounts). */
   readonly stateDir?: string | undefined;
+  /** Optional custom AGY storage directory (`agyAcp.storageDir`) to mask alongside default AGY roots. */
+  readonly agyStorageDir?: string | undefined;
+  /** All known independent managed/host account HOMEs to mask when not the active account. */
+  readonly accountHomes?: readonly string[] | undefined;
   /** Override host HOME for testing. */
   readonly hostHome?: string | undefined;
   /**

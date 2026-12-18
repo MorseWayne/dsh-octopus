@@ -5,14 +5,16 @@ import { AGY_CLI_STORE, credentialStoreOverrides } from './account-credentials.t
 import { hasPrivateTmpMount } from '../../../sandbox/bwrap-masks.ts'
 
 export {
+  buildCoordinatorBwrapMaskArgs,
   buildDelegatedBwrapMaskArgs,
   codexAccountMasks,
+  extractBwrapMountDestinations,
   hasPrivateTmpMount,
   isSystemBwrapCommand,
   maskCodexAccounts,
   trustedBwrap,
 } from '../../../sandbox/bwrap-masks.ts'
-export type { DelegatedBwrapMaskOptions } from '../../../sandbox/types.ts'
+export type { CoordinatorBwrapMaskOptions, DelegatedBwrapMaskOptions } from '../../../sandbox/types.ts'
 
 const LINUX_CA_BUNDLE_CANDIDATES = [
   '/etc/ssl/certs/ca-bundle.crt',

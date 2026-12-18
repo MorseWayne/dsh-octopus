@@ -436,7 +436,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   const usageStore = new UsageStore(storeOptions('usage.json'))
   usageStore.load()
   const pool: AcpSessionPool = new AcpSessionPool({
-    stateDir, usageStore, inheritHostConfig, confinement,
+    stateDir, agyStorageDir: storageDir, usageStore, inheritHostConfig, confinement,
     getConfig: () => cfg,
     resolveBin: () => resolveAgyBin(cfg.agyBin),
     accountProvider: multiAccountPool,

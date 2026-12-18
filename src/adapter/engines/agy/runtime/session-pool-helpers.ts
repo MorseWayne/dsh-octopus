@@ -142,6 +142,7 @@ export interface CallModelCapabilities {
 export interface SessionPoolDeps {
   confinement?: AgentConfinement | undefined
   stateDir?: string | undefined
+  agyStorageDir?: string | undefined
   inheritHostConfig?: (() => boolean) | undefined
   getConfig: () => PluginConfig
   resolveBin: () => string | null

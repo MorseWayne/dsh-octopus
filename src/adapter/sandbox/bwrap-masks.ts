@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, lstatSync, openSync, readdirSync, statSync, type Stats } from 'node:fs';
+import { chmodSync, closeSync, constants, lstatSync, openSync, readdirSync, realpathSync, statSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -7,6 +7,8 @@ import {
   siblingIsolatedAgentRoots,
 } from './agent-homes.ts';
 import {
+  HOST_CREDENTIAL_DIR_RELS,
+  HOST_CREDENTIAL_FILE_RELS,
   agyAccountRoots,
   canonicalIfExists,
   codexAccountRoots,
@@ -16,38 +18,36 @@ import {
   isWithinDirectory,
   sessionContextRoots,
 } from './paths.ts';
-import type { DelegatedBwrapMaskOptions } from './types.ts';
-
-const HOST_MASKED_DIRS = [
-  '.ssh',
-  '.aws',
-  '.gnupg',
-  '.kube',
-  '.docker',
-  path.join('.config', 'gh'),
-  '.codex',
-  path.join('.local', 'share', 'opencode'),
-  '.gemini',
-  '.claude',
-] as const;
-
-const HOST_MASKED_FILES = [
-  '.npmrc',
-  '.netrc',
-  '.pypirc',
-  '.git-credentials',
-  '.bashrc',
-  '.bash_profile',
-  '.zshrc',
-  '.zprofile',
-  '.profile',
-] as const;
+import type { CoordinatorBwrapMaskOptions, DelegatedBwrapMaskOptions } from './types.ts';
 
 const WORKSPACE_SCAN_SKIP_DIRS = new Set(['node_modules', 'dist', 'build', '.next', 'target', 'vendor']);
 const MAX_WORKSPACE_MASK_DEPTH = 4;
 const MAX_WORKSPACE_MASK_ENTRIES = 4_000;
 
 const SYSTEM_BWRAP = '/usr/bin/bwrap';
+
+function resolveExistingForMask(
+  target: string,
+  failClosedOnError: boolean,
+): { exists: false } | { exists: true; realPath: string; stats: Stats } {
+  try {
+    lstatSync(target);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { exists: false };
+    if (failClosedOnError) throw new Error('Cannot inspect protected storage path for bwrap isolation');
+    return { exists: false };
+  }
+  try {
+    const realPath = realpathSync.native(target);
+    const stats = statSync(realPath);
+    return { exists: true, realPath, stats };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (!failClosedOnError || code === 'ENOENT' || code === 'ENOTDIR') return { exists: false };
+    throw new Error('Cannot resolve protected storage path for bwrap isolation');
+  }
+}
 
 /** Detects `bwrap ... --tmpfs /tmp ... -- <cmd>` where host `/tmp` is shadowed by a fresh tmpfs. */
 export function hasPrivateTmpMount(argv: readonly string[] | undefined, hostTmpRoot: string): boolean {
@@ -219,7 +219,7 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
       masked.add(store);
       continue;
     }
-    if (visible.some(p => p === store || isSubpath(p, store))) {
+    if (visible.some(p => p === store || isSubpath(p, store)) || readable.some(p => isSubpath(store, p))) {
       throw new Error('Agent launch path overlaps protected Codex account storage');
     }
     if (tmp && isSubpath(store, tmp) && !visible.some(p => isSubpath(p, tmp) && isSubpath(store, p))) {
@@ -255,29 +255,159 @@ export function maskCodexAccounts(
   }
 }
 
+/** Extracts bind/ro-bind/dev-bind mount destinations declared before `--` in a bwrap argv. */
+export function extractBwrapMountDestinations(argv: readonly string[] | undefined): string[] {
+  if (!argv?.length || path.basename(argv[0] ?? '') !== 'bwrap') return [];
+  const destinations: string[] = [];
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--') break;
+    if ((arg === '--bind' || arg === '--ro-bind' || arg === '--dev-bind') && i + 2 < argv.length) {
+      destinations.push(path.resolve(argv[i + 2]!));
+      i += 2;
+    }
+  }
+  return destinations;
+}
+
+/**
+ * Builds Linux bubblewrap mount arguments for the isolated AGY Coordinator process.
+ * Unlike delegated workers, the coordinator runs inside a private temporary `HOME`/`cwd` and receives
+ * only individual read-only auth leaf binds afterwards, so ALL protected stores (Codex, isolated homes,
+ * AGY account roots, active account HOME, session-context, and host credential stores) are masked
+ * atomically with NO `activeAccountHome` exception and NO recursive workspace/HOME traversal.
+ * Throws fail-closed if any required mask conflicts with the coordinator executable or private temp root.
+ */
+export function buildCoordinatorBwrapMaskArgs(options: CoordinatorBwrapMaskOptions): string[] {
+  const realExe = canonicalIfExists(options.executablePath);
+  const realPrivateRoot = canonicalIfExists(options.privateRoot);
+  if (!realExe || !realPrivateRoot) {
+    throw new Error('Cannot establish coordinator runtime paths for bwrap isolation');
+  }
+  const keepAlive = [realExe, realPrivateRoot];
+  const realPrivateTmp = canonicalIfExists(options.privateTmpRoot);
+  const preMounted = (options.preMountedUnderTmp ?? [])
+    .map(canonicalIfExists)
+    .filter((entry): entry is string => entry !== null);
+
+  const conflictsWithRuntime = (realTarget: string): boolean =>
+    keepAlive.some(root => isWithinDirectory(root, realTarget));
+
+  const hiddenByPrivateTmp = (realTarget: string): boolean =>
+    Boolean(
+      realPrivateTmp &&
+        isSubpath(realTarget, realPrivateTmp) &&
+        !preMounted.some(p => p === realTarget || isSubpath(realTarget, p) || isSubpath(p, realTarget)),
+    );
+
+  const hostHome = canonicalIfExists(options.hostHome ?? os.homedir());
+  const effectiveHostHome = hostHome ?? options.hostHome ?? os.homedir();
+  const criticalCandidates = new Set<string>([
+    ...codexAccountRoots(options.stateDir, effectiveHostHome),
+    ...agyAccountRoots(options.stateDir, effectiveHostHome, options.agyStorageDir),
+    ...sessionContextRoots(options.stateDir, effectiveHostHome),
+    options.accountHome,
+    ...(options.accountHomes ?? []),
+  ]);
+
+  const hostCredDirCandidates = new Set<string>();
+  if (hostHome) {
+    for (const rel of HOST_CREDENTIAL_DIR_RELS) hostCredDirCandidates.add(path.join(hostHome, rel));
+  }
+  if (process.env.XDG_DATA_HOME?.trim()) {
+    hostCredDirCandidates.add(path.join(process.env.XDG_DATA_HOME.trim(), 'opencode'));
+  }
+
+  const dirTargets: string[] = [];
+  const fileTargets: string[] = [];
+  const seenTargets = new Set<string>();
+
+  const collectExisting = (
+    candidates: Iterable<string>,
+    failClosedOnError: boolean,
+    expectedKind?: 'dir' | 'file',
+  ) => {
+    for (const raw of candidates) {
+      if (!raw?.trim()) continue;
+      const resolved = resolveExistingForMask(raw, failClosedOnError);
+      if (!resolved.exists) continue;
+      const { realPath, stats } = resolved;
+      if (seenTargets.has(realPath)) continue;
+      const isDir = stats.isDirectory();
+      if (expectedKind === 'dir' && !isDir) continue;
+      if (expectedKind === 'file' && isDir) continue;
+      if (conflictsWithRuntime(realPath)) {
+        throw new Error('Cannot mask protected storage without blocking coordinator runtime');
+      }
+      seenTargets.add(realPath);
+      if (isDir) dirTargets.push(realPath);
+      else fileTargets.push(realPath);
+    }
+  };
+
+  collectExisting(criticalCandidates, true);
+  collectExisting(hostCredDirCandidates, true, 'dir');
+  if (hostHome) {
+    collectExisting(HOST_CREDENTIAL_FILE_RELS.map(rel => path.join(hostHome, rel)), false, 'file');
+  }
+
+  // Sort shallowest directories first so outer containers atomically hide nested subdirectories.
+  dirTargets.sort((a, b) => a.split(path.sep).length - b.split(path.sep).length || a.localeCompare(b));
+
+  const args: string[] = [];
+  const maskedDirs: string[] = [];
+  for (const dir of dirTargets) {
+    if (maskedDirs.some(outer => isWithinDirectory(dir, outer))) continue;
+    if (hiddenByPrivateTmp(dir)) continue;
+    maskedDirs.push(dir);
+    args.push('--tmpfs', dir, '--remount-ro', dir);
+  }
+  for (const file of fileTargets) {
+    if (maskedDirs.some(outer => isWithinDirectory(file, outer))) continue;
+    if (hiddenByPrivateTmp(file)) continue;
+    args.push('--ro-bind', emptyMaskFile(), file);
+  }
+
+  return args;
+}
+
 /**
  * Builds Linux bubblewrap mount arguments that hide host credential stores, sibling managed accounts,
  * and workspace sensitive files (such as `.env*`) inside the mount namespace, while remounting
  * workspace `.git` entries read-only in `workspace-write` mode.
  */
 export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions): string[] {
-  const keepVisible = [
+  const coreVisible = [
     options.workspaceRoot,
     options.activeAccountHome,
     options.executablePath,
     ...(options.additionalWritableRoots ?? []),
-    ...(options.additionalReadRoots ?? []),
   ]
     .map(canonicalIfExists)
     .filter((entry): entry is string => entry !== null);
+
+  const realReadRoots = (options.additionalReadRoots ?? [])
+    .map(canonicalIfExists)
+    .filter((entry): entry is string => entry !== null);
+
+  const keepVisible = [...coreVisible, ...realReadRoots];
 
   const realPrivateTmp = canonicalIfExists(options.privateTmpRoot);
   const mountedUnderTmp = [options.workspaceRoot, ...(options.additionalWritableRoots ?? [])]
     .map(canonicalIfExists)
     .filter((entry): entry is string => entry !== null);
 
+  const blocksCoreVisible = (realTarget: string) =>
+    coreVisible.some(root => realTarget === root || isSubpath(root, realTarget));
+
   const blocksKeepVisible = (realTarget: string) =>
     keepVisible.some(root => realTarget === root || isSubpath(root, realTarget));
+
+  const readRootOverlapsProtected = (realProtected: string, allowedSubtree?: string | null) =>
+    realReadRoots.some(r => {
+      if (allowedSubtree && isWithinDirectory(r, allowedSubtree)) return false;
+      return r === realProtected || isSubpath(r, realProtected) || isSubpath(realProtected, r);
+    });
 
   const hiddenByPrivateTmp = (realTarget: string) =>
     Boolean(
@@ -288,12 +418,20 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
 
   const args = codexAccountMasks(options);
   const seen = new Set(args.filter(arg => path.isAbsolute(arg)));
+  const maskedContainers = new Set<string>();
+  for (let i = 0; i + 1 < args.length; i++) {
+    if (args[i] === '--tmpfs' && args[i + 1] && path.isAbsolute(args[i + 1]!)) {
+      maskedContainers.add(args[i + 1]!);
+    }
+  }
 
-  const canMount = (targetPath: string): { realPath: string; stats: Stats } | null => {
+  const canMount = (targetPath: string, allowReadRootOverride = false): { realPath: string; stats: Stats } | null => {
     const realPath = canonicalIfExists(targetPath);
-    if (!realPath || seen.has(realPath) || blocksKeepVisible(realPath) || hiddenByPrivateTmp(realPath)) {
+    if (!realPath || seen.has(realPath) || hiddenByPrivateTmp(realPath)) {
       return null;
     }
+    const blocked = allowReadRootOverride ? blocksKeepVisible(realPath) : blocksCoreVisible(realPath);
+    if (blocked) return null;
     try {
       return { realPath, stats: statSync(realPath) };
     } catch {
@@ -301,19 +439,22 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
     }
   };
 
-  const maskEntry = (targetPath: string, expectedKind?: 'dir' | 'file') => {
-    const resolved = canMount(targetPath);
+  const maskEntry = (targetPath: string, expectedKind?: 'dir' | 'file', checkReadRootConflict = false) => {
+    const resolved = canMount(targetPath, !checkReadRootConflict);
     if (!resolved) return;
     const isDir = resolved.stats.isDirectory();
     if (expectedKind === 'dir' && !isDir) return;
     if (expectedKind === 'file' && isDir) return;
+    if (checkReadRootConflict && readRootOverlapsProtected(resolved.realPath)) {
+      throw new Error('Additional read root overlaps protected credential storage');
+    }
     seen.add(resolved.realPath);
     if (isDir) args.push('--tmpfs', resolved.realPath, '--remount-ro', resolved.realPath);
     else args.push('--ro-bind', emptyMaskFile(), resolved.realPath);
   };
 
   const protectReadOnly = (targetPath: string) => {
-    const resolved = canMount(targetPath);
+    const resolved = canMount(targetPath, true);
     if (!resolved) return;
     seen.add(resolved.realPath);
     args.push('--ro-bind', resolved.realPath, resolved.realPath);
@@ -323,22 +464,21 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
   const realWritableRoots = (options.additionalWritableRoots ?? [])
     .map(canonicalIfExists)
     .filter((entry): entry is string => entry !== null);
-  const realReadRoots = (options.additionalReadRoots ?? [])
-    .map(canonicalIfExists)
-    .filter((entry): entry is string => entry !== null);
 
   const maskAgyRoot = (agyRoot: string) => {
-    const realRoot = canonicalIfExists(agyRoot);
-    if (!realRoot || seen.has(realRoot) || hiddenByPrivateTmp(realRoot)) return;
-    try {
-      if (!statSync(realRoot).isDirectory()) return;
-    } catch {
-      return;
+    const inspected = resolveExistingForMask(agyRoot, true);
+    if (!inspected.exists || !inspected.stats.isDirectory()) return;
+    const realRoot = inspected.realPath;
+    if (seen.has(realRoot) || hiddenByPrivateTmp(realRoot)) return;
+    const allowedActive = realActiveAccount && isWithinDirectory(realActiveAccount, realRoot) ? realActiveAccount : null;
+    if (readRootOverlapsProtected(realRoot, allowedActive)) {
+      throw new Error('Additional read root overlaps protected AGY account storage');
     }
     // Non-AGY launches (or launches whose active account is outside this AGY root) mask the entire
     // AGY directory atomically so sibling account IDs and concurrent pending logins are never visible.
-    if (!blocksKeepVisible(realRoot)) {
+    if (!blocksCoreVisible(realRoot)) {
       seen.add(realRoot);
+      maskedContainers.add(realRoot);
       args.push('--tmpfs', realRoot, '--remount-ro', realRoot);
       return;
     }
@@ -346,59 +486,73 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
       for (const entry of readdirSync(realRoot, { withFileTypes: true })) {
         const entryPath = path.join(realRoot, entry.name);
         if (entry.name === 'accounts') {
-          const accountsDir = canonicalIfExists(entryPath);
-          if (!accountsDir || seen.has(accountsDir) || hiddenByPrivateTmp(accountsDir)) continue;
+          const accountsInspected = resolveExistingForMask(entryPath, true);
+          if (!accountsInspected.exists || !accountsInspected.stats.isDirectory()) continue;
+          const accountsDir = accountsInspected.realPath;
+          if (seen.has(accountsDir) || hiddenByPrivateTmp(accountsDir)) continue;
           if (realActiveAccount && isSubpath(realActiveAccount, accountsDir) &&
-              !keepVisible.some(p => isWithinDirectory(p, accountsDir) && !isWithinDirectory(p, realActiveAccount))) {
+              !coreVisible.some(p => isWithinDirectory(p, accountsDir) && !isWithinDirectory(p, realActiveAccount))) {
             seen.add(accountsDir);
+            maskedContainers.add(accountsDir);
             pushScopedContainerMask(args, accountsDir, realActiveAccount, realWritableRoots, realReadRoots);
           } else {
-            try {
-              for (const acct of readdirSync(accountsDir, { withFileTypes: true })) {
-                maskEntry(path.join(accountsDir, acct.name));
-              }
-            } catch { /* ignore unreadable accounts directory */ }
+            for (const acct of readdirSync(accountsDir, { withFileTypes: true })) {
+              maskEntry(path.join(accountsDir, acct.name), undefined, true);
+            }
           }
           continue;
         }
-        if (!entry.isDirectory()) maskEntry(entryPath, 'file');
+        if (!entry.isDirectory()) maskEntry(entryPath, 'file', true);
       }
-    } catch { /* ignore missing host agy-acp directory */ }
+    } catch (err) {
+      if (err instanceof Error && /Additional read root overlaps/.test(err.message)) throw err;
+      throw new Error('Cannot enumerate protected AGY account storage for bwrap isolation');
+    }
   };
 
   const hostHome = canonicalIfExists(options.hostHome ?? os.homedir());
   if (hostHome) {
-    for (const rel of HOST_MASKED_DIRS) maskEntry(path.join(hostHome, rel), 'dir');
-    for (const rel of HOST_MASKED_FILES) maskEntry(path.join(hostHome, rel), 'file');
+    for (const rel of HOST_CREDENTIAL_DIR_RELS) maskEntry(path.join(hostHome, rel), 'dir', true);
+    for (const rel of HOST_CREDENTIAL_FILE_RELS) maskEntry(path.join(hostHome, rel), 'file', true);
   }
-  if (process.env.XDG_DATA_HOME) maskEntry(path.join(process.env.XDG_DATA_HOME, 'opencode'), 'dir');
-  const agyRoots = new Set(agyAccountRoots(options.stateDir, hostHome ?? os.homedir()));
-  if (realActiveAccount && path.basename(path.dirname(realActiveAccount)) === 'accounts') {
-    agyRoots.add(path.dirname(path.dirname(realActiveAccount)));
-  }
+  if (process.env.XDG_DATA_HOME) maskEntry(path.join(process.env.XDG_DATA_HOME, 'opencode'), 'dir', true);
+  const agyRoots = new Set(agyAccountRoots(options.stateDir, hostHome ?? os.homedir(), options.agyStorageDir));
   for (const agyRoot of agyRoots) {
     maskAgyRoot(agyRoot);
+  }
+  // Mask all known independent account HOMEs other than the currently authorized active account.
+  for (const rawAccountHome of options.accountHomes ?? []) {
+    if (!rawAccountHome?.trim()) continue;
+    const inspected = resolveExistingForMask(rawAccountHome, true);
+    if (!inspected.exists || !inspected.stats.isDirectory()) continue;
+    const realAcct = inspected.realPath;
+    if (realActiveAccount && isWithinDirectory(realActiveAccount, realAcct)) continue;
+    if (readRootOverlapsProtected(realAcct)) {
+      throw new Error('Additional read root overlaps protected account HOME');
+    }
+    if (
+      seen.has(realAcct) ||
+      hiddenByPrivateTmp(realAcct) ||
+      [...maskedContainers].some(outer => isWithinDirectory(realAcct, outer))
+    ) {
+      continue;
+    }
+    if (coreVisible.some(p => isWithinDirectory(p, realAcct))) {
+      throw new Error('Agent launch path overlaps another protected account HOME');
+    }
+    seen.add(realAcct);
+    maskedContainers.add(realAcct);
+    args.push('--tmpfs', realAcct, '--remount-ro', realAcct);
   }
 
   // Isolate `<stateDir>/session-context` atomically so sibling sessions' briefs and run projections
   // cannot be enumerated or read; re-expose only this session's mounted read-only directory (if any).
-  const nonReadVisible = [
-    options.workspaceRoot,
-    options.activeAccountHome,
-    options.executablePath,
-    ...(options.additionalWritableRoots ?? []),
-  ]
-    .map(canonicalIfExists)
-    .filter((entry): entry is string => entry !== null);
   for (const ctxRoot of sessionContextRoots(options.stateDir, hostHome ?? os.homedir())) {
-    const realCtxRoot = canonicalIfExists(ctxRoot);
-    if (!realCtxRoot || seen.has(realCtxRoot) || hiddenByPrivateTmp(realCtxRoot)) continue;
-    try {
-      if (!statSync(realCtxRoot).isDirectory()) continue;
-    } catch {
-      continue;
-    }
-    if (nonReadVisible.some(p => p === realCtxRoot || isSubpath(p, realCtxRoot) || isSubpath(realCtxRoot, p))) {
+    const inspected = resolveExistingForMask(ctxRoot, true);
+    if (!inspected.exists || !inspected.stats.isDirectory()) continue;
+    const realCtxRoot = inspected.realPath;
+    if (seen.has(realCtxRoot) || hiddenByPrivateTmp(realCtxRoot)) continue;
+    if (coreVisible.some(p => p === realCtxRoot || isSubpath(p, realCtxRoot))) {
       continue;
     }
     const mountedSessionDirs = realReadRoots.filter(r => isSubpath(r, realCtxRoot));

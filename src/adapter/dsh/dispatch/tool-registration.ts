@@ -44,6 +44,7 @@ import { routingConfigFingerprint, type RoutingConfig } from '../../../core/rout
 import { workloads } from '../../../core/reviewed-routing.ts';
 import { DEFAULT_EFFORT_PROFILE, scenarioRule } from '../../../core/scenario-routing.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
+import type { ProtectedRootOptions } from '../../sandbox/paths.ts';
 import {
   capForegroundReply,
   coordinatorWorktreeActions,
@@ -116,6 +117,7 @@ export interface ToolRegistrationHost {
   readonly maintenance: LocalAgentWorktreeMaintenance;
   readonly coverage: HostToolCoverage | undefined;
   readonly stateDir: string | undefined;
+  readonly protectedRoots?: (() => ProtectedRootOptions) | undefined;
   readonly lifetime: AbortController;
   readonly uiRootHandles: Set<{ dispose(): Promise<void> }>;
   config(): RoutingConfig;
@@ -1089,8 +1091,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
             throw new PreparationRefused(existing.agent === 'opencode' ? openCodeMessage('opencode_workspace') : 'Resume requires the original workspace.');
         }
         const resumeBaseCwd = existing.cwd ?? resolveWorkingDirectory(host.ctx, caller);
-        const resumeReadPaths = parseExplicitReadPaths(rawReadPaths, resumeBaseCwd, host.stateDir);
-        const resumeImages = loadImagePathsAsAttachments(rawImagePaths, resumeBaseCwd, 0, host.stateDir);
+        const protectedOpts = host.protectedRoots?.() ?? host.stateDir;
+        const resumeReadPaths = parseExplicitReadPaths(rawReadPaths, resumeBaseCwd, protectedOpts);
+        const resumeImages = loadImagePathsAsAttachments(rawImagePaths, resumeBaseCwd, 0, protectedOpts);
 
         // Live steer / queue delivery on an active (or queued) run.
         if (delivery) {
@@ -1186,8 +1189,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       }
 
       const freshBaseCwd = resolve(resolveWorkingDirectory(host.ctx, caller), typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : '.');
-      const freshReadPaths = parseExplicitReadPaths(rawReadPaths, freshBaseCwd, host.stateDir);
-      const freshImages = loadImagePathsAsAttachments(rawImagePaths, freshBaseCwd, 0, host.stateDir);
+      const protectedOpts = host.protectedRoots?.() ?? host.stateDir;
+      const freshReadPaths = parseExplicitReadPaths(rawReadPaths, freshBaseCwd, protectedOpts);
+      const freshImages = loadImagePathsAsAttachments(rawImagePaths, freshBaseCwd, 0, protectedOpts);
 
       const skill = captureSkill();
       const pending = host.startPreparedTurn(coordinator ? 'coordinator' : 'standard', {

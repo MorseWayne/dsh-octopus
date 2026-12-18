@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -326,9 +326,11 @@ test('commitHandoff and runCleanupReviewTurn read full untruncated turn-history 
     }),
   });
 
+  const worktreesDir = join(dir, 'worktrees');
+  mkdirSync(worktreesDir, { recursive: true });
   const reviewOutput = await (tools as unknown as {
     runCleanupReviewTurn(prompt: string, baseDir: string, signal: AbortSignal): Promise<string>;
-  }).runCleanupReviewTurn('review worktrees', dir, new AbortController().signal);
+  }).runCleanupReviewTurn('review worktrees', worktreesDir, new AbortController().signal);
   assert.equal(reviewOutput, hugeCleanupPayload);
   assert.ok(reviewOutput.includes(cleanupTail));
 });
