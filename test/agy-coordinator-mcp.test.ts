@@ -56,17 +56,36 @@ test('coordinator exposure overrides standard routing only for its own step', ()
   for (const name of blocked) assert.equal(resolveToolExposure(name, coordinator).mode, 'off')
   assert.deepEqual(buildActiveReplacementGuidance(coordinator), [])
   const catalog = buildLazyToolCatalogGuidance(all, undefined, coordinator)!
-  assert.match(catalog, /call_mcp_tool.*dsh-tools.*dsh_discover_tools.*dsh_call_tool/)
+  assert.match(catalog, /mcp_dsh-tools_dsh_discover_tools.*mcp_dsh-tools_dsh_call_tool/)
   assert.match(catalog, /any bridged tool .*direct or on-demand.*before guessing parameters/)
   assert.match(catalog, /bash, pwsh, agy_read_history/)
   assert.deepEqual(catalog.split('\n').slice(1), [[...shells, READ_HISTORY_TOOL_NAME].join(', ')])
-  assert.doesNotMatch(catalog, /job_|run_code|mcp_dsh-tools_|unknown_plugin|agy_acp_tool|\bread\b/)
+  assert.doesNotMatch(catalog, /job_|run_code|call_mcp_tool|unknown_plugin|agy_acp_tool|\bread\b/)
   assert.equal(sessionMcpPolicy(standard, false), standard)
   assert.equal(sessionMcpPolicy(standard), standard)
   assert.equal(resolveToolExposure('local_agent_delegate', standard).mode, 'off')
   assert.equal(resolveToolExposure('read', standard).mode, 'off')
   assert.equal(resolveToolExposure('bash', standard).mode, 'eager')
   assert.match(buildActiveReplacementGuidance(standard).join(' '), /run_command/)
+})
+
+test('tools/list marks only eager tools and both gateways for direct loading in either mode', async () => {
+  const inputSchema = { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] }
+  const tools = [{ name: 'read', inputSchema, description: 'Read a file. '.repeat(300) }, schema('web_search')]
+  const normal = resolveEffectiveMcpToolPolicy({ overrides: { read: 'eager', web_search: 'lazy' } })
+  for (const toolPolicy of [normal, coordinator]) {
+    for (const maxEstimatedSchemaBytes of [20_000, 3_000]) {
+      const bridge = new ReverseMcpBridge({ toolPolicy, maxEstimatedSchemaBytes, listTools: () => tools,
+        callTool: async () => assert.fail() })
+      const { budgeted } = prepareMcpDeclarations(tools, toolPolicy, maxEstimatedSchemaBytes)
+      assert.equal(budgeted.compacted, maxEstimatedSchemaBytes === 3_000)
+      assert.deepEqual(budgeted.tools.map(tool => tool.name), ['read', 'dsh_discover_tools', 'dsh_call_tool'])
+      assert.deepEqual(budgeted.tools[0]!.inputSchema, inputSchema)
+      assert.deepEqual(await bridge['dispatchRpc']('tools/list', {}, AbortSignal.timeout(5000)), {
+        tools: budgeted.tools.map(tool => ({ ...tool, _meta: { 'antigravity/alwaysLoad': true } })),
+      })
+    }
+  }
 })
 
 test('list, discovery, calls and gateway enforce the live DSH step, including revocation', async () => {
@@ -80,8 +99,8 @@ test('list, discovery, calls and gateway enforce the live DSH step, including re
   assert.deepEqual(listed.tools.map(t => t.name), [...coordinatorEager, 'dsh_discover_tools', 'dsh_call_tool'])
   const discovery = text(await call(bridge, 'dsh_discover_tools', { names: [...shells, 'local_agent_delegate', READ_HISTORY_TOOL_NAME] }))
   assert.deepEqual(JSON.parse(discovery).tools.map((t: { name: string }) => t.name), [...shells, 'local_agent_delegate', READ_HISTORY_TOOL_NAME])
-  assert.match(discovery, /call_mcp_tool.*dsh-tools/)
-  assert.doesNotMatch(discovery, /mcp_dsh-tools_/)
+  assert.match(discovery, /mcp_dsh-tools_dsh_call_tool.*mcp_dsh-tools_local_agent_delegate/)
+  assert.doesNotMatch(discovery, /call_mcp_tool/)
   for (const name of blocked) {
     assert.equal((await call(bridge, name)).isError, true)
     assert.equal((await call(bridge, 'dsh_call_tool', { name })).isError, true)
@@ -123,7 +142,7 @@ test('coordinator discovery lists and searches live direct and on-demand schemas
     const entry = listing.tools.find((t: { name: string }) => t.name === tool.name)
     const lazy = tool.name === 'web_search'
     assert.equal(entry.mode, lazy ? 'on-demand' : 'eager')
-    assert.equal(entry.invokeVia, `call_mcp_tool (ServerName=dsh-tools, ToolName=${lazy ? 'dsh_call_tool' : tool.name})`)
+    assert.equal(entry.invokeVia, `mcp_dsh-tools_${lazy ? 'dsh_call_tool' : tool.name}`)
     assert.equal(entry.description, tool.description)
     assert.deepEqual(entry.inputSchema, 'inputSchema' in tool ? tool.inputSchema : tool.parameters)
     const query = tool.name === 'local_agent_delegate' ? 'LOCAL_AGENT' : tool.name
@@ -139,11 +158,11 @@ test('broad coordinator discovery summarizes both modes and caps explicit schema
   const list = async (args = {}) => JSON.parse(text(await call(bridge, 'dsh_discover_tools', args)))
   const summary = await list()
   assert.equal(summary.matched, coordinatorEager.length + shells.length + 1)
-  assert.match(summary.hint, /names: .*dsh_discover_tools/)
+  assert.match(summary.hint, /names: .*mcp_dsh-tools_dsh_discover_tools/)
   for (const entry of summary.tools) {
     const eager = coordinatorEager.includes(entry.name)
     assert.equal(entry.mode, eager ? 'eager' : 'on-demand')
-    assert.equal(entry.invokeVia, `call_mcp_tool (ServerName=dsh-tools, ToolName=${eager ? entry.name : 'dsh_call_tool'})`)
+    assert.equal(entry.invokeVia, `mcp_dsh-tools_${eager ? entry.name : 'dsh_call_tool'}`)
     assert.equal(entry.summary, entry.name)
     assert.ok(!('inputSchema' in entry))
   }
@@ -368,29 +387,29 @@ function fixture({ root = true, enabled = true, connected = true, live = true, r
   return { trace, run, stop, adapter }
 }
 
-test('coordinator always uses default and the injected proxy, worker retains native auto and standard guidance', async () => {
+test('coordinator uses default and direct DSH tools, worker retains native auto and standard guidance', async () => {
   const root = fixture()
   await assert.rejects(root.run(), root.stop)
   assert.equal(root.trace.mode, 'default')
   assert.equal(root.trace.mirror, true)
   assert.deepEqual(root.trace.tools, [...coordinatorEager, ...shells, READ_HISTORY_TOOL_NAME])
-  assert.match(root.trace.prompt, /Octopus coordinator · AGY bridge.*call_mcp_tool.*dsh-tools.*nextOffset/)
+  assert.match(root.trace.prompt, /Octopus coordinator · AGY bridge.*directly as mcp_dsh-tools_<tool>.*call_mcp_tool on dsh-tools only if the host proxies these tools.*nextOffset/)
   assert.doesNotMatch(root.trace.prompt, /Only the user can merge or discard|Do independent work first|Never modify code or bypass delegation via shell|Shell commands are disabled in plan mode/)
-  assert.doesNotMatch(root.trace.prompt, /mcp_dsh-tools_|run_command|run_code|unknown_plugin|agy_acp_tool|read_file/)
+  assert.doesNotMatch(root.trace.prompt, /ToolName=|run_command|run_code|unknown_plugin|agy_acp_tool|read_file/)
   assert.match(root.trace.prompt, /AGY native file tools, commands, direct edits, other MCP servers or native subagents/)
-  assert.match(root.trace.prompt, /call ToolName=\\"read\\" via dsh-tools with the exact path supplied by the user or confirmed by evidence/)
-  assert.match(root.trace.prompt, /For targeted workspace path or content lookup, call ToolName=\\"glob\\" or ToolName=\\"grep\\" via dsh-tools/)
-  assert.match(root.trace.prompt, /outside the workspace.*local_agent_delegate.*read_paths.*Never guess or batch-probe filenames/)
+  assert.match(root.trace.prompt, /call mcp_dsh-tools_read with the exact path supplied by the user or confirmed by evidence/)
+  assert.match(root.trace.prompt, /For targeted workspace path or content lookup, call mcp_dsh-tools_glob or mcp_dsh-tools_grep/)
+  assert.match(root.trace.prompt, /outside the workspace.*mcp_dsh-tools_local_agent_delegate.*read_paths.*Never guess or batch-probe filenames/)
   assert.match(root.trace.prompt, /permission is denied.*stop that action, report the blocker once, and answer what existing evidence supports. Never retry through another route or ask for repeated approval/)
-  assert.match(root.trace.prompt, /When host bash or pwsh is authorized by the host rules above, discover it via dsh_discover_tools and invoke it via dsh_call_tool on dsh-tools\./)
+  assert.match(root.trace.prompt, /When host bash or pwsh is authorized by the host rules above, discover it via mcp_dsh-tools_dsh_discover_tools and invoke it via mcp_dsh-tools_dsh_call_tool\./)
   const withQuestion = fixture()
   await assert.rejects(withQuestion.run([...local, 'ask_user_question'].map(schema)), withQuestion.stop)
-  assert.match(withQuestion.trace.prompt, /Prefer DSH ask_user_question via dsh-tools \(dsh_discover_tools \/ dsh_call_tool\) over native ask_question/)
+  assert.match(withQuestion.trace.prompt, /Prefer DSH ask_user_question via mcp_dsh-tools_dsh_discover_tools and mcp_dsh-tools_dsh_call_tool over native ask_question/)
   for (const names of [[], ['bash'], ['pwsh']]) {
     const step = fixture()
     await assert.rejects(step.run([...local, ...names].map(schema)), step.stop)
     assert.equal(step.trace.prompt.includes('dsh_discover_tools'), names.length > 0)
-    assert.equal(step.trace.prompt.includes('ToolName=\\"read\\"'), false)
+    assert.equal(step.trace.prompt.includes('mcp_dsh-tools_read'), false)
     assert.equal(step.trace.prompt.includes('ask_user_question'), false)
     for (const name of shells) assert.equal(step.trace.prompt.includes(name), names.includes(name))
   }

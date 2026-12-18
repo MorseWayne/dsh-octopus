@@ -128,6 +128,15 @@ import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalo
 
 // Types and helper classes are re-exported from ./session-pool-helpers.ts above.
 
+// Never inject DSH's host system prompt via `_meta.antigravity.systemPrompt.append`:
+// upstream returns HTTP 429 RESOURCE_EXHAUSTED for third-party harness identity.
+// Host instructions are delivered via `<host_system_instructions>` prompt blocks instead.
+function acpSessionMeta(mcpServers: readonly AcpMcpServerSpec[]) {
+  return mcpServers.some(server => server.name === 'dsh-tools')
+    ? { antigravity: { eagerMcpServers: ['dsh-tools'] } }
+    : undefined
+}
+
 /**
  * Manages persistent `agy acp` processes (one per DSH session and policy) and maps DSH session keys
  * to long-lived ACP sessions, eliminating per-turn CLI cold starts while supporting
@@ -1348,16 +1357,14 @@ export class AcpSessionPool extends EventEmitter {
         bufferedLoadUpdates.set(u.sessionUpdate, u)
       }
 
+      const meta = acpSessionMeta(mcpServers)
+      const mcpParams = { mcpServers, ...(meta && { _meta: meta }) }
       // A restored conversation can override --agent. Coordinator definitions and homes are per process.
       if (!policy.coordinator && !preserve && persistedMatches && persisted) {
-        // Never inject DSH's host system prompt via `_meta.antigravity.systemPrompt.append`:
-        // Google Cloud Code upstream returns HTTP 429 RESOURCE_EXHAUSTED (triggering ~2.5m silent
-        // agy retries) when native `systemInstruction` contains third-party harness identity.
-        // Host instructions are delivered via `<host_system_instructions>` prompt blocks instead.
         const resumePayload = {
           sessionId: persisted.acpSessionId,
           cwd,
-          mcpServers,
+          ...mcpParams,
         }
 
         const canLoad = supportsSessionLoad(launched.initResult)
@@ -1406,7 +1413,7 @@ export class AcpSessionPool extends EventEmitter {
       if (!sessionResult) {
         sessionResult = await client.sessionNew({
           cwd: acpCwd,
-          mcpServers,
+          ...mcpParams,
         })
       }
 

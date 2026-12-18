@@ -115,7 +115,7 @@ See the [OpenCode guide and troubleshooting table (中文)](docs/opencode.zh.md)
 ### AGY: main chat versus delegated tasks
 
 - **As coordinator:** Enable embedded AGY and go to **Manage accounts → Bridge configuration → Reverse MCP bridge for AGY main chat**. You also need Linux `bwrap` and an isolated managed account with file-backed credentials. Octopus does not fall back to unrestricted AGY if isolation fails. Run `/octo doctor` for diagnostics.
-- **Host shell through AGY.** AGY uses `call_mcp_tool` on `dsh-tools` with `dsh_discover_tools` to inspect the shell declared for the current step and `dsh_call_tool` to invoke it. DSH enforces the same plan mode guard. AGY native commands, direct edits, native subagents and other MCP servers stay disabled.
+- **Host shell through AGY.** AGY calls `mcp_dsh-tools_dsh_discover_tools` to inspect the shell declared for the current step and `mcp_dsh-tools_dsh_call_tool` to invoke it. It uses `call_mcp_tool` on `dsh-tools` only if the host proxies these tools. DSH enforces the same plan mode guard. AGY native commands, direct edits, native subagents and other MCP servers stay disabled.
 - **As a worker:** Configure DSH tools for Codex and AGY under **Agents & accounts → Shared tools**. Grants are scoped to the turn. Saving a narrower policy blocks revoked calls and withholds outstanding results.
 - **Wrong account or catalog?** Sign in again on the intended account card and verify the Google email on the authorization page. To refresh models, expand **Bridge configuration** and use the refresh button in the model and reasoning section. Refreshing does not switch identities.
 

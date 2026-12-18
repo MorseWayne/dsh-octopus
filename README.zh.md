@@ -115,7 +115,7 @@ dsh plugin --profile web add "link:$PWD"
 ### AGY：主对话和派单分别在哪配？
 
 - **担任总控**：启用内置 AGY，打开 **管理账号 → 桥接配置 → 主对话模型的反向 MCP 桥接**。还需要 Linux `bwrap` 和使用独立文件凭据的托管账号。无法满足隔离要求时，不会自动降级为普通 AGY。用 `/octo doctor` 查看诊断。
-- **通过 AGY 使用宿主 Shell**。AGY 通过 `call_mcp_tool` 访问 `dsh-tools`，用 `dsh_discover_tools` 查看当前步骤声明的 Shell，再用 `dsh_call_tool` 调用。DSH 同样会在计划模式下拦截命令。AGY 原生命令、直接编辑、原生子代理和其他 MCP 服务器仍禁用。
+- **通过 AGY 使用宿主 Shell**。AGY 直接用 `mcp_dsh-tools_dsh_discover_tools` 查看当前步骤声明的 Shell，再用 `mcp_dsh-tools_dsh_call_tool` 调用。只有宿主代理这些工具时，AGY 才通过 `call_mcp_tool` 访问 `dsh-tools`。DSH 同样会在计划模式下拦截命令。AGY 原生命令、直接编辑、原生子代理和其他 MCP 服务器仍禁用。
 - **作为执行代理**：在 **代理与账号 → 共享工具** 配置 Codex 和 AGY 可用的 DSH 工具。只共享本轮获准的项目资料、技能和 MCP 能力。关闭共享并保存后，会阻止新调用并拦截尚未返回的结果。
 - **账号和模型不符**：在对应卡片选 **重新登录**，在授权页核对实际 Google 邮箱。要重新探测列表，展开 **桥接配置 → 模型与推理设置 → 刷新模型目录**。刷新目录不会更换登录身份。
 

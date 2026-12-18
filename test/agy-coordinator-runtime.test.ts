@@ -208,9 +208,14 @@ const configOptions = [
 let pending
 require('node:readline').createInterface({input: fs.createReadStream(null, { fd: 0 })}).on('line', line => {
   const { id, method, params, result } = JSON.parse(line)
-  if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  if (method === 'initialize') return send({ id, result: { protocolVersion: 1,
+    agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } })
   if (method === 'session/new' && params.cwd === process.cwd())
     return send({ id, result: { sessionId: 'native', configOptions } })
+  if (method === 'session/resume')
+    return send({ id, error: { code: -32603, message: 'Failed to read session native; retry, or load it with session/load' } })
+  if (method === 'session/load' && params.sessionId === 'native')
+    return send({ id, result: { configOptions } })
   if (method === 'session/set_config_option') return send({ id, result: { configOptions: [{...configOptions[0], currentValue: params.value}] } })
   if (method === 'session/prompt') {
     const text = params.prompt[0].text
@@ -299,6 +304,29 @@ function poolFixture(t: TestContext) {
     }
   })
   return { ...f, pool, launch, profile, index, processes, home, calls, token, open: () => pool.getOrCreateSession('main', cwd, 'a') }
+}
+
+for (const server of ['dsh-tools', 'unrelated']) {
+  test(`new, resume and fallback load opt in only dsh-tools with ${server} configured`, async t => {
+    const { state, launch, pool, open, cwd } = poolFixture(t)
+    state.coordinator = false
+    launch.server = server
+    const create = t.mock.method(AcpClient.prototype, 'sessionNew')
+    const resume = t.mock.method(AcpClient.prototype, 'sessionResume')
+    const load = t.mock.method(AcpClient.prototype, 'sessionLoad')
+    assert.equal((await open()).created, true)
+    pool.invalidate('main')
+    assert.equal((await open()).created, false)
+
+    const expected = {
+      cwd, mcpServers: [{ name: server, type: 'http', url: 'http://offline.invalid' }],
+      ...(server === 'dsh-tools' && { _meta: { antigravity: { eagerMcpServers: ['dsh-tools'] } } }),
+    }
+    assert.deepEqual(create.mock.calls.map(call => call.arguments[0]), [expected])
+    const restored = { ...expected, sessionId: 'native' }
+    assert.deepEqual(resume.mock.calls.map(call => call.arguments[0]), [restored])
+    assert.deepEqual(load.mock.calls.map(call => call.arguments[0]), [restored])
+  })
 }
 
 test('no fallback when the sandbox cannot protect the coordinator definition', async t => {
@@ -470,10 +498,16 @@ test('coordinator refuses other servers, unconfirmed startup, missing mode echoe
 
 test('auxiliary and delegated prompts keep their original invocation even under a coordinator parent', async t => {
   const { cwd, pool, host, calls } = poolFixture(t)
+  const create = t.mock.method(AcpClient.prototype, 'sessionNew')
   await pool.runAuxiliaryPrompt({ sessionKey: 'main', model: 'a', systemPromptAppend: '', systemFallbackBlock: { type: 'text', text: 'aux' }, prompt: [] })
   assert.deepEqual(calls[0]!.argv, [process.execPath, 'acp'])
   const child = () => ({ sessionId: 'child', mode: 'read-only' as const, preset: 'read-only', approval: 'never' as const, workspaceRoot: cwd })
   const result = await pool.runDelegatedPrompt('account', 'a', 'worker', child, () => host.readPolicy('main'), signal)
   assert.equal(result.text, 'done')
   assert.deepEqual(calls[1]!.argv.slice(1), ['--settings', '{"toolPermission":"strict","agentMode":"plan"}', 'acp'])
+  assert.equal(create.mock.callCount(), 2)
+  for (const { arguments: [params] } of create.mock.calls) {
+    assert.deepEqual(params.mcpServers, [])
+    assert.ok(!Object.hasOwn(params, '_meta'))
+  }
 })

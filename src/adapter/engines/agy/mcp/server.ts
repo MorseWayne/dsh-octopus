@@ -554,7 +554,8 @@ export class ReverseMcpBridge {
           `[warn] compacted reverse MCP schemas for ${budgeted.tools.length} tools (${budgeted.originalEstimatedBytes} -> ${budgeted.finalEstimatedBytes} est. bytes); consider moving low-frequency groups to lazy`,
         )
       }
-      return { tools: budgeted.tools }
+      // The loading hint belongs to MCP transport, outside the model's schema budget.
+      return { tools: budgeted.tools.map(tool => ({ ...tool, _meta: { 'antigravity/alwaysLoad': true } })) }
     }
 
     if (method === 'tools/call') {
@@ -605,9 +606,7 @@ export class ReverseMcpBridge {
     const tools = await this.opts.listTools()
     const policy = this.readPolicy()
     const { eager, lazy } = partitionMcpTools(tools, policy, this.blocked)
-    const invokeVia = (name: string) => policy?.coordinatorTool
-      ? `call_mcp_tool (ServerName=dsh-tools, ToolName=${name})`
-      : `mcp_dsh-tools_${name}`
+    const invokeVia = (name: string) => `mcp_dsh-tools_${name}`
     const rawNames = Array.isArray(args.names)
       ? args.names.filter((v): v is string => typeof v === 'string' && v.trim() !== '').map((v) => v.trim())
       : []
