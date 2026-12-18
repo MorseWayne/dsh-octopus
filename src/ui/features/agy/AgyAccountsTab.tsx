@@ -164,8 +164,8 @@ function openOAuthPopupShell(zh: boolean): Window | null {
         popup.document.title = zh ? '正在打开 Google 登录…' : 'Opening Google Sign-In…';
         if (popup.document.body) {
           popup.document.body.textContent = zh
-            ? '正在生成 Google 授权链接，请稍候…'
-            : 'Preparing Google authorization link…';
+            ? '正在生成 Google 授权链接，请稍候…（若未自动跳转，请返回 DSH 页面点击「打开授权页」或复制链接）'
+            : 'Preparing Google authorization link… (If this tab does not redirect, return to DSH and click "Open authorization page".)';
         }
       }
     } catch {
@@ -180,16 +180,33 @@ function openOAuthPopupShell(zh: boolean): Window | null {
 function navigateOAuthPopup(popup: Window | null, authUrl: string): boolean {
   if (!popup || popup.closed) return false;
   try {
-    popup.opener = null;
+    // Navigate BEFORE disowning opener so strict site-isolation / COOP browsers
+    // do not sever the browsing context before location.replace executes.
     if (popup.location && typeof popup.location.replace === 'function') {
       popup.location.replace(authUrl);
-      return true;
-    }
-    if (popup.location) {
+    } else if (popup.location) {
       popup.location.href = authUrl;
-      return true;
+    } else {
+      return false;
     }
+    try {
+      popup.opener = null;
+    } catch {
+      // ignore after cross-origin navigation is queued
+    }
+    return true;
+  } catch {
     return false;
+  }
+}
+
+function openOrNavigateOAuthPopup(popup: Window | null, authUrl: string): boolean {
+  if (navigateOAuthPopup(popup, authUrl)) return true;
+  closeOAuthPopup(popup);
+  if (typeof window === 'undefined' || typeof window.open !== 'function') return false;
+  try {
+    const direct = window.open(authUrl, '_blank', 'noopener,noreferrer');
+    return Boolean(direct);
   } catch {
     return false;
   }
@@ -484,22 +501,21 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
 
       const authUrl = isGoogleOAuthUrl(started.login.authUrl) ? started.login.authUrl : null;
       if (authUrl) {
-        const navigated = navigateOAuthPopup(popup, authUrl);
-        if (!navigated) closeOAuthPopup(popup);
+        const navigated = openOrNavigateOAuthPopup(popup, authUrl);
         setNotice(
           navigated
             ? {
                 tone: 'ok',
                 text: t(
-                  '已在新标签页打开 Google 授权页，完成授权后将授权码或回调链接粘贴到下方即可（也可点击下方按钮重新打开或复制链接）。',
-                  'Opened Google authorization in a new tab. Paste the authorization code or callback URL below once done.',
+                  '已在新标签页打开 Google 授权页，完成授权后将授权码或回调链接粘贴到下方即可（若当前浏览器无法访问 Google，可复制链接到可访问 Google 的浏览器完成授权）。',
+                  'Opened Google authorization in a new tab. Paste the authorization code or callback URL below once done (or copy the link to any browser with Google access).',
                 ),
               }
             : {
                 tone: 'warn',
                 text: t(
-                  '浏览器拦截了自动弹出窗口，请点击下方「打开授权页」或「复制链接」在浏览器完成授权。',
-                  'Popup was blocked by the browser. Use "Open authorization page" or "Copy URL" below to continue.',
+                  '浏览器拦截了自动弹出窗口，请点击下方「打开授权页」或复制授权链接到浏览器完成授权。',
+                  'Popup was blocked by the browser. Use "Open authorization page" or copy the authorization link below.',
                 ),
               },
         );
@@ -740,20 +756,32 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
             }
           />
           {validAuthUrl ? (
-            <div className="oct-ds-inline">
-              <a
-                href={validAuthUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="oct-ds-btn"
-                data-tone="primary"
-                data-size="sm"
-              >
-                {t('打开授权页', 'Open authorization page')}
-              </a>
-              <ActionButton size="sm" onClick={() => void handleCopy('url', validAuthUrl)}>
-                {copiedKind === 'url' ? t('已复制链接', 'Link copied') : t('复制链接', 'Copy URL')}
-              </ActionButton>
+            <div className="oct-ds-stack" style={{ gap: 6 }}>
+              <div className="oct-ds-inline">
+                <a
+                  href={validAuthUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="oct-ds-btn"
+                  data-tone="primary"
+                  data-size="sm"
+                  style={{ textDecoration: 'none' }}
+                >
+                  {t('打开授权页', 'Open authorization page')}
+                </a>
+                <ActionButton size="sm" onClick={() => void handleCopy('url', validAuthUrl)}>
+                  {copiedKind === 'url' ? t('已复制链接', 'Link copied') : t('复制链接', 'Copy URL')}
+                </ActionButton>
+              </div>
+              <input
+                type="text"
+                readOnly
+                aria-label={t('Google 授权链接', 'Google authorization URL')}
+                className="oct-ds-input oct-ds-mono"
+                style={{ fontSize: 'var(--oct-text-sm)' }}
+                value={validAuthUrl}
+                onFocus={e => e.currentTarget.select?.()}
+              />
             </div>
           ) : !loginSession ? (
             <div className="oct-ds-inline">

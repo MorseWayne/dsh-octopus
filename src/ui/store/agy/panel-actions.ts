@@ -22,14 +22,33 @@ export interface PostJsonResult<TExtra = Record<string, unknown>> {
   data?: TExtra
 }
 
+function resolveAgyApiUrl(path: string): string {
+  if (
+    path.startsWith('/') &&
+    typeof document !== 'undefined' &&
+    typeof document.querySelector === 'function' &&
+    document.querySelector('base[href]') &&
+    document.baseURI
+  ) {
+    try {
+      return new URL(path.slice(1), document.baseURI).toString()
+    } catch {
+      // fall through to root-relative path
+    }
+  }
+  return path
+}
+
 export async function postJson<TExtra = Record<string, unknown>>(
   url: string,
   body: Record<string, unknown>,
   request = fetch,
 ): Promise<PostJsonResult<TExtra>> {
   try {
-    const res = await request(url, {
+    const res = await request(resolveAgyApiUrl(url), {
       method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     })
@@ -267,7 +286,10 @@ export async function fetchActiveAccountLogin(
   error?: string | undefined
 }> {
   try {
-    const res = await request('/plugins/agy-acp/accounts/login/active')
+    const res = await request(resolveAgyApiUrl('/plugins/agy-acp/accounts/login/active'), {
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
     let data: { login?: LoginSessionSnapshot | null | undefined; status?: StatusSnapshot | undefined; error?: string | undefined } | undefined
     try {
       data = (await res.json()) as { login?: LoginSessionSnapshot | null | undefined; status?: StatusSnapshot | undefined; error?: string | undefined }
@@ -300,7 +322,10 @@ export async function fetchAccountLoginState(
   const cleanId = loginId.trim()
   if (!cleanId) return { ok: false, notFound: true, error: '缺少登录会话标识' }
   try {
-    const res = await request(`/plugins/agy-acp/accounts/login/state?loginId=${encodeURIComponent(cleanId)}`)
+    const res = await request(
+      resolveAgyApiUrl(`/plugins/agy-acp/accounts/login/state?loginId=${encodeURIComponent(cleanId)}`),
+      { credentials: 'same-origin', cache: 'no-store' },
+    )
     let data: { login?: LoginSessionSnapshot | undefined; status?: StatusSnapshot | undefined; error?: string | undefined } | undefined
     try {
       data = (await res.json()) as { login?: LoginSessionSnapshot | undefined; status?: StatusSnapshot | undefined; error?: string | undefined }

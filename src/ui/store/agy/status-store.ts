@@ -30,9 +30,29 @@ export function isValidSnapshot(v: unknown): v is StatusSnapshot {
     && s.sessions.every(row => row && typeof row.dshSessionKey === 'string' && row.dshSessionKey.trim().length > 0)
 }
 
+function resolveStoreApiUrl(path: string): string {
+  if (
+    path.startsWith('/') &&
+    typeof document !== 'undefined' &&
+    typeof document.querySelector === 'function' &&
+    document.querySelector('base[href]') &&
+    document.baseURI
+  ) {
+    try {
+      return new URL(path.slice(1), document.baseURI).toString()
+    } catch {
+      // fall through
+    }
+  }
+  return path
+}
+
 async function defaultFetchStatus(): Promise<StatusSnapshot | null> {
   if (typeof fetch !== 'function') return null
-  const res = await fetch('/plugins/agy-acp/status')
+  const res = await fetch(resolveStoreApiUrl('/plugins/agy-acp/status'), {
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
   if (!res.ok) return null
   const data: unknown = await res.json()
   return isValidSnapshot(data) ? data : null
@@ -41,7 +61,7 @@ async function defaultFetchStatus(): Promise<StatusSnapshot | null> {
 function defaultCreateEventSource(url: string): EventSourceLike | null {
   const Ctor = (globalThis as unknown as { EventSource?: new (u: string) => EventSourceLike }).EventSource
   if (typeof Ctor !== 'function') return null
-  return new Ctor(url)
+  return new Ctor(resolveStoreApiUrl(url))
 }
 
 /**

@@ -7,7 +7,9 @@ import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { AccountAuthMethod, AccountLoginSessionSnapshot } from '../../../../core/agy-types.ts'
 import { EnterpriseWizard, spawnEnterprisePty, type SpawnEnterprisePty } from './enterprise-pty-login.ts'
 
-const OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/i
+// Require trailing whitespace so chunked stdout reads never resolve a truncated OAuth URL.
+// eslint-disable-next-line no-control-regex
+const OAUTH_URL_RE = /(https:\/\/accounts\.google\.com\/[^\s"'<>\u0000-\u001f\u007f]+)(?=\s)/i
 const START_TIMEOUT_MS = 25_000
 const IDLE_EXPIRY_MS = 10 * 60_000
 const EXCHANGE_TIMEOUT_MS = 45_000
@@ -75,8 +77,11 @@ interface ActiveLoginHandle {
 }
 
 function stripAnsi(text: string): string {
+  // Strip both CSI and OSC (e.g. OSC 8 hyperlink) escape sequences.
   // eslint-disable-next-line no-control-regex
-  return text.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
+  return text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
 }
 
 function killProcess(child: ChildProcess | null): void {
@@ -268,9 +273,9 @@ export class AccountLoginManager extends EventEmitter {
       outputLog = (outputLog + text).slice(-4096)
       if (!urlFound) {
         const match = OAUTH_URL_RE.exec(outputLog)
-        if (match?.[0]) {
+        if (match?.[1]) {
           urlFound = true
-          urlDeferred.resolve(match[0])
+          urlDeferred.resolve(match[1])
         }
       }
     }

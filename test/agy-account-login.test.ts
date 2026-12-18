@@ -282,9 +282,10 @@ test('AccountLoginManager and login routes expose active personal session, redac
 test('AgyAccountsTab opens popup on personal OAuth start, renders auth links, submits/cancels with loginId, and does not pre-create empty accounts', async t => {
   const authUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=test&state=ui-1';
   const requests: Array<{ url: string; method: string; body?: any }> = [];
+  const popupEvents: string[] = [];
   const popupNavigations: string[] = [];
   let popupClosed = 0;
-  let popupMode: 'allow' | 'block' = 'allow';
+  let popupMode: 'allow' | 'block' | 'fail-shell-fallback-direct' = 'allow';
 
   let currentStatus = makeAgySnapshot({ accounts: [], activeLogin: null });
 
@@ -318,14 +319,37 @@ test('AgyAccountsTab opens popup on personal OAuth start, renders auth links, su
     `export { AgyAccountsTab } from './src/ui/features/agy/AgyAccountsTab.tsx';`,
     {
       window: {
-        open: () => {
+        open: (targetUrl?: string) => {
           if (popupMode === 'block') return null;
+          if (popupMode === 'fail-shell-fallback-direct') {
+            if (!targetUrl) {
+              return {
+                closed: false,
+                opener: {},
+                document: { title: '', body: { textContent: '' } },
+                location: {
+                  replace: () => { throw new Error('shell nav blocked'); },
+                },
+                close: () => { popupClosed += 1; },
+              };
+            }
+            popupNavigations.push(`direct:${targetUrl}`);
+            return { closed: false };
+          }
+          let openerVal: unknown = {};
           return {
             closed: false,
-            opener: {},
+            get opener() { return openerVal; },
+            set opener(v: unknown) {
+              openerVal = v;
+              if (v === null) popupEvents.push('opener=null');
+            },
             document: { title: '', body: { textContent: '' } },
             location: {
-              replace: (url: string) => { popupNavigations.push(url); },
+              replace: (url: string) => {
+                popupEvents.push(`replace:${url}`);
+                popupNavigations.push(url);
+              },
             },
             close: () => { popupClosed += 1; },
           };
@@ -382,11 +406,13 @@ test('AgyAccountsTab opens popup on personal OAuth start, renders auth links, su
   assert.equal(requests[0]?.url, '/plugins/agy-acp/accounts/login/start');
   assert.deepEqual(requests[0]?.body, { authMethod: 'oauth-personal', label: '主力号' });
   assert.deepEqual(popupNavigations, [authUrl]);
+  assert.deepEqual(popupEvents, [`replace:${authUrl}`, 'opener=null'], 'must navigate popup BEFORE disowning opener');
   assert.equal(popupClosed, 0);
 
-  // 2. Login card renders the real authUrl link, copy button, and full guidance message (not redacted placeholder).
+  // 2. Login card renders the real authUrl link, readonly URL field, copy button, and full guidance message.
   const awaiting = renderTab();
   assert.ok(awaiting.html.includes('href="https://accounts.google.com/o/oauth2/auth?client_id=test&amp;state=ui-1"'));
+  assert.ok(awaiting.html.includes('value="https://accounts.google.com/o/oauth2/auth?client_id=test&amp;state=ui-1"'));
   assert.match(awaiting.html, /打开授权页/);
   assert.match(awaiting.html, /复制链接/);
   assert.match(awaiting.html, /请在浏览器完成 Google 授权/);
@@ -430,6 +456,63 @@ test('AgyAccountsTab opens popup on personal OAuth start, renders auth links, su
   assert.ok(cancelReq);
   assert.deepEqual(cancelReq.body, { loginId: 'login-uuid-001' });
   assert.doesNotMatch(renderTab().html, /正在登录账号/);
+
+  // 5. If navigating the pre-opened blank shell throws, closes stale shell and falls back to direct window.open(authUrl).
+  popupMode = 'fail-shell-fallback-direct';
+  const afterCancel = renderTab();
+  afterCancel.controls.find(c => c.tag === 'button' && c.text === '添加个人账号')!.props.onClick();
+  const fallbackForm = renderTab().controls.find(c => c.tag === 'form');
+  await fallbackForm!.props.onSubmit({ preventDefault: () => {} });
+  assert.equal(popupClosed, 1);
+  assert.ok(popupNavigations.includes(`direct:${authUrl}`));
+});
+
+test('AccountLoginManager waits for whitespace terminator and strips OSC escapes before resolving chunked OAuth URLs', async t => {
+  const part1 = 'https://accounts.google.com/o/oauth2/auth?client_id=chunked-client';
+  const part2 = '&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=chunk-xyz';
+  const fullUrl = part1 + part2;
+
+  const manager = new AccountLoginManager({
+    spawnFn: () => {
+      const emitter = new EventEmitter() as EventEmitter & {
+        stdout: PassThrough;
+        stderr: PassThrough;
+        stdin: PassThrough;
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        kill: (signal?: NodeJS.Signals) => boolean;
+      };
+      emitter.stdout = new PassThrough();
+      emitter.stderr = new PassThrough();
+      emitter.stdin = new PassThrough();
+      emitter.exitCode = null;
+      emitter.signalCode = null;
+      emitter.kill = (signal?: NodeJS.Signals) => {
+        emitter.signalCode = signal ?? 'SIGTERM';
+        queueMicrotask(() => emitter.emit('close', null, emitter.signalCode));
+        return true;
+      };
+      queueMicrotask(() => {
+        // Chunk 1 ends mid-URL with an OSC 8 hyperlink prefix and NO trailing whitespace yet.
+        emitter.stdout.write(`Open:\n  \u001b]8;;${fullUrl}\u0007${part1}`);
+        setTimeout(() => {
+          // Chunk 2 completes the URL, closes OSC 8, and adds trailing newline.
+          emitter.stdout.write(`${part2}\u001b]8;;\u0007\nThen paste:\n`);
+        }, 15);
+      });
+      return emitter as unknown as ChildProcess;
+    },
+  });
+  t.after(() => manager.dispose());
+
+  const snap = await manager.startLogin({
+    accountId: 'pending-chunk',
+    accountLabel: 'Chunk Test',
+    authMethod: 'oauth-personal',
+    bin: 'agy',
+    cwd: '/tmp',
+  });
+  assert.equal(snap.authUrl, fullUrl);
 });
 
 test('AgyAccountsTab restores active OAuth session after page reload and renders enterprise manualCommand', async t => {
