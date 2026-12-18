@@ -4,6 +4,11 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.2] - 2026-12-18
+
+### Changed
+- **AGY reverse-MCP eager loading & direct tool invocation**: Attached `_meta: { 'antigravity/alwaysLoad': true }` to every tool returned by `ReverseMcpBridge` `tools/list`, injected `_meta.antigravity.eagerMcpServers: ['dsh-tools']` into `AcpSessionPool` `sessionNew` / `sessionResume` / `sessionLoad` when `dsh-tools` is configured, unified `dsh_discover_tools` `invokeVia` to `mcp_dsh-tools_<name>`, and updated Coordinator AGY prompt/policy guidance so AGY main chat calls declared `mcp_dsh-tools_<tool>` directly (falling back to `call_mcp_tool` on `dsh-tools` only if proxied by the host).
+
 ## [3.3.1] - 2026-12-18
 
 ### Fixed
@@ -50,6 +55,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.3.2]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.1...v3.3.2
 [3.3.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.0...v3.3.1
 [3.3.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.1.0...v3.2.0
