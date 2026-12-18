@@ -342,7 +342,7 @@ test('Invariant 4: single-source-of-truth rule count === 1 across real DSH assem
   assert.equal(count(WORKTREE_REVIEW_GUIDANCE), 1, 'worktree review rule must appear exactly once');
   assert.equal(count(COORDINATOR_ASYNC_GUIDANCE), 1, 'async guidance rule must appear exactly once');
   assert.equal(count('[Octopus coordinator · AGY bridge]'), 1, 'AGY bridge addendum must appear exactly once');
-  assert.equal(count('Prefer DSH ask_user_question via dsh-tools'), 1, 'question precedence must appear exactly once');
+  assert.equal(count('Prefer DSH ask_user_question via mcp_dsh-tools_dsh_discover_tools and mcp_dsh-tools_dsh_call_tool'), 1, 'question precedence must appear exactly once');
 });
 
 test('Invariant 5: real DSH SystemPrompt -> AGY incremental sync preserves sibling sections and propagates withdrawals & retirements', async t => {

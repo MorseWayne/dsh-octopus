@@ -177,10 +177,11 @@ export class LocalAgentRunTracker {
   private readonly onRunSettled: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
   private readonly onRunEvicted: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  private persistPromise: Promise<void> | undefined;
+  private disposed = false;
   private readonly store?: LocalAgentRunStore;
   private readonly dirty = new Set<string>();
   private readonly inFlightDirty = new Set<string>();
-  private persistInFlight = false;
   private readonly pendingImagePrunes = new Set<string>();
   private readonly retryTurns = new Set<string>();
   private loadFailed = false;
@@ -329,22 +330,28 @@ export class LocalAgentRunTracker {
   }
 
   private schedulePersist(runId: string, immediate = false): void {
-    if (!this.store) return;
+    if (!this.store || this.disposed) return;
     this.dirty.add(runId);
     if (immediate) {
       this.flushToDisk();
       return;
     }
-    if (this.persistTimer || this.persistInFlight) return;
+    this.armPersistTimer();
+  }
+
+  private armPersistTimer(): void {
+    if (this.disposed || this.loadFailed || this.persistTimer || this.persistPromise) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = undefined;
-      void this.flushToDiskAsync();
+      this.persistPromise = this.flushToDiskAsync().finally(() => {
+        this.persistPromise = undefined;
+        if (this.dirty.size) this.armPersistTimer();
+      });
     }, PERSIST_DEBOUNCE_MS);
     this.persistTimer.unref();
   }
 
   private async flushToDiskAsync(): Promise<void> {
-    if (this.persistInFlight) return;
     if (!this.store || this.loadFailed) return;
     for (const id of this.retryTurns) {
       const history = this.records.get(id)?.history;
@@ -355,7 +362,6 @@ export class LocalAgentRunTracker {
     const batch = new Set(this.dirty);
     this.dirty.clear();
     for (const id of batch) this.inFlightDirty.add(id);
-    this.persistInFlight = true;
     try {
       const { superseded } = await this.store.commitAsync(batch, id => {
         const rec = this.records.get(id);
@@ -385,14 +391,19 @@ export class LocalAgentRunTracker {
       this.indexWarning = warning;
     } finally {
       for (const id of batch) this.inFlightDirty.delete(id);
-      this.persistInFlight = false;
-      if (this.dirty.size > 0 && !this.persistTimer) {
-        this.persistTimer = setTimeout(() => {
-          this.persistTimer = undefined;
-          void this.flushToDiskAsync();
-        }, PERSIST_DEBOUNCE_MS);
-        this.persistTimer.unref();
-      }
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    try {
+      await this.persistPromise;
+    } finally {
+      this.flushToDisk();
     }
   }
 

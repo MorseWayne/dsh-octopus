@@ -33,7 +33,7 @@ async function setup(t,rule?,unavailable=[],fail=false,legacy=false){
     async executeTurn(req){calls.push(req);if(fail)throw Error('executor stopped');return {durationMs:5,response:'mock ok',threadId:'fixture-'+id}}
  })));
  const router = new TeamRouter(h.ctx,{routing:createVolatile(cfg),stateDir:join(h.directory,'state')},{adapterRegistry:registry});
- t.after(async()=>{router.stop();await h.close()});
+ t.after(async()=>{await router.stop();await h.close()});
  await router.start();
  const root=await h.lead('root');
  assert.equal(h.ctx.get('agentTeams'),undefined);

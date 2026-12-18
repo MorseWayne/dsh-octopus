@@ -85,8 +85,6 @@ for (const entry of ['ui', 'host']) test(entry + ' recovers in place and checkpo
     assert.equal(persisted.continuationMode, 'restarted_with_history');
     assert.ok(persisted.transcript.some(i => i.kind === 'status' && i.title.includes('cold recovery')));
     const fresh = new LocalAgentRunTracker({ storagePath });
-    assert.match(fresh.get(id)!.phase, /failed|killed/);
-    assert.equal(fresh.get(id)?.canResume, true);
     const restored = Promise.withResolvers<string | undefined>();
     const reopened = new LocalAgentTools(h.ctx, { config: () => cfg, root: () => true }, {
       tracker: fresh, discovery, runner: async request => {
@@ -94,11 +92,16 @@ for (const entry of ['ui', 'host']) test(entry + ' recovers in place and checkpo
         return { response: 'restored', durationMs: 1 };
       },
     });
-    assert.ok((await reopened.resumeRunFromUi(id, 'Resume existing thread')).ok);
-    assert.equal(await restored.promise, 'fresh');
-    await settled(fresh, id, 3);
-    await t.waitFor(() => assert.equal(fresh.get(id)?.worktree?.reconcileState, 'pending_changes'));
-    reopened.stopMaintenanceTimers();
+    try {
+      assert.match(fresh.get(id)!.phase, /failed|killed/);
+      assert.equal(fresh.get(id)?.canResume, true);
+      assert.ok((await reopened.resumeRunFromUi(id, 'Resume existing thread')).ok);
+      assert.equal(await restored.promise, 'fresh');
+      await settled(fresh, id, 3);
+      await t.waitFor(() => assert.equal(fresh.get(id)?.worktree?.reconcileState, 'pending_changes'));
+    } finally {
+      await reopened.dispose();
+    }
   } finally { release.resolve(); }
   await settled(tracker, id, 2);
   await t.waitFor(() => assert.equal(tracker.get(id)?.worktree?.reconcileState, 'pending_changes'));

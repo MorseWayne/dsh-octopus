@@ -2251,6 +2251,17 @@ export class LocalAgentTools {
     this.maintenance.stopMaintenanceTimers();
   }
 
+  async dispose(): Promise<void> {
+    this.stopMaintenanceTimers();
+    this.lifetime.abort();
+    try {
+      await this.driver.dispose();
+      await this.maintenance.awaitAllWorktreeWrites();
+    } finally {
+      await this.tracker.dispose();
+    }
+  }
+
   private withWorktreeWrite<T>(runId: string, action: () => Promise<T>): Promise<T> {
     return this.maintenance.withWorktreeWrite(runId, action);
   }

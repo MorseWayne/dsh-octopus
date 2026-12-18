@@ -125,7 +125,7 @@ test('registered local delegate recovers without opening settings and distinguis
       const before = probes;
       fail = true; await assert.rejects(delegate(),/ACP ended without a text response/);
       assert.equal(runs,2); assert.equal(before,probes);
-    } finally { router.stop(); }
+    } finally { await router.stop(); }
   } finally { await h.close(); }
 });
 

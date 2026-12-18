@@ -518,7 +518,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     assert.doesNotMatch(buildLocalAgentsGuidance(createDefaultLocalAgentsConfig(), ['codex']), /dsh-first|local-first|smart_subagent/);
     assert.equal(buildLocalAgentsGuidance(createDefaultLocalAgentsConfig(), []), '');
 
-    router.stop();
+    await router.stop();
   } finally {
     await h.close();
   }

@@ -855,5 +855,5 @@ test('Review fixes: restarted_with_history omits [Execution Policy Update], clon
   assert.notEqual(reqB.cwd, oldWtPath);
   assert.ok(reqB.policyUpdateNotice, 'legacy persisted Codex run with recreated worktree must receive cwd drift notice');
   assert.match(reqB.policyUpdateNotice!, new RegExp(`Working directory updated to: ${reqB.cwd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.`));
-  router.stop();
+  await router.stop();
 });

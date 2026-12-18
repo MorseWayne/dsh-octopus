@@ -52,6 +52,7 @@ import { coordinatorInspection, reviewBatchPage, reviewPage, reviewStatus } from
 import { parseSmartCleanupVerdicts } from './worktree-smart-cleanup.ts';
 
 type Agent = NonNullable<ToolExecution['agent']>;
+type WorktreeWriteKind = 'exclusive' | 'background';
 
 const STARTUP_WORKTREE_RECONCILE_DELAY_MS = 2_000;
 const PERIODIC_WORKTREE_RECONCILE_INTERVAL_MS = 30 * 60_000;
@@ -88,6 +89,8 @@ export class LocalAgentWorktreeMaintenance {
   private readonly pendingReconcileTimers = new Map<string, ReturnType<typeof setImmediate>>();
   private readonly reconcilingRuns = new Set<string>();
   private readonly worktreeWrites = new Map<string, Promise<unknown>>();
+  // A background write at the tail of a queue must not hide an earlier exclusive write.
+  private readonly exclusiveWrites = new Map<string, Promise<unknown>>();
   private readonly manualLocks = new Set<string>();
   private startupReconcileTimer: ReturnType<typeof setTimeout> | undefined;
   private periodicReconcileTimer: ReturnType<typeof setInterval> | undefined;
@@ -156,8 +159,10 @@ export class LocalAgentWorktreeMaintenance {
       ) {
         return;
       }
-      void this.withWorktreeWrite(runId, () =>
-        this.reconcileSingleRunLocked(runId, { autoClean: !retainWorktree(run), preserveResumableEmpty: true }),
+      void this.withWorktreeWrite(
+        runId,
+        () => this.reconcileSingleRunLocked(runId, { autoClean: !retainWorktree(run), preserveResumableEmpty: true }),
+        'background',
       ).catch(() => {});
     });
     handle.unref();
@@ -177,12 +182,12 @@ export class LocalAgentWorktreeMaintenance {
 
   // Serialize Host mutations through tracker persistence. Another tab may be
   // merging the same run, or a different worktree of the same base checkout.
-  async withWorktreeWrite<T>(runId: string, action: () => Promise<T>): Promise<T> {
+  async withWorktreeWrite<T>(runId: string, action: () => Promise<T>, kind: WorktreeWriteKind = 'exclusive'): Promise<T> {
     const repoRoot = this.deps.tracker.sessionWorktree(runId)?.repoRoot;
-    if (!repoRoot) return this.withWorktreeWrites([runId], action);
+    if (!repoRoot) return this.withWorktreeWrites([runId], action, kind);
     const common = await commonGitDirectory(repoRoot).catch(() => undefined);
     const keys = common ? [repoRoot, 'git:' + common] : [repoRoot];
-    return this.withWorktreeWrites(keys, action);
+    return this.withWorktreeWrites(keys, action, kind);
   }
 
   // Acquire the union once. Nested per-run locks would deadlock for two
@@ -221,15 +226,26 @@ export class LocalAgentWorktreeMaintenance {
     });
   }
 
-  async withWorktreeWrites<T>(keys: readonly string[] | Set<string>, action: () => Promise<T>): Promise<T> {
+  async withWorktreeWrites<T>(
+    keys: readonly string[] | Set<string>,
+    action: () => Promise<T>,
+    kind: WorktreeWriteKind = 'exclusive',
+  ): Promise<T> {
     const previous = Array.from(keys, key => this.worktreeWrites.get(key));
-    const next = Promise.allSettled(previous).then(action);
-    for (const key of keys) this.worktreeWrites.set(key, next);
+    const next = Promise.allSettled(previous).then(() => {
+      if (kind === 'background') this.deps.lifetime.signal.throwIfAborted();
+      return action();
+    });
+    for (const key of keys) {
+      this.worktreeWrites.set(key, next);
+      if (kind === 'exclusive') this.exclusiveWrites.set(key, next);
+    }
     try {
       return await next;
     } finally {
       for (const key of keys) {
         if (this.worktreeWrites.get(key) === next) this.worktreeWrites.delete(key);
+        if (this.exclusiveWrites.get(key) === next) this.exclusiveWrites.delete(key);
       }
     }
   }
@@ -258,10 +274,15 @@ export class LocalAgentWorktreeMaintenance {
         };
       },
       lock: async <T>(keys: string[], task: () => Promise<T>) => {
-        if (keys.some(key => this.worktreeWrites.has(key))) throw new Error('repository_busy');
+        if (keys.some(key => this.manualLocks.has(key) || this.exclusiveWrites.has(key))) {
+          throw new Error('repository_busy');
+        }
         for (const key of keys) this.manualLocks.add(key);
         try {
-          return await this.withWorktreeWrites(keys, task);
+          return await this.withWorktreeWrites(keys, () => {
+            lifetime.throwIfAborted();
+            return task();
+          });
         } finally {
           for (const key of keys) this.manualLocks.delete(key);
         }
@@ -419,8 +440,17 @@ export class LocalAgentWorktreeMaintenance {
     return { cleaned: false, run: current };
   }
 
-  reconcileSingleRun(runId: string, options?: { autoClean?: boolean; emptyOnly?: boolean }) {
-    return this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, options));
+  reconcileSingleRun(
+    runId: string,
+    options?: { autoClean?: boolean; emptyOnly?: boolean },
+    kind: WorktreeWriteKind = 'exclusive',
+  ) {
+    const timer = this.pendingReconcileTimers.get(runId);
+    if (timer) {
+      clearImmediate(timer);
+      this.pendingReconcileTimers.delete(runId);
+    }
+    return this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, options), kind);
   }
 
   private async reconcileSingleRunLocked(
@@ -611,6 +641,7 @@ export class LocalAgentWorktreeMaintenance {
     | { ok: false; status: number; error: string }
   > {
     const autoClean = options?.autoClean === true;
+    const kind = scheduled ? 'background' : 'exclusive';
     if (!autoClean && !options?.runId && !scheduled) {
       return { ok: true, cleaned: [], ...(await this.scanAndReconcile(true)) };
     }
@@ -619,12 +650,13 @@ export class LocalAgentWorktreeMaintenance {
 
     if (options?.runId) {
       const before = this.deps.tracker.get(options.runId, false);
-      const res = await this.reconcileSingleRun(options.runId, { autoClean });
+      const res = await this.reconcileSingleRun(options.runId, { autoClean }, kind);
       if (!res.ok) return res;
       if (res.outcome) reconciled = 1;
       if (res.cleaned && before?.worktree) cleaned.push(basename(before.worktree.path));
     } else {
       for (const run of this.deps.tracker.list()) {
+        if (scheduled) this.deps.lifetime.signal.throwIfAborted();
         if (!run.worktree || isLocalAgentRunLive(run.phase)) continue;
         if (run.worktree.status !== 'active') continue;
         const wtPath = run.worktree.path;
@@ -633,7 +665,7 @@ export class LocalAgentWorktreeMaintenance {
         const res = await this.reconcileSingleRun(run.runId, {
           autoClean: autoClean && !(scheduled && retainWorktree(run)),
           emptyOnly: scheduled,
-        }).catch(() => undefined);
+        }, kind).catch(() => undefined);
         if (res?.ok) {
           if (res.outcome) reconciled++;
           if (res.cleaned) cleaned.push(basename(wtPath));

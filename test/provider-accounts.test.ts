@@ -136,7 +136,7 @@ async function fixture(t: TestContext, credentials = true) {
   const tools = router.localAgents;
   installLocalAgentRunRoutes(h.ctx, tools.tracker, tools.routeActions());
   await router.start();
-  t.after(async () => { router.stop(); await h.close(); await rm(stateDir, { recursive: true, force: true }); });
+  t.after(async () => { await router.stop(); await h.close(); await rm(stateDir, { recursive: true, force: true }); });
   const lead = await h.lead();
   const probe = () => tools.discovery.probeAll(local, { boundAgent: 'opencode', forceRefresh: true });
   const fetch = async (body: unknown, status = 200, target = path, from = origin, headers = {}) => {
@@ -180,7 +180,7 @@ test('disabled dispatch retains the saved executable for the owner-only provider
   assert.equal(managed.checkSettings(), f.command);
   assert.equal((await f.fetch(readProviders, 200, providersPath)).textEnabled, false);
   assert.equal((await f.fetch({ action: 'status' }, 200, '/' + OPENCODE_LOGIN_PATH)).enabled, false);
-  f.router.stop();
+  await f.router.stop();
   assert.equal(managed.checkSettings(), undefined);
 });
 

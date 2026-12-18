@@ -431,12 +431,15 @@ export class OctopusRouter {
     this.ctx.effect(() => () => this.stop(), 'octopus.cleanup');
     this.localAgents.refreshVisibility('startup');
   }
-  stop(): void {
+  async stop(): Promise<void> {
     this.stopped = true;
     this.providerLifetime.abort();
-    void this.codexAccounts.dispose();
     this.localAgents.discovery.invalidate();
-    this.localAgents.stopMaintenanceTimers();
+    try {
+      await this.localAgents.dispose();
+    } finally {
+      await this.codexAccounts.dispose();
+    }
   }
 }
 
