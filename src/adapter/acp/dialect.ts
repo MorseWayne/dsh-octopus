@@ -23,6 +23,7 @@ export interface AcpDelegatedTurnInput {
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
   readonly additionalReadRoots?: readonly string[] | undefined;
+  readonly hostFullAccess?: boolean | undefined;
   readonly bridgeServerName?: string | undefined;
   readonly bridgeTools?: readonly string[] | undefined;
   readonly mcpServers?: ((supportsHttp: boolean) => AcpMcpServerSpec[]) | undefined;

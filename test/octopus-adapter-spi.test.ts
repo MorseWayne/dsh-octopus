@@ -107,7 +107,7 @@ test('registered tools execute a commandless adapter and retain route and accoun
   const cfg = createDefaultRoutingConfig();
   cfg.localAgents = { ...createDefaultLocalAgentsConfig(),
     hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } };
-  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never, { adapterRegistry: initial });
+  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: await h.tempDir('dsh-octopus-spi-state-') } as never, { adapterRegistry: initial });
   await router.start();
   t.after(() => router.stop());
   const lead = await h.lead();
@@ -165,7 +165,7 @@ test('local empty overrides preserve auto-selection, account aliases and the ori
   const cfg = createDefaultRoutingConfig();
   cfg.localAgents = {...createDefaultLocalAgentsConfig(),
     hostCapabilities:{...createDefaultHostCapabilitiesConfig(),enabled:false}};
-  const router = new TeamRouter(h.ctx,{routing:createVolatile(cfg),stateDir:h.directory} as never,{adapterRegistry:registry});
+  const router = new TeamRouter(h.ctx,{routing:createVolatile(cfg),stateDir:await h.tempDir('dsh-octopus-spi-state-')} as never,{adapterRegistry:registry});
   await router.start();
   t.after(() => router.stop());
   const lead = await h.lead();
@@ -271,7 +271,7 @@ test('explicit adapter routing and bridge checks', async t => {
   const config = createDefaultRoutingConfig();
   const local = config.localAgents = createDefaultLocalAgentsConfig();
   const routing = createVolatile(config);
-  const router = new TeamRouter(h.ctx, { routing, stateDir: h.directory } as never, { adapterRegistry: registry });
+  const router = new TeamRouter(h.ctx, { routing, stateDir: await h.tempDir('dsh-octopus-spi-state-') } as never, { adapterRegistry: registry });
   await router.start();
   t.after(() => router.stop());
   const id = 'fourth-agent', model = 'fixture-text';
@@ -352,7 +352,7 @@ test('a read-only bridge declaration cannot attach the shared whitelist on a fre
   const writeTool = 'fixture_write_note';
   config.localAgents.hostCapabilities = { enabled: true, skills: false, readOnlyHelpers: false, mnemonReadOnly: false,
     allowWhitelistInReadOnly: true, allowedTools: [writeTool] };
-  const router = new TeamRouter(h.ctx, { routing: createVolatile(config), stateDir: h.directory } as never,
+  const router = new TeamRouter(h.ctx, { routing: createVolatile(config), stateDir: await h.tempDir('dsh-octopus-spi-state-') } as never,
     { adapterRegistry: new AgentAdapterRegistry([shared, limited]) });
   await router.start();
   t.after(() => router.stop());
@@ -438,7 +438,7 @@ test('fresh delegation retries only an unpinned pre-prompt rejection and records
   const cfg = createDefaultRoutingConfig();
   cfg.localAgents = { ...createDefaultLocalAgentsConfig(),
     hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } };
-  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never, { adapterRegistry: registry });
+  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: await h.tempDir('dsh-octopus-spi-state-') } as never, { adapterRegistry: registry });
   await router.start();
   t.after(() => router.stop());
   const lead = await h.lead();
@@ -481,7 +481,7 @@ test('AGY dispatch and resume refuse hard requirements before creating a turn an
   const cfg = createDefaultRoutingConfig();
   cfg.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy:'workspace-write',
     hostCapabilities:{ ...createDefaultHostCapabilitiesConfig(), enabled:false } };
-  const router = new TeamRouter(h.ctx, {routing:createVolatile(cfg),stateDir:h.directory} as never, {adapterRegistry:registry});
+  const router = new TeamRouter(h.ctx, {routing:createVolatile(cfg),stateDir:await h.tempDir('dsh-octopus-spi-state-')} as never, {adapterRegistry:registry});
   await router.start();
   t.after(() => router.stop());
   const lead = await h.lead();

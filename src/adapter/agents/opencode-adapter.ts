@@ -242,6 +242,7 @@ export function createOpenCodeAdapter(
           timeoutMs: run.timeoutMs,
           signal,
           additionalReadRoots: run.additionalReadRoots,
+          ...(run.hostFullAccess ? { hostFullAccess: true } : {}),
           bridgeServerName,
           bridgeTools,
           mcpServers,

@@ -268,7 +268,7 @@ test('confinement resolves the live sandbox on registration, replacement and rem
   await assert.rejects(confinement.prepare(['agent'], spec), /OS confinement unavailable/);
 });
 
-test('delegated masks hide inactive isolated homes and the host OpenCode database', async t => {
+test('delegated masks hide inactive isolated homes and standard system credentials without masking host CLI dirs (Plan B) or host files under hostFullAccess', async t => {
   const { buildDelegatedBwrapMaskArgs } = await import('../src/adapter/sandbox/bwrap-masks.ts');
   const { isProtectedExternalReadPath } = await import('../src/adapter/sandbox/path-policy.ts');
   const base = mkdtempSync(join(process.cwd(), '.masks-'));
@@ -277,20 +277,57 @@ test('delegated masks hide inactive isolated homes and the host OpenCode databas
   const hostHome = join(base, 'home');
   const workspaceRoot = join(base, 'project');
   const isolated = join(stateDir, 'isolated-homes');
-  const shared = join(hostHome, '.local', 'share', 'opencode');
+  const sharedOpenCode = join(hostHome, '.local', 'share', 'opencode');
+  const hostCodex = join(hostHome, '.codex');
+  const hostGemini = join(hostHome, '.gemini');
+  const hostClaude = join(hostHome, '.claude');
+  const hostSsh = join(hostHome, '.ssh');
   const active = join(isolated, 'opencode', 'data', 'opencode');
   const codex = join(isolated, 'codex');
-  for (const path of [workspaceRoot, active, shared, codex]) mkdirSync(path, { recursive: true });
+  for (const dir of [workspaceRoot, active, sharedOpenCode, hostCodex, hostGemini, hostClaude, hostSsh, codex]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  writeFileSync(join(workspaceRoot, '.env'), 'SECRET=1\n');
   const options = { stateDir, hostHome, workspaceRoot, mode: 'read-only' as const };
-  for (const activeAccountHome of [undefined, shared]) {
+  for (const activeAccountHome of [undefined, sharedOpenCode]) {
     const masks = buildDelegatedBwrapMaskArgs({ ...options, activeAccountHome });
     assert.ok(masks.includes(isolated));
     if (activeAccountHome) assert.ok(!masks.includes(activeAccountHome));
   }
-  const masks = buildDelegatedBwrapMaskArgs({ ...options, activeAccountHome: active, additionalWritableRoots: [active] });
-  assert.ok(masks.includes(codex) && masks.includes(shared));
-  assert.ok(!masks.includes(active) && !masks.includes(isolated));
+  // Restricted mode (Plan B): masks plugin-managed isolated homes, ~/.ssh, and workspace .env,
+  // while leaving host CLI directories (~/.codex, ~/.gemini, ~/.claude, ~/.local/share/opencode) unmasked.
+  const restrictedMasks = buildDelegatedBwrapMaskArgs({
+    ...options,
+    activeAccountHome: active,
+    additionalWritableRoots: [active],
+  });
+  assert.ok(restrictedMasks.includes(codex));
+  assert.ok(restrictedMasks.includes(hostSsh));
+  assert.ok(restrictedMasks.includes(join(workspaceRoot, '.env')));
+  assert.ok(!restrictedMasks.includes(sharedOpenCode));
+  assert.ok(!restrictedMasks.includes(hostCodex));
+  assert.ok(!restrictedMasks.includes(hostGemini));
+  assert.ok(!restrictedMasks.includes(hostClaude));
+  assert.ok(!restrictedMasks.includes(active) && !restrictedMasks.includes(isolated));
+  assert.equal(isProtectedExternalReadPath(hostCodex, { stateDir, hostHome }), false);
+  assert.equal(isProtectedExternalReadPath(hostGemini, { stateDir, hostHome }), false);
+  assert.equal(isProtectedExternalReadPath(hostClaude, { stateDir, hostHome }), false);
+  assert.equal(isProtectedExternalReadPath(hostSsh, { stateDir, hostHome }), true);
   assert.equal(isProtectedExternalReadPath(active, stateDir), true);
   assert.equal(isProtectedExternalReadPath(stateDir, stateDir), true);
   assert.throws(() => buildDelegatedBwrapMaskArgs({ ...options, workspaceRoot: codex }));
+
+  // Full-access mode: drops host credential & workspace .env masks while preserving plugin-managed multi-account isolation.
+  const fullAccessMasks = buildDelegatedBwrapMaskArgs({
+    ...options,
+    activeAccountHome: active,
+    additionalWritableRoots: [active],
+    hostFullAccess: true,
+  });
+  assert.ok(fullAccessMasks.includes(codex), 'sibling plugin-managed isolated home stays masked under hostFullAccess');
+  assert.ok(!fullAccessMasks.includes(hostSsh), 'host ~/.ssh is unmasked under hostFullAccess');
+  assert.ok(!fullAccessMasks.includes(join(workspaceRoot, '.env')), 'workspace .env is unmasked under hostFullAccess');
+  assert.equal(isProtectedExternalReadPath(hostSsh, { stateDir, hostHome, hostFullAccess: true }), false);
+  assert.equal(isProtectedExternalReadPath(active, { stateDir, hostHome, hostFullAccess: true }), true);
+  assert.equal(isProtectedExternalReadPath(stateDir, { stateDir, hostHome, hostFullAccess: true }), true);
 });

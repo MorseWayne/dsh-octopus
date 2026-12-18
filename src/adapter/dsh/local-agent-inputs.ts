@@ -43,6 +43,7 @@ import type { scenarioRule } from '../../core/scenario-routing.ts';
 import type { ProtectedRootOptions } from '../sandbox/paths.ts';
 import {
   isAncestorOfProtectedRoot,
+  isPluginInternalProtectedPath,
   isProtectedExternalReadPath,
   isSessionContextPath,
   validateExplicitReadPaths,
@@ -174,11 +175,12 @@ export function loadImagePathsAsAttachments(
     if (!st.isFile()) {
       throw new PreparationRefused('image_paths entry must be a regular image file.');
     }
-    if (
-      isProtectedExternalReadPath(real, protectedOpts) ||
-      isSessionContextPath(real, protectedOpts?.stateDir) ||
-      isAncestorOfProtectedRoot(real, protectedOpts, true)
-    ) {
+    const blocked = protectedOpts?.hostFullAccess
+      ? isPluginInternalProtectedPath(real, protectedOpts, true)
+      : isProtectedExternalReadPath(real, protectedOpts) ||
+        isSessionContextPath(real, protectedOpts?.stateDir) ||
+        isAncestorOfProtectedRoot(real, protectedOpts, true);
+    if (blocked) {
       throw new PreparationRefused('image_paths entry points to a protected or sensitive location and is not permitted.');
     }
     if (st.size <= 0 || st.size > MAX_LOCAL_AGENT_IMAGE_BYTES) {

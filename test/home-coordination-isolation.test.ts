@@ -31,8 +31,6 @@ import {
 import type { ProtectedRootOptions } from '../src/adapter/sandbox/paths.ts';
 import {
   classifyWorkspaceRoot,
-  isPhysicalWorkspaceFile,
-  isPhysicalWorkspaceSearchPath,
   sanitizeAdditionalReadRoots,
 } from '../src/adapter/sandbox/path-policy.ts';
 import { guardCoordinatorTool } from '../src/adapter/dsh/coordinator-preset.ts';
@@ -40,6 +38,8 @@ import {
   loadImagePathsAsAttachments,
   parseExplicitReadPaths,
 } from '../src/adapter/dsh/local-agent-inputs.ts';
+import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
+import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { coordinatorCommand, prepareCoordinator } from '../src/adapter/engines/agy/runtime/coordinator.ts';
@@ -156,10 +156,11 @@ test('classifyWorkspaceRoot distinguishes active protected stores from empty con
     stateDir,
     join(fakeHome, '.dsh'),
     join(fakeHome, '.ssh'),
-    join(fakeHome, '.gemini'),
   ]) {
     assert.equal(classifyWorkspaceRoot(blocked, opts), 'inside-protected', blocked);
   }
+  // Plan B: host CLI user directories (~/.gemini, ~/.codex, ~/.claude) are not classified as protected stores.
+  assert.equal(classifyWorkspaceRoot(join(fakeHome, '.gemini'), opts), 'project');
 
   if (process.platform !== 'win32') {
     assert.equal(classifyWorkspaceRoot('/', opts), 'system-root');
@@ -229,7 +230,7 @@ test('classifyWorkspaceRoot distinguishes active protected stores from empty con
   assert.equal(classifyWorkspaceRoot(siblingProject, arbitraryOpts), 'project');
 });
 
-test('coordinator file & search guards validate raw paths, block real filter bypasses without phantom options, and read workingDirectory via ctx.get', t => {
+test('coordinator tool guard restricts broad-root/plan-mode shell via ctx.get(workingDirectory) while delegating file read/search to host DSH tools', t => {
   const { fakeHome, project, outside, opts } = makeTempLayout(t);
 
   const nonHiddenParent = join(fakeHome, 'team-data');
@@ -243,76 +244,6 @@ test('coordinator file & search guards validate raw paths, block real filter byp
     stateDir: customStateDir,
     agyStorageDir: customAgyDir,
   };
-
-  const escapeLink = join(fakeHome, 'escape-link');
-  symlinkSync(outside, escapeLink);
-  const hardLinked = join(fakeHome, 'hard-link.txt');
-  linkSync(join(outside, 'ext.txt'), hardLinked);
-
-  assert.equal(isPhysicalWorkspaceFile(fakeHome, 'notes.txt', extendedOpts), true);
-  assert.equal(isPhysicalWorkspaceFile(fakeHome, 'projects/app-a/README.md', extendedOpts), true);
-  for (const denied of [
-    '.ssh/id_rsa',
-    '.npmrc',
-    '.dsh/storages/octopus/agy-acp/accounts/acct-a/.gemini/antigravity-cli/antigravity-oauth-token',
-    'team-data/octopus-state/agy-acp/accounts.json',
-    'escape-link/ext.txt',
-    'hard-link.txt',
-    'projects/../.ssh/id_rsa',
-    ' notes.txt',
-    'notes.txt ',
-    '',
-    '   ',
-  ]) {
-    assert.equal(isPhysicalWorkspaceFile(fakeHome, denied, extendedOpts), false, `expected file deny: ${JSON.stringify(denied)}`);
-  }
-
-  assert.equal(isPhysicalWorkspaceSearchPath(fakeHome, 'projects/app-a', 'glob', extendedOpts), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(fakeHome, 'projects/app-a/src', 'grep', extendedOpts), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(fakeHome, 'projects/app-a/README.md', 'grep', extendedOpts), true);
-
-  for (const deniedStart of [
-    undefined,
-    '.',
-    './',
-    '',
-    ' ',
-    '   ',
-    '\t',
-    ' projects/app-a',
-    'projects/app-a ',
-    'projects/..',
-    'projects/app-a/..',
-    'projects/../.ssh',
-    './projects/..',
-    join(fakeHome, 'projects', '..'),
-    fakeHome,
-    '.dsh',
-    '.ssh',
-    'escape-link',
-    'team-data',
-    'team-data/octopus-state',
-    'team-data/octopus-state/agy-acp',
-    ...(process.platform !== 'win32' ? ['projects/app-a\\'] : []),
-  ]) {
-    assert.equal(
-      isPhysicalWorkspaceSearchPath(fakeHome, deniedStart, 'glob', extendedOpts),
-      false,
-      `expected glob deny: ${JSON.stringify(deniedStart)}`,
-    );
-    assert.equal(
-      isPhysicalWorkspaceSearchPath(fakeHome, deniedStart, 'grep', extendedOpts),
-      false,
-      `expected grep deny: ${JSON.stringify(deniedStart)}`,
-    );
-  }
-
-  // Normal project keeps unscoped glob/grep working while still rejecting raw '..' and whitespace paths.
-  assert.equal(isPhysicalWorkspaceSearchPath(project, undefined, 'glob', extendedOpts), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(project, '.', 'grep', extendedOpts), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(project, 'src', 'glob', extendedOpts), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(project, '   ', 'glob', extendedOpts), false);
-  assert.equal(isPhysicalWorkspaceSearchPath(project, 'src/..', 'glob', extendedOpts), false);
 
   let currentCwd = fakeHome;
   let planActive = false;
@@ -347,74 +278,22 @@ test('coordinator file & search guards validate raw paths, block real filter byp
   const call = (name: string, args: Record<string, unknown>) =>
     guardCoordinatorTool(ctx, { name, arguments: args, agent } as unknown as ToolExecution);
 
-  // Broad root: default non-hidden directory grep (without include), single verified file grep,
-  // and anchored non-hidden-prefix simple glob patterns are allowed.
-  assert.equal(call('glob', { path: 'projects/app-a', pattern: 'src/index.ts' }), undefined);
-  assert.equal(call('glob', { path: 'projects/app-a', pattern: 'src/index*.ts' }), undefined);
-  assert.equal(call('grep', { path: 'projects/app-a', pattern: '../utils' }), undefined);
-  assert.equal(call('grep', { path: 'projects/app-a', pattern: '.env' }), undefined);
-  assert.equal(call('grep', { path: 'projects/app-a/README.md', pattern: 'app-a' }), undefined);
-
-  // Broad root: unscoped search, raw traversal, protected ancestor, directory grep with ANY include
-  // (including `*.local` which in rg matches `.env.local`, `*.gitignore`, `*.ts`, etc.), and non-anchored
-  // or wildcard-leading glob patterns are all rejected.
-  assert.ok(call('glob', { pattern: 'src/index.ts' }));
-  assert.ok(call('glob', { path: '   ', pattern: 'src/index.ts' }));
-  assert.ok(call('glob', { path: 'projects/..', pattern: 'src/index.ts' }));
-  assert.ok(call('glob', { path: 'team-data', pattern: 'src/index.ts' }));
-  for (const blockedGlob of [
-    '**/*.ts',
-    '**/*.{ts,tsx}',
-    '*.ts',
-    '*.local',
-    'src/*.ts',
-    'README.md',
-    '../.dsh/**',
-    '.ssh/**',
-    'src/.env*',
-    'src/.env.local',
-    'src/id_*',
-    '!*.md',
-    '[.]env',
-    '{.env,*.ts}',
-    'src\\index.ts',
-    '**/*',
-  ]) {
-    assert.ok(call('glob', { path: 'projects/app-a', pattern: blockedGlob }), `expected broad glob deny: ${blockedGlob}`);
-  }
-  for (const blockedInclude of [
-    '*.local',
-    '*.gitignore',
-    '*.ts',
-    '*.{ts,md}',
-    '../.env*',
-    '[.]env',
-    '{.env,*.ts}',
-    '!*.ts',
-    '*',
-  ]) {
-    const err = call('grep', { path: 'projects/app-a', pattern: 'LOCAL_SECRET', include: blockedInclude });
-    assert.ok(typeof err === 'string' && /省略 include/.test(err), `expected broad grep include deny: ${blockedInclude}`);
-  }
-
+  // Read/search tools pass through to the host DSH tool pipeline without custom coordinator path restrictions.
   assert.equal(call('read', { file_path: 'notes.txt' }), undefined);
+  assert.equal(call('read', { file_path: join(outside, 'ext.txt') }), undefined);
   assert.equal(call('present', { files: [{ path: 'projects/app-a/README.md' }] }), undefined);
-  assert.ok(call('read', { file_path: 'projects/app-a/.env.local' }));
-  assert.ok(call('read', { file_path: 'team-data/octopus-state/agy-acp/accounts.json' }));
-  assert.ok(call('read_image', { path: '.ssh/id_rsa' }));
+  assert.equal(call('glob', { path: 'projects/app-a', pattern: '**/*.ts' }), undefined);
+  assert.equal(call('grep', { path: 'projects/app-a', pattern: 'ok', include: '*.ts' }), undefined);
 
+  // Broad root still disables unisolated host shell in coordinator mode.
   const bashBlocked = call('bash', { command: 'ls' });
   assert.ok(typeof bashBlocked === 'string' && /local_agent_delegate/.test(bashBlocked));
   const pwshBlocked = call('pwsh', { command: 'Get-ChildItem' });
   assert.ok(typeof pwshBlocked === 'string' && /local_agent_delegate/.test(pwshBlocked));
 
-  // Normal project keeps existing glob/grep/bash behavior unchanged.
+  // Normal project keeps shell working outside plan mode and blocked inside plan mode.
   currentCwd = project;
   assert.equal(call('bash', { command: 'git status' }), undefined);
-  assert.equal(call('glob', { path: 'src', pattern: '**/*' }), undefined);
-  assert.equal(call('glob', { pattern: '**/*.ts' }), undefined);
-  assert.equal(call('glob', { pattern: '*.local' }), undefined);
-  assert.equal(call('grep', { path: 'src', pattern: 'ok', include: '*.ts' }), undefined);
   planActive = true;
   assert.match(call('bash', { command: 'git status' }) ?? '', /plan mode/);
 });
@@ -1069,7 +948,6 @@ test('real Linux bwrap verifies coordinator hides original protected stores and 
     isolatedRoot,
     sessionCtx,
     join(fakeHome, '.ssh'),
-    join(fakeHome, '.gemini'),
   ];
   const run = spawnSync(
     prepared.argv[0]!,
@@ -1099,4 +977,153 @@ test('real Linux bwrap verifies coordinator hides original protected stores and 
   assert.equal(output.privateToken, JSON.stringify({ token: { refresh_token: 'fake-token-a' } }));
   assert.equal(output.privateReadOnly, true);
   assert.ok(existsSync(token));
+});
+
+test('LocalAgentTools forwards parent danger-full-access as hostFullAccess and allows Plan B ~/.codex read_paths across modes', async t => {
+  const { fakeHome, stateDir, codexRoot, project, opts } = makeTempLayout(t);
+  const hostCodexSessions = join(fakeHome, '.codex', 'sessions');
+  mkdirSync(hostCodexSessions, { recursive: true });
+  writeFileSync(join(hostCodexSessions, 'week.jsonl'), '{"ok":true}\n');
+  const hostSsh = join(fakeHome, '.ssh');
+
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  let sandboxMode: 'workspace-write' | 'danger-full-access' = 'workspace-write';
+  const owner = {
+    id: 'main-root',
+    ctx,
+    session: { id: 'main-root', header: { cwd: project, agentPreset: COORDINATOR_PRESET } },
+  } as unknown as Agent;
+
+  ctx.provide('workingDirectory' as never, {
+    get: () => project,
+    host: () => undefined,
+  } as never);
+  ctx.provide('agents' as never, {
+    get: (id: string) => (id === 'main-root' ? owner : undefined),
+    list: () => [owner],
+  } as never);
+  ctx.provide('sandboxPolicy' as never, {
+    resolve: () => ({ sessionId: 'main-root', mode: sandboxMode, workspaceRoot: project }),
+  } as never);
+  ctx.provide('octopusProtectedRoots', () => opts);
+
+  const cfg = createDefaultRoutingConfig();
+  cfg.localAgents = {
+    ...createDefaultLocalAgentsConfig(),
+    agents: {
+      ...createDefaultLocalAgentsConfig().agents,
+      codex: { enabled: true, command: process.execPath },
+      agy: { enabled: true, command: process.execPath },
+      opencode: { enabled: false },
+    },
+  };
+  const captured: Array<{ agent: string; hostFullAccess?: boolean; additionalReadRoots?: readonly string[]; allowWrite: boolean }> = [];
+  const adapterRegistry = new AgentAdapterRegistry([
+    {
+      manifest: BUILTIN_AGENT_MANIFESTS.codex,
+      requiresExecutable: true,
+      probe: async () => ({ id: 'codex', label: 'Codex', enabled: true, available: true, signedIn: true, command: process.execPath, models: [], probedAt: Date.now() }),
+      executeTurn: async () => ({ response: 'done', durationMs: 1, threadId: 't-1' }),
+    },
+    {
+      manifest: { ...BUILTIN_AGENT_MANIFESTS.agy, supportsAdditionalReadRoots: true },
+      requiresExecutable: true,
+      probe: async () => ({ id: 'agy', label: 'Antigravity', enabled: true, available: true, signedIn: true, command: process.execPath, models: [], probedAt: Date.now() }),
+      executeTurn: async () => ({ response: 'done', durationMs: 1, threadId: 't-2' }),
+    },
+  ]);
+  const tools = new LocalAgentTools(
+    ctx,
+    {
+      config: () => cfg,
+      root: a => a === owner,
+      mode: () => 'standard',
+    },
+    {
+      stateDir,
+      adapterRegistry,
+      protectedRoots: () => opts,
+      runner: async req => {
+        captured.push({
+          agent: req.agent,
+          hostFullAccess: req.hostFullAccess,
+          additionalReadRoots: req.additionalReadRoots,
+          allowWrite: req.allowWrite,
+        });
+        return { response: 'done', durationMs: 1, threadId: 't-1' };
+      },
+    },
+  );
+  t.after(() => tools.dispose());
+
+  // Stub discovery so the offline test dispatches directly to the fake runner.
+  t.mock.method(tools.discovery, 'probeAll', async () => [
+    {
+      id: 'codex',
+      label: 'Codex',
+      enabled: true,
+      available: true,
+      signedIn: true,
+      command: process.execPath,
+      models: [{ id: 'gpt-5', label: 'gpt-5', cliModel: 'gpt-5', efforts: ['medium'] }],
+      probedAt: Date.now(),
+    },
+    {
+      id: 'agy',
+      label: 'Antigravity',
+      enabled: true,
+      available: true,
+      signedIn: true,
+      command: process.execPath,
+      models: [{ id: 'gemini-3-pro', label: 'gemini-3-pro', cliModel: 'gemini-3-pro', efforts: ['medium'] }],
+      probedAt: Date.now(),
+    },
+  ]);
+
+  let callSeq = 0;
+  const start = (agent: 'codex' | 'agy', readPaths?: string[]) =>
+    (tools as unknown as {
+      startPreparedTurn: (...args: unknown[]) => Promise<unknown>;
+    }).startPreparedTurn(
+      'standard',
+      {
+        category: 'quick',
+        prompt: 'read codex sessions',
+        description: 'Read codex sessions',
+        worktree: false,
+        writeMode: 'read-only',
+        agent,
+        model: agent === 'codex' ? 'gpt-5' : 'gemini-3-pro',
+        ...(readPaths ? { readPaths } : {}),
+      },
+      owner,
+      `call-${++callSeq}`,
+      false,
+      new AbortController().signal,
+    );
+
+  // 1) Restricted mode (workspace-write): Plan B allows ~/.codex/sessions in read_paths, blocks ~/.ssh and codex-accounts,
+  // and keeps hostFullAccess unset.
+  await start('agy', [hostCodexSessions]);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0]!.hostFullAccess, undefined);
+  assert.equal(captured[0]!.allowWrite, false);
+  assert.ok(captured[0]!.additionalReadRoots?.includes(hostCodexSessions));
+  await assert.rejects(() => start('agy', [hostSsh]), /protected/);
+  await assert.rejects(() => start('agy', [codexRoot]), /protected/);
+
+  // 2) Full-access mode (danger-full-access): forwards hostFullAccess: true to both AGY (with host read_paths)
+  // and Codex (without read_paths), preserves read-only write boundary, and still blocks Octopus internal codex-accounts store.
+  sandboxMode = 'danger-full-access';
+  await start('agy', [hostSsh]);
+  await start('codex');
+  assert.equal(captured.length, 3);
+  assert.equal(captured[1]!.hostFullAccess, true);
+  assert.equal(captured[1]!.allowWrite, false);
+  assert.ok(captured[1]!.additionalReadRoots?.includes(hostSsh));
+  assert.equal(captured[2]!.agent, 'codex');
+  assert.equal(captured[2]!.hostFullAccess, true);
+  assert.equal(captured[2]!.allowWrite, false);
+  await assert.rejects(() => start('agy', [codexRoot]), /protected/);
 });

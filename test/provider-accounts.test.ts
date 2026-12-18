@@ -378,8 +378,9 @@ test('protected stores block explicit reads, images, aliases and unsafe workspac
   const f = await fixture(t);
   const { stateDir, h, delegate } = f;
   const normal = join(stateDir, 'worktrees', 'project');
-  const home = join(h.directory, 'synthetic-home');
-  const custom = join(h.directory, 'custom-home');
+  const extRoot = await h.tempDir('dsh-octopus-home-');
+  const home = join(extRoot, 'synthetic-home');
+  const custom = join(extRoot, 'custom-home');
   const previous = process.env.DSH_HOME;
   process.env.DSH_HOME = custom;
   t.after(() => { if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous; });
@@ -406,7 +407,7 @@ test('protected stores block explicit reads, images, aliases and unsafe workspac
   assert.throws(() => buildDelegatedBwrapMaskArgs({ ...options, additionalReadRoots: [alias] }), /protected/);
   const task = { agent: 'opencode', model, cwd: normal };
   for (const cwd of [alias, stateDir, ...stores])
-    await assert.rejects(delegate({ ...task, cwd }), /protected/);
+    await assert.rejects(delegate({ ...task, cwd }), /protected|受保护/);
   await assert.rejects(delegate({ cwd: normal, read_paths: [alias] }), /protected/);
   await assert.rejects(delegate({ cwd: normal, image_paths: [join(alias, 'private', 'data.png')] }), /protected/);
   assert.equal(isProtectedExternalReadPath(normal, stateDir), false);

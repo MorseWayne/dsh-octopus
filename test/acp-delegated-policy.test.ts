@@ -117,3 +117,111 @@ test('decideDelegatedPermission allows normal dev commands including git commit 
   );
   assert.ok(mcpBlocked.denied);
 });
+
+test('decideDelegatedPermission honors Plan B host CLI read_paths and hostFullAccess while preserving write boundaries and Octopus multi-account isolation', async t => {
+  const { validateExplicitReadPaths } = await import('../src/adapter/sandbox/path-policy.ts');
+  const root = mkdtempSync(join(tmpdir(), 'octo-full-access-policy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fakeHome = join(root, 'home');
+  const ws = join(root, 'ws');
+  const stateDir = join(fakeHome, '.dsh', 'storages', 'octopus');
+  const codexSessions = join(fakeHome, '.codex', 'sessions');
+  const codexAccountStore = join(stateDir, 'codex-accounts', 'acct-1');
+  const agyAccountStore = join(stateDir, 'agy-acp', 'accounts', 'acct-a');
+  const ownSessionCtx = join(stateDir, 'session-context', 'sess-self');
+  const otherSessionCtx = join(stateDir, 'session-context', 'sess-other');
+  const hostSsh = join(fakeHome, '.ssh');
+  for (const dir of [ws, codexSessions, codexAccountStore, agyAccountStore, ownSessionCtx, otherSessionCtx, hostSsh]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  const sessionLog = join(codexSessions, 'weekly.jsonl');
+  const sshKey = join(hostSsh, 'id_ed25519');
+  const wsEnv = join(ws, '.env');
+  const codexStoreFile = join(codexAccountStore, 'auth.json');
+  const agyStoreFile = join(agyAccountStore, 'token.json');
+  const ownBrief = join(ownSessionCtx, 'brief.md');
+  const otherBrief = join(otherSessionCtx, 'brief.md');
+  writeFileSync(sessionLog, '{"summary":"ok"}\n');
+  writeFileSync(sshKey, 'KEY\n');
+  writeFileSync(wsEnv, 'SECRET=1\n');
+  writeFileSync(codexStoreFile, '{"token":"x"}\n');
+  writeFileSync(agyStoreFile, '{"token":"y"}\n');
+  writeFileSync(ownBrief, 'mine\n');
+  writeFileSync(otherBrief, 'other\n');
+
+  // 1. Restricted mode + Plan B: ~/.codex/sessions is accepted by validateExplicitReadPaths and readable when passed in additionalReadRoots.
+  const validatedCodex = validateExplicitReadPaths([codexSessions], ws, { stateDir, hostHome: fakeHome });
+  assert.deepEqual(validatedCodex, [codexSessions]);
+  assert.throws(() => validateExplicitReadPaths([hostSsh], ws, { stateDir, hostHome: fakeHome }), /protected/);
+  assert.throws(() => validateExplicitReadPaths([codexAccountStore], ws, { stateDir, hostHome: fakeHome }), /protected/);
+
+  const restrictedCtx = {
+    mode: 'read-only' as const,
+    workspaceRoot: ws,
+    stateDir,
+    hostHome: fakeHome,
+    additionalReadRoots: [codexSessions],
+  };
+  assert.equal(
+    decideDelegatedPermission(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: sessionLog } }), restrictedCtx).denied,
+    undefined,
+  );
+  assert.ok(
+    decideDelegatedPermission(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: sshKey } }), restrictedCtx).denied,
+  );
+  assert.ok(
+    decideDelegatedPermission(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: codexStoreFile } }), restrictedCtx).denied,
+  );
+
+  // 2. Full-access mode (hostFullAccess: true): reads outside workspace (including ~/.codex, ~/.ssh, .env) succeed
+  // without read_paths, while write boundaries, external command redlines, and plugin-managed stores stay enforced.
+  const fullAccessReadOnlyCtx = {
+    mode: 'read-only' as const,
+    workspaceRoot: ws,
+    stateDir,
+    hostHome: fakeHome,
+    additionalReadRoots: [ownSessionCtx],
+    hostFullAccess: true,
+  };
+  for (const allowedRead of [sessionLog, sshKey, wsEnv, ownBrief]) {
+    const res = decideDelegatedPermission(
+      makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: allowedRead } }),
+      fullAccessReadOnlyCtx,
+    );
+    assert.equal(res.denied, undefined, `expected full-access read allow for ${allowedRead}`);
+  }
+  for (const blockedInternal of [codexStoreFile, agyStoreFile, otherBrief]) {
+    const res = decideDelegatedPermission(
+      makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: blockedInternal } }),
+      fullAccessReadOnlyCtx,
+    );
+    assert.ok(res.denied, `expected plugin internal store deny for ${blockedInternal}`);
+  }
+  // Write boundary stays enforced even under hostFullAccess.
+  assert.ok(
+    decideDelegatedPermission(
+      makeReq({ name: 'edit_file', kind: 'edit', rawInput: { Path: join(ws, 'a.ts') } }),
+      fullAccessReadOnlyCtx,
+    ).denied,
+  );
+  assert.ok(
+    decideDelegatedPermission(
+      makeReq({ name: 'edit_file', kind: 'edit', rawInput: { Path: sessionLog } }),
+      { ...fullAccessReadOnlyCtx, mode: 'workspace-write' },
+    ).denied,
+  );
+  // External command redlines remain enforced, while read-only external command locations pass.
+  assert.ok(
+    decideDelegatedPermission(
+      makeReq({ rawInput: { CommandLine: 'git push origin main', Cwd: ws } }),
+      fullAccessReadOnlyCtx,
+    ).denied,
+  );
+  assert.equal(
+    decideDelegatedPermission(
+      makeReq({ rawInput: { CommandLine: `ls ${codexSessions}`, Cwd: codexSessions }, locations: [{ path: codexSessions }] }),
+      fullAccessReadOnlyCtx,
+    ).denied,
+    undefined,
+  );
+});

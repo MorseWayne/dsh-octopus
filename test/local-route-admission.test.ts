@@ -18,10 +18,11 @@ const config = safeRouting();
 async function fixture(discovery: LocalAgentDiscovery) {
   const h = await NativeHarness.create({}, { mountRouter: false });
   let runtime!: router.TeamRouter;
+  const stateDir = await h.tempDir('dsh-octopus-lra-state-');
   h.routerFiber = await h.ctx.plugin({...router, apply:async(ctx,c)=>{
     runtime = new router.TeamRouter(ctx,c,{localAgentDiscovery:discovery});
     await runtime.start();
-  }},{routing:config,stateDir:join(h.directory,'routes')}).await();
+  }},{routing:config,stateDir}).await();
   const root = await h.lead();
   return {h,root,runtime};
 }

@@ -1048,7 +1048,12 @@ export class AcpSessionPool extends EventEmitter {
     onPermission?: (r: RequestPermissionParams) => Promise<RequestPermissionResult>,
     onExit?: (code: number | null, signal: NodeJS.Signals | null, client: AcpClient) => void,
     source?: CatalogProbeSource,
-    delegation?: { validate(): void; bin: string; additionalReadRoots?: readonly string[] | undefined },
+    delegation?: {
+      validate(): void
+      bin: string
+      additionalReadRoots?: readonly string[] | undefined
+      hostFullAccess?: boolean | undefined
+    },
   ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void>; isolated?: { cwd: string; env: NodeJS.ProcessEnv } }> {
     if (typeof account === 'string') this.assertAccountEnabled(account)
     const bin = delegation?.bin ?? (typeof account === 'string' ? this.deps.resolveBin() : account.pendingEnterpriseBin)
@@ -1084,6 +1089,7 @@ export class AcpSessionPool extends EventEmitter {
         executablePath: bin,
         engineWritableRoots,
         additionalReadRoots: delegation.additionalReadRoots,
+        ...(delegation.hostFullAccess ? { hostFullAccess: true } : {}),
         gitWritePolicy: 'safe-commit',
       }, signal)
       if (launch.enforcement !== 'full') throw new Error(`Cannot enforce ${policy.mode} confinement; refusing unconfined startup`)
@@ -1611,10 +1617,13 @@ export class AcpSessionPool extends EventEmitter {
 
   /** One named lease for the entire turn, including native resume or load. */
   async runDelegatedPrompt(accountId: string, model: string, prompt: string, authority: () => SessionPolicy,
-    _parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {}) {
+    parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {}) {
+    const resolvedHostFullAccess = options.hostFullAccess ?? (parentPolicy().mode === 'danger-full-access')
     return runAgyDelegatedPrompt({
       accountProvider: this.accountProvider,
       stateDir: this.deps.stateDir,
+      agyStorageDir: this.deps.agyStorageDir,
+      accountHomes: () => this.getAccountHomes(),
       lifetimeSignal: this.lifetime.signal,
       getConfig: () => this.deps.getConfig(),
       resolveBin: () => this.deps.resolveBin(),
@@ -1630,7 +1639,10 @@ export class AcpSessionPool extends EventEmitter {
       recordTurnUsage: (usage, meta) => this.recordTurnUsage(usage, meta),
       reportAccountSuccess: (id, m) => this.reportAccountSuccess(id, m),
       reportAccountFailure: (id, m, err) => this.reportAccountFailure(id, m, err),
-    }, accountId, model, prompt, authority, ownerSignal, options)
+    }, accountId, model, prompt, authority, ownerSignal, {
+      ...options,
+      ...(resolvedHostFullAccess ? { hostFullAccess: true } : {}),
+    })
   }
 
   /**

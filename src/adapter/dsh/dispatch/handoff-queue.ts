@@ -131,6 +131,7 @@ export interface HandoffQueueHost {
     localCfg: LocalAgentsConfig,
     inWorktree: boolean,
   ): Record<string, unknown>;
+  isHostFullAccess?(owner?: Agent): boolean;
   launchManagedTurn(
     owner: Agent | undefined,
     runId: string,
@@ -573,6 +574,7 @@ function commitHandoff(
         cwd: effectiveCwd,
         allowWrite: effectiveAllowWrite,
         ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
+        ...(host.isHostFullAccess?.(owner) ? { hostFullAccess: true } : {}),
         timeoutMs: localCfg.timeoutSeconds * 1000,
         signal: runSignal,
         turnIndex: 1,

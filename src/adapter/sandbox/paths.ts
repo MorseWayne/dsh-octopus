@@ -56,6 +56,8 @@ export interface ProtectedRootOptions {
   readonly hostHome?: string | undefined;
   readonly agyStorageDir?: string | undefined;
   readonly accountHomes?: readonly (string | undefined)[] | undefined;
+  /** True when the owning DSH session explicitly grants `danger-full-access`. */
+  readonly hostFullAccess?: boolean | undefined;
 }
 
 function octopusStateDirs(stateDir?: string, hostHome = os.homedir()): string[] {
@@ -118,10 +120,6 @@ export const HOST_CREDENTIAL_DIR_RELS = [
   '.kube',
   '.docker',
   path.join('.config', 'gh'),
-  '.codex',
-  path.join('.local', 'share', 'opencode'),
-  '.gemini',
-  '.claude',
 ] as const;
 
 export const HOST_CREDENTIAL_FILE_RELS = [
@@ -136,17 +134,13 @@ export const HOST_CREDENTIAL_FILE_RELS = [
   '.profile',
 ] as const;
 
-/** Host-level credential and agent config directories beneath the user's HOME (or XDG_DATA_HOME). */
+/** Host-level standard system/cloud credential directories beneath the user's HOME. */
 export function hostCredentialDirs(hostHome = os.homedir()): string[] {
   const dirs: string[] = [];
   if (hostHome) {
     for (const rel of HOST_CREDENTIAL_DIR_RELS) {
       dirs.push(path.join(hostHome, rel));
     }
-  }
-  const xdgData = process.env.XDG_DATA_HOME?.trim();
-  if (xdgData) {
-    dirs.push(path.join(xdgData, 'opencode'));
   }
   return [...new Set(dirs.map(dir => path.resolve(dir)))];
 }

@@ -118,7 +118,7 @@ test('bwrap masks and external read fence cover storages/octopus/agy-acp and cus
   assert.equal(isProtectedExternalReadPath(join(octopusAgy, 'accounts.json')), true);
   assert.equal(isProtectedExternalReadPath(join(fakeHome, '.dsh', 'agy-acp', 'accounts.json')), true);
 
-  // Derived root for a non-default storageDir also atomically masks accounts container while re-exposing only activeAcct.
+  // Explicit non-default agyStorageDir also atomically masks accounts container while re-exposing only activeAcct.
   const customAgy = join(root, 'custom-store');
   const customActive = join(customAgy, 'accounts', 'active');
   const customSibling = join(customAgy, 'accounts', 'sibling');
@@ -129,6 +129,7 @@ test('bwrap masks and external read fence cover storages/octopus/agy-acp and cus
     workspaceRoot: ws,
     mode: 'read-only',
     hostHome: fakeHome,
+    agyStorageDir: customAgy,
     activeAccountHome: customActive,
   });
   assert.ok(customMasks.includes(join(customAgy, 'accounts')));

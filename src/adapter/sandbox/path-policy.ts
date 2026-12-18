@@ -345,27 +345,25 @@ export function classifyWorkspaceRoot(
 }
 
 /**
- * Checks whether a canonical absolute path hits a sensitive segment, protected credential
- * store, ancestor of an active credential store, system directory, or overly broad root
- * (such as `/`, `~`, or `~/.dsh` itself). Used for any read path outside `workspaceRoot`.
+ * Checks whether a canonical absolute path falls inside Octopus-managed multi-account credential
+ * stores or internal runtime containers (never ordinary host user directories).
  */
-export function isProtectedExternalReadPath(
+export function isPluginInternalProtectedPath(
   realPath: string,
   stateDirOrOptions?: string | ProtectedRootOptions,
-  extraOptions?: ProtectedRootOptions,
+  includeSessionContext = false,
 ): boolean {
   if (!realPath || realPath.includes('\0') || !path.isAbsolute(realPath)) return true;
-  const opts = toProtectedRootOptions(stateDirOrOptions, extraOptions);
+  const opts = toProtectedRootOptions(stateDirOrOptions);
   const effectiveStateDir = opts?.stateDir;
   const normalized = normalizePathCase(realPath);
-  const parsedRoot = normalizePathCase(path.parse(realPath).root);
-  if (!parsedRoot || normalized === parsedRoot || isCodexAccountPath(realPath, effectiveStateDir, true)) return true;
+  const homeRaw = opts?.hostHome ?? os.homedir();
 
-  // Check every path segment for sensitive files/directories (e.g. `.ssh`, `.env`, `.git`, private keys).
+  if (isCodexAccountPath(realPath, effectiveStateDir, false)) return true;
+  if (includeSessionContext && isSessionContextPath(realPath, effectiveStateDir)) return true;
+
   const rest = realPath.slice(path.parse(realPath).root.length);
   const segments = rest.split(/[\\/]+/).filter(Boolean);
-  if (segments.some(isSensitivePathSegment)) return true;
-  // Always block `.dsh/agy-acp` and `.dsh/storages/octopus/agy-acp` (managed accounts & OAuth tokens).
   for (let i = 0; i + 1 < segments.length; i++) {
     if (segments[i]!.toLowerCase() !== '.dsh') continue;
     if (segments[i + 1]!.toLowerCase() === 'agy-acp') return true;
@@ -373,37 +371,15 @@ export function isProtectedExternalReadPath(
       i + 3 < segments.length &&
       segments[i + 1]!.toLowerCase() === 'storages' &&
       segments[i + 2]!.toLowerCase() === 'octopus' &&
-      segments[i + 3]!.toLowerCase() === 'agy-acp'
+      (segments[i + 3]!.toLowerCase() === 'agy-acp' ||
+        (includeSessionContext && segments[i + 3]!.toLowerCase() === 'session-context'))
     ) return true;
   }
 
-  const customDshHome = process.env.DSH_HOME?.trim();
-  if (customDshHome) {
-    const resolvedDshHome = canonicalOrLexical(customDshHome);
-    if (normalized === normalizePathCase(resolvedDshHome)) return true;
-    if (isSubpathOf(realPath, canonicalOrLexical(path.join(customDshHome, 'agy-acp')))) return true;
-    if (isSubpathOf(realPath, canonicalOrLexical(path.join(customDshHome, 'storages', 'octopus', 'agy-acp')))) return true;
+  for (const container of exactProtectedContainerDirs(opts)) {
+    if (normalized === normalizePathCase(canonicalOrLexical(container))) return true;
   }
 
-  const homeRaw = opts?.hostHome ?? os.homedir();
-  if (homeRaw) {
-    const home = normalizePathCase(canonicalOrLexical(homeRaw));
-    // Forbid granting the entire home directory or the entire `~/.dsh` directory,
-    // while still permitting specific non-credential subdirs like `~/.dsh/skills/<name>`.
-    if (normalized === home) return true;
-    if (normalized === normalizePathCase(canonicalOrLexical(path.join(homeRaw, '.dsh')))) return true;
-
-    for (const subtree of [
-      path.join(homeRaw, '.dsh', 'agy-acp'),
-      path.join(homeRaw, '.dsh', 'storages', 'octopus', 'agy-acp'),
-      ...hostCredentialDirs(homeRaw),
-    ]) {
-      const resolvedSubtree = canonicalOrLexical(subtree);
-      if (isSubpathOf(realPath, resolvedSubtree)) return true;
-    }
-  }
-
-  // Block all AGY credential storage roots (default ~/.dsh, custom DSH_HOME, custom stateDir, agyStorageDir, and env override).
   for (const agyRoot of agyAccountRoots(effectiveStateDir, homeRaw, opts?.agyStorageDir)) {
     if (isSubpathOf(realPath, canonicalOrLexical(agyRoot))) return true;
   }
@@ -414,12 +390,55 @@ export function isProtectedExternalReadPath(
     }
   }
 
-  // Block custom AGY accounts store path and sibling accounts directory when overridden via env.
   const customAccountsFile = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim();
   if (customAccountsFile) {
     const resolvedFile = canonicalOrLexical(customAccountsFile);
     const resolvedAccountsDir = canonicalOrLexical(path.join(path.dirname(resolvedFile), 'accounts'));
     if (isSubpathOf(realPath, resolvedFile) || isSubpathOf(realPath, resolvedAccountsDir)) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a canonical absolute path hits a sensitive segment, protected credential
+ * store, ancestor of an active credential store, system directory, or overly broad root
+ * (such as `/`, `~`, or `~/.dsh` itself). Used for any read path outside `workspaceRoot`.
+ * When `hostFullAccess` is enabled, only Octopus internal multi-account/runtime stores are blocked.
+ */
+export function isProtectedExternalReadPath(
+  realPath: string,
+  stateDirOrOptions?: string | ProtectedRootOptions,
+  extraOptions?: ProtectedRootOptions,
+): boolean {
+  if (!realPath || realPath.includes('\0') || !path.isAbsolute(realPath)) return true;
+  const opts = toProtectedRootOptions(stateDirOrOptions, extraOptions);
+  if (opts?.hostFullAccess) {
+    return isPluginInternalProtectedPath(realPath, opts, false);
+  }
+  const effectiveStateDir = opts?.stateDir;
+  const normalized = normalizePathCase(realPath);
+  const parsedRoot = normalizePathCase(path.parse(realPath).root);
+  if (!parsedRoot || normalized === parsedRoot || isCodexAccountPath(realPath, effectiveStateDir, true)) return true;
+
+  // Check every path segment for sensitive files/directories (e.g. `.ssh`, `.env`, `.git`, private keys).
+  const rest = realPath.slice(path.parse(realPath).root.length);
+  const segments = rest.split(/[\\/]+/).filter(Boolean);
+  if (segments.some(isSensitivePathSegment)) return true;
+  if (isPluginInternalProtectedPath(realPath, opts, false)) return true;
+
+  const homeRaw = opts?.hostHome ?? os.homedir();
+  if (homeRaw) {
+    const home = normalizePathCase(canonicalOrLexical(homeRaw));
+    // Forbid granting the entire home directory or the entire `~/.dsh` directory,
+    // while still permitting specific non-credential subdirs like `~/.dsh/skills/<name>`.
+    if (normalized === home) return true;
+    if (normalized === normalizePathCase(canonicalOrLexical(path.join(homeRaw, '.dsh')))) return true;
+
+    for (const subtree of hostCredentialDirs(homeRaw)) {
+      const resolvedSubtree = canonicalOrLexical(subtree);
+      if (isSubpathOf(realPath, resolvedSubtree)) return true;
+    }
   }
 
   // Refuse granting any strict ancestor of an active credential store (excluding session-context so controlled
@@ -510,11 +529,12 @@ export function validateExplicitReadPaths(
     if (!st.isFile() && !st.isDirectory()) {
       throw new Error('read_paths entry must be a regular file or directory.');
     }
-    if (
-      isProtectedExternalReadPath(real, opts) ||
-      isSessionContextPath(real, opts?.stateDir) ||
-      isAncestorOfProtectedRoot(real, opts, true)
-    ) {
+    const blocked = opts?.hostFullAccess
+      ? isPluginInternalProtectedPath(real, opts, true)
+      : isProtectedExternalReadPath(real, opts) ||
+        isSessionContextPath(real, opts?.stateDir) ||
+        isAncestorOfProtectedRoot(real, opts, true);
+    if (blocked) {
       throw new Error('read_paths entry points to a protected, sensitive, or overly broad path and is not permitted.');
     }
     const key = normalizePathCase(real);
@@ -570,191 +590,4 @@ export function isSafeReadTarget(
     return true;
   }
   return isWithinAdditionalReadRoots(target, workspaceRoot, additionalReadRoots, stateDirOrOptions);
-}
-
-function splitRawSegments(raw: string): string[] {
-  return process.platform === 'win32' ? raw.split(/[\\/]+/) : raw.split(/\/+/);
-}
-
-function stripTrailingSeparators(raw: string): string {
-  if (raw.length <= 1) return raw;
-  return process.platform === 'win32' ? raw.replace(/[\\/]+$/, '') : raw.replace(/\/+$/, '');
-}
-
-function hasRawTraversalOrWhitespace(raw: string): boolean {
-  if (
-    raw.length === 0 ||
-    raw.trim() !== raw ||
-    /[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(raw)
-  ) {
-    return true;
-  }
-  return splitRawSegments(raw).includes('..');
-}
-
-/**
- * Fail-closed check for coordinator single-file access: requires a physical, non-symlink,
- * single-link regular file inside `workspaceRoot` with no sensitive or hidden segments
- * (except direct root `.github/workflows/*.ya?ml`) and outside all protected credential/context stores.
- */
-export function isPhysicalWorkspaceFile(
-  workspaceRoot: string,
-  targetPath: string,
-  options?: ProtectedRootOptions,
-): boolean {
-  if (
-    !workspaceRoot ||
-    typeof targetPath !== 'string' ||
-    hasRawTraversalOrWhitespace(targetPath) ||
-    targetPath.endsWith(path.sep) ||
-    targetPath.endsWith('/')
-  ) {
-    return false;
-  }
-  const resolvedRoot = path.resolve(workspaceRoot);
-  let realRoot: string;
-  try {
-    realRoot = realpathSync.native(resolvedRoot);
-  } catch {
-    return false;
-  }
-  const rootClass = classifyWorkspaceRoot(realRoot, { ...options, requirePhysical: true });
-  if (rootClass !== 'project' && rootClass !== 'coordination-root') {
-    return false;
-  }
-  let candidate: string;
-  if (path.isAbsolute(targetPath)) {
-    const normalized = path.normalize(targetPath);
-    if (normalized !== targetPath) return false;
-    if (resolvedRoot !== realRoot && (normalized === resolvedRoot || normalized.startsWith(resolvedRoot + path.sep))) {
-      candidate = realRoot + normalized.slice(resolvedRoot.length);
-    } else {
-      candidate = normalized;
-    }
-  } else {
-    candidate = path.resolve(realRoot, targetPath);
-  }
-  const rel = path.relative(realRoot, candidate);
-  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    return false;
-  }
-  const parts = rel.split(path.sep);
-  const workflow =
-    parts.length === 3 &&
-    parts[0] === '.github' &&
-    parts[1] === 'workflows' &&
-    /^[\w-][\w.-]*\.ya?ml$/.test(parts[2]!);
-  if (parts.some((part, i) => !part || part === '.' || part === '..' || isSensitivePathSegment(part) || (part.startsWith('.') && !(workflow && i === 0)))) {
-    return false;
-  }
-  let current = realRoot;
-  for (let i = 0; i < parts.length; i++) {
-    current = path.join(current, parts[i]!);
-    const expectFile = i === parts.length - 1;
-    let info: ReturnType<typeof lstatSync>;
-    try {
-      info = lstatSync(current);
-    } catch {
-      return false;
-    }
-    if (info.isSymbolicLink() || (expectFile ? !info.isFile() || info.nlink !== 1 : !info.isDirectory())) {
-      return false;
-    }
-  }
-  try {
-    if (realpathSync.native(current) !== current) return false;
-  } catch {
-    return false;
-  }
-  return !isCodexAccountPath(current, options?.stateDir) && !isInsideProtectedRoot(current, options);
-}
-
-/**
- * Fail-closed check for coordinator read-only workspace search (`glob` / `grep`):
- * validates the raw path the host actually uses (before any `..` folding or whitespace trimming),
- * forbids unscoped recursion on broad/coordination roots, rejects protected roots and any ancestor
- * of a protected root, and requires a physical non-symlink subtree inside `workspaceRoot`.
- */
-export function isPhysicalWorkspaceSearchPath(
-  workspaceRoot: string,
-  targetPath: string | undefined,
-  kind: 'glob' | 'grep',
-  options?: ProtectedRootOptions,
-): boolean {
-  if (!workspaceRoot || /[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(workspaceRoot)) return false;
-  const resolvedRoot = path.resolve(workspaceRoot);
-  let realRoot: string;
-  try {
-    realRoot = realpathSync.native(resolvedRoot);
-    if (!lstatSync(realRoot).isDirectory()) return false;
-  } catch {
-    return false;
-  }
-  const rootClass = classifyWorkspaceRoot(realRoot, { ...options, requirePhysical: true });
-  if (rootClass !== 'project' && rootClass !== 'coordination-root') return false;
-  if (isCodexAccountPath(realRoot, options?.stateDir)) return false;
-
-  if (targetPath === undefined) {
-    return rootClass === 'project';
-  }
-  if (typeof targetPath !== 'string' || hasRawTraversalOrWhitespace(targetPath)) return false;
-
-  const stripped = stripTrailingSeparators(targetPath);
-  if (!stripped) return false;
-
-  let candidate: string;
-  if (path.isAbsolute(stripped)) {
-    const normalized = path.normalize(stripped);
-    if (normalized !== stripped) return false;
-    if (resolvedRoot !== realRoot && (normalized === resolvedRoot || normalized.startsWith(resolvedRoot + path.sep))) {
-      candidate = realRoot + normalized.slice(resolvedRoot.length);
-    } else {
-      candidate = normalized;
-    }
-  } else {
-    candidate = path.resolve(realRoot, stripped);
-  }
-  const rel = path.relative(realRoot, candidate);
-  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
-  if (!rel || rel === '.') {
-    return rootClass === 'project';
-  }
-
-  const parts = rel.split(path.sep);
-  const allowGithub =
-    parts[0] === '.github' &&
-    (parts.length === 1 || (parts[1] === 'workflows' && (parts.length === 2 || (parts.length === 3 && /^[\w-][\w.-]*\.ya?ml$/.test(parts[2]!)))));
-  if (parts.some((part, i) => !part || part === '.' || part === '..' || isSensitivePathSegment(part) || (part.startsWith('.') && !(allowGithub && i === 0)))) {
-    return false;
-  }
-
-  let current = realRoot;
-  for (let i = 0; i < parts.length; i++) {
-    current = path.join(current, parts[i]!);
-    const isLast = i === parts.length - 1;
-    let info: ReturnType<typeof lstatSync>;
-    try {
-      info = lstatSync(current);
-    } catch {
-      return false;
-    }
-    if (info.isSymbolicLink()) return false;
-    if (!isLast) {
-      if (!info.isDirectory()) return false;
-    } else if (kind === 'glob') {
-      if (!info.isDirectory()) return false;
-    } else {
-      if (!info.isDirectory() && !(info.isFile() && info.nlink === 1)) return false;
-    }
-  }
-  try {
-    if (realpathSync.native(current) !== current) return false;
-  } catch {
-    return false;
-  }
-  return (
-    !isCodexAccountPath(current, options?.stateDir) &&
-    !isInsideProtectedRoot(current, options) &&
-    !isAncestorOfProtectedRoot(current, options)
-  );
 }

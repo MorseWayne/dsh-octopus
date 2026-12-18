@@ -351,13 +351,25 @@ export class LocalAgentTools {
     }
   }
 
-  private protectedRootOptions(): ProtectedRootOptions {
+  private isHostFullAccess(owner?: Agent): boolean {
+    if (!owner) return false;
+    return (owner.ctx ?? this.ctx).get?.('sandboxPolicy')?.resolve({ session: owner.session })?.mode === 'danger-full-access';
+  }
+
+  private protectedRootOptions(owner?: Agent): ProtectedRootOptions {
     const provided = this.protectedRootsProvider?.() ??
-      (this.ctx.get('octopusProtectedRoots') as (() => ProtectedRootOptions) | undefined)?.();
-    if (!provided) return this.stateDir ? { stateDir: this.stateDir } : {};
+      (this.ctx.get?.('octopusProtectedRoots') as (() => ProtectedRootOptions) | undefined)?.();
+    const hostFullAccess = this.isHostFullAccess(owner);
+    if (!provided) {
+      return {
+        ...(this.stateDir ? { stateDir: this.stateDir } : {}),
+        ...(hostFullAccess ? { hostFullAccess: true } : {}),
+      };
+    }
     return {
       ...(this.stateDir && !provided.stateDir ? { stateDir: this.stateDir } : {}),
       ...provided,
+      ...(hostFullAccess ? { hostFullAccess: true } : {}),
     };
   }
 
@@ -459,7 +471,7 @@ export class LocalAgentTools {
     if (!this.access.root(owner) || (owner.session?.id && owner.session.id !== owner.id) ||
         (this.ctx.agents?.get && this.ctx.agents.get(owner.id) !== owner))
       throw new PreparationRefused('The owning session changed.');
-    if (this.ctx.get('workingDirectory')?.host?.(owner.session))
+    if (this.ctx.get?.('workingDirectory')?.host?.(owner.session))
       throw new PreparationRefused('Local delegation requires a local session workspace.');
     const opts = this.protectedRootOptions();
     const parentRoot = resolveWorkingDirectory(this.ctx, owner);
@@ -467,7 +479,7 @@ export class LocalAgentTools {
         classifyWorkspaceRoot(resolve(parentRoot), { ...opts, requirePhysical: false }) === 'coordination-root') {
       this.checkBroadParentSubproject(parentRoot, workspace, opts);
     }
-    const policy = (owner.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: owner.session });
+    const policy = (owner.ctx ?? this.ctx).get?.('sandboxPolicy')?.resolve({ session: owner.session });
     if (this.coordinator(owner) && boundary !== 'read-only') {
       if (boundary !== 'worktree') throw new PreparationRefused('Coordinator edits require an isolated worktree.');
       if (!policy || coordinatorPlanning(this.ctx, owner)) throw new PreparationRefused('Only read-only delegation is available until the plan and workspace permit edits.');
@@ -868,7 +880,7 @@ export class LocalAgentTools {
       const explicit = explicitReadPaths ?? [];
       const skillRoots = bridge?.skillReadRoots ?? [];
       const hostContextRoots = mountableContextDir ? [mountableContextDir] : [];
-      const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots, ...hostContextRoots], cwd, 80, this.protectedRootOptions());
+      const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots, ...hostContextRoots], cwd, 80, this.protectedRootOptions(owner));
       // Only discovered skill/context roots are optional. A requested root must still resolve to the validated path.
       if (explicit.some((path, i) => path !== additionalReadRoots[i]))
         throw new PreparationRefused('Additional read paths changed during preflight.');
@@ -1271,6 +1283,7 @@ export class LocalAgentTools {
       cwd: effectiveCwd,
       allowWrite: effectiveAllowWrite,
       ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
+      ...(this.isHostFullAccess(owner) ? { hostFullAccess: true } : {}),
       timeoutMs: localCfg.timeoutSeconds * 1000,
       signal: runSignal,
       ...(existing.threadId ? { resumeThreadId: existing.threadId } : {}),
@@ -1365,7 +1378,7 @@ export class LocalAgentTools {
         }
         const worktree = recreated ?? run.worktree;
         const cwd = worktree?.path ?? plan.cwd;
-        const readPaths = options.readPaths?.length ? parseExplicitReadPaths(options.readPaths, cwd, this.protectedRootOptions()) : [];
+        const readPaths = options.readPaths?.length ? parseExplicitReadPaths(options.readPaths, cwd, this.protectedRootOptions(owner)) : [];
         if (worktree) {
           await verifyManagedWorktree(worktree);
           if (worktree.openCodeNative) await validateNativeCheckout(worktree, signal);
@@ -1536,6 +1549,7 @@ export class LocalAgentTools {
         this.resolveCodexFastOptions(agent, localCfg, status, model, accountId),
       agyTerminalOptions: (agent: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig, inWorktree: boolean) =>
         this.agyTerminalOptions(agent, owner, localCfg, inWorktree),
+      isHostFullAccess: (owner?: Agent) => this.isHostFullAccess(owner),
       launchManagedTurn: (owner: Agent | undefined, runId: string, turn: number, notify: boolean, execute: (signal: AbortSignal) => Promise<CompletedLocalTurn>) =>
         this.launchManagedTurn(owner, runId, turn, notify, execute),
       withTurnCapabilityBridge: <T>(
@@ -1982,7 +1996,7 @@ export class LocalAgentTools {
     if (inspectedTarget) this.checkWorkspace(inspectedTarget.worktree.path, true);
     this.checkWorkspace(inspectedTarget?.worktree.repoRoot ?? baseCwd, true);
     this.checkParent(caller, writeBoundary, inspectedTarget?.worktree.repoRoot ?? baseCwd);
-    const explicitReadPaths = routeArgs.readPaths?.length ? parseExplicitReadPaths(routeArgs.readPaths, baseCwd, this.protectedRootOptions()) : [];
+    const explicitReadPaths = routeArgs.readPaths?.length ? parseExplicitReadPaths(routeArgs.readPaths, baseCwd, this.protectedRootOptions(caller)) : [];
     const contextInput = {
       ...(routeArgs.context ? { context: routeArgs.context } : {}),
       ...(routeArgs.focusFiles?.length ? { focusFiles: routeArgs.focusFiles } : {}),
@@ -2271,6 +2285,7 @@ export class LocalAgentTools {
           cwd: effectiveCwd,
           allowWrite: effectiveAllowWrite,
           ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
+          ...(this.isHostFullAccess(caller) ? { hostFullAccess: true } : {}),
           timeoutMs: localCfg.timeoutSeconds * 1000,
           signal: runSignal,
           turnIndex: 1,
@@ -2506,7 +2521,7 @@ export class LocalAgentTools {
       maintenance: this.maintenance,
       coverage: this.coverage,
       stateDir: this.stateDir,
-      protectedRoots: () => this.protectedRootOptions(),
+      protectedRoots: owner => this.protectedRootOptions(owner),
       lifetime: this.lifetime,
       uiRootHandles: this.uiRootHandles,
       config: () => this.access.config(),

@@ -88,3 +88,81 @@ test('buildDelegatedBwrapMaskArgs hides host credentials, sibling accounts, and 
   assert.equal(run.status, 0, run.stderr || run.stdout);
   assert.match(run.stdout, /KERNEL_MASKS_OK/);
 });
+
+test('real bwrap leaves host ~/.codex visible in restricted mode (Plan B) and unmasks host credentials under hostFullAccess while keeping read-only write boundary and plugin account isolation', { skip: !bwrapUsable }, t => {
+  const base = mkdtempSync(join(process.cwd(), '.bwrap-full-access-test-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const fakeHome = join(base, 'home');
+  const stateDir = join(fakeHome, '.dsh', 'storages', 'octopus');
+  const codexSessions = join(fakeHome, '.codex', 'sessions');
+  const hostSsh = join(fakeHome, '.ssh');
+  const managedCodexAcct = join(stateDir, 'codex-accounts', 'acct-1');
+  const worktree = join(base, 'worktree');
+  for (const dir of [codexSessions, hostSsh, managedCodexAcct, worktree]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  const sessionFile = join(codexSessions, 'rollout.jsonl');
+  const sshFile = join(hostSsh, 'id_ed25519');
+  const managedFile = join(managedCodexAcct, 'auth.json');
+  const envFile = join(worktree, '.env');
+  writeFileSync(sessionFile, 'SESSION_DATA');
+  writeFileSync(sshFile, 'HOST_SSH_DATA');
+  writeFileSync(managedFile, 'MANAGED_SECRET');
+  writeFileSync(envFile, 'ENV_SECRET=1');
+
+  // 1) Restricted mode (Plan B): ~/.codex is visible, while ~/.ssh, .env, and managed codex-accounts remain masked.
+  const restrictedMasks = buildDelegatedBwrapMaskArgs({
+    workspaceRoot: worktree,
+    mode: 'read-only',
+    stateDir,
+    hostHome: fakeHome,
+    executablePath: process.execPath,
+    privateTmpRoot: '/tmp',
+  });
+  const restrictedScript = `
+    import fs from 'node:fs';
+    import assert from 'node:assert/strict';
+    assert.equal(fs.readFileSync(${JSON.stringify(sessionFile)}, 'utf8'), 'SESSION_DATA');
+    assert.deepEqual(fs.readdirSync(${JSON.stringify(hostSsh)}), []);
+    assert.deepEqual(fs.readdirSync(${JSON.stringify(join(stateDir, 'codex-accounts'))}), []);
+    assert.equal(fs.readFileSync(${JSON.stringify(envFile)}, 'utf8'), '');
+    assert.throws(() => fs.writeFileSync(${JSON.stringify(join(worktree, 'w.txt'))}, 'x'), err => ['EROFS', 'EACCES'].includes(err.code));
+    console.log('RESTRICTED_PLAN_B_OK');
+  `;
+  const r1 = spawnSync(
+    'bwrap',
+    ['--ro-bind', '/', '/', '--dev', '/dev', '--tmpfs', '/tmp', ...restrictedMasks, '--chdir', worktree, '--', process.execPath, '--input-type=module', '-e', restrictedScript],
+    { encoding: 'utf8' },
+  );
+  assert.equal(r1.status, 0, r1.stderr || r1.stdout);
+  assert.match(r1.stdout, /RESTRICTED_PLAN_B_OK/);
+
+  // 2) Full-access mode (hostFullAccess: true): host ~/.codex, ~/.ssh, and .env are all readable,
+  // while the read-only write boundary and plugin-managed codex-accounts isolation stay kernel-enforced.
+  const fullAccessMasks = buildDelegatedBwrapMaskArgs({
+    workspaceRoot: worktree,
+    mode: 'read-only',
+    stateDir,
+    hostHome: fakeHome,
+    executablePath: process.execPath,
+    privateTmpRoot: '/tmp',
+    hostFullAccess: true,
+  });
+  const fullAccessScript = `
+    import fs from 'node:fs';
+    import assert from 'node:assert/strict';
+    assert.equal(fs.readFileSync(${JSON.stringify(sessionFile)}, 'utf8'), 'SESSION_DATA');
+    assert.equal(fs.readFileSync(${JSON.stringify(sshFile)}, 'utf8'), 'HOST_SSH_DATA');
+    assert.equal(fs.readFileSync(${JSON.stringify(envFile)}, 'utf8'), 'ENV_SECRET=1');
+    assert.deepEqual(fs.readdirSync(${JSON.stringify(join(stateDir, 'codex-accounts'))}), []);
+    assert.throws(() => fs.writeFileSync(${JSON.stringify(join(worktree, 'w.txt'))}, 'x'), err => ['EROFS', 'EACCES'].includes(err.code));
+    console.log('FULL_ACCESS_BWRAP_OK');
+  `;
+  const r2 = spawnSync(
+    'bwrap',
+    ['--ro-bind', '/', '/', '--dev', '/dev', '--tmpfs', '/tmp', ...fullAccessMasks, '--chdir', worktree, '--', process.execPath, '--input-type=module', '-e', fullAccessScript],
+    { encoding: 'utf8' },
+  );
+  assert.equal(r2.status, 0, r2.stderr || r2.stdout);
+  assert.match(r2.stdout, /FULL_ACCESS_BWRAP_OK/);
+});

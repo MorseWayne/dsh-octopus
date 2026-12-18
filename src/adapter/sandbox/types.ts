@@ -33,6 +33,8 @@ export interface DelegatedBwrapMaskOptions {
   privateTmpRoot?: string | undefined;
   /** Recursive workspace scan to mask `.env*` files inside confined bwrap runs (default: true; set false to opt out). */
   maskWorkspaceEnv?: boolean | undefined;
+  /** True when the owning DSH session explicitly grants `danger-full-access` (disables host credential/env masking while preserving write boundaries and Octopus internal multi-account isolation). */
+  hostFullAccess?: boolean | undefined;
 }
 
 export interface CoordinatorBwrapMaskOptions {
@@ -77,6 +79,8 @@ export interface ConfinementSpec {
   readonly gitWritePolicy?: GitWritePolicy | undefined;
   /** Reserved for future egress proxy integration; V1 supports `'inherit'` and `'none'` (Linux bwrap). */
   readonly network?: 'inherit' | 'none' | undefined;
+  /** True when the owning DSH session explicitly grants `danger-full-access`. */
+  readonly hostFullAccess?: boolean | undefined;
 }
 
 export interface ConfinedLaunch {

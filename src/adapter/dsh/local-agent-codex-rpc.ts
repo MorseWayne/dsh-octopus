@@ -512,6 +512,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
         ...(activeHome ? { activeAccountHome: activeHome } : {}),
         ...(writableRoots.length ? { engineWritableRoots: writableRoots } : {}),
         ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
+        ...(req.hostFullAccess ? { hostFullAccess: true } : {}),
         executablePath: req.command,
         gitWritePolicy: 'safe-commit',
       },

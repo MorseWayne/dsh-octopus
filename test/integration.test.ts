@@ -32,7 +32,8 @@ async function setup(t,rule?,unavailable=[],fail=false,legacy=false){
       ...(live?{}:{unavailableReason:'missing-executable'}),models:live?[{id:model,label:model,efforts:['high','low']}]:[]}},
     async executeTurn(req){calls.push(req);if(fail)throw Error('executor stopped');return {durationMs:5,response:'mock ok',threadId:'fixture-'+id}}
  })));
- const router = new TeamRouter(h.ctx,{routing:createVolatile(cfg),stateDir:join(h.directory,'state')},{adapterRegistry:registry});
+ const stateDir = await h.tempDir('dsh-octopus-int-state-');
+ const router = new TeamRouter(h.ctx,{routing:createVolatile(cfg),stateDir},{adapterRegistry:registry});
  t.after(async()=>{await router.stop();await h.close()});
  await router.start();
  const root=await h.lead('root');
@@ -155,7 +156,7 @@ test('DSH Team mode remains the host’s own choice; native tools coexist withou
  const native=h.ctx.tools.get('subagent',root);
  assert.ok(native);
  const octopus=await import('../src/index.ts');
- h.routerFiber=await h.ctx.plugin(octopus,{stateDir:join(h.directory,'octo')}).await();
+ h.routerFiber=await h.ctx.plugin(octopus,{stateDir:await h.tempDir('dsh-octopus-coexist-state-')}).await();
  t.after(()=>h.close());
  for(const enabled of [true,false,true]){
   await h.ctx.agentTeams.setEnabled(root,enabled,h.signals.signal);

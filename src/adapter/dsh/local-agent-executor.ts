@@ -79,6 +79,8 @@ export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, Nat
   allowWrite: boolean;
   /** Additional canonical read-only files/directories outside `cwd` permitted for this turn. */
   additionalReadRoots?: readonly string[];
+  /** True when the owning DSH session explicitly grants `danger-full-access`. */
+  hostFullAccess?: boolean;
   agyPermissionReview?: boolean;
   agyLiveTerminalPolicy?: LiveTerminalPolicy;
   timeoutMs: number;

@@ -20,7 +20,6 @@ import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig, DEFAULT_LOCAL_EXECUTION } from '../src/core/local-agents.ts';
 import * as coordinatorPreset from '../src/adapter/dsh/coordinator-preset.ts';
 import { apply as mount, coordinatorPlanning, sessionMode } from '../src/adapter/dsh/coordinator-preset.ts';
-import { isPhysicalWorkspaceFile } from '../src/adapter/sandbox/path-policy.ts';
 import { shellArgs, shellFixture, shells } from './coordinator-shell.ts';
 import { NativeHarness } from './helpers.ts';
 
@@ -265,7 +264,7 @@ test('shell guards reject child sessions, nested executions and remote hosts bef
   assert.deepEqual(executed, []);
 });
 
-test('coordinator DSH read guard enforces physical workspace files without aborting sibling reads', async t => {
+test('coordinator delegates read and search boundaries to host DSH file tools without custom path rejections', async t => {
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { ctx } = h;
@@ -284,31 +283,12 @@ test('coordinator DSH read guard enforces physical workspace files without abort
   const outside = join(externalRoot, 'client.js');
   writeFileSync(outside, 'external');
   const srcFile = join(cwd, 'src', 'primitives.tsx');
-  const workflowYml = join(cwd, '.github', 'workflows', 'ci.yml');
-  const workflowYaml = join(cwd, '.github', 'workflows', 'build.test.yaml');
-  for (const target of [srcFile, workflowYml, workflowYaml]) {
+  const dotFile = join(cwd, '.eslintrc.json');
+  for (const target of [srcFile, dotFile]) {
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, 'ok');
   }
-  const blockedRelPaths = [
-    '.github/config.yml',
-    '.github/workflows/.hidden.yml',
-    '.github/workflows/ci.yaml.bak',
-    '.github/workflows/sub/ci.yml',
-    'sub/.github/workflows/ci.yml',
-    '.config/ci.yml',
-    'id_rsa',
-    '.env',
-  ];
-  for (const rel of blockedRelPaths) {
-    mkdirSync(dirname(join(cwd, rel)), { recursive: true });
-    writeFileSync(join(cwd, rel), 'secret');
-  }
-  linkSync(outside, join(cwd, '.github', 'workflows', 'hard.yml'));
-  symlinkSync(outside, join(cwd, '.github', 'workflows', 'link.yml'));
   symlinkSync(srcFile, join(cwd, 'link.tsx'));
-  symlinkSync(join(cwd, 'absent'), join(cwd, 'dangling'));
-  symlinkSync(join(cwd, '.github', 'workflows'), join(cwd, 'alias'));
 
   const readCalls: string[] = [];
   ctx.tools.register(defineTool({
@@ -325,11 +305,23 @@ test('coordinator DSH read guard enforces physical workspace files without abort
       return `content:${p}`;
     },
   }));
+  const searchCalls: string[] = [];
+  for (const name of ['glob', 'grep'] as const) {
+    ctx.tools.register(defineTool({
+      name,
+      description: name,
+      parameters: { path: { type: 'string' }, pattern: { type: 'string' } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      execute: async args => {
+        searchCalls.push(`${name}:${String((args as { path?: string }).path ?? '.')}`);
+        return 'ok';
+      },
+    }));
+  }
   const toolStep = ToolStep.capture(ctx.tools, owner);
   assert.ok(toolStep.declarations.some(tool => tool.name === 'read'));
 
-  // Parallel batch mixing an out-of-workspace read and a valid workspace read:
-  // the blocked read returns a soft tool error while the sibling succeeds.
+  // External paths, dotfiles, symlinks, and searches pass through directly to the host DSH tool pipeline.
   const batch = await ctx.tools.execute({
     agent: owner,
     signal,
@@ -337,53 +329,17 @@ test('coordinator DSH read guard enforces physical workspace files without abort
     calls: [
       { type: 'tool-call', id: ToolCallId('r-out'), name: 'read', arguments: JSON.stringify({ file_path: outside }) },
       { type: 'tool-call', id: ToolCallId('r-ok-abs'), name: 'read', arguments: JSON.stringify({ file_path: srcFile }) },
-      { type: 'tool-call', id: ToolCallId('r-ok-rel'), name: 'read', arguments: JSON.stringify({ path: 'src/primitives.tsx' }) },
-      { type: 'tool-call', id: ToolCallId('r-wf-1'), name: 'read', arguments: JSON.stringify({ file_path: workflowYml }) },
-      { type: 'tool-call', id: ToolCallId('r-wf-2'), name: 'read', arguments: JSON.stringify({ path: '.github/workflows/build.test.yaml' }) },
+      { type: 'tool-call', id: ToolCallId('r-dot'), name: 'read', arguments: JSON.stringify({ path: '.eslintrc.json' }) },
+      { type: 'tool-call', id: ToolCallId('r-link'), name: 'read', arguments: JSON.stringify({ path: 'link.tsx' }) },
+      { type: 'tool-call', id: ToolCallId('g-out'), name: 'glob', arguments: JSON.stringify({ path: externalRoot, pattern: '*.js' }) },
+      { type: 'tool-call', id: ToolCallId('gr-out'), name: 'grep', arguments: JSON.stringify({ path: externalRoot, pattern: 'external' }) },
     ],
   });
-  assert.equal(batch.results[0]!.result.isError, true);
-  assert.match(batch.results[0]!.result.error.message, /Only individual project files are available here/);
-  for (let i = 1; i <= 4; i++) {
-    assert.equal(batch.results[i]!.result.isError, false);
+  for (const item of batch.results) {
+    assert.equal(item.result.isError, false);
   }
-  assert.deepEqual(readCalls, [srcFile, 'src/primitives.tsx', workflowYml, '.github/workflows/build.test.yaml']);
-
-  // Dual path arguments where one is unsafe must also be rejected.
-  const dualBatch = await ctx.tools.execute({
-    agent: owner,
-    signal,
-    toolStep,
-    calls: [{ type: 'tool-call', id: ToolCallId('r-dual'), name: 'read', arguments: JSON.stringify({ file_path: srcFile, path: outside }) }],
-  });
-  assert.equal(dualBatch.results[0]!.result.isError, true);
-
-  // All unsafe, hidden, symlinked, hardlinked, missing, unnormalized, or codex-store paths stay blocked.
-  const blockedTargets = [
-    ...blockedRelPaths.map(p => join(cwd, p)),
-    join(cwd, 'alias', 'ci.yml'),
-    join(cwd, 'link.tsx'),
-    join(cwd, 'dangling'),
-    join(cwd, '.github', 'workflows', 'hard.yml'),
-    join(cwd, '.github', 'workflows', 'link.yml'),
-    join(cwd, 'nonexistent', 'child.ts'),
-    join(cwd, 'missing.txt'),
-    join(cwd, 'src'),
-    outside,
-    srcFile + '/',
-    srcFile + '\n',
-    cwd + '/src/../src/primitives.tsx',
-    cwd + '//src/primitives.tsx',
-  ];
-  for (const target of blockedTargets) {
-    assert.equal(isPhysicalWorkspaceFile(cwd, target), false, target);
-  }
-
-  const accountWorkspace = join(externalRoot, '.dsh', 'storages', 'octopus', 'codex-accounts', 'account');
-  mkdirSync(accountWorkspace, { recursive: true });
-  writeFileSync(join(accountWorkspace, 'secret.json'), 'secret');
-  assert.equal(isPhysicalWorkspaceFile(accountWorkspace, join(accountWorkspace, 'secret.json')), false);
-  assert.equal(isPhysicalWorkspaceFile(accountWorkspace, 'secret.json'), false);
+  assert.deepEqual(readCalls, [outside, srcFile, '.eslintrc.json', 'link.tsx']);
+  assert.deepEqual(searchCalls, [`glob:${externalRoot}`, `grep:${externalRoot}`]);
 });
 
 test('coordinator system-prompt governance scopes identity, tool visibility, withdrawal, and DSH dev context', async t => {

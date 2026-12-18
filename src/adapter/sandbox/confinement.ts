@@ -111,6 +111,7 @@ function accountMaskOptions(spec: ConfinementSpec) {
     executablePath: spec.executablePath,
     additionalWritableRoots: spec.engineWritableRoots,
     additionalReadRoots: spec.additionalReadRoots,
+    ...(spec.hostFullAccess ? { hostFullAccess: true } : {}),
   };
 }
 

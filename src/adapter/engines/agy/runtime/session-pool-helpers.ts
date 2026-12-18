@@ -42,6 +42,7 @@ export interface DelegatedPermissions {
   bridgeServerName?: string
   bridgeTools?: readonly string[] | undefined
   additionalReadRoots?: readonly string[] | undefined
+  hostFullAccess?: boolean | undefined
 }
 
 export interface DelegatedTurnOptions extends DelegatedPermissions {

@@ -219,7 +219,10 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
       masked.add(store);
       continue;
     }
-    if (visible.some(p => p === store || isSubpath(p, store)) || readable.some(p => isSubpath(store, p))) {
+    if (
+      visible.some(p => p === store || isSubpath(p, store)) ||
+      (!options.hostFullAccess && readable.some(p => isSubpath(store, p)))
+    ) {
       throw new Error('Agent launch path overlaps protected Codex account storage');
     }
     if (tmp && isSubpath(store, tmp) && !visible.some(p => isSubpath(p, tmp) && isSubpath(store, p))) {
@@ -314,9 +317,6 @@ export function buildCoordinatorBwrapMaskArgs(options: CoordinatorBwrapMaskOptio
   if (hostHome) {
     for (const rel of HOST_CREDENTIAL_DIR_RELS) hostCredDirCandidates.add(path.join(hostHome, rel));
   }
-  if (process.env.XDG_DATA_HOME?.trim()) {
-    hostCredDirCandidates.add(path.join(process.env.XDG_DATA_HOME.trim(), 'opencode'));
-  }
 
   const dirTargets: string[] = [];
   const fileTargets: string[] = [];
@@ -406,7 +406,8 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
   const readRootOverlapsProtected = (realProtected: string, allowedSubtree?: string | null) =>
     realReadRoots.some(r => {
       if (allowedSubtree && isWithinDirectory(r, allowedSubtree)) return false;
-      return r === realProtected || isSubpath(r, realProtected) || isSubpath(realProtected, r);
+      if (r === realProtected || isSubpath(r, realProtected)) return true;
+      return !options.hostFullAccess && isSubpath(realProtected, r);
     });
 
   const hiddenByPrivateTmp = (realTarget: string) =>
@@ -511,11 +512,10 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
   };
 
   const hostHome = canonicalIfExists(options.hostHome ?? os.homedir());
-  if (hostHome) {
+  if (hostHome && !options.hostFullAccess) {
     for (const rel of HOST_CREDENTIAL_DIR_RELS) maskEntry(path.join(hostHome, rel), 'dir', true);
     for (const rel of HOST_CREDENTIAL_FILE_RELS) maskEntry(path.join(hostHome, rel), 'file', true);
   }
-  if (process.env.XDG_DATA_HOME) maskEntry(path.join(process.env.XDG_DATA_HOME, 'opencode'), 'dir', true);
   const agyRoots = new Set(agyAccountRoots(options.stateDir, hostHome ?? os.homedir(), options.agyStorageDir));
   for (const agyRoot of agyRoots) {
     maskAgyRoot(agyRoot);
@@ -573,7 +573,8 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
     if (options.mode === 'workspace-write') {
       protectReadOnly(path.join(realWorkspace, '.git'));
     }
-    if (options.maskWorkspaceEnv !== false) {
+    const maskWorkspaceSensitive = !options.hostFullAccess && options.maskWorkspaceEnv !== false;
+    if (maskWorkspaceSensitive || options.mode === 'workspace-write') {
       let remaining = MAX_WORKSPACE_MASK_ENTRIES;
       const scanWorkspace = (dir: string, depth: number) => {
         if (depth > MAX_WORKSPACE_MASK_DEPTH || remaining <= 0) return;
@@ -590,7 +591,7 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
             if (options.mode === 'workspace-write') protectReadOnly(fullPath);
             continue;
           }
-          if (isSensitivePathSegment(entry.name)) {
+          if (maskWorkspaceSensitive && isSensitivePathSegment(entry.name)) {
             maskEntry(fullPath);
             continue;
           }

@@ -145,6 +145,10 @@ export async function runAcpDelegatedTurn(
           bridgeServerName: input.bridgeServerName,
           bridgeTools: input.bridgeTools,
           stateDir: launch.confinement.stateDir,
+          agyStorageDir: launch.confinement.agyStorageDir,
+          accountHomes: launch.confinement.accountHomes,
+          hostHome: launch.confinement.hostHome,
+          ...(input.hostFullAccess ? { hostFullAccess: true } : {}),
         });
         if (decision.denied) {
           denialCount += 1;

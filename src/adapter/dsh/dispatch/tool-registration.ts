@@ -117,7 +117,7 @@ export interface ToolRegistrationHost {
   readonly maintenance: LocalAgentWorktreeMaintenance;
   readonly coverage: HostToolCoverage | undefined;
   readonly stateDir: string | undefined;
-  readonly protectedRoots?: (() => ProtectedRootOptions) | undefined;
+  readonly protectedRoots?: ((owner?: Agent) => ProtectedRootOptions) | undefined;
   readonly lifetime: AbortController;
   readonly uiRootHandles: Set<{ dispose(): Promise<void> }>;
   config(): RoutingConfig;
@@ -1091,7 +1091,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
             throw new PreparationRefused(existing.agent === 'opencode' ? openCodeMessage('opencode_workspace') : 'Resume requires the original workspace.');
         }
         const resumeBaseCwd = existing.cwd ?? resolveWorkingDirectory(host.ctx, caller);
-        const protectedOpts = host.protectedRoots?.() ?? host.stateDir;
+        const protectedOpts = host.protectedRoots?.(caller) ?? host.stateDir;
         const resumeReadPaths = parseExplicitReadPaths(rawReadPaths, resumeBaseCwd, protectedOpts);
         const resumeImages = loadImagePathsAsAttachments(rawImagePaths, resumeBaseCwd, 0, protectedOpts);
 
@@ -1189,7 +1189,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       }
 
       const freshBaseCwd = resolve(resolveWorkingDirectory(host.ctx, caller), typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : '.');
-      const protectedOpts = host.protectedRoots?.() ?? host.stateDir;
+      const protectedOpts = host.protectedRoots?.(caller) ?? host.stateDir;
       const freshReadPaths = parseExplicitReadPaths(rawReadPaths, freshBaseCwd, protectedOpts);
       const freshImages = loadImagePathsAsAttachments(rawImagePaths, freshBaseCwd, 0, protectedOpts);
 

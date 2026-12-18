@@ -251,6 +251,7 @@ export async function executeCodexTurn(
       ...(confinement && { confinement }),
       ...(request.runId && { runId: request.runId }),
       ...(request.additionalReadRoots?.length && { additionalReadRoots: request.additionalReadRoots }),
+      ...(request.hostFullAccess && { hostFullAccess: true }),
       ...(request.nativeStorage && { nativeStorage: request.nativeStorage }),
       ...(request.inheritHostConfig !== undefined && { inheritHostConfig: request.inheritHostConfig }),
       ...(request.stateDir && { stateDir: request.stateDir }),

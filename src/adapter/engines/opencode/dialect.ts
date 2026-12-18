@@ -445,6 +445,7 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
           activeAccountHome: dataDir,
           executablePath: options.command,
           ...(readRoots.length ? { additionalReadRoots: readRoots } : {}),
+          ...(input.hostFullAccess ? { hostFullAccess: true } : {}),
           stateDir: options.stateDir,
           gitWritePolicy: 'safe-commit',
         },

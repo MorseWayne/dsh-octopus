@@ -37,6 +37,8 @@ import {
 export interface DelegatedRunnerHost {
   readonly accountProvider: AccountProvider
   readonly stateDir?: string | undefined
+  readonly agyStorageDir?: string | undefined
+  readonly accountHomes?: () => readonly string[]
   readonly lifetimeSignal: AbortSignal
   getConfig(): PluginConfig
   resolveBin(): string | null
@@ -51,7 +53,12 @@ export interface DelegatedRunnerHost {
     env: NodeJS.ProcessEnv | undefined,
     signal: AbortSignal,
     onPermission: (req: RequestPermissionParams) => Promise<RequestPermissionResult>,
-    delegated?: { bin: string; validate(): FilePolicy; additionalReadRoots?: readonly string[] | undefined },
+    delegated?: {
+      bin: string
+      validate(): FilePolicy
+      additionalReadRoots?: readonly string[] | undefined
+      hostFullAccess?: boolean | undefined
+    },
   ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void> }>
   selectAdvertisedModel(
     client: AcpClient,
@@ -150,6 +157,9 @@ export async function runAgyDelegatedPrompt(
           bridgeServerName: options.bridgeServerName,
           bridgeTools: options.bridgeTools,
           stateDir: host.stateDir,
+          agyStorageDir: host.agyStorageDir,
+          accountHomes: host.accountHomes?.(),
+          ...(options.hostFullAccess ? { hostFullAccess: true } : {}),
         })
       } catch {
         local.abort()
@@ -175,6 +185,7 @@ export async function runAgyDelegatedPrompt(
       bin,
       validate,
       additionalReadRoots: options.additionalReadRoots,
+      ...(options.hostFullAccess ? { hostFullAccess: true } : {}),
     })
     client = launched.client
     closed = launched.closed

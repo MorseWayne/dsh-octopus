@@ -361,6 +361,7 @@ export function createGenericAcpAdapter(
               workspaceRoot: realCwd,
               engineWritableRoots: [runState],
               ...(input.additionalReadRoots?.length ? { additionalReadRoots: input.additionalReadRoots } : {}),
+              ...(input.hostFullAccess ? { hostFullAccess: true } : {}),
               executablePath: command,
               ...(adapterOptions.stateDir ? { stateDir: adapterOptions.stateDir } : {}),
               gitWritePolicy: 'safe-commit',
@@ -434,6 +435,7 @@ export function createGenericAcpAdapter(
         timeoutMs: request.timeoutMs,
         signal,
         ...(request.additionalReadRoots?.length ? { additionalReadRoots: request.additionalReadRoots } : {}),
+        ...(request.hostFullAccess ? { hostFullAccess: true } : {}),
         ...(bridge ? { bridgeServerName: bridge.serverName, bridgeTools: bridge.toolNames } : {}),
         ...(bridge && spec.mcpBridge !== 'none'
           ? { mcpServers: (supportsHttp: boolean) => (supportsHttp ? [bridge.toAcpMcpServer({ preferHttp: true })] : []) }

@@ -6,11 +6,14 @@ import type { RequestPermissionParams, RequestPermissionResult } from './protoco
 import { canonicalIfExists } from '../sandbox/paths.ts';
 import {
   hasSensitiveTargetInRoots,
+  isPluginInternalProtectedPath,
   isProtectedExternalReadPath,
+  isSessionContextPath,
   isWithinAdditionalReadRoots,
   isWithinRoots,
   resolveRealPath,
 } from '../sandbox/path-policy.ts';
+import type { ProtectedRootOptions } from '../sandbox/paths.ts';
 import type { ConfinementMode } from '../sandbox/types.ts';
 
 export type DelegatedApprovalMode = 'auto' | 'file-only';
@@ -31,6 +34,11 @@ export interface DelegatedPolicyContext {
   readonly bridgeServerName?: string | undefined;
   readonly bridgeTools?: readonly string[] | undefined;
   readonly stateDir?: string | undefined;
+  readonly agyStorageDir?: string | undefined;
+  readonly accountHomes?: readonly string[] | undefined;
+  readonly hostHome?: string | undefined;
+  /** True when the owning DSH session explicitly grants `danger-full-access`. */
+  readonly hostFullAccess?: boolean | undefined;
 }
 
 export interface DelegatedDecision {
@@ -265,6 +273,7 @@ function checkCommandRedlines(
   req: RequestPermissionParams,
   canonicalWorkspace: string,
   approval: DelegatedApprovalMode,
+  protectedOpts: ProtectedRootOptions,
 ): { ok: true } | { ok: false; reason: string } {
   if (approval === 'file-only') {
     return { ok: false, reason: 'terminal execution not permitted under file-only approval policy' };
@@ -307,24 +316,40 @@ function checkCommandRedlines(
       }
     }
   }
-  if (
-    action.directory.split(/[\\/]/).includes('..') ||
-    !isWithinRoots([action.directory], canonicalWorkspace)
-  ) {
-    return { ok: false, reason: 'command cwd or location outside workspace' };
-  }
-  if (hasSensitiveTargetInRoots([action.directory], canonicalWorkspace)) {
-    return { ok: false, reason: 'command cwd or location targets sensitive path' };
-  }
-  for (const loc of req.toolCall.locations ?? []) {
-    if (typeof loc?.path !== 'string' || !loc.path.trim()) {
-      return { ok: false, reason: 'unverified command location' };
+  if (protectedOpts.hostFullAccess) {
+    const resolvedCwd = resolveRealPath(action.directory, canonicalWorkspace);
+    if (!resolvedCwd || isPluginInternalProtectedPath(resolvedCwd, protectedOpts, true)) {
+      return { ok: false, reason: 'command cwd or location targets sensitive path' };
     }
-    if (!isWithinRoots([loc.path], canonicalWorkspace)) {
+    for (const loc of req.toolCall.locations ?? []) {
+      if (typeof loc?.path !== 'string' || !loc.path.trim()) {
+        return { ok: false, reason: 'unverified command location' };
+      }
+      const resolvedLoc = resolveRealPath(loc.path, canonicalWorkspace);
+      if (!resolvedLoc || isPluginInternalProtectedPath(resolvedLoc, protectedOpts, true)) {
+        return { ok: false, reason: 'command cwd or location targets sensitive path' };
+      }
+    }
+  } else {
+    if (
+      action.directory.split(/[\\/]/).includes('..') ||
+      !isWithinRoots([action.directory], canonicalWorkspace)
+    ) {
       return { ok: false, reason: 'command cwd or location outside workspace' };
     }
-    if (hasSensitiveTargetInRoots([loc.path], canonicalWorkspace)) {
+    if (hasSensitiveTargetInRoots([action.directory], canonicalWorkspace)) {
       return { ok: false, reason: 'command cwd or location targets sensitive path' };
+    }
+    for (const loc of req.toolCall.locations ?? []) {
+      if (typeof loc?.path !== 'string' || !loc.path.trim()) {
+        return { ok: false, reason: 'unverified command location' };
+      }
+      if (!isWithinRoots([loc.path], canonicalWorkspace)) {
+        return { ok: false, reason: 'command cwd or location outside workspace' };
+      }
+      if (hasSensitiveTargetInRoots([loc.path], canonicalWorkspace)) {
+        return { ok: false, reason: 'command cwd or location targets sensitive path' };
+      }
     }
   }
   for (const cmd of scanList) {
@@ -390,11 +415,18 @@ export function decideDelegatedPermission(
   }
 
   const canonicalWorkspace = canonicalIfExists(ctx.workspaceRoot) ?? path.resolve(ctx.workspaceRoot);
+  const protectedOpts: ProtectedRootOptions = {
+    ...(ctx.stateDir ? { stateDir: ctx.stateDir } : {}),
+    ...(ctx.agyStorageDir ? { agyStorageDir: ctx.agyStorageDir } : {}),
+    ...(ctx.accountHomes?.length ? { accountHomes: ctx.accountHomes } : {}),
+    ...(ctx.hostHome ? { hostHome: ctx.hostHome } : {}),
+    ...(ctx.hostFullAccess ? { hostFullAccess: true } : {}),
+  };
 
   // 1. Terminal execution
   if (call.kind === 'execute' || terminal) {
     const approval = normalizeDelegatedApproval(ctx.approvalPolicy);
-    const checked = checkCommandRedlines(req, canonicalWorkspace, approval);
+    const checked = checkCommandRedlines(req, canonicalWorkspace, approval, protectedOpts);
     return checked.ok ? allow() : deny('run_command', checked.reason);
   }
 
@@ -431,16 +463,28 @@ export function decideDelegatedPermission(
     for (const raw of targets) {
       const resolved = resolveRealPath(raw, canonicalWorkspace);
       if (!resolved) return deny(toolName, 'unverified read target');
+      if (ctx.hostFullAccess) {
+        if (isPluginInternalProtectedPath(resolved, protectedOpts, false)) {
+          return deny(toolName, 'sensitive or protected path blocked');
+        }
+        if (
+          isSessionContextPath(resolved, ctx.stateDir) &&
+          !isWithinAdditionalReadRoots(raw, canonicalWorkspace, ctx.additionalReadRoots, protectedOpts)
+        ) {
+          return deny(toolName, 'sensitive or protected path blocked');
+        }
+        continue;
+      }
       if (isWithinRoots([raw], canonicalWorkspace)) {
         if (hasSensitiveTargetInRoots([raw], canonicalWorkspace)) {
           return deny(toolName, 'sensitive or protected path blocked');
         }
         continue;
       }
-      if (isProtectedExternalReadPath(resolved, ctx.stateDir)) {
+      if (isProtectedExternalReadPath(resolved, protectedOpts)) {
         return deny(toolName, 'sensitive or protected path blocked');
       }
-      if (!isWithinAdditionalReadRoots(raw, canonicalWorkspace, ctx.additionalReadRoots, ctx.stateDir)) {
+      if (!isWithinAdditionalReadRoots(raw, canonicalWorkspace, ctx.additionalReadRoots, protectedOpts)) {
         return deny(
           toolName,
           ctx.additionalReadRoots?.length

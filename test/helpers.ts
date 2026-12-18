@@ -131,6 +131,7 @@ export class NativeHarness {
   readonly created: Agent[] = [];
   readonly signals = new AbortController();
   readonly fibers: Fiber[] = [];
+  private readonly extraDirs: string[] = [];
   routerFiber: Fiber | undefined;
   private serial = 0;
   private closed = false;
@@ -229,6 +230,12 @@ export class NativeHarness {
     return await definition.execute(args, { agent: caller, signal: this.signals.signal } as ToolRunContext) as T;
   }
 
+  async tempDir(prefix = 'dsh-octopus-state-'): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), prefix));
+    this.extraDirs.push(dir);
+    return dir;
+  }
+
   async close() {
     if (this.closed) return;
     this.closed = true;
@@ -246,6 +253,9 @@ export class NativeHarness {
     } finally {
       assert.ok(this.directory.startsWith(join(tmpdir(), 'dsh-octopus-native-')));
       await rm(this.directory, { recursive: true, force: true });
+      for (const dir of this.extraDirs.splice(0)) {
+        await rm(dir, { recursive: true, force: true });
+      }
     }
   }
 }

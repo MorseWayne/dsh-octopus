@@ -39,7 +39,6 @@ import { prepareMcpDeclarations } from '../src/adapter/engines/agy/mcp/server.ts
 import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts';
 import { buildDelegatedBwrapMaskArgs } from '../src/adapter/sandbox/bwrap-masks.ts';
 import {
-  isPhysicalWorkspaceSearchPath,
   isSessionContextPath,
   validateExplicitReadPaths,
 } from '../src/adapter/sandbox/path-policy.ts';
@@ -120,7 +119,7 @@ test('pure delegation-context validation, redaction, budgeting, and unmerged wor
   assert.match(buildContextReuseGuidance(false, true)!, /Session Context Directory/);
 });
 
-test('coordinator glob and grep guards enforce physical workspace paths while blocking escapes and secrets', async t => {
+test('coordinator glob and grep delegate path validation to host DSH file search tools', async t => {
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { ctx } = h;
@@ -130,26 +129,8 @@ test('coordinator glob and grep guards enforce physical workspace paths while bl
   writeFileSync(join(external, 'secret.ts'), 'secret');
 
   mkdirSync(join(cwd, 'src', 'sub'), { recursive: true });
-  mkdirSync(join(cwd, '.github', 'workflows'), { recursive: true });
-  mkdirSync(join(cwd, '.git'), { recursive: true });
   writeFileSync(join(cwd, 'src', 'index.ts'), 'export const ok = 1;\n');
-  writeFileSync(join(cwd, '.github', 'workflows', 'ci.yml'), 'name: ci\n');
   writeFileSync(join(cwd, '.env'), 'SECRET=1\n');
-  symlinkSync(external, join(cwd, 'src', 'ext-link'));
-  symlinkSync(join(cwd, 'src', 'index.ts'), join(cwd, 'src', 'file-link.ts'));
-  linkSync(join(external, 'secret.ts'), join(cwd, 'src', 'hard.ts'));
-
-  assert.equal(isPhysicalWorkspaceSearchPath(cwd, undefined, 'glob'), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(cwd, '.', 'glob'), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(cwd, 'src', 'glob'), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(cwd, 'src/', 'glob'), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(cwd, '.github/workflows', 'glob'), true);
-  assert.equal(isPhysicalWorkspaceSearchPath(cwd, 'src/index.ts', 'glob'), false, 'glob requires a directory');
-  assert.equal(isPhysicalWorkspaceSearchPath(cwd, 'src/index.ts', 'grep'), true, 'grep allows a single physical file');
-  for (const bad of [external, '../', '.git', '.env', 'src/ext-link', 'src/file-link.ts', 'src/hard.ts']) {
-    assert.equal(isPhysicalWorkspaceSearchPath(cwd, bad, 'glob'), false, `glob blocked: ${bad}`);
-    assert.equal(isPhysicalWorkspaceSearchPath(cwd, bad, 'grep'), false, `grep blocked: ${bad}`);
-  }
 
   const handle = await ctx.agents.create({
     sessionId: SessionId('coord-search'),
@@ -188,10 +169,9 @@ test('coordinator glob and grep guards enforce physical workspace paths while bl
       { type: 'tool-call', id: ToolCallId('r2'), name: 'grep', arguments: JSON.stringify({ pattern: 'SECRET', path: '.env' }) },
     ],
   });
-  assert.equal(batch.results[0]!.result.isError, false);
-  assert.equal(batch.results[1]!.result.isError, true);
-  assert.equal(batch.results[2]!.result.isError, false);
-  assert.equal(batch.results[3]!.result.isError, true);
+  for (const item of batch.results) {
+    assert.equal(item.result.isError, false);
+  }
 });
 
 async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean } = {}) {
