@@ -33,13 +33,27 @@ test('inspection is independent of publication, session scoped and snapshot boun
   await assert.rejects(f.inspect(foreign.id), /session/);
   const pin = await f.inspect(mine.id);
   assert.ok('files' in await f.review('diff', pin));
-  for (const action of ['request_review', 'retain', 'repair', 'merge', 'integrate', 'covered', 'mark_merged'])
-    await assert.rejects(f.review(action, pin), /read-only/);
+  for (const action of ['request_review', 'retain', 'repair', 'integrate', 'covered', 'mark_merged'])
+    await assert.rejects(f.review(action, pin), /unavailable/);
   assert.equal(f.tools.tracker.get(mine.id)?.worktree?.agentMerge, undefined);
   writeFileSync(join(mine.wt.path, 'fixture.txt'), 'changed');
   await assert.rejects(f.review('diff', pin), /snapshot_changed/);
   f.tools.tracker.prepareResume(mine.id, 'new turn');
   await assert.rejects(f.review('diff', pin), /stale/);
+
+  // Verify direct coordinator merge and discard actions on settled session worktrees
+  const toMerge = await f.start('merge-run', 'merged-by-coord.txt');
+  f.finish(toMerge.id);
+  const mergeRes = await f.review('merge', { runId: toMerge.id, turn: 1 }, { commitMessage: 'coord squash merge' });
+  assert.equal(mergeRes.merged, true);
+  assert.equal(typeof mergeRes.commit, 'string');
+  assert.equal(readFileSync(join(f.repo, 'merged-by-coord.txt'), 'utf8'), 'fixture text\n');
+
+  const toDiscard = await f.start('discard-run', 'discarded-by-coord.txt');
+  f.finish(toDiscard.id);
+  const discardRes = await f.review('discard', { runId: toDiscard.id, turn: 1 });
+  assert.deepEqual(discardRes.discarded, [{ runId: toDiscard.id, branch: toDiscard.wt.branch, status: 'discarded' }]);
+  assert.equal(f.tools.tracker.get(toDiscard.id)?.worktree?.status, 'discarded');
 });
 
 test('manifest and both patches use the pinned baseline, local main and private worker tree, with literal single-file scope', async t => {

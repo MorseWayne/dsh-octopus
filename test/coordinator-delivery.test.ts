@@ -108,7 +108,7 @@ test('an unfinished checkout publication cannot be erased by a regular resume', 
   const pending = (await f.send('status')).items[0];
   assert.equal(pending.reason, 'publication_unconfirmed');
   assert.equal(pending.publication, undefined);
-  await assert.rejects(f.send('integrate'), /read-only/);
+  await assert.rejects(f.send('integrate'), /unavailable/);
 });
 
 test('legacy checks require their original turn and snapshot, and arbitrary diagnostic fields stay private', async t => {

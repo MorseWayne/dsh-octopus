@@ -64,9 +64,11 @@ test('buildDelegatedBwrapMaskArgs hides host credentials, sibling accounts, and 
     assert.throws(() => fs.readdirSync(${JSON.stringify(siblingAcct)}), err => err.code === 'ENOENT');
     assertHiddenFile(${JSON.stringify(join(fakeHome, '.npmrc'))});
     assertHiddenFile(${JSON.stringify(join(fakeHome, '.dsh', 'agy-acp', 'accounts.json'))});
-    assertHiddenFile(${JSON.stringify(join(worktree, '.env'))});
-    assertHiddenFile(${JSON.stringify(join(worktree, 'packages', 'api', '.env.local'))});
-    assertHiddenFile(${JSON.stringify(join(worktree, 'env-link'))});
+    assert.equal(fs.readFileSync(${JSON.stringify(join(worktree, '.env'))}, 'utf8'), 'ROOT_SECRET=1');
+    assert.equal(fs.readFileSync(${JSON.stringify(join(worktree, 'packages', 'api', '.env.local'))}, 'utf8'), 'NESTED_SECRET=1');
+    assert.equal(fs.readFileSync(${JSON.stringify(join(worktree, 'env-link'))}, 'utf8'), 'ROOT_SECRET=1');
+    assertReadOnlyWrite(${JSON.stringify(join(worktree, 'packages', 'api', '.env.local'))});
+    assertReadOnlyWrite(${JSON.stringify(join(worktree, 'env-link'))});
     assert.equal(fs.readFileSync(${JSON.stringify(join(activeAcct, 'profile.txt'))}, 'utf8'), 'ACTIVE_OK');
     assert.equal(fs.readFileSync(${JSON.stringify(join(skillDir, 'SKILL.md'))}, 'utf8'), 'SKILL_OK');
     assert.equal(fs.readFileSync(${JSON.stringify(join(worktree, '.env.example'))}, 'utf8'), 'EXAMPLE_OK=1');
@@ -125,7 +127,8 @@ test('real bwrap leaves host ~/.codex visible in restricted mode (Plan B) and un
     assert.equal(fs.readFileSync(${JSON.stringify(sessionFile)}, 'utf8'), 'SESSION_DATA');
     assert.deepEqual(fs.readdirSync(${JSON.stringify(hostSsh)}), []);
     assert.deepEqual(fs.readdirSync(${JSON.stringify(join(stateDir, 'codex-accounts'))}), []);
-    assert.equal(fs.readFileSync(${JSON.stringify(envFile)}, 'utf8'), '');
+    assert.equal(fs.readFileSync(${JSON.stringify(envFile)}, 'utf8'), 'ENV_SECRET=1');
+    assert.throws(() => fs.writeFileSync(${JSON.stringify(envFile)}, 'x'), err => ['EROFS', 'EACCES'].includes(err.code));
     assert.throws(() => fs.writeFileSync(${JSON.stringify(join(worktree, 'w.txt'))}, 'x'), err => ['EROFS', 'EACCES'].includes(err.code));
     console.log('RESTRICTED_PLAN_B_OK');
   `;

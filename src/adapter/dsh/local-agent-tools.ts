@@ -351,9 +351,26 @@ export class LocalAgentTools {
     }
   }
 
+  private isParentReadOnly(owner?: Agent): boolean {
+    if (!owner) return false;
+    if (this.coordinator(owner) && coordinatorPlanning(this.ctx, owner)) return true;
+    const mode = (owner.ctx ?? this.ctx).get?.('sandboxPolicy')?.resolve({ session: owner.session })?.mode;
+    return mode === 'read-only';
+  }
+
   private isHostFullAccess(owner?: Agent): boolean {
     if (!owner) return false;
-    return (owner.ctx ?? this.ctx).get?.('sandboxPolicy')?.resolve({ session: owner.session })?.mode === 'danger-full-access';
+    const scope = owner.ctx ?? this.ctx;
+    const mode = scope.get?.('sandboxPolicy')?.resolve({ session: owner.session })?.mode;
+    if (mode !== 'danger-full-access') return false;
+    // DSH's `auto` preset binds `sandbox: 'danger-full-access'` with `approval: 'ask'`.
+    // Only explicit `danger-full-access` (never `auto`) unmasks host credentials in child agents.
+    const preset = (scope.get?.('permissionPresets') as { current?(s: unknown): string } | undefined)?.current?.(owner.session);
+    if (preset === 'auto') return false;
+    const approval = scope.get?.('approval') as { overrideOf?(s: unknown): string | undefined; config?: { policy?: string } } | undefined;
+    const effectiveApproval = approval?.overrideOf?.(owner.session) ?? approval?.config?.policy;
+    if (effectiveApproval === 'ask') return false;
+    return true;
   }
 
   private protectedRootOptions(owner?: Agent): ProtectedRootOptions {
@@ -481,7 +498,6 @@ export class LocalAgentTools {
     }
     const policy = (owner.ctx ?? this.ctx).get?.('sandboxPolicy')?.resolve({ session: owner.session });
     if (this.coordinator(owner) && boundary !== 'read-only') {
-      if (boundary !== 'worktree') throw new PreparationRefused('Coordinator edits require an isolated worktree.');
       if (!policy || coordinatorPlanning(this.ctx, owner)) throw new PreparationRefused('Only read-only delegation is available until the plan and workspace permit edits.');
     }
     if (!policy) return; // Hosts without the optional sandbox service retain the local policy.
@@ -793,7 +809,13 @@ export class LocalAgentTools {
       evidence.continuationMode = coldRecovery ? 'restarted_with_history'
         : execution.continuationMode ?? (request.resumeThreadId ? 'resumed_thread' : 'new_thread');
       if (execution.resumedVia) evidence.resumedVia = execution.resumedVia;
-      return { ...execution, continuationMode: evidence.continuationMode, evidence };
+      const pendingQuestion = request.capabilityBridge?.pendingQuestion?.() ?? execution.pendingQuestion;
+      return {
+        ...execution,
+        ...(pendingQuestion ? { pendingQuestion } : {}),
+        continuationMode: evidence.continuationMode,
+        evidence,
+      };
     } finally {
       collecting = false;
       request.signal.removeEventListener('abort', cancel);
@@ -915,7 +937,7 @@ export class LocalAgentTools {
       const authTarget = parentWorkspace ?? cwd;
       bridge = await startLocalAgentCapabilityBridge({
         ctx: this.ctx,
-        ...(owner ? { agent: owner } : {}),
+        ...(owner ? { agent: owner, enableAskCoordinator: true } : {}),
         cwd,
         ...(auditedRoot ? { auditedRoot } : {}),
         policy,
@@ -940,7 +962,7 @@ export class LocalAgentTools {
       this.ctx.logger?.warn?.(`Could not start per-run DSH capability bridge: ${err instanceof Error ? err.message : String(err)}`);
       return await run();
     }
-    if (bridge.listedToolsCount === 0) {
+    if (bridge.hostToolsCount === 0) {
       await bridge.dispose().catch(() => {});
       return await run();
     }
@@ -972,7 +994,11 @@ export class LocalAgentTools {
   private afterTurnSettled(owner: Agent | undefined, runId: string, turn: number, succeeded: boolean): void {
     const settledSnap = this.tracker.get(runId, false);
     if (settledSnap?.turns !== turn) return;
-    if (succeeded && settledSnap.sessionId) {
+    const settledRepoRoot = settledSnap.worktree?.repoRoot ?? settledSnap.cwd;
+    const canPersistSessionProjection = Boolean(
+      this.stateDir && (!settledRepoRoot || !isSubpath(resolve(this.stateDir), resolve(settledRepoRoot))),
+    );
+    if (succeeded && settledSnap.sessionId && canPersistSessionProjection) {
       const savedTurn = this.tracker.turnResult(runId, turn);
       if (savedTurn?.status === 'completed') {
         try {
@@ -1042,7 +1068,14 @@ export class LocalAgentTools {
       return;
     }
 
-    // 3) On clean completion, auto-drain the next queued prompt if not paused.
+    // 3) On clean completion, pause queue if awaiting coordinator reply, otherwise auto-drain the next queued prompt.
+    if (latest.pendingQuestion) {
+      this.tracker.setQueuePaused(runId, true);
+      if (latest.worktree?.status === 'active') {
+        this.scheduleRunWorktreeReconcile(runId);
+      }
+      return;
+    }
     if (latest.queuePaused || !canResumeLocalAgentRun(latest)) {
       if (latest.worktree?.status === 'active') {
         this.scheduleRunWorktreeReconcile(runId);
@@ -1318,6 +1351,7 @@ export class LocalAgentTools {
       ...(execution.threadId ? { threadId: execution.threadId } : {}),
       ...(execution.usage ? { usage: execution.usage } : {}),
       ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
+      ...(execution.pendingQuestion ? { pendingQuestion: execution.pendingQuestion } : {}),
       evidence: execution.evidence,
       response: execution.response,
     };
@@ -1389,7 +1423,11 @@ export class LocalAgentTools {
         );
         const shouldMountResumeContext = hasExplicitResumeContext || run.delegatedContext?.directoryMounted === true;
         const resumeManifest = this.adapterRegistry.manifest(plan.agent);
-        const resumeMountable = Boolean(this.stateDir && (resumeManifest?.supportsAdditionalReadRoots || plan.agent === 'codex'));
+        const resumeRepoRoot = worktree?.repoRoot ?? plan.cwd;
+        const resumeStateOutsideCwd = Boolean(
+          this.stateDir && !isSubpath(resolve(this.stateDir), resolve(resumeRepoRoot)),
+        );
+        const resumeMountable = Boolean(resumeStateOutsideCwd && (resumeManifest?.supportsAdditionalReadRoots || plan.agent === 'codex'));
         const resolvedResumeContext = shouldMountResumeContext
           ? resolveTurnDelegatedContext(
               owner ? String(owner.id) : undefined,
@@ -1652,11 +1690,12 @@ export class LocalAgentTools {
     if (args.writeMode && args.constraints?.writeMode && args.writeMode !== args.constraints.writeMode)
       throw new PreparationRefused('Conflicting writeMode constraints.');
     const coordinating = this.coordinator(owner);
-    if (coordinating && mode === 'workspace-write') throw new PreparationRefused('Use worktree:true for coordinator edits.');
-    const policy = coordinating && localCfg.writePolicy === 'workspace-write' ? 'worktree' : localCfg.writePolicy;
+    const parentReadOnly = this.isParentReadOnly(owner);
+    const basePolicy = coordinating && localCfg.writePolicy === 'workspace-write' ? 'worktree' : localCfg.writePolicy;
+    const policy = parentReadOnly && mode === undefined && args.worktree === undefined ? 'read-only' : basePolicy;
     const writeBoundary = localTurnWriteBoundary(policy, cat.id, mode, args.worktree);
     const requestedWorktree = writeBoundary === 'worktree';
-    const autoWorktree = !coordinating && requestedWorktree && !mode && args.worktree !== true && !args.requiresWorktree && !args.constraints?.requiresWorktree;
+    const autoWorktree = requestedWorktree && !mode && args.worktree !== true && !args.requiresWorktree && !args.constraints?.requiresWorktree;
     const initialAllowWrite = writeBoundary !== 'read-only';
     const constraints: TaskConstraints = { ...args.constraints, ...workspaceRequirements(args),
       ...(args.writeMode ? { writeMode: args.writeMode } : {}),
@@ -2070,12 +2109,14 @@ export class LocalAgentTools {
       try { void handle.dispose().catch(() => {}); } catch { /* ignore */ }
     };
     const finalManifest = this.adapterRegistry.manifest(finalAgent);
-    const contextMountable = Boolean(this.stateDir && (finalManifest?.supportsAdditionalReadRoots || finalAgent === 'codex'));
+    const targetRepoRoot = inspectedTarget?.worktree.repoRoot ?? baseCwd;
+    const stateOutsideCwd = Boolean(this.stateDir && !isSubpath(resolve(this.stateDir), resolve(targetRepoRoot)));
+    const contextMountable = Boolean(stateOutsideCwd && (finalManifest?.supportsAdditionalReadRoots || finalAgent === 'codex'));
     const resolvedContext = resolveTurnDelegatedContext(
       caller ? String(caller.id) : undefined,
       this.tracker,
       this.sessionContext,
-      contextInput,
+      { ...contextInput, ...(caller ? { owner: caller } : {}) },
       contextMountable,
     );
     let categoryPrompt: string;
@@ -2327,6 +2368,7 @@ export class LocalAgentTools {
         ...(execution.threadId ? { threadId: execution.threadId } : {}),
         ...(execution.usage ? { usage: execution.usage } : {}),
         ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
+        ...(execution.pendingQuestion ? { pendingQuestion: execution.pendingQuestion } : {}),
         evidence: execution.evidence,
         response: execution.response,
       };
@@ -2451,7 +2493,16 @@ export class LocalAgentTools {
     owner: Agent,
     action: string,
     members: { runId: string; turn?: number; snapshot?: string }[],
-    page: { offset?: number; path?: string; paths?: string[]; includeDiff?: boolean; budgetBytes?: number } = {},
+    page: {
+      offset?: number;
+      path?: string;
+      paths?: string[];
+      includeDiff?: boolean;
+      budgetBytes?: number;
+      targetBranch?: string;
+      commitMessage?: string;
+      signal?: AbortSignal;
+    } = {},
   ) {
     return this.maintenance.reviewWorktrees(owner, action, members, page);
   }

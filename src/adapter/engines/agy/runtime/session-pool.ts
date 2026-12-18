@@ -193,6 +193,13 @@ export class AcpSessionPool extends EventEmitter {
   // Freshness of a successful targeted handshake, not proof of model or effort support.
   private readonly targetProbeExpiry = new Map<string, number>()
   private readonly targetProbes = new Map<string, { done: Promise<void>; controller: AbortController; waiters: number }>()
+  private readonly warmAuxiliary = new Map<string, {
+    cwd: string
+    client: AcpClient
+    initResult: InitializeResult
+    busy: boolean
+    lastActiveAt: number
+  }>()
   private lastError: string | null = null
   private sweepTimer: ReturnType<typeof setInterval> | null = null
   private readonly usageStore: UsageStore
@@ -1618,7 +1625,9 @@ export class AcpSessionPool extends EventEmitter {
   /** One named lease for the entire turn, including native resume or load. */
   async runDelegatedPrompt(accountId: string, model: string, prompt: string, authority: () => SessionPolicy,
     parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {}) {
-    const resolvedHostFullAccess = options.hostFullAccess ?? (parentPolicy().mode === 'danger-full-access')
+    const parent = parentPolicy()
+    const resolvedHostFullAccess =
+      options.hostFullAccess ?? (parent.mode === 'danger-full-access' && parent.preset !== 'auto' && parent.approval !== 'ask')
     return runAgyDelegatedPrompt({
       accountProvider: this.accountProvider,
       stateDir: this.deps.stateDir,
@@ -1665,6 +1674,81 @@ export class AcpSessionPool extends EventEmitter {
     }
   }
 
+  /** Selects an available fast Flash-family model for internal auto-review when none is explicitly configured. */
+  preferredFastReviewModel(fallbackModel?: string): string | undefined {
+    const models = this.getStatus().models
+    for (const entry of models) {
+      if (entry.variantOf) continue
+      if (classifyModelFamily(entry.value) !== 'gemini-flash') continue
+      if (this.callAccountFor(entry.value)) return entry.value
+    }
+    return fallbackModel
+  }
+
+  private disposeWarmAuxiliary(accountId?: string, reason?: Error): void {
+    const ids = accountId !== undefined ? [accountId] : [...this.warmAuxiliary.keys()]
+    for (const id of ids) {
+      const entry = this.warmAuxiliary.get(id)
+      if (!entry) continue
+      this.warmAuxiliary.delete(id)
+      entry.client.dispose(reason)
+    }
+  }
+
+  private async acquireWarmAuxiliaryClient(
+    accountId: string,
+    policy: FilePolicy,
+    env: NodeJS.ProcessEnv | undefined,
+    signal: AbortSignal,
+    onPermission: (req: RequestPermissionParams) => Promise<RequestPermissionResult>,
+  ): Promise<{ client: AcpClient; initResult: InitializeResult; release(healthy: boolean): void }> {
+    const existing = this.warmAuxiliary.get(accountId)
+    if (existing && !existing.busy) {
+      if (existing.cwd === policy.workspaceRoot && existing.client.isRunning) {
+        existing.busy = true
+        existing.lastActiveAt = Date.now()
+        return {
+          client: existing.client,
+          initResult: existing.initResult,
+          release: (healthy) => {
+            if (this.warmAuxiliary.get(accountId) !== existing) {
+              existing.client.dispose()
+              return
+            }
+            if (!healthy || this.disposed || !existing.client.isRunning) {
+              this.warmAuxiliary.delete(accountId)
+              existing.client.dispose()
+              return
+            }
+            existing.busy = false
+            existing.lastActiveAt = Date.now()
+          },
+        }
+      }
+      this.warmAuxiliary.delete(accountId)
+      existing.client.dispose()
+    }
+
+    const launched = await this.newClient(accountId, policy, env, signal, onPermission)
+    return {
+      client: launched.client,
+      initResult: launched.initResult,
+      release: (healthy) => {
+        if (!healthy || this.disposed || !launched.client.isRunning || this.warmAuxiliary.has(accountId)) {
+          launched.client.dispose()
+          return
+        }
+        this.warmAuxiliary.set(accountId, {
+          cwd: policy.workspaceRoot,
+          client: launched.client,
+          initResult: launched.initResult,
+          busy: false,
+          lastActiveAt: Date.now(),
+        })
+      },
+    }
+  }
+
   private async reportAuxiliaryPrompt(params: AuxiliaryPromptParams): Promise<SessionPromptResult> {
     const self = this
     return reportAgyAuxiliaryPrompt({
@@ -1681,6 +1765,8 @@ export class AcpSessionPool extends EventEmitter {
       assertEgressAllowed: (id, env, signal) => this.assertEgressAllowed(id, env, signal),
       newClient: (id, policy, env, signal, onPermission) =>
         this.newClient(id, policy, env, signal, onPermission),
+      acquireWarmClient: (id, policy, env, signal, onPermission) =>
+        this.acquireWarmAuxiliaryClient(id, policy, env, signal, onPermission),
       selectAdvertisedModel: (client, setup, id, m, configOptions, effort) =>
         this.selectAdvertisedModel(client, setup, id, m, configOptions, effort),
       recordTurnUsage: (usage, meta) => this.recordTurnUsage(usage, meta),
@@ -2215,6 +2301,7 @@ export class AcpSessionPool extends EventEmitter {
 
   /** Retire live sessions pinned to an account without interrupting active turns (e.g. after re-login). */
   retireSessionsForAccount(accountId: string): void {
+    this.disposeWarmAuxiliary(accountId)
     for (const [key, session] of [...this.sessions.entries()]) {
       if (session.accountId !== accountId) continue
       this.deps.sessionIndex?.delete(key)
@@ -2248,6 +2335,7 @@ export class AcpSessionPool extends EventEmitter {
 
   /** Evict live sessions currently pinned to an account (e.g. after removal, disable, or proxy change). */
   evictSessionsForAccount(accountId: string, reason?: Error): number {
+    this.disposeWarmAuxiliary(accountId, reason)
     const old = this.generation(accountId)
     this.generations.set(accountId,{version:old.version+1, revision:++this.leaseRevision, controller:new AbortController()})
     old.controller.abort(reason ?? new Error('Account credentials changed'))
@@ -2284,6 +2372,7 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   async resetAllSessions(): Promise<number> {
+    this.disposeWarmAuxiliary()
     this.deps.sessionIndex?.clear()
     const keys = new Set([...this.sessions.keys(), ...this.opening.keys(), ...this.clients.keys()])
     for (const key of keys) this.invalidate(key)
@@ -2294,6 +2383,12 @@ export class AcpSessionPool extends EventEmitter {
   async sweepIdleSessions(): Promise<void> {
     const ttl = this.deps.getConfig().sessionIdleTtlMs
     const now = Date.now()
+    for (const [accountId, aux] of this.warmAuxiliary) {
+      if (!aux.busy && now - aux.lastActiveAt > ttl) {
+        this.warmAuxiliary.delete(accountId)
+        aux.client.dispose()
+      }
+    }
     for (const [key, sess] of this.sessions) {
       // Preserve SessionIndex entry across idle sweeps so next turn restores via `session/load`.
       if (!this.active.has(key) && now - sess.lastActiveAt > ttl) {
@@ -2317,6 +2412,7 @@ export class AcpSessionPool extends EventEmitter {
       this.deps.log?.(`plugin unloading/reloading: terminating ${keys.size} ACP session(s) (${busy} with an in-flight turn)`)
     }
     const reason = new Error('dsh-agy-acp 插件已重载或卸载（例如 dist/ 被重新构建），当前 ACP 会话被终止，请重新发起请求。')
+    this.disposeWarmAuxiliary(undefined, reason)
     for (const key of keys) this.invalidate(key, reason)
     this.accountProvider.dispose?.()
     this.removeAllListeners()

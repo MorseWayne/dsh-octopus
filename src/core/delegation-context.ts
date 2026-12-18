@@ -5,7 +5,11 @@ import type { LocalTaskReport } from './local-turn-receipt.ts';
 /** Canonical filename used when Plan Mode's `exit_plan_mode` is approved. */
 export const APPROVED_PLAN_BRIEF_NAME = 'approved-plan.md';
 
+/** Canonical filename for the auto-projected main coordinator session overview. */
+export const SESSION_OVERVIEW_FILENAME = 'session-overview.md';
+
 export const MAX_CONTEXT_CHARS = 16_000;
+export const MAX_PARENT_SESSION_INLINE_BYTES = 2_400;
 export const MAX_FOCUS_FILES = 24;
 export const MAX_FOCUS_FILE_CHARS = 320;
 export const MAX_BRIEF_REFS = 6;
@@ -122,6 +126,25 @@ export interface InspectedWorktreeContext {
   readonly truncated?: boolean;
 }
 
+export interface ParentSessionMessageEntry {
+  readonly role: 'user' | 'assistant';
+  readonly text: string;
+}
+
+export interface ActiveSiblingRunSummary {
+  readonly runId: string;
+  readonly category: string;
+  readonly description: string;
+  readonly worktreeBranch?: string;
+}
+
+export interface ParentSessionContextInput {
+  readonly excerpt: string;
+  readonly turnCount: number;
+  readonly mountedPath?: string;
+  readonly activeSiblingRuns?: readonly ActiveSiblingRunSummary[];
+}
+
 /** Compact, redacted metadata retained on run snapshots for cold recovery, handoff, and observability. */
 export interface DelegatedContextSummary {
   readonly contextExcerpt?: string;
@@ -132,6 +155,7 @@ export interface DelegatedContextSummary {
   readonly inspectRunId?: string;
   readonly inspectBranch?: string;
   readonly directoryMounted?: boolean;
+  readonly parentSessionMounted?: boolean;
   readonly inlineBytes?: number;
 }
 
@@ -141,6 +165,7 @@ export interface BuildDelegatedContextInput {
   readonly briefs?: readonly ResolvedBriefContext[];
   readonly runs?: readonly ResolvedRunContext[];
   readonly inspectedWorktree?: InspectedWorktreeContext;
+  readonly parentSession?: ParentSessionContextInput;
   readonly directory?: {
     readonly briefs: readonly DirectoryBriefEntry[];
     readonly runs: readonly DirectoryRunEntry[];
@@ -438,6 +463,56 @@ export function formatPriorRunProjectionMarkdown(run: ResolvedRunContext): strin
   return `${lines.join('\n')}\n`;
 }
 
+/** Render the owning main session's recent conversation and active sibling runs into a standalone Markdown projection. */
+export function formatParentSessionProjectionMarkdown(
+  messages: readonly ParentSessionMessageEntry[],
+  activeSiblingRuns: readonly ActiveSiblingRunSummary[] = [],
+): string {
+  const lines: string[] = ['# Main Coordinator Session Context', ''];
+  if (activeSiblingRuns.length) {
+    lines.push('## Active Sibling Runs (currently executing in parallel)');
+    for (const run of activeSiblingRuns.slice(0, 12)) {
+      const branch = run.worktreeBranch ? ` (worktree branch \`${run.worktreeBranch}\`)` : '';
+      lines.push(`- \`${run.runId}\` [${run.category}]${branch}: ${redactDelegatedText(run.description).replace(/\s+/g, ' ').trim()}`);
+    }
+    lines.push('');
+  }
+  if (messages.length) {
+    lines.push('## Recent Main Conversation');
+    for (let i = 0; i < messages.length; i++) {
+      const item = messages[i]!;
+      const label = item.role === 'user' ? 'User' : 'Coordinator';
+      const cleaned = redactDelegatedText(item.text).trim();
+      if (!cleaned) continue;
+      const clipped = clipUtf8HeadTail(cleaned, 4_096).text;
+      lines.push('', `### ${i + 1}. ${label}`, '', clipped);
+    }
+  }
+  const full = `${lines.join('\n')}\n`;
+  return clipUtf8HeadTail(full, MAX_SESSION_BRIEF_BYTES).text;
+}
+
+/** Build a compact inline digest of recent user requests from the main coordinator session. */
+export function formatParentSessionInlineDigest(messages: readonly ParentSessionMessageEntry[]): string {
+  const userMessages = messages.filter(m => m.role === 'user' && m.text.trim());
+  if (userMessages.length === 0) return '';
+  const selected = userMessages.length <= 3
+    ? userMessages
+    : [userMessages[0]!, ...userMessages.slice(-2)];
+  const parts: string[] = [];
+  for (let i = 0; i < selected.length; i++) {
+    const cleaned = redactDelegatedText(selected[i]!.text).replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+    const label = userMessages.length > 3 && i === 0
+      ? 'Initial user request'
+      : i === selected.length - 1
+        ? 'Latest user request'
+        : 'Prior user follow-up';
+    parts.push(`- ${label}: ${clipUtf8HeadTail(cleaned, 900).text}`);
+  }
+  return clipUtf8HeadTail(parts.join('\n'), MAX_PARENT_SESSION_INLINE_BYTES).text;
+}
+
 /**
  * Deterministically build the user-prompt `[Delegated Context]` block and compact run metadata.
  * Always intended for user-prompt injection — NEVER systemInstructions / developerInstructions.
@@ -448,12 +523,16 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
   const briefs = input.briefs ?? [];
   const runs = input.runs ?? [];
   const inspected = input.inspectedWorktree;
+  const parentSession = input.parentSession;
+  const parentExcerpt = parentSession?.excerpt ? redactDelegatedText(parentSession.excerpt).trim() : '';
+  const activeSiblings = parentSession?.activeSiblingRuns ?? [];
+  const hasParentSession = Boolean(parentExcerpt || activeSiblings.length);
   const dirBriefs = (input.directory?.briefs ?? []).slice(0, MAX_DIRECTORY_BRIEFS);
   const dirRuns = (input.directory?.runs ?? []).slice(0, MAX_DIRECTORY_RUNS);
   const hasDirectory = dirBriefs.length > 0 || dirRuns.length > 0;
   const hasAttachedContext = Boolean(inlineContext || focusFiles.length || briefs.length || runs.length || inspected);
 
-  if (!hasAttachedContext && !hasDirectory) return undefined;
+  if (!hasAttachedContext && !hasDirectory && !hasParentSession) return undefined;
 
   const sections: string[] = [];
   let remainingBudget = MAX_TOTAL_DELEGATED_CONTEXT_BYTES;
@@ -549,6 +628,26 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
     sections.push(`### Upstream Run Evidence\n${runBlocks.join('\n\n')}`);
   }
 
+  if (hasParentSession) {
+    const parentLines = ['### Main Session Context (auto-shared from coordinator)'];
+    if (parentExcerpt) {
+      const clipped = clipUtf8HeadTail(parentExcerpt, Math.min(MAX_PARENT_SESSION_INLINE_BYTES, Math.max(512, remainingBudget)), parentSession?.mountedPath);
+      parentLines.push(clipped.text);
+    }
+    if (activeSiblings.length) {
+      for (const sib of activeSiblings.slice(0, 6)) {
+        const branchTag = sib.worktreeBranch ? `, branch \`${sib.worktreeBranch}\`` : '';
+        parentLines.push(`- Active sibling run \`${sib.runId}\` [${sib.category}${branchTag}]: ${redactDelegatedText(sib.description).replace(/\s+/g, ' ').trim()}`);
+      }
+    }
+    if (parentSession?.mountedPath) {
+      parentLines.push(`- Full main session snapshot (${parentSession.turnCount} message${parentSession.turnCount === 1 ? '' : 's'}): \`${parentSession.mountedPath}\``);
+    }
+    const block = parentLines.join('\n');
+    sections.push(block);
+    remainingBudget = Math.max(0, remainingBudget - Buffer.byteLength(block, 'utf8'));
+  }
+
   if (hasDirectory) {
     const dirLines = [
       '### Session Context Directory (read on demand before re-scanning the repo)',
@@ -582,6 +681,7 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
     ...(runs.length ? { fromRuns: runs.map(r => `${r.runId}:${r.turn}`) } : {}),
     ...(inspected ? { inspectRunId: inspected.runId, inspectBranch: inspected.branch } : {}),
     ...(input.directory?.mountedRoot ? { directoryMounted: true } : {}),
+    ...(parentSession?.mountedPath ? { parentSessionMounted: true } : {}),
     inlineBytes,
   };
 
@@ -591,6 +691,7 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
   if (runs.length) parts.push(`upstream ${runs.map(r => `${r.runId}:${r.turn}`).join(', ')}`);
   if (focusFiles.length) parts.push(`${focusFiles.length} focus file${focusFiles.length === 1 ? '' : 's'}`);
   if (inlineContext) parts.push(`inline notes (${formatSizeLabel(Buffer.byteLength(inlineContext, 'utf8'))})`);
+  if (hasParentSession) parts.push(`main session (${parentSession?.turnCount ?? 0} turns)`);
   if (hasDirectory) {
     parts.push(`directory (${dirBriefs.length} brief${dirBriefs.length === 1 ? '' : 's'}, ${dirRuns.length} prior run${dirRuns.length === 1 ? '' : 's'})`);
   }

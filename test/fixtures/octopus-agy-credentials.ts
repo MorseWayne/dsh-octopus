@@ -184,7 +184,7 @@ exec "$@"
   symlinkSync(join(h.directory, '..', 'outside'), join(h.directory, 'escape'));
   const read = { parent: root, accountId: 'acct-b', model: 'gemini-pro', cwd: h.directory, signal: h.signals.signal };
   const checked = await h.ctx.agyAcpDelegation.runReadOnly({ ...read, prompt: 'check read permissions' });
-  assert.equal(checked.text, 'allowed,denied,denied,denied,denied');
+  assert.equal(checked.text, 'allowed,allowed,denied,denied,denied');
 
   const controller = new AbortController();
   const events: string[] = [];

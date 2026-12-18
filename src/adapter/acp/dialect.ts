@@ -1,4 +1,4 @@
-import type { LocalAgentImageAttachment, LocalAgentStreamEvent } from '../../core/local-agent-runs.ts';
+import type { LocalAgentImageAttachment, LocalAgentStreamEvent, LocalPendingQuestion } from '../../core/local-agent-runs.ts';
 import type { AcpClient } from './client.ts';
 import type {
   AcpMcpServerSpec,
@@ -63,4 +63,5 @@ export interface AcpDelegatedTurnResult {
   readonly usage?: Record<string, number> | undefined;
   readonly policyDenials: number;
   readonly durationMs: number;
+  readonly pendingQuestion?: LocalPendingQuestion | undefined;
 }

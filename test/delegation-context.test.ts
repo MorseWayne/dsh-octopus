@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
@@ -519,4 +519,202 @@ test('end-to-end briefs, Plan auto-archive, progressive disclosure directory, co
   assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_brief'));
   assert.ok(mcp.eager.some(tool => tool.name === 'glob'));
   assert.ok(mcp.eager.some(tool => tool.name === 'grep'));
+});
+
+test('Phase 3: main-session conversation auto-projection and bidirectional ask_coordinator -> wakeup -> resume_run_id loop', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  initGitRepo(h.directory);
+
+  const selected = new WeakSet<object>();
+  h.ctx.provide('agentPresets', {
+    composedPreset: (view: object) => selected.has(view) ? COORDINATOR_PRESET : 'standard',
+    presetForSession: () => null,
+    serviceFor: () => ({ get: () => ({ active: false }) }),
+  });
+  h.ctx.provide('sandboxPolicy', {
+    resolve: ({ session }: { session: { id: string } }) => ({
+      sessionId: session.id,
+      mode: 'workspace-write',
+      workspaceRoot: h.directory,
+    }),
+  });
+
+  // Register a standard read-only helper tool so the per-turn capability bridge attaches with ask_coordinator.
+  h.ctx.tools.register(defineTool({
+    name: 'web_fetch',
+    description: 'Fetch a public URL read-only',
+    parameters: { url: { type: 'string', required: true } },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    execute: async args => `fetched:${String(args.url)}`,
+  }));
+
+  const cfg = createDefaultRoutingConfig();
+  cfg.localAgents = createDefaultLocalAgentsConfig();
+  cfg.localAgents.writePolicy = 'worktree';
+  cfg.localAgents.agents.agy.enabled = false;
+  cfg.localAgents.agents.opencode = { enabled: false };
+
+  const discovery = new LocalAgentDiscovery({
+    probeFn: async id => ({
+      id,
+      label: id === 'codex' ? 'Codex' : id,
+      enabled: id === 'codex',
+      available: id === 'codex',
+      ...(id === 'codex' ? { command: '/usr/bin/codex' } : {}),
+      models: id === 'codex' ? [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['medium', 'high'] }] : [],
+      probedAt: Date.now(),
+    }),
+  });
+
+  const captured: LocalAgentExecutionRequest[] = [];
+  const stateDir = mkdtempSync(join(tmpdir(), 'octopus-phase3-state-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+
+  const router = new TeamRouter(
+    h.ctx,
+    { routing: createVolatile(cfg), stateDir, localAgentExecution: DEFAULT_LOCAL_EXECUTION } as never,
+    {
+      localAgentDiscovery: discovery,
+      localAgentRunner: async req => {
+        captured.push(req);
+        if ((req.turnIndex ?? 1) === 1 && req.capabilityBridge) {
+          const mcpSpec = req.capabilityBridge.toAcpMcpServer({ preferHttp: true });
+          assert.equal(mcpSpec.type, 'http');
+          if (mcpSpec.type === 'http') {
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            for (const item of mcpSpec.headers) headers[item.name] = item.value;
+            const listRes = await fetch(mcpSpec.url, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+            });
+            const listed = await listRes.json() as { result: { tools: Array<{ name: string }> } };
+            assert.ok(listed.result.tools.some(tool => tool.name === 'ask_coordinator'));
+
+            const askRes = await fetch(mcpSpec.url, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 2,
+                method: 'tools/call',
+                params: {
+                  name: 'ask_coordinator',
+                  arguments: {
+                    question: 'Should login() return a JWT or an HttpOnly cookie session?',
+                    options: ['JWT (15m)', 'HttpOnly cookie'],
+                    context: 'Both patterns exist in legacy callers.',
+                  },
+                },
+              }),
+            });
+            const askJson = await askRes.json() as { result: { isError: boolean; content: Array<{ text: string }> } };
+            assert.equal(askJson.result.isError, false);
+            assert.match(askJson.result.content[0]!.text, /Question recorded/);
+          }
+          return {
+            response: 'Paused awaiting coordinator decision on token format.',
+            durationMs: 15,
+            threadId: 'th-ask-1',
+          };
+        }
+        return {
+          response: `Completed with coordinator guidance on turn ${req.turnIndex}`,
+          durationMs: 18,
+          threadId: req.resumeThreadId ?? 'th-ask-1',
+        };
+      },
+    },
+  );
+  await router.start();
+  t.after(() => router.stop());
+
+  const makeCoord = async (id: string) => {
+    const handle = await h.ctx.agents.create({
+      sessionId: SessionId(id),
+      meta: { cwd: h.directory, agentPreset: COORDINATOR_PRESET },
+      agentOptions: { provider: 'offline', model: 'strong' },
+      setup: async view => { selected.add(view); await view.plugin(coordinatorPreset); },
+    });
+    h.handles.push(handle);
+    return handle.agent;
+  };
+  const owner = await makeCoord('coord-phase3-a');
+  const other = await makeCoord('coord-phase3-b');
+
+  // 1) Simulate a real user conversation in the main DSH coordinator session (including a credential that must be redacted).
+  owner.followup(createUserMessage({
+    content: [{ type: 'text', text: 'Refactor login() in src/auth.ts without breaking legacy callers. Never leak sk-live-secret-token-9999999999.' }],
+    source: { kind: 'user' },
+  }));
+  await h.idle(owner);
+  const requestsBeforeDelegate = h.requests(owner).length;
+
+  // 2) Minimalist `{ prompt }` delegation with ZERO manual context/briefs automatically projects & mounts main-session context!
+  const delegated = await h.tool<{ runId: string; turn: number }>(owner, 'local_agent_delegate', {
+    prompt: 'Update login() in src/auth.ts.',
+  });
+
+  // Wait for Turn 1 to settle AND wake up the idle coordinator with the question notice.
+  await new Promise<void>(resolve => {
+    if (router.localAgents.tracker.turnResult(delegated.runId, 1)) { resolve(); return; }
+    const off = router.localAgents.tracker.subscribe(() => {
+      if (router.localAgents.tracker.turnResult(delegated.runId, 1)) { off(); resolve(); }
+    });
+  });
+  await h.idle(owner);
+
+  // Verify automatic main-session context projection & credential redaction on Turn 1.
+  const turn1Req = captured[0]!;
+  assert.match(turn1Req.prompt, /### Main Session Context \(auto-shared from coordinator\)/);
+  assert.match(turn1Req.prompt, /Refactor login\(\) in src\/auth\.ts without breaking legacy callers/);
+  assert.doesNotMatch(turn1Req.prompt, /sk-live-secret-token-9999999999/);
+  const ownerCtxRoot = router.localAgents.sessionContext.sessionRootPath(String(owner.id))!;
+  const overviewFile = join(ownerCtxRoot, 'session-overview.md');
+  assert.ok(existsSync(overviewFile), 'session-overview.md must be written automatically');
+  assert.doesNotMatch(readFileSync(overviewFile, 'utf8'), /sk-live-secret-token-9999999999/);
+  assert.ok(turn1Req.additionalReadRoots?.some(r => r === ownerCtxRoot || r.endsWith(ownerCtxRoot)));
+
+  // Cross-session S5 check: `other` does not receive `owner`'s main-session context.
+  await h.tool(other, 'local_agent_delegate', { prompt: 'Check status in sibling session.', run_in_background: false });
+  assert.doesNotMatch(captured[1]!.prompt, /Refactor login\(\) in src\/auth\.ts/);
+
+  // 3) Verify `pendingQuestion` recorded on snapshot, result page, and delivered via wakeup notice to `owner`!
+  const pausedSnap = router.localAgents.tracker.get(delegated.runId, false)!;
+  assert.ok(pausedSnap.pendingQuestion);
+  assert.equal(pausedSnap.pendingQuestion.question, 'Should login() return a JWT or an HttpOnly cookie session?');
+  assert.deepEqual(pausedSnap.pendingQuestion.options, ['JWT (15m)', 'HttpOnly cookie']);
+
+  const turn1Result = await h.tool<Record<string, unknown>>(owner, 'local_agent_result', { run_id: delegated.runId, turn: 1 });
+  assert.deepEqual(turn1Result.pendingQuestion, pausedSnap.pendingQuestion);
+
+  // Coordinator was automatically woken up by the `octopus-local-result` question notice!
+  assert.ok(h.requests(owner).length > requestsBeforeDelegate, 'Coordinator should be woken up automatically when child asks a question');
+  const wakeupMessages = owner.session.deriveMessages();
+  const questionNotice = wakeupMessages.find(
+    m => m.role === 'user' && (m.source as { kind?: string }).kind === 'octopus-local-result',
+  );
+  assert.ok(questionNotice, 'Expected octopus-local-result wakeup notice in coordinator session');
+  const noticeJson = JSON.parse((questionNotice.content[0] as { text: string }).text) as Record<string, unknown>;
+  assert.equal(noticeJson.type, 'question');
+  assert.equal(noticeJson.needsCoordinatorReply, true);
+  assert.deepEqual(noticeJson.replyWith, {
+    tool: 'local_agent_delegate',
+    resume_run_id: delegated.runId,
+    prompt: '<answer>',
+  });
+
+  // 4) Coordinator replies via `resume_run_id` -> `pendingQuestion` clears and exact native thread resumes!
+  const resumed = await h.tool<Record<string, unknown>>(owner, 'local_agent_delegate', {
+    resume_run_id: delegated.runId,
+    prompt: 'Use HttpOnly cookie session to preserve legacy browser compatibility.',
+    run_in_background: false,
+  });
+  assert.equal(resumed.status, 'completed');
+  assert.equal(resumed.turn, 2);
+  const turn2Req = captured[2]!;
+  assert.equal(turn2Req.resumeThreadId, 'th-ask-1');
+  const finalSnap = router.localAgents.tracker.get(delegated.runId, false)!;
+  assert.equal(finalSnap.pendingQuestion, undefined, 'pendingQuestion must be cleared once coordinator resumes the run');
 });

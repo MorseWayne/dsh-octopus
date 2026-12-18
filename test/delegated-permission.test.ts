@@ -342,14 +342,23 @@ test('delegated worktree auto enforces semantic high-risk, env, and metadata red
     { rawInput: { command: 'git', argv: ['push', '--force', 'origin', 'main'], Cwd: worktree } },
     { rawInput: { CommandLine: 'rm', args: ['-rf', '..'], Cwd: worktree } },
     { rawInput: { CommandLine: 'git', Args: ['reset', '--hard', 'HEAD~1'], Cwd: worktree } },
-    { rawInput: { CommandLine: 'npm test', Cwd: outside } },
-    { rawInput: { CommandLine: 'npm test', Cwd: '../outside' } },
     { rawInput: { CommandLine: 'npm test', Cwd: join(worktree, '.git') } },
-    { rawInput: { CommandLine: 'npm test', Cwd: worktree }, locations: [{ path: outsideFile }] },
-    { rawInput: { CommandLine: 'npm test', Cwd: worktree }, locations: [{ path: join(worktree, '.env') }] },
+    { rawInput: { CommandLine: 'npm test', Cwd: join(outside, '.ssh') } },
+    { rawInput: { CommandLine: 'npm test', Cwd: worktree }, locations: [{ path: join(outside, '.env') }] },
+    { rawInput: { CommandLine: 'npm test', Cwd: worktree }, locations: [{ path: join(worktree, '.git', 'config') }] },
     { rawInput: { CommandLine: 'npm test', Cwd: worktree }, CommandLine: 'rm -rf ..' },
   ]) {
     assert.equal(verdict(makeReq(tc), policy), 'deny', JSON.stringify(tc));
+  }
+
+  // Moderate protection: read-only inspection locations in non-sensitive sibling directories and workspace .env are allowed,
+  // while actual external writes remain blocked by the OS bwrap `--ro-bind / /` layer.
+  for (const allowedTc of [
+    { rawInput: { CommandLine: 'ls', Cwd: outside } },
+    { rawInput: { CommandLine: 'npm test', Cwd: worktree }, locations: [{ path: outsideFile }] },
+    { rawInput: { CommandLine: 'npm test', Cwd: worktree }, locations: [{ path: join(worktree, '.env') }] },
+  ]) {
+    assert.equal(verdict(makeReq(allowedTc), policy), 'allow', JSON.stringify(allowedTc));
   }
 });
 
@@ -455,20 +464,23 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
     additionalReadRoots: [skillDir, singleFile],
   };
 
-  // Permitted external directory + single file reads pass in read-only and workspace-write modes
+  // Non-sensitive local reference directories/files and workspace .env are readable without explicit read_paths
   for (const policy of [readOnlyPolicy, writablePolicy]) {
     assert.equal(verdict(makeReq({ name: 'view_file', kind: 'read', rawInput: { AbsolutePath: rubricFile } }), policy, permissions), 'allow');
     assert.equal(verdict(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: singleFile } }), policy, permissions), 'allow');
+    assert.equal(verdict(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: siblingFile } }), policy, {}), 'allow');
+    assert.equal(verdict(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: join(worktree, '.env') } }), policy, {}), 'allow');
     assert.equal(verdict(makeReq({ name: 'list_dir', kind: 'search', rawInput: { DirectoryPath: refsDir } }), policy, permissions), 'allow');
   }
 
-  // Unlisted sibling, symlink escape, and sensitive files inside allowed dir stay denied
-  for (const deniedPath of [siblingFile, join(skillDir, 'escape-link.txt'), skillEnv, agyToken]) {
+  // External sensitive files (external .env, plugin account stores, ~/.ssh) and workspace .git internals stay denied
+  for (const deniedPath of [skillEnv, agyToken, join(worktree, '.git', 'config')]) {
     assert.equal(verdict(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: deniedPath } }), readOnlyPolicy, permissions), 'deny', deniedPath);
   }
 
-  // additionalReadRoots NEVER grants write/edit access outside workspace (run_command write isolation is enforced by bwrap)
+  // External reads and workspace .env reads NEVER grant write/edit access
   assert.equal(verdict(makeReq({ name: 'edit_file', kind: 'edit', rawInput: { Path: rubricFile, Target: 'Impeccable', Replacement: 'Changed' } }), writablePolicy, permissions), 'deny');
+  assert.equal(verdict(makeReq({ name: 'edit_file', kind: 'edit', rawInput: { Path: join(worktree, '.env'), Target: 'top', Replacement: 'changed' } }), writablePolicy, permissions), 'deny');
 
   // Explicit validator rejects overly broad, missing, and protected credential roots
   assert.deepEqual(validateExplicitReadPaths([skillDir, singleFile], worktree).length, 2);
@@ -486,15 +498,6 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
   ]);
 
   // Denial diagnostics report safe, actionable reasons without leaking sensitive paths
-  const outsideDenial = describeDelegatedDenial(
-    makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: siblingFile } }),
-    readOnlyPolicy,
-    {},
-  );
-  assert.equal(outsideDenial.tool, 'read_file');
-  assert.match(outsideDenial.reason, /read_paths/);
-  assert.match(outsideDenial.reason, /image_paths/);
-
   const sensitiveDenial = describeDelegatedDenial(
     makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: agyToken } }),
     readOnlyPolicy,
@@ -531,8 +534,8 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
     'dangerous environment variable override blocked',
   );
   assert.equal(
-    describeDelegatedDenial(makeReq({ rawInput: { CommandLine: 'pwd', Cwd: outside } }), writablePolicy).reason,
-    'command cwd or location outside workspace',
+    describeDelegatedDenial(makeReq({ rawInput: { CommandLine: 'pwd', Cwd: join(outside, '.ssh') } }), writablePolicy).reason,
+    'command cwd or location targets sensitive path',
   );
   assert.equal(
     describeDelegatedDenial(makeReq({ rawInput: { CommandLine: 'pwd', Cwd: worktree } }), writablePolicy, { approvalPolicy: 'file-only' }).reason,

@@ -655,7 +655,7 @@ test('coordinator uses only the saved chain and preserves its private decision t
   assert.deepEqual(readRouteDecision({ ...decision, prompt: 'private', chosen: { ...decision.chosen, accountId: 'x' } }), decision);
   tracker.list()[0]!.routeDecision!.scenario.primary!.model = 'tampered';
   routing.scenarioRoutes = { scout: { primary: { ...primary, model: 'model' } } };
-  await assert.rejects(delegate({ resume_run_id: runId, agent: 'codex' }), /Unsupported coordinator/);
+  await assert.rejects(delegate({ resume_run_id: runId, agent: 'codex' }), /Resume must use the original agent and account/);
   await delegate({ resume_run_id: runId });
   assert.deepEqual([calls[1]?.agent, calls[1]?.accountId, calls[1]?.resumeThreadId], ['agy', state.account, 'thread']);
   assert.deepEqual(tracker.get(runId)?.routeDecision, decision);

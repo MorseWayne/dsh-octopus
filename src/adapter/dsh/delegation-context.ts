@@ -2,9 +2,15 @@ import { existsSync, realpathSync } from 'node:fs';
 import {
   buildContextReuseGuidance,
   buildDelegatedContextBlock,
+  formatParentSessionInlineDigest,
+  formatParentSessionProjectionMarkdown,
+  redactDelegatedText,
+  type ActiveSiblingRunSummary,
   type BuiltDelegatedContext,
   type ContextRunRef,
   type InspectedWorktreeContext,
+  type ParentSessionContextInput,
+  type ParentSessionMessageEntry,
   type ResolvedBriefContext,
   type ResolvedRunContext,
 } from '../../core/delegation-context.ts';
@@ -14,6 +20,12 @@ import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import { getLocalAgentWorktreeDiff, verifyManagedWorktree } from './local-agent-worktree.ts';
 import type { SessionContextStore } from './session-context-store.ts';
 
+export interface ParentSessionReaderLike {
+  readonly session?: {
+    deriveMessages?(): readonly unknown[];
+  };
+}
+
 export interface DelegatedContextTurnInput {
   readonly context?: string;
   readonly focusFiles?: readonly string[];
@@ -21,8 +33,60 @@ export interface DelegatedContextTurnInput {
   readonly contextFromRuns?: readonly ContextRunRef[];
   readonly inspectedWorktree?: InspectedWorktreeContext;
   readonly excludeRunId?: string;
+  /** Owning main DSH agent, used to auto-project recent main-session conversation context. */
+  readonly owner?: ParentSessionReaderLike;
+  /** When false (e.g. warm resume on an existing thread), skip re-injecting parent session digest. */
+  readonly includeParentSession?: boolean;
   /** When false (default for warm resume without explicit context), omit the directory index unless explicit context is attached. */
   readonly includeDirectory?: boolean;
+}
+
+const MAX_EXTRACTED_SESSION_MESSAGES = 12;
+
+export function extractParentSessionMessages(owner: ParentSessionReaderLike | undefined): ParentSessionMessageEntry[] {
+  const derive = owner?.session?.deriveMessages;
+  if (typeof derive !== 'function') return [];
+  let rawMessages: readonly unknown[];
+  try {
+    rawMessages = derive.call(owner!.session);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(rawMessages) || rawMessages.length === 0) return [];
+
+  const collected: ParentSessionMessageEntry[] = [];
+  for (const item of rawMessages) {
+    if (!item || typeof item !== 'object') continue;
+    const msg = item as {
+      role?: unknown;
+      source?: { kind?: unknown } | null;
+      content?: unknown;
+    };
+    const role = msg.role;
+    if (role !== 'user' && role !== 'assistant') continue;
+    if (role === 'user') {
+      const sourceKind = msg.source && typeof msg.source === 'object' ? msg.source.kind : undefined;
+      if (sourceKind !== 'user' && sourceKind !== 'compact-checkpoint') continue;
+    }
+    if (!Array.isArray(msg.content)) continue;
+    const parts: string[] = [];
+    for (const block of msg.content) {
+      if (!block || typeof block !== 'object') continue;
+      const rec = block as { type?: unknown; text?: unknown };
+      if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
+        parts.push(rec.text.trim());
+      }
+    }
+    if (parts.length === 0) continue;
+    const cleaned = redactDelegatedText(parts.join('\n')).trim();
+    if (!cleaned) continue;
+    collected.push({ role, text: cleaned });
+  }
+
+  if (collected.length <= MAX_EXTRACTED_SESSION_MESSAGES) return collected;
+  const firstUser = collected.find(entry => entry.role === 'user');
+  const tail = collected.slice(-(MAX_EXTRACTED_SESSION_MESSAGES - (firstUser ? 1 : 0)));
+  return firstUser && !tail.includes(firstUser) ? [firstUser, ...tail] : tail;
 }
 
 export interface ResolvedTurnDelegatedContext {
@@ -155,7 +219,9 @@ export function resolveTurnDelegatedContext(
         );
       }
 
-      const projection = sessionContext.ensureRunProjection(sessionId, snap, resolvedTurn, savedResult.result);
+      const projection = mountable
+        ? sessionContext.ensureRunProjection(sessionId, snap, resolvedTurn, savedResult.result)
+        : { bytes: 0 };
       if (projection.path) projectedAnyFile = true;
       const changedFiles = savedResult.result.evidence?.changedFiles?.length
         ? savedResult.result.evidence.changedFiles
@@ -177,6 +243,37 @@ export function resolveTurnDelegatedContext(
         ...(isActiveWorktree && !sameWorkspaceAsTarget ? { worktreeIsolated: true } : {}),
         ...(mountable && projection.path ? { mountedPath: projection.path } : {}),
       });
+    }
+  }
+
+  let parentSession: ParentSessionContextInput | undefined;
+  if (sessionId && input.includeParentSession !== false) {
+    const parentMessages = extractParentSessionMessages(input.owner);
+    const activeSiblingRuns: ActiveSiblingRunSummary[] = tracker
+      .list(sessionId)
+      .filter(run => run.runId !== input.excludeRunId && isLocalAgentRunLive(run.phase))
+      .slice(0, 6)
+      .map(run => ({
+        runId: run.runId,
+        category: run.category,
+        description: run.description,
+        ...(run.worktree?.branch ? { worktreeBranch: run.worktree.branch } : {}),
+      }));
+    if (parentMessages.length > 0 || activeSiblingRuns.length > 0) {
+      let overviewPath: string | undefined;
+      if (mountable) {
+        const overviewMarkdown = formatParentSessionProjectionMarkdown(parentMessages, activeSiblingRuns);
+        const overview = sessionContext.ensureSessionOverview(sessionId, overviewMarkdown);
+        overviewPath = overview.path;
+        if (overviewPath) projectedAnyFile = true;
+      }
+      const excerpt = formatParentSessionInlineDigest(parentMessages);
+      parentSession = {
+        excerpt,
+        turnCount: parentMessages.length,
+        ...(overviewPath ? { mountedPath: overviewPath } : {}),
+        ...(activeSiblingRuns.length ? { activeSiblingRuns } : {}),
+      };
     }
   }
 
@@ -202,6 +299,7 @@ export function resolveTurnDelegatedContext(
     ...(resolvedBriefs.length ? { briefs: resolvedBriefs } : {}),
     ...(resolvedRuns.length ? { runs: resolvedRuns } : {}),
     ...(input.inspectedWorktree ? { inspectedWorktree: input.inspectedWorktree } : {}),
+    ...(parentSession ? { parentSession } : {}),
     ...(includeDirectory && directory ? { directory } : {}),
   });
 

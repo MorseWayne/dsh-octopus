@@ -296,8 +296,10 @@ test('confined read-only AGY session honors additionalReadRoots and reports clea
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const externalRubric = join(dir, 'rubric.md');
   const unlistedFile = join(dir, 'unlisted.md');
+  const externalSecret = join(dir, '.env');
   writeFileSync(externalRubric, '# Rubric\n');
   writeFileSync(unlistedFile, '# Unlisted\n');
+  writeFileSync(externalSecret, 'SECRET=1\n');
 
   const provider = { isAccountEligible: () => true, acquireQuotaLease: async () => ({ accountId: 'a', env: {}, release: async () => {} }) };
   const pool = new AcpSessionPool({ accountProvider: provider, getConfig: () => ({ enabled: true, requestTimeoutMs: 5000 }), resolveBin: () => process.execPath, log: () => {} } as any);
@@ -360,14 +362,22 @@ test('confined read-only AGY session honors additionalReadRoots and reports clea
   assert.equal(okRes.text, 'Audit complete.');
   assert.deepEqual(lastDecision, { outcome: { outcome: 'selected', optionId: 'allow' } });
 
+  // Non-sensitive local files outside workspace are readable under moderate protection without read_paths.
   requestedPath = unlistedFile;
+  const unlistedRes = await pool.runDelegatedPrompt('a', 'model', 'review UI', policy as any, policy as any, new AbortController().signal, {
+    additionalReadRoots: [externalRubric],
+  });
+  assert.equal(unlistedRes.text, 'Audit complete.');
+
+  // External sensitive files (e.g. external .env) remain strictly blocked.
+  requestedPath = externalSecret;
   const denials: Array<{ sequence: number; tool: string; reason: string }> = [];
   await assert.rejects(
     pool.runDelegatedPrompt('a', 'model', 'review UI', policy as any, policy as any, new AbortController().signal, {
       additionalReadRoots: [externalRubric],
       onPolicyDenial: d => denials.push(d),
     }),
-    /Octopus denied 1 AGY tool request\(s\); #1 \(read_file\): path outside workspace and permitted read_paths/,
+    /Octopus denied 1 AGY tool request\(s\); #1 \(read_file\): sensitive or protected path blocked/,
   );
   assert.equal(denials.length, 1);
   assert.equal(denials[0]!.tool, 'read_file');

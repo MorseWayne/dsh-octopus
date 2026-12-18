@@ -44,6 +44,7 @@ export interface DelegatedPolicyContext {
 export interface DelegatedDecision {
   readonly result: RequestPermissionResult;
   readonly denied?: { readonly tool: string; readonly reason: string } | undefined;
+  readonly interaction?: { readonly question: string; readonly options?: readonly string[] } | undefined;
 }
 
 const MAX_COMMAND_BYTES = 16_384;
@@ -135,7 +136,78 @@ function hasSecurityWarning(req: RequestPermissionParams): boolean {
 }
 
 function isInteractionQuestion(req: RequestPermissionParams): boolean {
-  return typeof req.toolCall?.toolCallId === 'string' && req.toolCall.toolCallId.startsWith('interaction_');
+  const id = req.toolCall?.toolCallId;
+  if (typeof id === 'string' && id.startsWith('interaction_')) return true;
+  const name = req.toolCall?.name?.trim() ?? '';
+  return /^(?:ask_question|ask_user|ask_user_question)$/i.test(name);
+}
+
+export function extractInteractionQuestion(
+  req: RequestPermissionParams,
+): { question: string; options?: string[] } {
+  const call = req.toolCall;
+  let question = typeof call?.title === 'string' ? call.title.trim() : '';
+  const optionLabels: string[] = [];
+
+  for (const raw of [asRecord(call?.rawInput), asRecord(call?.args)]) {
+    if (!raw) continue;
+    if (!question && typeof raw.question === 'string' && raw.question.trim()) {
+      question = raw.question.trim();
+    }
+    if (Array.isArray(raw.options)) {
+      for (const opt of raw.options) {
+        const label = typeof opt === 'string'
+          ? opt.trim()
+          : (asRecord(opt)?.label ?? asRecord(opt)?.title ?? asRecord(opt)?.name);
+        if (typeof label === 'string' && label.trim() && !optionLabels.includes(label.trim())) {
+          optionLabels.push(label.trim().slice(0, 240));
+        }
+      }
+    }
+    if (Array.isArray(raw.questions) && raw.questions.length > 0) {
+      const first = asRecord(raw.questions[0]);
+      if (first) {
+        if (!question && typeof first.question === 'string' && first.question.trim()) {
+          question = first.question.trim();
+        }
+        if (Array.isArray(first.options)) {
+          for (const opt of first.options) {
+            const label = typeof opt === 'string'
+              ? opt.trim()
+              : (asRecord(opt)?.label ?? asRecord(opt)?.title ?? asRecord(opt)?.name);
+            if (typeof label === 'string' && label.trim() && !optionLabels.includes(label.trim())) {
+              optionLabels.push(label.trim().slice(0, 240));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (optionLabels.length === 0 && Array.isArray(req.options)) {
+    const genericPermissionKinds = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always']);
+    const genericLabels = new Set(['allow', 'deny', 'reject', 'cancel', 'always allow']);
+    for (const opt of req.options) {
+      const rec = asRecord(opt);
+      if (!rec) continue;
+      const kind = typeof rec.kind === 'string' ? rec.kind : '';
+      const rawLabel = typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim()
+        : typeof rec.label === 'string' && rec.label.trim()
+          ? rec.label.trim()
+          : typeof rec.optionId === 'string'
+            ? rec.optionId.trim()
+            : '';
+      if (!rawLabel) continue;
+      if (genericPermissionKinds.has(kind) && genericLabels.has(rawLabel.toLowerCase())) continue;
+      if (!optionLabels.includes(rawLabel)) optionLabels.push(rawLabel.slice(0, 240));
+    }
+  }
+
+  const boundedQuestion = (question || 'Subagent paused with a clarifying question for the coordinator.').slice(0, 2_000);
+  return optionLabels.length > 0
+    ? { question: boundedQuestion, options: optionLabels.slice(0, 8) }
+    : { question: boundedQuestion };
 }
 
 function extractValidatedArgvSuffix(req: RequestPermissionParams): { ok: true; suffix: string } | { ok: false } {
@@ -269,11 +341,36 @@ function commandsToScan(raw: string): string[] {
   return [withoutCommitMsg, dequoted];
 }
 
+function isAllowedDelegatedReadTarget(
+  rawPath: string,
+  canonicalWorkspace: string,
+  additionalReadRoots: readonly string[] | undefined,
+  protectedOpts: ProtectedRootOptions,
+): boolean {
+  const resolved = resolveRealPath(rawPath, canonicalWorkspace);
+  if (!resolved) return false;
+  if (isPluginInternalProtectedPath(resolved, protectedOpts, false)) return false;
+  if (
+    isSessionContextPath(resolved, protectedOpts.stateDir) &&
+    !isWithinAdditionalReadRoots(rawPath, canonicalWorkspace, additionalReadRoots, protectedOpts)
+  ) {
+    return false;
+  }
+  if (protectedOpts.hostFullAccess) return true;
+  if (isWithinRoots([rawPath], canonicalWorkspace)) {
+    return !hasSensitiveTargetInRoots([rawPath], canonicalWorkspace, undefined, {
+      allowWorkspaceEnvRead: true,
+    });
+  }
+  return !isProtectedExternalReadPath(resolved, protectedOpts);
+}
+
 function checkCommandRedlines(
   req: RequestPermissionParams,
   canonicalWorkspace: string,
   approval: DelegatedApprovalMode,
   protectedOpts: ProtectedRootOptions,
+  additionalReadRoots?: readonly string[],
 ): { ok: true } | { ok: false; reason: string } {
   if (approval === 'file-only') {
     return { ok: false, reason: 'terminal execution not permitted under file-only approval policy' };
@@ -316,40 +413,15 @@ function checkCommandRedlines(
       }
     }
   }
-  if (protectedOpts.hostFullAccess) {
-    const resolvedCwd = resolveRealPath(action.directory, canonicalWorkspace);
-    if (!resolvedCwd || isPluginInternalProtectedPath(resolvedCwd, protectedOpts, true)) {
+  if (!isAllowedDelegatedReadTarget(action.directory, canonicalWorkspace, additionalReadRoots, protectedOpts)) {
+    return { ok: false, reason: 'command cwd or location targets sensitive path' };
+  }
+  for (const loc of req.toolCall.locations ?? []) {
+    if (typeof loc?.path !== 'string' || !loc.path.trim()) {
+      return { ok: false, reason: 'unverified command location' };
+    }
+    if (!isAllowedDelegatedReadTarget(loc.path, canonicalWorkspace, additionalReadRoots, protectedOpts)) {
       return { ok: false, reason: 'command cwd or location targets sensitive path' };
-    }
-    for (const loc of req.toolCall.locations ?? []) {
-      if (typeof loc?.path !== 'string' || !loc.path.trim()) {
-        return { ok: false, reason: 'unverified command location' };
-      }
-      const resolvedLoc = resolveRealPath(loc.path, canonicalWorkspace);
-      if (!resolvedLoc || isPluginInternalProtectedPath(resolvedLoc, protectedOpts, true)) {
-        return { ok: false, reason: 'command cwd or location targets sensitive path' };
-      }
-    }
-  } else {
-    if (
-      action.directory.split(/[\\/]/).includes('..') ||
-      !isWithinRoots([action.directory], canonicalWorkspace)
-    ) {
-      return { ok: false, reason: 'command cwd or location outside workspace' };
-    }
-    if (hasSensitiveTargetInRoots([action.directory], canonicalWorkspace)) {
-      return { ok: false, reason: 'command cwd or location targets sensitive path' };
-    }
-    for (const loc of req.toolCall.locations ?? []) {
-      if (typeof loc?.path !== 'string' || !loc.path.trim()) {
-        return { ok: false, reason: 'unverified command location' };
-      }
-      if (!isWithinRoots([loc.path], canonicalWorkspace)) {
-        return { ok: false, reason: 'command cwd or location outside workspace' };
-      }
-      if (hasSensitiveTargetInRoots([loc.path], canonicalWorkspace)) {
-        return { ok: false, reason: 'command cwd or location targets sensitive path' };
-      }
     }
   }
   for (const cmd of scanList) {
@@ -390,9 +462,11 @@ export function decideDelegatedPermission(
 
   const toolName = call.name?.trim() || call.kind || 'tool';
   if (isInteractionQuestion(req)) {
+    const interaction = extractInteractionQuestion(req);
     return {
-      result: CANCELLED,
-      denied: { tool: 'interaction', reason: 'interactive prompt not permitted in delegated turn' },
+      result: selectOption(req, 'reject_once'),
+      interaction,
+      denied: { tool: 'interaction', reason: 'interactive prompt routed to coordinator' },
     };
   }
   if (hasSecurityWarning(req)) {
@@ -426,7 +500,7 @@ export function decideDelegatedPermission(
   // 1. Terminal execution
   if (call.kind === 'execute' || terminal) {
     const approval = normalizeDelegatedApproval(ctx.approvalPolicy);
-    const checked = checkCommandRedlines(req, canonicalWorkspace, approval, protectedOpts);
+    const checked = checkCommandRedlines(req, canonicalWorkspace, approval, protectedOpts, ctx.additionalReadRoots);
     return checked.ok ? allow() : deny('run_command', checked.reason);
   }
 
@@ -463,34 +537,8 @@ export function decideDelegatedPermission(
     for (const raw of targets) {
       const resolved = resolveRealPath(raw, canonicalWorkspace);
       if (!resolved) return deny(toolName, 'unverified read target');
-      if (ctx.hostFullAccess) {
-        if (isPluginInternalProtectedPath(resolved, protectedOpts, false)) {
-          return deny(toolName, 'sensitive or protected path blocked');
-        }
-        if (
-          isSessionContextPath(resolved, ctx.stateDir) &&
-          !isWithinAdditionalReadRoots(raw, canonicalWorkspace, ctx.additionalReadRoots, protectedOpts)
-        ) {
-          return deny(toolName, 'sensitive or protected path blocked');
-        }
-        continue;
-      }
-      if (isWithinRoots([raw], canonicalWorkspace)) {
-        if (hasSensitiveTargetInRoots([raw], canonicalWorkspace)) {
-          return deny(toolName, 'sensitive or protected path blocked');
-        }
-        continue;
-      }
-      if (isProtectedExternalReadPath(resolved, protectedOpts)) {
+      if (!isAllowedDelegatedReadTarget(raw, canonicalWorkspace, ctx.additionalReadRoots, protectedOpts)) {
         return deny(toolName, 'sensitive or protected path blocked');
-      }
-      if (!isWithinAdditionalReadRoots(raw, canonicalWorkspace, ctx.additionalReadRoots, protectedOpts)) {
-        return deny(
-          toolName,
-          ctx.additionalReadRoots?.length
-            ? 'path outside workspace and permitted read_paths (pass external docs in read_paths or screenshots in image_paths)'
-            : 'path outside permitted workspace (pass external docs in read_paths or screenshots in image_paths)',
-        );
       }
     }
     return allow();

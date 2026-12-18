@@ -120,11 +120,16 @@ test('read-only decideDelegatedPermission permits workspace inspection, rejects 
   const srcFile = join(cwd, 'src', 'app.ts');
   const envFile = join(cwd, '.env');
   const outside = join(h.directory, 'outside.txt');
+  const outsideEnv = join(h.directory, '.env');
+  const sshKey = join(h.directory, '.ssh', 'id_ed25519');
   const escapeLink = join(cwd, 'escape.txt');
+  mkdirSync(join(h.directory, '.ssh'), { recursive: true });
   writeFileSync(srcFile, 'export const ok = 1;\n');
   writeFileSync(envFile, 'SECRET=1\n');
-  writeFileSync(outside, 'private\n');
-  symlinkSync(outside, escapeLink);
+  writeFileSync(outside, 'reference-source\n');
+  writeFileSync(outsideEnv, 'OUTSIDE_SECRET=1\n');
+  writeFileSync(sshKey, 'SSH_KEY\n');
+  symlinkSync(sshKey, escapeLink);
   const evaluate = (name: string, kind: 'read' | 'search' | 'edit' | 'execute', rawInput: Record<string, unknown>, approvalPolicy: 'auto' | 'file-only' = 'auto') =>
     decideDelegatedPermission({
       sessionId: 'child',
@@ -138,8 +143,10 @@ test('read-only decideDelegatedPermission permits workspace inspection, rejects 
   assert.deepEqual(evaluate('read_file', 'read', { Path: srcFile, StartLine: 1, EndLine: 20 }).outcome, { outcome: 'selected', optionId: 'allow' });
   assert.deepEqual(evaluate('grep_search', 'search', { SearchPath: join(cwd, 'src'), Query: 'ok' }).outcome, { outcome: 'selected', optionId: 'allow' });
   assert.deepEqual(evaluate('list_dir', 'search', { DirectoryPath: join(cwd, 'src') }).outcome, { outcome: 'selected', optionId: 'allow' });
-  assert.deepEqual(evaluate('read_file', 'read', { Path: envFile }).outcome, { outcome: 'selected', optionId: 'deny' });
-  assert.deepEqual(evaluate('read_file', 'read', { Path: outside }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(evaluate('read_file', 'read', { Path: envFile }).outcome, { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(evaluate('read_file', 'read', { Path: outside }).outcome, { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(evaluate('read_file', 'read', { Path: outsideEnv }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(evaluate('read_file', 'read', { Path: sshKey }).outcome, { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(evaluate('read_file', 'read', { Path: escapeLink }).outcome, { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(evaluate('write_file', 'edit', { TargetFile: srcFile, CodeContent: 'x' }).outcome, { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'ls', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'allow' });

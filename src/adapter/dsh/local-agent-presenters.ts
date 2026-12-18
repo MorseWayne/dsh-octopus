@@ -342,8 +342,8 @@ export function presentLocalAgentWorktreeCall(args: unknown): ToolCallView {
   const runId = typeof input.run_id === 'string' && input.run_id.trim()
     ? input.run_id.trim()
     : typeof members[0]?.run_id === 'string' ? String(members[0].run_id) : undefined;
-  const title = runId ? `Review worktree (${action}) · ${runId}` : `Review worktree (${action})`;
-  return { card: 'generic', title, kind: 'read' };
+  const title = runId ? `Worktree (${action}) · ${runId}` : `Worktree (${action})`;
+  return { card: 'generic', title, kind: action === 'merge' || action === 'discard' ? 'execute' : 'read' };
 }
 
 export function presentLocalAgentWorktreeResult(_args: unknown, result: ToolResult): ToolResultView | undefined {
@@ -355,6 +355,9 @@ export function presentLocalAgentWorktreeResult(_args: unknown, result: ToolResu
   const inlineCount = Array.isArray(data.inlineDiffs) ? data.inlineDiffs.length : 0;
   const lines = [`**Action:** \`${action}\`${totalFiles !== undefined ? ` · **Files:** ${totalFiles}` : ''}${inlineCount ? ` · **Inline diffs:** ${inlineCount}` : ''}`];
   if (typeof data.path === 'string') lines.push(`- **File:** \`${data.path}\``);
+  if (typeof data.commit === 'string') lines.push(`- **Commit:** \`${data.commit.slice(0, 12)}\``);
+  if (typeof data.targetRef === 'string') lines.push(`- **Target:** \`${data.targetRef}\``);
+  if (typeof data.error === 'string') lines.push(`- **Error:** \`${data.error}\``);
   return {
     card: 'generic',
     title: `Worktree review · ${action}`,

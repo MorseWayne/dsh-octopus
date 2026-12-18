@@ -79,6 +79,10 @@ export class CoordinatorRegistry extends NativeToolRegistry {
 
 export function guardCoordinatorTool(ctx: Context, exec: ToolExecution, protectedOptsOverride?: ProtectedRootOptions) {
   if (!exec.agent || exec.parent || exec.host || !coordinatorEntry(exec.name)) return 'Octopus coordinator: use a local agent for execution.';
+  if (exec.name === 'write' || exec.name === 'edit' || exec.name === 'apply_patch') {
+    if (!isLiveRoot(ctx, exec.agent)) return 'Octopus coordinator: file edits require a root session.';
+    if (coordinatorShellBlockedByPlanMode(ctx, exec.agent)) return 'Octopus coordinator: file edits are unavailable in plan mode.';
+  }
   if (exec.name === 'bash' || exec.name === 'pwsh') {
     if (!isLiveRoot(ctx, exec.agent)) return 'Octopus coordinator: shell commands require a root session.';
     if (coordinatorShellBlockedByPlanMode(ctx, exec.agent)) return 'Octopus coordinator: shell commands are unavailable in plan mode.';
@@ -96,8 +100,8 @@ export function guardCoordinatorTool(ctx: Context, exec: ToolExecution, protecte
 }
 
 const COORDINATOR_DENIED_INHERITED_TOOLS = [
-  // File writes and edits
-  'write', 'edit', 'apply_patch', 'str_replace_editor',
+  // Legacy editor alias not part of standard DSH file tools
+  'str_replace_editor',
   // Native subagents, subagent control, workflows, and ralph
   'subagent', 'subagent_fork', 'list_subagent_models',
   'list_agents', 'wait_agent', 'send_message', 'interrupt_agent',

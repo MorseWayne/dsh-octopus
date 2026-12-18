@@ -78,41 +78,44 @@ test('loopback requires its bearer and validates MCP envelopes and size', async 
 test('eager and lazy tools respect disclosure, schema budgets and toolSummary declarations', async t => {
   const huge = { ...tool('read_image'), description: '大'.repeat(14000) };
   const h = await fixture(t, { listTools: () => [tool('web_fetch'), tool('lookup', { toolSummary: { type: 'string' } }), huge] });
-  assert.deepEqual((await h.list()).map(t => t.name), ['web_fetch', 'dsh_discover_tools', 'dsh_call_tool']);
+  assert.deepEqual((await h.list()).map(t => t.name), ['web_fetch', 'lookup', 'dsh_discover_tools', 'dsh_call_tool']);
   const prompt = h.bridge.buildCapabilityPromptSupplement();
-  assert.match(prompt, /Use dsh_discover_tools and dsh_call_tool for 2 additional tools.*lookup, read_image/);
+  assert.match(prompt, /Use dsh_discover_tools and dsh_call_tool for 1 additional tool.*read_image/);
   assert.doesNotMatch(prompt, /toolSummary|Description of|大|more\)/);
   const guide = agyReadOnlyGuidance('/project', false, h.bridge);
   assert.match(guide, /read_image via dsh_discover_tools\/dsh_call_tool/);
   assert.match(guide, /web_fetch to read a known URL/);
   assert.doesNotMatch(guide, /mnemon_document_search/);
-  assert.equal((await h.call('lookup')).isError, true);
+  assert.deepEqual(await h.call('lookup', { toolSummary: 'direct input' }), ok('lookup'));
   assert.deepEqual(await h.call('web_fetch', { url: 'test', toolSummary: 'synthetic' }), ok('web_fetch'));
-  const discovered = await h.call('dsh_discover_tools', { query: 'LOOKUP' });
-  assert.deepEqual(JSON.parse(discovered.content[0].text), [annotatedTool('lookup', { toolSummary: { type: 'string' } })]);
   assert.deepEqual(JSON.parse((await h.call('dsh_discover_tools', { names: ['read_image'] })).content[0].text), [{ ...huge, annotations: expectedAnnotations }]);
   assert.deepEqual(await h.call('dsh_call_tool', { name: 'lookup', arguments: { toolSummary: 'real input' } }), ok('lookup'));
-  assert.deepEqual(h.calls, [{ name: 'web_fetch', args: { url: 'test' } }, { name: 'lookup', args: { toolSummary: 'real input' } }]);
+  assert.deepEqual(h.calls, [
+    { name: 'lookup', args: { toolSummary: 'direct input' } },
+    { name: 'web_fetch', args: { url: 'test' } },
+    { name: 'lookup', args: { toolSummary: 'real input' } },
+  ]);
   assert.equal((await h.call('dsh_call_tool', { name: 'lookup', arguments: [] })).isError, true);
 });
 
 test('lazy tool hints bound the list without truncating names or limiting discovery', async t => {
-  const names = Array.from({ length: 27 }, (_, i) => 'lookup_' + i);
+  const names = Array.from({ length: 41 }, (_, i) => 'lookup_' + i);
   const h = await fixture(t, {
     listTools: () => names.map(name => tool(name)),
     policy: { ...policy, allowedTools: names },
   });
   const prompt = h.bridge.buildCapabilityPromptSupplement();
-  assert.match(prompt, /27 additional tools.*lookup_0, lookup_1, .*lookup_23 \(\+3 more\)/);
-  assert.doesNotMatch(prompt, /lookup_24/);
-  assert.deepEqual(await h.call('dsh_call_tool', { name: 'lookup_26' }), ok('lookup_26'));
+  assert.match(prompt, /27 additional tools.*lookup_14, lookup_15, .*lookup_37 \(\+3 more\)/);
+  assert.doesNotMatch(prompt, /lookup_38/);
+  assert.deepEqual(await h.call('lookup_0'), ok('lookup_0'));
+  assert.deepEqual(await h.call('dsh_call_tool', { name: 'lookup_40' }), ok('lookup_40'));
 
-  const longNames = Array.from({ length: 9 }, (_, i) => 'x'.repeat(54) + i);
+  const longNames = Array.from({ length: 23 }, (_, i) => 'x'.repeat(54) + i);
   const long = await fixture(t, {
     listTools: () => longNames.map(name => tool(name)),
     policy: { ...policy, allowedTools: longNames },
   });
-  assert.ok(long.bridge.buildCapabilityPromptSupplement().includes(longNames.slice(0, 7).join(', ') + ' (+2 more)'));
+  assert.ok(long.bridge.buildCapabilityPromptSupplement().includes(longNames.slice(14, 20).join(', ') + ' (+3 more)'));
 });
 
 test('hard blocks apply to discovery and every dispatch path even when explicitly whitelisted', async t => {
@@ -124,8 +127,7 @@ test('hard blocks apply to discovery and every dispatch path even when explicitl
     listTools: () => ['lookup', ...denied].map(name => tool(name)),
     policy: { ...policy, allowedTools: ['lookup', ...denied] },
   });
-  assert.deepEqual((await h.list()).map(t => t.name), ['dsh_discover_tools', 'dsh_call_tool']);
-  assert.deepEqual(JSON.parse((await h.call('dsh_discover_tools')).content[0].text), [annotatedTool('lookup')]);
+  assert.deepEqual((await h.list()).map(t => t.name), ['lookup']);
   for (const name of denied) {
     assert.equal((await h.call(name)).isError, true, name);
     assert.equal((await h.call('dsh_call_tool', { name })).isError, true, name);

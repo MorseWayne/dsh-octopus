@@ -44,6 +44,13 @@ export interface AuxiliaryRunnerHost {
     signal: AbortSignal,
     onPermission: (req: RequestPermissionParams) => Promise<RequestPermissionResult>,
   ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void> }>
+  acquireWarmClient?(
+    accountId: string,
+    policy: FilePolicy,
+    env: NodeJS.ProcessEnv | undefined,
+    signal: AbortSignal,
+    onPermission: (req: RequestPermissionParams) => Promise<RequestPermissionResult>,
+  ): Promise<{ client: AcpClient; initResult: InitializeResult; release(healthy: boolean): void }>
   selectAdvertisedModel(
     client: AcpClient,
     setup: SessionNewResult,
@@ -115,6 +122,8 @@ export async function executeAgyAuxiliaryPrompt(
       params.effort,
     )
     let client: AcpClient | undefined
+    let warmRelease: ((healthy: boolean) => void) | undefined
+    let clientHealthy = false
     const genSignal = host.getAccountGenerationSignal(lease.accountId)
     const runSignal = AbortSignal.any([baseSignal, genSignal])
     const stopStale = () => client?.dispose(genSignal.reason)
@@ -133,15 +142,23 @@ export async function executeAgyAuxiliaryPrompt(
       await host.assertEgressAllowed(lease.accountId, lease.env, runSignal)
       runSignal.throwIfAborted()
       if (params.sessionKey && host.policy(params.sessionKey).workspaceRoot !== cwd) throw new SessionPolicyChangedError()
-      const launched = await host.newClient(
-        lease.accountId,
-        { sessionId: '__auxiliary__', mode: 'read-only', workspaceRoot: cwd },
-        lease.env,
-        runSignal,
-        denyAllPermissions,
-      )
-      client = launched.client
-      helperInit = launched.initResult
+      const filePolicy: FilePolicy = { sessionId: '__auxiliary__', mode: 'read-only', workspaceRoot: cwd }
+      if (params.purpose === 'auto-review' && host.acquireWarmClient) {
+        const warm = await host.acquireWarmClient(lease.accountId, filePolicy, lease.env, runSignal, denyAllPermissions)
+        client = warm.client
+        helperInit = warm.initResult
+        warmRelease = warm.release
+      } else {
+        const launched = await host.newClient(
+          lease.accountId,
+          filePolicy,
+          lease.env,
+          runSignal,
+          denyAllPermissions,
+        )
+        client = launched.client
+        helperInit = launched.initResult
+      }
       runSignal.throwIfAborted()
 
       const res = await client.sessionNew({
@@ -250,7 +267,10 @@ export async function executeAgyAuxiliaryPrompt(
         throw Object.assign(new Error(`${hidden.kind === 'quota' ? 'QUOTA_EXHAUSTED' : hidden.code}: ${hidden.message}`), { resetAt: hidden.resetAt })
       }
       // A limit/unknown response still consumed a request, but is not a successful completion.
-      if (result.stopReason === 'end_turn' || result.stopReason === 'stop') host.reportAccountSuccess(lease.accountId, requestedModel)
+      if (result.stopReason === 'end_turn' || result.stopReason === 'stop') {
+        host.reportAccountSuccess(lease.accountId, requestedModel)
+        clientHealthy = true
+      }
       host.recordTurnUsage(result.usage, { ...meta, countRequest: completed })
       return result
     } catch (err) {
@@ -309,7 +329,8 @@ export async function executeAgyAuxiliaryPrompt(
       runSignal.removeEventListener('abort', onAbort)
       unsub?.()
       if (!runSignal.aborted) await host.finishHelperSession(client, helperInit, acpSessionId)
-      client?.dispose()
+      if (warmRelease) warmRelease(clientHealthy && !runSignal.aborted)
+      else client?.dispose()
       lease.release()
     }
   }

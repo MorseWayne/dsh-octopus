@@ -5,8 +5,8 @@ import type { LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
 export type { LocalAgentTokens, LocalAgentTurnTelemetry, LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
 import type { RouteDecision } from './route-decision.ts';
 import type { TurnInputRequirements, WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
-import type { LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
-export type { LocalTurnReceipt, LocalTaskReport } from './local-turn-receipt.ts';
+import type { LocalPendingQuestion, LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
+export type { LocalPendingQuestion, LocalTurnReceipt, LocalTaskReport } from './local-turn-receipt.ts';
 import type { DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
 import type { NativeStorage, LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 export type { RouteDecision } from './route-decision.ts';
@@ -611,6 +611,7 @@ export interface LocalAgentRunSnapshot {
   appliedPolicy?: LocalAgentPolicySnapshot;
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
+  pendingQuestion?: LocalPendingQuestion;
   requireTaskReport?: boolean;
   evidence?: LocalAgentRunEvidence;
   runId: string;

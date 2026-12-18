@@ -30,7 +30,9 @@ import {
 
 const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status', 'local_agent_brief']
 const coordinatorEager = [...local, 'read', 'glob', 'grep']
-const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command', 'write', 'edit', 'apply_patch',
+const coordinatorEdits = ['write', 'edit', 'apply_patch']
+const coordinatorLazy = [...shells, ...coordinatorEdits]
+const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command',
   'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'unknown_plugin']
 const standard = resolveEffectiveMcpToolPolicy({
   replace: { subagents: 'native', shell_jobs: 'replace' },
@@ -38,7 +40,7 @@ const standard = resolveEffectiveMcpToolPolicy({
 })
 const coordinator = sessionMcpPolicy(standard, true)
 const schema = (name: string) => ({ name, description: name, parameters: { type: 'object', properties: {} } })
-const all = [...coordinatorEager, ...shells, ...blocked, READ_HISTORY_TOOL_NAME].map(schema)
+const all = [...coordinatorEager, ...coordinatorLazy, ...blocked, READ_HISTORY_TOOL_NAME].map(schema)
 
 function call(bridge: ReverseMcpBridge, name: string, args = {}) {
   return bridge['dispatchRpc']('tools/call', { name, arguments: args }, AbortSignal.timeout(5000)) as Promise<BridgeToolResult>
@@ -52,14 +54,14 @@ function text(result: BridgeToolResult) {
 
 test('coordinator exposure overrides standard routing only for its own step', () => {
   for (const name of coordinatorEager) assert.equal(resolveToolExposure(name, coordinator).mode, 'eager')
-  for (const name of shells) assert.equal(resolveToolExposure(name, coordinator).mode, 'lazy')
+  for (const name of coordinatorLazy) assert.equal(resolveToolExposure(name, coordinator).mode, 'lazy')
   for (const name of blocked) assert.equal(resolveToolExposure(name, coordinator).mode, 'off')
   assert.deepEqual(buildActiveReplacementGuidance(coordinator), [])
   const catalog = buildLazyToolCatalogGuidance(all, undefined, coordinator)!
   assert.match(catalog, /mcp_dsh-tools_dsh_discover_tools.*mcp_dsh-tools_dsh_call_tool/)
   assert.match(catalog, /any bridged tool .*direct or on-demand.*before guessing parameters/)
-  assert.match(catalog, /bash, pwsh, agy_read_history/)
-  assert.deepEqual(catalog.split('\n').slice(1), [[...shells, READ_HISTORY_TOOL_NAME].join(', ')])
+  assert.match(catalog, /bash, pwsh, write, edit, apply_patch, agy_read_history/)
+  assert.deepEqual(catalog.split('\n').slice(1), [[...coordinatorLazy, READ_HISTORY_TOOL_NAME].join(', ')])
   assert.doesNotMatch(catalog, /job_|run_code|call_mcp_tool|unknown_plugin|agy_acp_tool|\bread\b/)
   assert.equal(sessionMcpPolicy(standard, false), standard)
   assert.equal(sessionMcpPolicy(standard), standard)
@@ -127,7 +129,7 @@ test('coordinator discovery lists and searches live direct and on-demand schemas
     { name: 'local_agent_delegate', description: 'Delegate', parameters: { required: ['prompt'] } },
     { name: 'read', description: 'Open a file', inputSchema: { required: ['file_path'] } },
     { name: 'web_search', description: 'Search the web', inputSchema: { required: ['queries'] } },
-    schema('write'),
+    schema('unknown_plugin'),
   ]
   const bridge = new ReverseMcpBridge({ toolPolicy: coordinator, listTools: () => tools,
     callTool: async () => assert.fail('discovery must not invoke host tools') })
@@ -149,7 +151,7 @@ test('coordinator discovery lists and searches live direct and on-demand schemas
     assert.deepEqual((await discover({ query })).tools, [entry])
     assert.deepEqual((await discover({ names: [tool.name] })).tools, [entry])
   }
-  assert.deepEqual((await discover({ query: 'write' })).tools, [])
+  assert.deepEqual((await discover({ query: 'unknown_plugin' })).tools, [])
 })
 
 test('broad coordinator discovery summarizes both modes and caps explicit schema requests', async () => {
@@ -157,7 +159,7 @@ test('broad coordinator discovery summarizes both modes and caps explicit schema
     callTool: async () => assert.fail() })
   const list = async (args = {}) => JSON.parse(text(await call(bridge, 'dsh_discover_tools', args)))
   const summary = await list()
-  assert.equal(summary.matched, coordinatorEager.length + shells.length + 1)
+  assert.equal(summary.matched, coordinatorEager.length + coordinatorLazy.length + 1)
   assert.match(summary.hint, /names: .*mcp_dsh-tools_dsh_discover_tools/)
   for (const entry of summary.tools) {
     const eager = coordinatorEager.includes(entry.name)
@@ -392,7 +394,7 @@ test('coordinator uses default and direct DSH tools, worker retains native auto 
   await assert.rejects(root.run(), root.stop)
   assert.equal(root.trace.mode, 'default')
   assert.equal(root.trace.mirror, true)
-  assert.deepEqual(root.trace.tools, [...coordinatorEager, ...shells, READ_HISTORY_TOOL_NAME])
+  assert.deepEqual(root.trace.tools, [...coordinatorEager, ...coordinatorLazy, READ_HISTORY_TOOL_NAME])
   assert.match(root.trace.prompt, /Octopus coordinator · AGY bridge.*directly as mcp_dsh-tools_<tool>.*call_mcp_tool on dsh-tools only if the host proxies these tools.*nextOffset/)
   assert.doesNotMatch(root.trace.prompt, /Only the user can merge or discard|Do independent work first|Never modify code or bypass delegation via shell|Shell commands are disabled in plan mode/)
   assert.doesNotMatch(root.trace.prompt, /ToolName=|run_command|run_code|unknown_plugin|agy_acp_tool|read_file/)

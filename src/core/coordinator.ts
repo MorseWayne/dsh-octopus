@@ -11,7 +11,7 @@ export const COORDINATOR_ASYNC_GUIDANCE =
 
 const allowed = new Set([
   'local_agent_delegate', 'local_agent_result', 'local_agent_status', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief',
-  'bash', 'pwsh', 'read', 'read_image', 'glob', 'grep', 'skill', 'ask_user_question', 'todo_write', 'exit_plan_mode', 'present',
+  'bash', 'pwsh', 'read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'skill', 'ask_user_question', 'todo_write', 'exit_plan_mode', 'present',
   'web_search', 'web_fetch', 'create_goal', 'get_goal', 'update_goal',
   'timeline_tree', 'timeline_tasks', 'timeline_read', 'timeline_reply', 'timeline_pull',
   'mnemon_recall', 'mnemon_document_search', 'mnemon_document_manage', 'mnemon_document_create',
@@ -23,5 +23,5 @@ export function isCoordinatorTool(name: string): boolean {
 }
 
 export const WORKTREE_REVIEW_GUIDANCE =
-  'Use local_agent_worktree for read-only inspect, diff and file_diff. Report findings and conflicts. ' +
-  'Only the user can merge or discard a worktree in the workbench. Never do so through tools, delegation, HTTP or shell.';
+  'Use local_agent_worktree to inspect, diff, file_diff, merge, or discard settled worktree runs. ' +
+  'Review diffs before merging; report conflicts clearly if preflight blocks a merge.';

@@ -18,10 +18,10 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: >-
-                Plan, delegate, and verify. Delegate implementation and broad research to local agents; use read, glob, and grep for targeted workspace lookup and local_agent_brief for shared task specs.
-                Never edit source files directly or start native subagents.
-                Use host bash or pwsh only in the main workspace for light checks, Git operations (status, commit, push, tag), builds, and releases.
-                Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.
+                Plan, delegate, and verify. Delegate multi-file implementation, parallel work, and broad research to local agents; use read, glob, grep, and edit/write/apply_patch directly for targeted workspace lookup, quick fixes, or integration polish, and local_agent_brief for shared task specs.
+                Use local_agent_worktree to inspect diffs and merge or discard completed worktrees. Never start native subagents.
+                Use host bash or pwsh in the main workspace for checks, Git operations, builds, and releases.
+                Shell commands and file edits are disabled in plan mode.
                 Keep routine decisions within granted authority, batch essential questions, and answer from available evidence.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
@@ -46,9 +46,9 @@
             config:
               read: true
               readImage: true
-              write: false
-              edit: false
-              applyPatch: false
+              write: true
+              edit: true
+              applyPatch: true
               readLimit: 400
               readMaxBytes: 24576
           - id: tool-fs-search

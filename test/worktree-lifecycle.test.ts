@@ -857,8 +857,10 @@ test('local_agent_worktree allows only session-local read-only review', async t 
   assert.equal(inspected.inlineDiffs?.[0]?.path, 'review');
   const shorthand = await h.tool(owner, 'local_agent_worktree', { action: 'inspect', run_id: pendingId }) as { snapshot: string };
   assert.equal(shorthand.snapshot, inspected.snapshot);
-  for (const action of ['merge', 'integrate', 'mark_merged', 'discard', 'retain', 'covered', 'repair', 'reconcile', 'request_review'])
+  for (const action of ['integrate', 'mark_merged', 'retain', 'covered', 'repair', 'reconcile', 'request_review'])
     await assert.rejects(tool(action));
+  await assert.rejects(h.tool(other, 'local_agent_worktree', { members, action: 'merge' }));
+  await assert.rejects(h.tool(other, 'local_agent_worktree', { members, action: 'discard' }));
   assert.equal(tracker.get(pendingId)?.worktree?.agentMerge, undefined);
   assert.equal(existsSync(join(repo, 'review')), false);
   assert.equal(existsSync(pending.path), true);

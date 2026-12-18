@@ -3,7 +3,7 @@ import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason, type SessionSummary } from '../../core/agent-sessions.ts';
 import { openCodeMessage } from '../../core/opencode.ts';
-import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
+import { assessLocalDelivery, type LocalPendingQuestion, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -841,6 +841,7 @@ export class LocalAgentRunTracker {
     }
     delete rec.snapshot.receipt;
     delete rec.snapshot.taskReport;
+    delete rec.snapshot.pendingQuestion;
     delete rec.snapshot.readPaths;
     if (rec.snapshot.worktree) delete rec.snapshot.worktree.agentMerge;
     if (requireTaskReport) rec.snapshot.requireTaskReport = true;
@@ -1133,6 +1134,7 @@ export class LocalAgentRunTracker {
       source?: LocalTurnReceipt['source'];
       code?: LocalTurnReceipt['code'];
       policyDenials?: number;
+      pendingQuestion?: LocalPendingQuestion;
       phaseDetail?: string;
       durationMs?: number;
       threadId?: string;
@@ -1157,12 +1159,26 @@ export class LocalAgentRunTracker {
     delete rec.snapshot.cancelRequested;
     if (outcome.phase === 'completed') this.confirmTurnPrompt(runId, turn);
     const required = rec.snapshot.requireTaskReport === true;
-    const { receipt, taskReport }: { receipt: LocalTurnReceipt; taskReport?: LocalTaskReport } = outcome.phase === 'completed'
-      ? assessLocalDelivery(runId, turn, required, outcome.response ?? '',
+    const assessed = outcome.phase === 'completed'
+      ? assessLocalDelivery(runId, turn, required && !outcome.pendingQuestion, outcome.response ?? '',
         rec.snapshot.evidence?.changedFilesTruncated ? undefined : rec.snapshot.evidence?.changedFiles)
-      : { receipt: { source: outcome.source ?? (outcome.phase === 'killed' ? 'host_cancel' : 'host'), delivery: 'missing',
-        acceptance: required ? 'incomplete' : 'not_requested', sideEffects: 'unknown' } };
+      : { receipt: { source: outcome.source ?? (outcome.phase === 'killed' ? 'host_cancel' : 'host'), delivery: 'missing' as const,
+        acceptance: (required ? 'incomplete' : 'not_requested') as LocalTurnReceipt['acceptance'], sideEffects: 'unknown' as const } };
+    const receipt: LocalTurnReceipt = outcome.phase === 'completed' && outcome.pendingQuestion
+      ? {
+          ...assessed.receipt,
+          delivery: (outcome.response ?? '').trim() ? 'answer' : 'missing',
+          acceptance: required ? 'incomplete' : 'not_requested',
+          detail: 'Awaiting coordinator reply.',
+        }
+      : assessed.receipt;
+    const taskReport = assessed.taskReport;
     if (taskReport) rec.snapshot.taskReport = taskReport;
+    if (outcome.pendingQuestion) {
+      rec.snapshot.pendingQuestion = deepCloneJson(outcome.pendingQuestion);
+    } else {
+      delete rec.snapshot.pendingQuestion;
+    }
     if (outcome.code) receipt.code = outcome.code;
     if (outcome.policyDenials) receipt.policyDenials = outcome.policyDenials;
     rec.snapshot.receipt = receipt;
@@ -1173,7 +1189,9 @@ export class LocalAgentRunTracker {
     rec.snapshot.canCancel = false;
     rec.cancelling = false;
     rec.cancel = undefined;
-    if (outcome.phaseDetail !== undefined) {
+    if (outcome.pendingQuestion) {
+      rec.snapshot.phaseDetail = truncateRunText(`Awaiting coordinator reply: ${outcome.pendingQuestion.question}`, MAX_EVENT_SUMMARY_CHARS);
+    } else if (outcome.phaseDetail !== undefined) {
       rec.snapshot.phaseDetail = truncateRunText(outcome.phaseDetail, MAX_EVENT_SUMMARY_CHARS);
     }
     if (outcome.threadId) rec.snapshot.threadId = outcome.threadId;
@@ -1258,6 +1276,7 @@ export class LocalAgentRunTracker {
       runId, turn, status: outcome.phase, receipt,
       ...(rec.snapshot.telemetry && { telemetry: rec.snapshot.telemetry }),
       ...(taskReport ? { taskReport } : {}),
+      ...(outcome.pendingQuestion ? { pendingQuestion: deepCloneJson(outcome.pendingQuestion) } : {}),
       ...(rec.snapshot.turnCallId ? { callId: rec.snapshot.turnCallId } : {}),
       ...(rec.snapshot.evidence ? { evidence: deepCloneJson(rec.snapshot.evidence) } : {}),
       ...(rec.snapshot.routeSummary ? { routeSummary: rec.snapshot.routeSummary } : {}),
@@ -1846,6 +1865,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     ...snapshot,
     ...(decision && { routeDecision: decision }),
     ...(includeDetail && taskReport ? { taskReport: structuredClone(taskReport) } : {}),
+    ...(snapshot.pendingQuestion ? { pendingQuestion: deepCloneJson(snapshot.pendingQuestion) } : {}),
     ...(snapshot.receipt ? { receipt: structuredClone(snapshot.receipt) } : {}),
     ...(snapshot.evidence ? { evidence: deepCloneJson(snapshot.evidence) } : {}),
     ...(snapshot.review ? { review: deepCloneJson(snapshot.review) } : {}),

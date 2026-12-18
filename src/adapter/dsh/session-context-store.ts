@@ -19,6 +19,7 @@ import {
   MAX_SESSION_BRIEF_BYTES,
   MAX_SESSION_BRIEFS,
   redactDelegatedText,
+  SESSION_OVERVIEW_FILENAME,
   validateBriefName,
   type DirectoryBriefEntry,
   type DirectoryRunEntry,
@@ -49,6 +50,7 @@ interface SessionState {
   loaded: boolean;
   briefs: Map<string, SessionBriefRecord>;
   projectedStamps: Map<string, string>;
+  overviewStamp?: string;
 }
 
 function sessionHash(sessionId: string): string {
@@ -304,6 +306,23 @@ export class SessionContextStore {
     return undefined;
   }
 
+  /** Persist or refresh the owning main session's redacted conversation overview file and return its canonical path. */
+  ensureSessionOverview(sessionId: string, markdown: string): { path?: string; bytes: number } {
+    const bytes = Buffer.byteLength(markdown, 'utf8');
+    const base = this.sessionRootPath(sessionId);
+    if (!base) return { bytes };
+
+    const state = this.getState(sessionId);
+    const dir = ensurePrivateDir(base);
+    const filePath = join(dir, SESSION_OVERVIEW_FILENAME);
+    const stamp = sha256(markdown);
+    if (state.overviewStamp !== stamp || !existsSync(filePath)) {
+      atomicWritePrivate(filePath, markdown);
+      state.overviewStamp = stamp;
+    }
+    return { path: realpathSync.native(filePath), bytes };
+  }
+
   /** Ensure a specific completed run turn is projected to disk and return its canonical path (if stateDir exists). */
   ensureRunProjection(
     sessionId: string,
@@ -374,7 +393,9 @@ export class SessionContextStore {
     let hasFilesOnDisk = false;
 
     for (const item of completedPairs) {
-      const projected = this.ensureRunProjection(sessionId, item.run, item.turn, item.result);
+      const projected = mountable
+        ? this.ensureRunProjection(sessionId, item.run, item.turn, item.result)
+        : { bytes: 0 };
       if (projected.path) {
         keepFilenames.add(`${item.run.runId}-t${item.turn}.md`);
         hasFilesOnDisk = true;

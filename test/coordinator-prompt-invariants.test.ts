@@ -140,8 +140,10 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
   assert.equal(identity?.order, ctx.systemPrompt.getSectionOrder('HARNESS_IDENTITY'));
   assert.match(turn1Asm.sections.find(s => s.name === 'tool:goal')?.text ?? '', /create_goal/);
   assert.match(turn1Asm.sections.find(s => s.name === 'tool:read')?.text ?? '', /Use read for files/);
+  assert.match(turn1Asm.sections.find(s => s.name === 'tool:write')?.text ?? '', /Read before write/);
+  assert.match(turn1Asm.sections.find(s => s.name === 'tool:edit')?.text ?? '', /Read before edit/);
   assert.match(turn1Asm.sections.find(s => s.name === 'tool:bash')?.text ?? '', /exit code/);
-  for (const hidden of ['tool:pty', 'tool:pty-panel', 'tool:jobs', 'tool:session-query', 'tool:write', 'tool:edit', 'mcp-resource-servers', 'team:policy', 'computer-use:dsh-cua']) {
+  for (const hidden of ['tool:pty', 'tool:pty-panel', 'tool:jobs', 'tool:session-query', 'mcp-resource-servers', 'team:policy', 'computer-use:dsh-cua']) {
     const sec = turn1Asm.sections.find(s => s.name === hidden);
     assert.ok(sec, `${hidden} must remain present as empty-text withdrawal entry`);
     assert.equal(sec.text, '');
@@ -336,9 +338,9 @@ test('Invariant 4: single-source-of-truth rule count === 1 across real DSH assem
 
   const count = (needle: string) => prepared.append.split(needle).length - 1;
   assert.equal(count(COORDINATOR_IDENTITY_TEXT), 1, 'identity must appear exactly once');
-  assert.equal(count('Delegate implementation and broad research to local agents'), 1, 'delegation boundary must appear exactly once');
-  assert.equal(count('Never modify code or bypass delegation via shell.'), 1, 'host shell edit prohibition must appear exactly once');
-  assert.equal(count('Shell commands are disabled in plan mode.'), 1, 'plan-mode shell rule must appear exactly once');
+  assert.equal(count('Delegate multi-file implementation, parallel work, and broad research to local agents'), 1, 'delegation boundary must appear exactly once');
+  assert.equal(count('Use local_agent_worktree to inspect diffs and merge or discard completed worktrees.'), 1, 'worktree integration rule must appear exactly once');
+  assert.equal(count('Shell commands and file edits are disabled in plan mode.'), 1, 'plan-mode rule must appear exactly once');
   assert.equal(count(WORKTREE_REVIEW_GUIDANCE), 1, 'worktree review rule must appear exactly once');
   assert.equal(count(COORDINATOR_ASYNC_GUIDANCE), 1, 'async guidance rule must appear exactly once');
   assert.equal(count('[Octopus coordinator · AGY bridge]'), 1, 'AGY bridge addendum must appear exactly once');

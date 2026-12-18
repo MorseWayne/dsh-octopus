@@ -8,6 +8,7 @@ import {
   supportsSessionResume,
   type SessionUpdatePayload,
 } from './protocol.ts';
+import type { LocalPendingQuestion } from '../../core/local-turn-receipt.ts';
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { decideDelegatedPermission } from './delegated-policy.ts';
 import type { AcpDelegatedTurnInput, AcpDelegatedTurnResult, AcpDialect } from './dialect.ts';
@@ -114,6 +115,7 @@ export async function runAcpDelegatedTurn(
   let client: AcpClient | undefined;
   let denialCount = 0;
   let lastDenial: { tool: string; reason: string } | undefined;
+  let pendingQuestion: LocalPendingQuestion | undefined;
   let unsub: (() => void) | undefined;
 
   const onAbort = () => {
@@ -150,6 +152,15 @@ export async function runAcpDelegatedTurn(
           hostHome: launch.confinement.hostHome,
           ...(input.hostFullAccess ? { hostFullAccess: true } : {}),
         });
+        if (decision.interaction) {
+          pendingQuestion = {
+            question: decision.interaction.question,
+            ...(decision.interaction.options?.length ? { options: [...decision.interaction.options] } : {}),
+            source: 'acp_interaction',
+            askedAt: Date.now(),
+          };
+          return decision.result;
+        }
         if (decision.denied) {
           denialCount += 1;
           lastDenial = decision.denied;
@@ -351,10 +362,16 @@ export async function runAcpDelegatedTurn(
       publishUsage();
     }
 
-    if (promptResult.stopReason === 'cancelled') {
+    if (promptResult.stopReason === 'cancelled' && !pendingQuestion) {
       throw new Error(`${dialect.id} turn cancelled`);
     }
     let trimmed = redactAnswerCredentials(answer.trim());
+    if (!trimmed && pendingQuestion) {
+      trimmed = redactAnswerCredentials(
+        `Awaiting coordinator reply: ${pendingQuestion.question}` +
+        (pendingQuestion.options?.length ? `\nOptions: ${pendingQuestion.options.join(' | ')}` : ''),
+      );
+    }
     if (trimmed.length > MAX_ANSWER_CHARS) {
       emitTruncationWarning();
     }
@@ -376,6 +393,7 @@ export async function runAcpDelegatedTurn(
       ...(cliVersion ? { cliVersion } : {}),
       ...(resumedVia ? { resumedVia } : {}),
       ...(usage ? { usage } : {}),
+      ...(pendingQuestion ? { pendingQuestion } : {}),
       policyDenials: denialCount,
       durationMs: Date.now() - startedAt,
     };

@@ -455,6 +455,7 @@ export function createGenericAcpAdapter(
         ...(result.resumedVia ? { resumedVia: result.resumedVia } : {}),
         ...(result.usage ? { usage: result.usage } : {}),
         ...(result.policyDenials ? { policyDenials: result.policyDenials } : {}),
+        ...(result.pendingQuestion ? { pendingQuestion: result.pendingQuestion } : {}),
       };
     },
   };

@@ -343,7 +343,7 @@ it('tracks dirtySections accurately across basics, agents, routing, reverts back
     ...draftWithHost,
     localAgents: {
       ...createDefaultLocalAgentsConfig(),
-      writePolicy: 'worktree',
+      writePolicy: 'read-only',
       hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false },
     },
     effortProfile: { preset: 'fast' },
@@ -357,7 +357,7 @@ it('tracks dirtySections accurately across basics, agents, routing, reverts back
   editor.edit({
     ...editor.getSnapshot().draft!,
     effortProfile: { preset: 'balanced' },
-    localAgents: { ...mid.localAgents!, writePolicy: 'read-only' },
+    localAgents: { ...mid.localAgents!, writePolicy: 'worktree' },
   });
   assert.deepEqual(editor.getSnapshot().dirtySections, ['agents', 'routing']);
 

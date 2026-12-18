@@ -1,5 +1,5 @@
 import type { LocalAgentRunTelemetry, WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
-import type { LocalTaskReport, LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
+import type { LocalPendingQuestion, LocalTaskReport, LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import type { SessionStorage } from '../../core/agent-sessions.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -16,6 +16,7 @@ export interface LocalAgentTurnResult {
   agentMerge?: WorktreeAgentMerge;
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
+  pendingQuestion?: LocalPendingQuestion;
   callId?: string;
   evidence?: LocalAgentRunEvidence;
   runId: string;
@@ -29,7 +30,7 @@ export interface LocalAgentTurnResult {
 }
 
 // The run index contains only these small references, never raw CLI output.
-export type TurnReference = Pick<LocalAgentTurnResult, 'turn' | 'status' | 'agentMerge' | 'receipt' | 'callId' | 'persistenceWarning'>;
+export type TurnReference = Pick<LocalAgentTurnResult, 'turn' | 'status' | 'agentMerge' | 'receipt' | 'pendingQuestion' | 'callId' | 'persistenceWarning'>;
 const MAX_RETAINED_TURNS = 32;
 
 const ensuredDirs = new Set<string>();
@@ -169,7 +170,9 @@ export class LocalAgentTurnHistory {
             (ref.status !== 'completed' && ref.status !== 'failed' && ref.status !== 'killed')) continue;
         this.refs.set(ref.turn, {
           turn: ref.turn, status: ref.status, ...(ref.agentMerge && { agentMerge: freezeStored(structuredClone(ref.agentMerge)) }),
-          ...(ref.receipt ? { receipt: ref.receipt } : {}), ...(ref.callId ? { callId: ref.callId } : {}),
+          ...(ref.receipt ? { receipt: ref.receipt } : {}),
+          ...(ref.pendingQuestion ? { pendingQuestion: freezeStored(structuredClone(ref.pendingQuestion)) } : {}),
+          ...(ref.callId ? { callId: ref.callId } : {}),
           ...(typeof ref.persistenceWarning === 'string' ? { persistenceWarning: ref.persistenceWarning } : {}),
         });
       }
@@ -189,7 +192,9 @@ export class LocalAgentTurnHistory {
     if (!this.dir) return undefined;
     try {
       const result = this.readFile(turn);
-      this.remember({ turn, status: result.status, ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) });
+      this.remember({ turn, status: result.status, ...(result.receipt ? { receipt: result.receipt } : {}),
+        ...(result.pendingQuestion ? { pendingQuestion: result.pendingQuestion } : {}),
+        ...(result.callId ? { callId: result.callId } : {}) });
       return result;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(persistenceWarning('Cannot recover the turn result', err));
@@ -207,6 +212,7 @@ export class LocalAgentTurnHistory {
       ...(data.telemetry ? { telemetry: data.telemetry } : {}),
       ...(data.callId ? { callId: data.callId } : {}),
       ...(data.taskReport ? { taskReport: data.taskReport } : {}),
+      ...(data.pendingQuestion ? { pendingQuestion: data.pendingQuestion } : {}),
       ...(data.receipt ? { receipt: data.receipt } : {}),
       ...(data.evidence ? { evidence: data.evidence } : {}),
       ...(typeof data.routeSummary === 'string' ? { routeSummary: data.routeSummary } : {}),
@@ -224,7 +230,9 @@ export class LocalAgentTurnHistory {
   save(result: StoredTurn): StoredTurn {
     const { turn, status } = result;
     const ref: TurnReference = { turn, status, ...(result.agentMerge && { agentMerge: freezeStored(structuredClone(result.agentMerge)) }),
-      ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) };
+      ...(result.receipt ? { receipt: result.receipt } : {}),
+      ...(result.pendingQuestion ? { pendingQuestion: freezeStored(structuredClone(result.pendingQuestion)) } : {}),
+      ...(result.callId ? { callId: result.callId } : {}) };
     if (this.dir) {
       try {
         this.write(result);

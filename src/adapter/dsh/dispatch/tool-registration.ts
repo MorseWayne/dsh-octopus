@@ -14,7 +14,7 @@ import {
   parseInspectRunId,
   type ContextRunRef,
 } from '../../../core/delegation-context.ts';
-import { DELEGATE_FIELDS, validateDelegateArgs } from '../../../core/delegation.ts';
+import { DELEGATE_FIELDS, deriveDelegateDescription, validateDelegateArgs } from '../../../core/delegation.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
 import { effectiveHostCapabilitiesConfig } from '../../../core/host-tool-policy.ts';
 import {
@@ -131,7 +131,16 @@ export interface ToolRegistrationHost {
     owner: Agent,
     action: string,
     members: { runId: string; turn?: number; snapshot?: string }[],
-    options?: { path?: string; paths?: string[]; includeDiff?: boolean; offset?: number; budgetBytes?: number },
+    options?: {
+      path?: string;
+      paths?: string[];
+      includeDiff?: boolean;
+      offset?: number;
+      budgetBytes?: number;
+      targetBranch?: string;
+      commitMessage?: string;
+      signal?: AbortSignal;
+    },
   ): Promise<Record<string, unknown>>;
   queueActionFromTool(
     runId: string,
@@ -269,7 +278,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   host.registry.register(defineTool({
     name: LOCAL_AGENT_RESULT_TOOL,
-    description: 'Read retained local agent turn results, live progress, or list this session’s runs (omit run_id and runs). Supports optional turn (defaults to latest), batch runs, views (full/summary/content/tail), and pagination.',
+    description: 'Read-only local status/output inspection (makes zero file or system changes): read retained local agent turn results, live progress, or list this session’s runs (omit run_id and runs). Supports optional turn, batch runs, views (full/summary/content/tail), and pagination.',
     parameters: {
       run_id: { type: 'string', description: 'Local run ID. Omit both run_id and runs to list runs in this session.' },
       turn: { type: 'integer', description: 'Optional positive turn number (defaults to the run’s latest turn).' },
@@ -458,7 +467,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   host.registry.register(defineTool({
     name: LOCAL_AGENT_CANCEL_TOOL,
-    description: 'Stop one or more active local agent turns in this session. Defaults turn to the run’s current turn when omitted.',
+    description: 'Safe local run control (only cancels in-session child turns owned by this session): stop one or more active local agent turns. Defaults turn to the run’s current turn when omitted.',
     parameters: {
       run_id: { type: 'string', description: 'Local run ID to stop. Use runs for batch cancellation.' },
       turn: { type: 'integer', description: 'Optional exact turn guard; defaults to the run’s current turn.' },
@@ -538,15 +547,15 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   const worktreeTool = (coordinator: boolean) => defineTool({
     name: LOCAL_AGENT_WORKTREE_TOOL,
-    description: 'Read-only worktree review. Use inspect with run_id (auto-inlines small diffs <=12 KiB / <=5 files), then pass snapshot to diff or file_diff (path or paths). The user merges in the workbench.',
+    description: 'Inspect, review diffs, merge (atomic squash into target branch + checkout sync), or discard isolated Git worktree runs. Read-only for pending/inspect/diff/file_diff/status; use inspect (auto-inlines small diffs <=12 KiB / <=5 files) before merge.',
     parameters: {
       action: { type: 'string', required: true, enum: [...coordinatorWorktreeActions] },
-      run_id: { type: 'string', description: 'Single run ID shorthand for inspect, diff, file_diff, or status.' },
+      run_id: { type: 'string', description: 'Single run ID shorthand for inspect, diff, file_diff, status, merge, or discard.' },
       turn: { type: 'integer', description: 'Optional turn number (defaults to the run’s latest turn).' },
       snapshot: { type: 'string', description: 'Pinned snapshot hash returned by inspect (required for diff and file_diff).' },
       members: {
         type: 'array',
-        description: 'Alternative member list (for multi-run status or explicit member tuples).',
+        description: 'Alternative member list (for multi-run status, batch merge, or explicit member tuples).',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -560,13 +569,18 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       path: { type: 'string', description: 'Literal changed path for paginated single-file file_diff.' },
       paths: { type: 'array', items: { type: 'string' }, description: `Up to ${MAX_WORKTREE_FILE_DIFF_BATCH} literal changed paths for batch file_diff.` },
       include_diff: { type: 'boolean', description: 'For inspect: set false to omit auto-inlined small diffs (default true).' },
+      target_branch: { type: 'string', description: 'For merge: optional target branch name (defaults to the repository preferred/base branch).' },
+      commit_message: { type: 'string', description: 'For merge: optional squash commit message.' },
       offset: { type: 'integer', description: 'Use nextOffset for subsequent pages.' },
     },
     output: jsonOutput,
-    isConcurrencySafe: () => true,
+    isConcurrencySafe: args => {
+      const act = typeof args === 'object' && args !== null ? (args as { action?: unknown }).action : undefined;
+      return act !== 'merge' && act !== 'discard';
+    },
     presentCall: presentLocalAgentWorktreeCall,
     presentResult: presentLocalAgentWorktreeResult,
-    execute: async ({ action, run_id, turn, snapshot, members, path, paths, include_diff, offset }, exec) => {
+    execute: async ({ action, run_id, turn, snapshot, members, path, paths, include_diff, target_branch, commit_message, offset }, exec) => {
       if (!exec.agent || coordinator !== host.coordinator(exec.agent)) throw new PreparationRefused('Session mode changed.');
       if (run_id !== undefined && members?.length) {
         throw new PreparationRefused('Specify either top-level run_id or members, not both.');
@@ -586,10 +600,13 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         ...(path !== undefined && { path }),
         ...(paths !== undefined && { paths }),
         ...(include_diff !== undefined && { includeDiff: include_diff }),
+        ...(target_branch !== undefined && { targetBranch: target_branch }),
+        ...(commit_message !== undefined && { commitMessage: commit_message }),
         ...(offset !== undefined && { offset }),
+        signal: exec.signal,
         budgetBytes,
       });
-      return JSON.parse(JSON.stringify({ ok: true, action, ...result }));
+      return JSON.parse(JSON.stringify({ ok: result.merged !== false, action, ...result }));
     },
   });
   host.registry.register(worktreeTool(false));
@@ -597,7 +614,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   host.registry.register(defineTool({
     name: LOCAL_AGENT_BRIEF_TOOL,
-    description: 'Manage session-scoped shared task specs/briefs (write/read/list/delete) for delegated local agents without modifying the Git repo. Usable in plan mode.',
+    description: 'Session-local scratchpad (isolated from the Git repo and host filesystem): manage session-scoped shared task specs/briefs (write/read/list/delete) for delegated local agents. Safe in plan and read-only modes.',
     parameters: {
       action: { type: 'string', required: true, enum: ['write', 'read', 'list', 'delete'], description: 'Operation.' },
       name: { type: 'string', description: 'Brief filename (e.g. "auth-spec.md", "approved-plan.md"). Required for write/read/delete.' },
@@ -669,7 +686,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   const statusTool = (coordinator = false) => defineTool({
     name: LOCAL_AGENT_STATUS_TOOL,
-    description: 'Inspect local CLI agents, active session runs, routing categories, write policy, and (on demand) model catalogs.',
+    description: 'Read-only local inspection (zero workspace or system mutations): inspect local CLI agents, active session runs, routing categories, write policy, and (on demand) model catalogs.',
     parameters: {
       refresh: { type: 'boolean', description: 'Bypass cache and re-probe.' },
       include_models: {
@@ -876,11 +893,11 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   const delegateTool = (coordinator = false) => defineTool({
     name: LOCAL_AGENT_DELEGATE_TOOL,
-    description: 'Delegate an isolated local CLI agent (no parent chat history; pass context/focus_files/briefs/context_from_runs or inspect_run_id), resume via resume_run_id, or steer/queue an active run. Runs in background by default.',
+    description: 'Delegate work to an OS-sandboxed local CLI agent (confined via Linux bwrap; read-only runs make zero file modifications, and worktree runs write only inside an isolated temporary Git branch without altering the main workspace or pushing remotes). Resume via resume_run_id, or steer/queue an active run. Runs in background by default.',
     parameters: {
-      category: { type: 'string', description: 'Active task category ID (required for new delegations; optional on resume_run_id).' },
+      category: { type: 'string', description: 'Optional task category ID (auto-selected when omitted).' },
       prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, and checks (or follow-up / steer instruction on resume).' },
-      description: { type: 'string', description: 'Short UI title in user language (<=200 chars; required for new delegations, optional on resume_run_id).' },
+      description: { type: 'string', description: 'Optional short UI title (<=200 chars; auto-derived from prompt when omitted).' },
       context: { type: 'string', description: 'Confirmed facts, user decisions, and constraints for this task (<=16 KiB).' },
       focus_files: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative target files or path:line anchors (max 24).' },
       briefs: { type: 'array', items: { type: 'string' }, description: 'Session brief names to inline (max 6; e.g. "approved-plan.md").' },
@@ -892,11 +909,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       constraints: {
         type: 'object',
         additionalProperties: false,
-        description: coordinator
-          ? 'Only capabilities essential to this task. Request shell only for actual commands.'
-          : 'Required capabilities. For read-only OpenCode request directory listing or literal search here; require shell only for actual commands.',
+        description: 'Optional task constraints (omit for automatic capability detection).',
         properties: {
-          writeMode: { type: 'string', enum: coordinator ? ['read-only', 'worktree'] as const : ['read-only', 'worktree', 'workspace-write'] as const },
+          writeMode: { type: 'string', enum: ['read-only', 'worktree', 'workspace-write'] as const },
           ...(!coordinator && {
             requireAutomaticNativeOpenCode: { type: 'boolean' },
           } as const),
@@ -908,14 +923,13 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           requiresMcpBridge: { type: 'boolean' },
         },
       },
+      agent: { type: 'string', enum: [...host.adapterRegistry.ids(), ''], description: 'Optional executor pin when named by the user; omit for auto routing.' },
+      model: { type: 'string', description: 'Optional model override when named by the user; omit for auto routing.' },
+      effort: { type: 'string', description: 'Optional reasoning effort override.' },
       ...(!coordinator && {
         approval_policy: { type: 'string', enum: [...DELEGATED_APPROVAL_POLICIES], description: 'AGY approval policy.' },
         account_id: { type: 'string', description: 'Pin advertised account ID.' },
-        // The Host checks enums before execute. The empty sentinel never enters the adapter registry.
-        agent: { type: 'string', enum: [...host.adapterRegistry.ids(), ''], description: 'Pin executor; omit for auto routing.' },
-        model: { type: 'string', description: 'One-time model override.' },
         skillName: { type: 'string', description: 'Named DSH skill for OpenCode.' },
-        effort: { type: 'string', description: 'Effort override.' },
         fast: { type: 'boolean', description: 'Codex Fast Mode.' },
       } as const),
       cwd: { type: 'string', description: 'Working directory override.' },
@@ -1180,12 +1194,19 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         return bgReceipt();
       }
 
-      // Fresh delegation: category, prompt, and description are all required.
-      validateDelegateArgs({ category: rawCategory, prompt, description: rawDescription });
-      const cat = registry.byId.get(rawCategory);
+      // Fresh delegation: only `prompt` is mandatory; `category` and `description` auto-derive when omitted.
+      const defaultCategory =
+        (registry.byId.has('deep') && !scenarioRule(routing.scenarioRoutes, 'deep')?.needsLocalTarget ? 'deep' : undefined) ??
+        registry.entries.find(e => !scenarioRule(routing.scenarioRoutes, e.id)?.needsLocalTarget)?.id ??
+        registry.entries[0]?.id ??
+        '';
+      const effectiveCategory = rawCategory || defaultCategory;
+      const effectiveDescription = rawDescription.trim() ? rawDescription : deriveDelegateDescription(prompt);
+      validateDelegateArgs({ category: effectiveCategory, prompt, description: effectiveDescription });
+      const cat = registry.byId.get(effectiveCategory);
       if (!cat) {
         const activeIds = registry.entries.map(e => e.id).join(', ');
-        throw new PreparationRefused(`Inactive or unknown task category "${rawCategory}". Active categories: ${activeIds}.`);
+        throw new PreparationRefused(`Inactive or unknown task category "${effectiveCategory}". Active categories: ${activeIds}.`);
       }
 
       const freshBaseCwd = resolve(resolveWorkingDirectory(host.ctx, caller), typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : '.');
@@ -1199,7 +1220,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         ...args,
         category: cat.id,
         prompt,
-        description: rawDescription,
+        description: effectiveDescription,
         ...(freshReadPaths.length ? { readPaths: freshReadPaths } : {}),
         ...(freshImages.length ? { images: freshImages } : {}),
         ...(requestedAgent ? { agent: requestedAgent } : {}),
@@ -1224,10 +1245,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
     const fields = Object.keys(tool.parameters.properties as object);
     const allowed = new Set(fields);
     const required = new Set(Array.isArray(tool.parameters.required) ? tool.parameters.required : []);
-    const fresh = fields.filter(key => required.has(key) || DELEGATE_FIELDS.includes(key));
     const resume = fields.filter(key => required.has(key) || key === 'resume_run_id');
-    const guidance = `Allowed fields: ${fields.join(', ')}. Required for new delegations: ${fresh.join(', ')}. ` +
-      `Required to resume: ${resume.join(', ')}. Routing pins (agent, model, effort, account_id) are not permitted in coordinator mode.`;
+    const guidance = `Allowed fields: ${fields.join(', ')}. Required for new delegations: prompt (category and description auto-derive when omitted). ` +
+      `Required to resume: ${resume.join(', ')}. Omit agent/model/effort unless explicitly requested by the user.`;
     host.registry.variants.set(LOCAL_AGENT_DELEGATE_TOOL, {
       ...tool,
       parameters: { ...tool.parameters, additionalProperties: false },

@@ -106,6 +106,7 @@ test('registered tools execute a commandless adapter and retain route and accoun
   const initial = new AgentAdapterRegistry(registry.ids().filter(id => id !== multi.id).map(id => registry.get(id)));
   const cfg = createDefaultRoutingConfig();
   cfg.localAgents = { ...createDefaultLocalAgentsConfig(),
+    writePolicy: 'read-only',
     hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } };
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: await h.tempDir('dsh-octopus-spi-state-') } as never, { adapterRegistry: initial });
   await router.start();
@@ -370,7 +371,7 @@ test('a read-only bridge declaration cannot attach the shared whitelist on a fre
   const delegate = (agent: string, extra = {}) => h.tool<{ runId: string }>(owner, 'local_agent_delegate', { ...args, agent, ...extra });
   const required = { constraints: { requiresMcpBridge: true } };
   await delegate(shared.manifest.id, required);
-  assert.ok(calls[0]?.capabilityBridge?.toolNames?.includes('dsh_call_tool'));
+  assert.ok(calls[0]?.capabilityBridge?.toolNames?.includes(writeTool));
   assert.equal(listen.mock.callCount(), 1);
 
   const id = limited.manifest.id;
@@ -437,6 +438,7 @@ test('fresh delegation retries only an unpinned pre-prompt rejection and records
   };
   const cfg = createDefaultRoutingConfig();
   cfg.localAgents = { ...createDefaultLocalAgentsConfig(),
+    writePolicy: 'read-only',
     hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } };
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: await h.tempDir('dsh-octopus-spi-state-') } as never, { adapterRegistry: registry });
   await router.start();

@@ -31,7 +31,7 @@ export interface DelegatedBwrapMaskOptions {
   additionalWritableRoots?: readonly string[] | undefined;
   additionalReadRoots?: readonly string[] | undefined;
   privateTmpRoot?: string | undefined;
-  /** Recursive workspace scan to mask `.env*` files inside confined bwrap runs (default: true; set false to opt out). */
+  /** Recursive workspace scan to mask `.env*` files as empty inside confined bwrap runs (default: false — `.env*` stays readable for local tests/builds and is remounted read-only in workspace-write mode; set true to mask empty). */
   maskWorkspaceEnv?: boolean | undefined;
   /** True when the owning DSH session explicitly grants `danger-full-access` (disables host credential/env masking while preserving write boundaries and Octopus internal multi-account isolation). */
   hostFullAccess?: boolean | undefined;

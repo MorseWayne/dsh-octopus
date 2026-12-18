@@ -882,7 +882,10 @@ export class AcpAdapter extends LlmAdapter {
       isAutoReview && (!cfg.autoReviewProvider || cfg.autoReviewProvider === PROVIDER_ID)
     const configuredReviewModel = useInternalReviewConfig ? cfg.autoReviewModel.trim() : ''
     const configuredReviewEffort = useInternalReviewConfig ? cfg.autoReviewEffort.trim() : ''
-    const resolvedModel = configuredReviewModel || options.model || cfg.defaultModel || undefined
+    const baseFallbackModel = options.model || cfg.defaultModel || undefined
+    const resolvedModel =
+      configuredReviewModel ||
+      (isAutoReview ? this.deps.pool.preferredFastReviewModel?.(baseFallbackModel) ?? baseFallbackModel : baseFallbackModel)
     const resolvedEffort = configuredReviewEffort || options.reasoningEffort || undefined
 
     void this.deps.pool

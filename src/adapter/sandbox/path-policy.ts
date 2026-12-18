@@ -10,6 +10,7 @@ import {
   exactProtectedContainerDirs,
   hostCredentialDirs,
   isSensitivePathSegment,
+  isWorkspaceEnvSegment,
   protectedSubtreeRoots,
   sessionContextRoots,
   type ProtectedRootOptions,
@@ -154,6 +155,7 @@ export function hasSensitiveTargetInRoots(
   targets: readonly string[],
   workspaceRoot: string,
   additionalRoots?: readonly string[],
+  options?: { readonly allowWorkspaceEnvRead?: boolean | undefined },
 ): boolean {
   const resolvedRoots: string[] = [];
   for (const root of [workspaceRoot, ...(additionalRoots ?? [])]) {
@@ -162,6 +164,10 @@ export function hasSensitiveTargetInRoots(
     resolvedRoots.push(realRoot);
   }
   if (resolvedRoots.length === 0) return true;
+
+  const isBlockedSegment = options?.allowWorkspaceEnvRead
+    ? (seg: string) => isSensitivePathSegment(seg) && !isWorkspaceEnvSegment(seg)
+    : isSensitivePathSegment;
 
   for (const target of targets) {
     const realTarget = resolveRealPath(target, workspaceRoot);
@@ -173,7 +179,7 @@ export function hasSensitiveTargetInRoots(
     if (!matchingRoot) return true;
     const rel = path.relative(matchingRoot, realTarget);
     const segments = rel.split(/[\\/]+/).filter(Boolean);
-    if (segments.some(isSensitivePathSegment)) {
+    if (segments.some(isBlockedSegment)) {
       return true;
     }
   }
@@ -583,11 +589,16 @@ export function isSafeReadTarget(
   additionalReadRoots?: readonly string[],
   stateDirOrOptions?: string | ProtectedRootOptions,
 ): boolean {
-  if (
-    isWithinRoots([target], workspaceRoot, additionalWritableRoots) &&
-    !hasSensitiveTargetInRoots([target], workspaceRoot, additionalWritableRoots)
-  ) {
-    return true;
+  if (isWithinRoots([target], workspaceRoot, additionalWritableRoots)) {
+    return !hasSensitiveTargetInRoots([target], workspaceRoot, additionalWritableRoots, {
+      allowWorkspaceEnvRead: true,
+    });
   }
-  return isWithinAdditionalReadRoots(target, workspaceRoot, additionalReadRoots, stateDirOrOptions);
+  const realTarget = resolveRealPath(target, workspaceRoot);
+  if (!realTarget) return false;
+  const opts = toProtectedRootOptions(stateDirOrOptions);
+  if (isSessionContextPath(realTarget, opts?.stateDir)) {
+    return isWithinAdditionalReadRoots(target, workspaceRoot, additionalReadRoots, opts);
+  }
+  return !isProtectedExternalReadPath(realTarget, opts);
 }

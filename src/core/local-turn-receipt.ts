@@ -13,6 +13,15 @@ const reportSchema = z.strictObject({
 
 export type LocalTaskReport = z.infer<typeof reportSchema>;
 
+/** Structured question or ambiguity paused by a delegated worker for coordinator reply via `resume_run_id`. */
+export interface LocalPendingQuestion {
+  readonly question: string;
+  readonly options?: readonly string[];
+  readonly context?: string;
+  readonly source: 'ask_coordinator' | 'acp_interaction';
+  readonly askedAt: number;
+}
+
 /** The host projects delivery and acceptance. Source identifies the observed terminal event. */
 export type LocalTurnReceipt = {
   code?: import('./opencode.ts').OpenCodeCode;

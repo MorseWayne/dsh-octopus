@@ -45,7 +45,7 @@ import {
   withRootReviewBatch,
   type WorktreeReconcileOutcome,
 } from './local-agent-worktree.ts';
-import { cleanupStoredManual, recoverPublished, recoveryFailure } from './manual-merge.ts';
+import { cleanupStoredManual, manualMerge, recoverPublished, recoveryFailure } from './manual-merge.ts';
 import { mergeScope } from './manual-merge-policy.ts';
 import { discardEdit } from './opencode-worktree.ts';
 import { coordinatorInspection, reviewBatchPage, reviewPage, reviewStatus } from './root-review-pages.ts';
@@ -783,8 +783,17 @@ export class LocalAgentWorktreeMaintenance {
     owner: Agent,
     action: string,
     members: { runId: string; turn?: number; snapshot?: string }[],
-    page: { offset?: number; path?: string; paths?: string[]; includeDiff?: boolean; budgetBytes?: number } = {},
-  ) {
+    page: {
+      offset?: number;
+      path?: string;
+      paths?: string[];
+      includeDiff?: boolean;
+      budgetBytes?: number;
+      targetBranch?: string;
+      commitMessage?: string;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<Record<string, unknown>> {
     const offset = page.offset ?? 0;
     const budgetBytes = page.budgetBytes ?? COORDINATOR_WORKTREE_PAGE_BYTES;
     const current = () => {
@@ -794,7 +803,7 @@ export class LocalAgentWorktreeMaintenance {
         this.deps.ctx.agents.get(owner.id) !== owner ||
         !coordinatorWorktreeActions.some(name => name === action)
       ) {
-        throw new PreparationRefused('Only read-only review is available to the owning session.');
+        throw new PreparationRefused('Worktree action is unavailable outside the owning session.');
       }
     };
     current();
@@ -845,6 +854,91 @@ export class LocalAgentWorktreeMaintenance {
         offset,
         budgetBytes,
       );
+    }
+    if (action === 'discard') {
+      for (const { run } of selected) {
+        this.deps.checkParent(owner, 'workspace-write', run.worktree!.repoRoot);
+      }
+      const discarded: Array<{ runId: string; branch: string; status: 'discarded' }> = [];
+      for (const { run } of selected) {
+        const res = await this.discardWorktreeForRun(run.runId);
+        if (!res.ok) {
+          throw new PreparationRefused(`Failed to discard worktree for ${run.runId}: ${res.error}`);
+        }
+        discarded.push({ runId: run.runId, branch: run.worktree!.branch, status: 'discarded' });
+      }
+      return { discarded };
+    }
+    if (action === 'merge') {
+      if (!this.deps.worktreeBaseDir) {
+        throw new PreparationRefused('Managed worktree storage is unavailable.');
+      }
+      for (const { run } of selected) {
+        const wt = run.worktree!;
+        if (wt.openCodeEdit || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) {
+          throw new PreparationRefused(`Run ${run.runId} does not have an active settled worktree to merge.`);
+        }
+        this.deps.checkParent(owner, 'workspace-write', wt.repoRoot);
+      }
+      const mHost = this.manualHost(this.deps.worktreeBaseDir, page.signal);
+      const manualMembers = selected.map(({ run, turn }) => ({
+        runId: run.runId,
+        sessionId: String(owner.id),
+        turn,
+      }));
+      let resolvedTargetRef: string;
+      const rawTarget = page.targetBranch?.trim();
+      if (rawTarget) {
+        resolvedTargetRef = rawTarget.startsWith('refs/heads/') ? rawTarget : `refs/heads/${rawTarget}`;
+      } else {
+        const targetsRes = await manualMerge(mHost, { action: 'targets', members: manualMembers });
+        if (!targetsRes.ok || targetsRes.action !== 'targets') {
+          const errCode = !targetsRes.ok ? targetsRes.error : 'targets_unavailable';
+          throw new PreparationRefused(`Cannot resolve merge target branch: ${errCode}`);
+        }
+        const preferred = targetsRes.targets[0]?.preferred;
+        const fallbackBranch = selected[0]!.run.worktree!.baseBranch?.trim() || 'main';
+        resolvedTargetRef = preferred ?? (fallbackBranch.startsWith('refs/heads/') ? fallbackBranch : `refs/heads/${fallbackBranch}`);
+      }
+      const commitMessage = page.commitMessage?.trim() || undefined;
+      const preflight = await manualMerge(mHost, {
+        action: 'preflight',
+        members: manualMembers,
+        targetRef: resolvedTargetRef,
+        strategy: 'squash',
+        ...(commitMessage ? { commitMessage } : {}),
+      });
+      if (!preflight.ok || preflight.action !== 'preflight') {
+        const errCode = !preflight.ok ? preflight.error : 'preflight_failed';
+        const conflictPaths = !preflight.ok && 'paths' in preflight && preflight.paths ? preflight.paths : undefined;
+        return {
+          merged: false,
+          error: errCode,
+          targetRef: resolvedTargetRef,
+          ...(conflictPaths ? { conflictPaths } : {}),
+        };
+      }
+      const committed = await manualMerge(mHost, {
+        action: 'commit',
+        ...preflight.plan,
+      });
+      if (!committed.ok || committed.action !== 'commit') {
+        const errCode = !committed.ok ? committed.error : 'commit_failed';
+        const conflictPaths = !committed.ok && 'paths' in committed && committed.paths ? committed.paths : undefined;
+        return {
+          merged: false,
+          error: errCode,
+          targetRef: preflight.plan.targetRef,
+          ...(conflictPaths ? { conflictPaths } : {}),
+        };
+      }
+      return {
+        merged: true,
+        commit: committed.commit,
+        targetRef: preflight.plan.targetRef,
+        paths: preflight.paths,
+        items: committed.items,
+      };
     }
     const { run, turn, snapshot } = selected[0]!;
     const runId = run.runId;

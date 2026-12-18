@@ -1,5 +1,5 @@
 import { OpenCodeFailure } from '../../core/opencode.ts';
-import { LocalTurnFailure, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
+import { LocalTurnFailure, type LocalPendingQuestion, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
@@ -41,6 +41,7 @@ export interface CompletedLocalTurn extends Record<string, unknown> {
   status: 'completed'; runId: string; turn: number; response: string; durationMs: number;
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
+  pendingQuestion?: LocalPendingQuestion;
   policyDenials?: number;
   threadId?: string; usage?: Record<string, unknown>;
 }
@@ -158,6 +159,7 @@ export class LocalAgentTurnDriver {
       const saved = this.tracker.finish(runId, {
         phase: 'completed', phaseDetail: `Turn ${turn} completed in ${formatRunDuration(payload.durationMs)}`,
         durationMs: payload.durationMs, response: payload.response,
+        ...(payload.pendingQuestion ? { pendingQuestion: payload.pendingQuestion } : {}),
         ...(payload.policyDenials ? { policyDenials: payload.policyDenials } : {}),
         ...(payload.threadId ? { threadId: payload.threadId } : {}), ...(payload.usage ? { usage: payload.usage } : {}),
       }, turn);
@@ -167,6 +169,11 @@ export class LocalAgentTurnDriver {
       // the same usage-free result boundary as background notices.
       delete payload.usage;
       if (saved.taskReport) payload.taskReport = saved.taskReport;
+      if (saved.pendingQuestion) {
+        payload.pendingQuestion = saved.pendingQuestion;
+        payload.needsCoordinatorReply = true;
+        payload.replyWith = { tool: 'local_agent_delegate', resume_run_id: runId, prompt: '<answer>' };
+      }
       if (saved.receipt) payload.receipt = saved.receipt;
       if (saved.persistenceWarning) payload.persistenceWarning = saved.persistenceWarning;
       // Cap inline foreground responses to the direct result page budget measuring the full
@@ -388,15 +395,22 @@ export class LocalAgentTurnDriver {
     const allFiles = result.evidence?.changedFiles;
     const changedFiles = allFiles?.length ? allFiles.slice(0, MAX_NOTICE_CHANGED_FILES) : undefined;
     const changedFilesCount = allFiles && allFiles.length > MAX_NOTICE_CHANGED_FILES ? allFiles.length : undefined;
-    const summary = `Local agent ${runId}, turn ${turn}: ${status}${result.receipt ? `, delivery ${result.receipt.delivery}, acceptance ${result.receipt.acceptance}` : ''}`;
+    const summary = result.pendingQuestion
+      ? `Local agent ${runId}, turn ${turn}: awaiting coordinator reply — ${truncateRunText(result.pendingQuestion.question, 96)}`
+      : `Local agent ${runId}, turn ${turn}: ${status}${result.receipt ? `, delivery ${result.receipt.delivery}, acceptance ${result.receipt.acceptance}` : ''}`;
     const message = createUserMessage({
       content: [{
         type: 'text',
         text: JSON.stringify({
-          type: 'result',
+          type: result.pendingQuestion ? 'question' : 'result',
           runId,
           turn,
           status,
+          ...(result.pendingQuestion ? {
+            needsCoordinatorReply: true,
+            pendingQuestion: result.pendingQuestion,
+            replyWith: { tool: 'local_agent_delegate', resume_run_id: runId, prompt: '<answer>' },
+          } : {}),
           ...(result.receipt ? { receipt: result.receipt } : {}),
           ...(result.taskReport ? { taskReport: result.taskReport } : {}),
           ...(changedFiles ? { changedFiles } : {}),

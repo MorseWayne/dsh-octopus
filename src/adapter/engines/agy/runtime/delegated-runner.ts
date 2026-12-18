@@ -6,7 +6,7 @@ import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
 import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice.ts'
 import { redactCredentials, sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { AccountProvider, AccountQuotaSample, PluginConfig } from '../../../../core/agy-types.ts'
-import { hasPostDenialAnswer, LocalTurnFailure, permissionWasDenied } from '../../../../core/local-turn-receipt.ts'
+import { hasPostDenialAnswer, LocalTurnFailure, permissionWasDenied, type LocalPendingQuestion } from '../../../../core/local-turn-receipt.ts'
 import { AcpClient, AcpRpcError } from '../../../acp/client.ts'
 import { decideDelegatedPermission, type DelegatedDecision } from '../../../acp/delegated-policy.ts'
 import {
@@ -120,6 +120,7 @@ export async function runAgyDelegatedPrompt(
   let text = ''
   let denialOffset = 0
   let policyDenials = 0
+  let pendingQuestion: LocalPendingQuestion | undefined
   const recentDenials: string[] = []
   let stage = 'account and egress checks'
   let sessionId: string | undefined
@@ -169,6 +170,15 @@ export async function runAgyDelegatedPrompt(
     const observePermission = async (req: RequestPermissionParams) => {
       const evaluated = evaluatePermission(req)
       const decision = evaluated.result
+      if (stage === 'prompt execution' && req.sessionId === sessionId && !signal.aborted && evaluated.interaction) {
+        pendingQuestion = {
+          question: evaluated.interaction.question,
+          ...(evaluated.interaction.options?.length ? { options: [...evaluated.interaction.options] } : {}),
+          source: 'acp_interaction',
+          askedAt: Date.now(),
+        }
+        return decision
+      }
       if (stage === 'prompt execution' && req.sessionId === sessionId && !signal.aborted &&
           permissionWasDenied(decision.outcome, req.options ?? [])) {
         policyDenials++
@@ -303,12 +313,17 @@ export async function runAgyDelegatedPrompt(
     host.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })
     let usage = normalizeUsage(result.usage)
     if (usage) options.onUsage?.(usage)
-    if (result.stopReason === 'cancelled' || result.stopReason === 'aborted')
+    if ((result.stopReason === 'cancelled' || result.stopReason === 'aborted') && !pendingQuestion)
       throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
     if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.kind === 'quota' ? `QUOTA_EXHAUSTED: ${failure.message}` : `${failure.code}: ${failure.message}`, policyDenials), { resetAt: failure.resetAt })
-    if (!['end_turn', 'stop'].includes(result.stopReason))
+    if (!['end_turn', 'stop'].includes(result.stopReason) && !pendingQuestion)
       throw new LocalTurnFailure('upstream', 'Incomplete delegated turn', policyDenials)
     let answer = text.slice(denialOffset)
+    if (!answer.trim() && pendingQuestion) {
+      answer =
+        `Awaiting coordinator reply: ${pendingQuestion.question}` +
+        (pendingQuestion.options?.length ? `\nOptions: ${pendingQuestion.options.join(' | ')}` : '')
+    }
     if (isAgyProviderFailureNotice(answer))
       throw new LocalTurnFailure('upstream', 'AGY returned a provider failure notice.', policyDenials)
     if (policyDenials && !hasPostDenialAnswer(answer) && !signal.aborted) {
@@ -365,6 +380,7 @@ export async function runAgyDelegatedPrompt(
       cwd,
       text: redactCredentials(answer),
       ...(policyDenials ? { policyDenials } : {}),
+      ...(pendingQuestion ? { pendingQuestion } : {}),
       acpSessionId: sessionId,
       ...(restartPrompt ? { restartedWithHistory: true } : {}),
       ...(resumedVia ? { resumedVia } : {}),

@@ -9,6 +9,7 @@ import type {
   LocalAgentImageAttachment,
   LocalAgentStreamEvent,
   LocalAgentWorktreeInfo,
+  LocalPendingQuestion,
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId, NativeStorage } from '../../core/local-agents.ts';
 import type { OpenCodeExecutionTarget } from '../../core/opencode.ts';
@@ -23,6 +24,8 @@ export type { LocalAgentStreamEvent } from '../../core/local-agent-runs.ts';
 export interface LocalAgentBridgeBinding {
   /** Withdraw shared tools immediately when the turn is cancelled, before runner teardown. */
   revoke?(): void;
+  /** Latest structured question recorded via `ask_coordinator` during this turn, if any. */
+  pendingQuestion?(): LocalPendingQuestion | undefined;
   readonly toolNames?: readonly string[];
   readonly serverName: string;
   toAcpMcpServer(options?: { preferHttp?: boolean; name?: string }): AgyAcpMcpServerSpec;
@@ -108,6 +111,7 @@ export interface LocalAgentExecutionResult {
   /** Paths actually published by an isolated direct-write turn. */
   changedFiles?: string[];
   policyDenials?: number;
+  pendingQuestion?: LocalPendingQuestion;
   response: string;
   durationMs: number;
   threadId?: string;

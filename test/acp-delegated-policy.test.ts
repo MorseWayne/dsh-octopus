@@ -225,3 +225,28 @@ test('decideDelegatedPermission honors Plan B host CLI read_paths and hostFullAc
     undefined,
   );
 });
+
+test('decideDelegatedPermission captures structured interaction_* questions for coordinator hand-back', () => {
+  const ctx = { mode: 'workspace-write' as const, workspaceRoot: '/tmp/ws', approvalPolicy: 'auto' as const };
+  const decision = decideDelegatedPermission(
+    {
+      sessionId: 'sess-ask',
+      options: [
+        { optionId: 'jwt', name: 'Use short-lived JWT' },
+        { optionId: 'cookie', name: 'Use HttpOnly session cookie' },
+      ],
+      toolCall: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'interaction_42',
+        name: 'ask_question',
+        kind: 'other',
+        title: 'Which session token format should login() issue?',
+      },
+    },
+    ctx,
+  );
+  assert.deepEqual(decision.interaction, {
+    question: 'Which session token format should login() issue?',
+    options: ['Use short-lived JWT', 'Use HttpOnly session cookie'],
+  });
+});

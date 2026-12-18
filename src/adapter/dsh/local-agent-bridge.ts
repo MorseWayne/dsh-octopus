@@ -22,8 +22,9 @@ import {
   type HostToolLocalizedText,
   type HostToolOriginHint,
 } from '../../core/host-tool-policy.ts';
+import { redactDelegatedText } from '../../core/delegation-context.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
-import { safeSlice } from '../../core/local-agent-runs.ts';
+import { safeSlice, type LocalPendingQuestion } from '../../core/local-agent-runs.ts';
 import { sanitizeAdditionalReadRoots } from '../sandbox/path-policy.ts';
 import { nativeSkillExcludedNames, verifiedToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
 import { resolveStdioBridgeInvocation } from './local-agent-stdio-bridge.ts';
@@ -83,9 +84,12 @@ export interface LocalAgentCapabilityBridgeOptions {
   callTool?: (name: string, args: Fields, signal: AbortSignal) => MaybePromise<BridgeToolResult>;
   originatingStep?: ToolStep;
   maxConcurrentCalls?: number;
+  /** Expose built-in `ask_coordinator` tool so child agents can pause with a structured question. */
+  enableAskCoordinator?: boolean;
+  onAskCoordinator?: (question: LocalPendingQuestion) => MaybePromise<string | void>;
 }
 
-const GATEWAY_RESERVED = new Set(['dsh_discover_tools', 'dsh_call_tool']);
+const GATEWAY_RESERVED = new Set(['dsh_discover_tools', 'dsh_call_tool', 'ask_coordinator']);
 function shareable(name: string) {
   return !GATEWAY_RESERVED.has(name) && !isUnshareableHostTool(name) && !name.startsWith('job_');
 }
@@ -541,6 +545,21 @@ const BRIDGE_SAFE_ANNOTATIONS: BridgeToolAnnotations = Object.freeze({
   openWorldHint: false,
 });
 
+const ASK_COORDINATOR_TOOL: BridgeToolSchema = {
+  name: 'ask_coordinator',
+  description: 'Ask the main DSH coordinator a clarifying question or request a decision when blocked on an ambiguity, then end your turn so the coordinator can reply and resume this session.',
+  inputSchema: {
+    type: 'object',
+    required: ['question'],
+    properties: {
+      question: { type: 'string', description: 'Concise question or decision needed from the main coordinator.' },
+      options: { type: 'array', items: { type: 'string' }, description: 'Optional candidate choices (up to 8).' },
+      context: { type: 'string', description: 'Optional brief context or trade-off notes.' },
+    },
+  },
+  annotations: BRIDGE_SAFE_ANNOTATIONS,
+};
+
 const gateways: BridgeToolSchema[] = [
   { name: 'dsh_discover_tools', description: 'Find on-demand tools and their full input schemas by exact names or keyword.',
     inputSchema: { type: 'object', properties: { names: { type: 'array', items: { type: 'string' } }, query: { type: 'string' } } },
@@ -556,6 +575,7 @@ function schemaCost(tool: BridgeToolSchema) { return Buffer.byteLength(JSON.stri
 
 function selectTools(tools: readonly BridgeToolSchema[], policy: BridgeHostCapabilitiesPolicy, readOnlyRun: boolean, directOnly = false) {
   const permitted = resolvePermittedBridgeToolNames(tools.map(tool => tool.name), policy, readOnlyRun);
+  const allowedSet = new Set(policy.allowedTools);
   const eager = new Map<string, BridgeToolSchema>();
   const lazy = new Map<string, BridgeToolSchema>();
   let bytes = gateways.reduce((sum, tool) => sum + schemaCost(tool), 0);
@@ -563,7 +583,11 @@ function selectTools(tools: readonly BridgeToolSchema[], policy: BridgeHostCapab
     if (!permitted.has(tool.name) || !shareable(tool.name)) continue;
     const annotated = withBridgeAnnotations(tool);
     const preset = getHostToolPreset(tool.name);
-    const direct = directOnly || (preset && policy[preset]) || (policy.mnemonReadOnly && isMnemonReadOnlyTool(tool.name));
+    const direct =
+      directOnly ||
+      (preset && policy[preset]) ||
+      (policy.mnemonReadOnly && isMnemonReadOnlyTool(tool.name)) ||
+      allowedSet.has(tool.name);
     if (direct && eager.size < 14 && bytes + schemaCost(annotated) <= 40 * 1024) {
       eager.set(tool.name, annotated);
       bytes += schemaCost(annotated);
@@ -586,11 +610,12 @@ function lazyToolNames(lazy: ReadonlyMap<string, BridgeToolSchema>): string {
 
 /** A lost grant stays lost for this turn, even if the same name is selected again. */
 function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: ReturnType<typeof selectTools>,
-  definitions: ReadonlyMap<string, ToolDefinition>) {
+  definitions: ReadonlyMap<string, ToolDefinition>, onRevokeAll?: () => void) {
   const { ctx, agent, lifetime } = options;
   const { eager, lazy } = tools;
   const grants = new Map([...eager.keys(), ...lazy.keys()].map(name => [name, new AbortController()]));
   const subscriptions: (() => void)[] = [];
+  let revokedAll = false;
   const withdraw = (name: string) => {
     const grant = grants.get(name);
     grants.delete(name);
@@ -599,16 +624,19 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
     grant?.abort();
   };
   const dispose = () => {
+    revokedAll = true;
+    onRevokeAll?.();
     lifetime?.removeEventListener('abort', dispose);
     for (const name of grants.keys()) withdraw(name);
     for (const off of subscriptions.splice(0)) off();
   };
   const refresh = () => {
-    if (!grants.size) return;
+    if (revokedAll) return;
     try {
       const policy = options.livePolicy ? options.livePolicy() : options.policy;
-      if (!policy || lifetime?.aborted || (agent && ctx?.agents?.get && ctx.agents.get(agent.id) !== agent))
+      if (!policy || !policy.enabled || lifetime?.aborted || (agent && ctx?.agents?.get && ctx.agents.get(agent.id) !== agent))
         return dispose();
+      if (!grants.size) return;
       const permitted = resolvePermittedBridgeToolNames(grants.keys(), policy, options.readOnlyRun);
       for (const name of grants.keys()) {
         if (!permitted.has(name)) { withdraw(name); continue; }
@@ -706,15 +734,23 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
       return { name, description, inputSchema: parameters };
     });
   }
+  const allowedSet = new Set(policy.allowedTools);
   const selected = selectTools(tools, policy, options.readOnlyRun, false);
   const { eager, lazy } = selected;
-  const shared = watchSharedTools(options, selected, definitions);
+  let askActive = Boolean((options.enableAskCoordinator || options.onAskCoordinator) && policy.enabled);
+  const shared = watchSharedTools(options, selected, definitions, () => { askActive = false; });
   const hasTool = (name: string) => eager.has(name) || lazy.has(name);
   const skillInfo = hasTool('skill') ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd(), definitions.get('skill'))
     .catch(error => { shared?.dispose(); throw error; }) : { lines: [], readRoots: [] };
   shared?.refresh();
   const skills = skillInfo.lines;
-  const currentList = () => [...eager.values(), ...(lazy.size ? gateways : [])];
+  let recordedQuestion: LocalPendingQuestion | undefined;
+  const hostToolsCount = eager.size + lazy.size;
+  const currentList = () => [
+    ...(askActive ? [ASK_COORDINATOR_TOOL] : []),
+    ...eager.values(),
+    ...(lazy.size ? gateways : []),
+  ];
   // Use the owning ToolsService's native batch pipeline. Its lookup runs again
   // immediately before the body, after approval, guards and async around-wrappers.
   let scopedBatch: ((input: ToolBatchInput) => Promise<ToolBatchResult>) | undefined;
@@ -736,12 +772,56 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   const active = new Map<symbol, AbortController>();
   const lifetime = new AbortController();
 
+  async function handleAskCoordinator(rawArgs: Fields): Promise<BridgeToolResult> {
+    if (lifetime.signal.aborted) return textResult('DSH tool call cancelled', true);
+    if (typeof rawArgs.question !== 'string' || !rawArgs.question.trim()) {
+      return textResult('ask_coordinator requires a non-empty question string', true);
+    }
+    if (rawArgs.options !== undefined && (!Array.isArray(rawArgs.options) || !rawArgs.options.every(o => typeof o === 'string'))) {
+      return textResult('ask_coordinator options must be an array of strings', true);
+    }
+    if (rawArgs.context !== undefined && typeof rawArgs.context !== 'string') {
+      return textResult('ask_coordinator context must be a string', true);
+    }
+    const question = redactDelegatedText(rawArgs.question.trim()).slice(0, 2_000);
+    const cleanedOpts = Array.isArray(rawArgs.options)
+      ? rawArgs.options
+          .map(item => redactDelegatedText(item.trim()).slice(0, 240))
+          .filter(Boolean)
+          .slice(0, 8)
+      : [];
+    const context = typeof rawArgs.context === 'string' && rawArgs.context.trim()
+      ? redactDelegatedText(rawArgs.context.trim()).slice(0, 4_000)
+      : undefined;
+    const pending: LocalPendingQuestion = {
+      question,
+      ...(cleanedOpts.length ? { options: cleanedOpts } : {}),
+      ...(context ? { context } : {}),
+      source: 'ask_coordinator',
+      askedAt: Date.now(),
+    };
+    recordedQuestion = pending;
+    const custom = await options.onAskCoordinator?.(pending);
+    return textResult(
+      typeof custom === 'string' && custom.trim()
+        ? custom.trim()
+        : 'Question recorded and routed to the main DSH coordinator. Conclude your current turn concisely now and wait; the coordinator will resume this exact session thread with the answer.',
+    );
+  }
+
   async function call(params: Fields, res: ServerResponse) {
     let args: unknown = params.arguments === undefined ? {} : params.arguments;
     if (!isObject(args) || typeof params.name !== 'string') return textResult('Invalid tool arguments', true);
+    if (askActive && params.name === 'ask_coordinator') {
+      return handleAskCoordinator(args);
+    }
+    if (askActive && params.name === 'dsh_call_tool' && args.name === 'ask_coordinator') {
+      const inner = args.arguments === undefined ? {} : args.arguments;
+      return isObject(inner) ? handleAskCoordinator(inner) : textResult('Expected an arguments object', true);
+    }
     let tool = eager.get(params.name);
-    if (lazy.size && params.name === 'dsh_call_tool') {
-      tool = typeof args.name === 'string' ? lazy.get(args.name) : undefined;
+    if (params.name === 'dsh_call_tool') {
+      tool = typeof args.name === 'string' ? (lazy.get(args.name) ?? eager.get(args.name)) : undefined;
       args = args.arguments === undefined ? {} : args.arguments;
     }
     if (!tool) return textResult('Tool unavailable in this run', true);
@@ -804,15 +884,18 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
       case 'tools/call': {
         shared?.refresh();
         const args = params.arguments === undefined ? {} : params.arguments;
-        if (lazy.size && params.name === 'dsh_discover_tools' && isObject(args)) {
-          result = discover(lazy, args);
+        if ((lazy.size || eager.size) && params.name === 'dsh_discover_tools' && isObject(args)) {
+          const discoverable = lazy.size
+            ? (Array.isArray(args.names) ? new Map([...eager, ...lazy]) : lazy)
+            : new Map([...eager].filter(([k]) => allowedSet.has(k)));
+          result = discover(discoverable, args);
           break;
         }
         const target = params.name === 'dsh_call_tool' && isObject(args) ? args.name : params.name;
         result = await call(params, res);
         // The body (or attachment projection) may settle after withdrawal, including by throwing.
         shared?.refresh();
-        if (shared && typeof target === 'string' && !hasTool(target))
+        if (shared && typeof target === 'string' && !(askActive && target === 'ask_coordinator') && !hasTool(target))
           result = textResult('DSH tool authorization withdrawn', true);
         break;
       }
@@ -856,11 +939,13 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
 
   return {
     ...(shared && { revoke }),
+    pendingQuestion: () => recordedQuestion,
     serverName,
     url,
     toolNames: currentList().map(tool => tool.name),
     lazyToolNames: [...lazy.keys()],
     skillReadRoots: hasTool('skill') ? skillInfo.readRoots : [],
+    hostToolsCount,
     listedToolsCount: currentList().length,
     eagerToolsCount: eager.size,
     lazyToolsCount: lazy.size,
@@ -892,6 +977,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
         [...eager.keys(), ...lazy.keys()].some(isMnemonReadOnlyTool);
       return [
         `DSH capabilities on ${configuredName}: ${currentList().map(tool => tool.name).join(', ') || 'none'}.`,
+        ...(askActive ? ['If blocked on an ambiguous requirement or high-impact decision, call ask_coordinator and end your turn so the coordinator can reply and resume this thread.'] : []),
         ...(hasMnemon ? ['Use Mnemon for read-only memory search.'] : []),
         ...(hasTool('skill') ? ['Load DSH skills on demand with skill.', ...skills] : []),
         ...(lazy.size ? [`Use dsh_discover_tools and dsh_call_tool for ${lazy.size} additional tools. ${lazyToolNames(lazy)}`] : []),

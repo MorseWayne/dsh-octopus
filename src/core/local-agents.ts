@@ -26,7 +26,7 @@ export type BuiltinLocalAgentId = typeof LOCAL_AGENT_IDS[number];
 
 export const LOCAL_AGENT_WRITE_POLICIES = Object.freeze(['read-only', 'worktree', 'workspace-write'] as const);
 export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
-const DEFAULT_WRITE_POLICY = 'read-only';
+const DEFAULT_WRITE_POLICY = 'worktree';
 export const DEFAULT_LOCAL_EXECUTION = Object.freeze({ maxConcurrentPerSession: 10, wakeOnResult: true });
 
 /** These categories need an explicit request for either kind of write. */
@@ -302,7 +302,10 @@ export function effectiveLocalAgentWritePolicy(
     }
     return config.writePolicy;
   }
-  return Object.hasOwn(config, 'allowWrite') && config.allowWrite === true ? 'workspace-write' : DEFAULT_WRITE_POLICY;
+  if (Object.hasOwn(config, 'allowWrite')) {
+    return config.allowWrite === true ? 'workspace-write' : 'read-only';
+  }
+  return DEFAULT_WRITE_POLICY;
 }
 
 export function shouldAutoWorktree(

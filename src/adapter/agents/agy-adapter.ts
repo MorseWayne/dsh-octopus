@@ -171,7 +171,9 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         ? await delegation.runWorktree({ ...childRequest, inWorktree: request.inWorktree === true }, opts)
         : await delegation.runReadOnly(childRequest, opts);
       events.finishText();
-      return { response: receipt.text, ...(receipt.policyDenials ? { policyDenials: receipt.policyDenials } : {}), durationMs: Date.now() - start, threadId: receipt.acpSessionId,
+      return { response: receipt.text, ...(receipt.policyDenials ? { policyDenials: receipt.policyDenials } : {}),
+        ...(receipt.pendingQuestion ? { pendingQuestion: receipt.pendingQuestion } : {}),
+        durationMs: Date.now() - start, threadId: receipt.acpSessionId,
         ...(!receipt.restartedWithHistory && receipt.resumedVia ? { resumedVia: receipt.resumedVia } : {}),
         continuationMode: receipt.restartedWithHistory ? 'restarted_with_history' : request.resumeThreadId ? 'resumed_thread' : 'new_thread',
         ...(receipt.usage ? { usage: { ...receipt.usage } } : {}) };

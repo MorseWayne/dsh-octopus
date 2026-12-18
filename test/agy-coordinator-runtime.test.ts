@@ -510,6 +510,27 @@ test('auxiliary and delegated prompts keep their original invocation even under 
     assert.deepEqual(params.mcpServers, [])
     assert.ok(!Object.hasOwn(params, '_meta'))
   }
+
+  // Repeated `auto-review` auxiliary calls reuse a single warm helper client per account instead of cold-spawning on each call.
+  const beforeCalls = calls.length
+  await pool.runAuxiliaryPrompt({
+    purpose: 'auto-review',
+    sessionKey: 'main',
+    model: 'a',
+    systemPromptAppend: '',
+    systemFallbackBlock: { type: 'text', text: 'review-1' },
+    prompt: [],
+  })
+  await pool.runAuxiliaryPrompt({
+    purpose: 'auto-review',
+    sessionKey: 'main',
+    model: 'a',
+    systemPromptAppend: '',
+    systemFallbackBlock: { type: 'text', text: 'review-2' },
+    prompt: [],
+  })
+  assert.equal(calls.length - beforeCalls, 1, 'second auto-review call reuses the warm helper process')
+  assert.equal(create.mock.callCount(), 4, 'each auto-review call opens its own clean stateless ACP session on the warm client')
 })
 
 test('coordinator allows ancestor coordination root with atomic masks and splits diagnostic errors without leaking secrets', sandbox, async t => {

@@ -22,14 +22,19 @@ export const SENSITIVE_PATH_SEGMENTS = new Set([
   'id_ed25519',
 ]);
 
-/** Checks whether a single path segment names a sensitive config, repo-admin, or credential entry. */
-export function isSensitivePathSegment(segment: string): boolean {
+/** Checks whether a single path segment names a workspace `.env*` file (excluding `.env.example`/`.sample`/`.template`). */
+export function isWorkspaceEnvSegment(segment: string): boolean {
   const lower = segment.toLowerCase();
   return (
-    SENSITIVE_PATH_SEGMENTS.has(lower) ||
     lower === '.env' ||
     (lower.startsWith('.env.') && lower !== '.env.example' && lower !== '.env.sample' && lower !== '.env.template')
   );
+}
+
+/** Checks whether a single path segment names a sensitive config, repo-admin, or credential entry. */
+export function isSensitivePathSegment(segment: string): boolean {
+  const lower = segment.toLowerCase();
+  return SENSITIVE_PATH_SEGMENTS.has(lower) || isWorkspaceEnvSegment(segment);
 }
 
 export function canonicalIfExists(target: string | undefined): string | null {

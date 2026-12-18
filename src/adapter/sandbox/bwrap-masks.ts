@@ -16,6 +16,7 @@ import {
   isSensitivePathSegment,
   isSubpath,
   isWithinDirectory,
+  isWorkspaceEnvSegment,
   sessionContextRoots,
 } from './paths.ts';
 import type { CoordinatorBwrapMaskOptions, DelegatedBwrapMaskOptions } from './types.ts';
@@ -573,8 +574,9 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
     if (options.mode === 'workspace-write') {
       protectReadOnly(path.join(realWorkspace, '.git'));
     }
-    const maskWorkspaceSensitive = !options.hostFullAccess && options.maskWorkspaceEnv !== false;
-    if (maskWorkspaceSensitive || options.mode === 'workspace-write') {
+    const maskWorkspaceEnv = !options.hostFullAccess && options.maskWorkspaceEnv === true;
+    const scanSensitive = !options.hostFullAccess || options.mode === 'workspace-write';
+    if (scanSensitive) {
       let remaining = MAX_WORKSPACE_MASK_ENTRIES;
       const scanWorkspace = (dir: string, depth: number) => {
         if (depth > MAX_WORKSPACE_MASK_DEPTH || remaining <= 0) return;
@@ -591,7 +593,12 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
             if (options.mode === 'workspace-write') protectReadOnly(fullPath);
             continue;
           }
-          if (maskWorkspaceSensitive && isSensitivePathSegment(entry.name)) {
+          if (!options.hostFullAccess && isWorkspaceEnvSegment(entry.name)) {
+            if (maskWorkspaceEnv) maskEntry(fullPath);
+            else if (options.mode === 'workspace-write') protectReadOnly(fullPath);
+            continue;
+          }
+          if (!options.hostFullAccess && isSensitivePathSegment(entry.name)) {
             maskEntry(fullPath);
             continue;
           }

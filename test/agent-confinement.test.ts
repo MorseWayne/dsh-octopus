@@ -79,7 +79,8 @@ test('AgentConfinement Option A: allows safe git commit in linked octopus/* work
     // 2. Host credentials, Codex accounts, and workspace .env are masked.
     assert.deepEqual(fs.readdirSync(${JSON.stringify(join(fakeHome, '.ssh'))}), []);
     assert.deepEqual(fs.readdirSync(${JSON.stringify(codexStore)}), []);
-    expectHiddenFile(${JSON.stringify(join(worktree, '.env'))});
+    assert.equal(fs.readFileSync(${JSON.stringify(join(worktree, '.env'))}, 'utf8'), 'SECRET=1\\n');
+    expectReadOnly(() => fs.writeFileSync(${JSON.stringify(join(worktree, '.env'))}, 'TAMPERED=1\\n'), 'worktree .env read-only protection');
     assert.equal(fs.readFileSync(${JSON.stringify(join(worktree, '.env.example'))}, 'utf8'), 'EXAMPLE=1\\n');
 
     // 3. Main repo working tree, .git pointer, config, hooks, and main ref are strictly read-only.
@@ -138,8 +139,8 @@ test('AgentConfinement read-only mode blocks workspace writes and preserves read
     import fs from 'node:fs';
     import assert from 'node:assert/strict';
     assert.equal(JSON.parse(fs.readFileSync(${JSON.stringify(join(base, 'package.json'))}, 'utf8')).name, 'demo');
-    try { assert.equal(fs.readFileSync(${JSON.stringify(join(base, '.env'))}, 'utf8'), ''); }
-    catch (err) { assert.ok(['EACCES', 'EPERM', 'ENOENT'].includes(err.code)); }
+    assert.equal(fs.readFileSync(${JSON.stringify(join(base, '.env'))}, 'utf8'), 'SECRET=1\\n');
+    assert.throws(() => fs.writeFileSync(${JSON.stringify(join(base, '.env'))}, 'x'), err => ['EROFS', 'EACCES', 'EPERM'].includes(err.code));
     assert.throws(() => fs.writeFileSync(${JSON.stringify(join(base, 'new.txt'))}, 'x'), err => ['EROFS', 'EACCES', 'EPERM'].includes(err.code));
     console.log('RO_CONFINEMENT_OK');
   `;
@@ -294,8 +295,9 @@ test('delegated masks hide inactive isolated homes and standard system credentia
     assert.ok(masks.includes(isolated));
     if (activeAccountHome) assert.ok(!masks.includes(activeAccountHome));
   }
-  // Restricted mode (Plan B): masks plugin-managed isolated homes, ~/.ssh, and workspace .env,
-  // while leaving host CLI directories (~/.codex, ~/.gemini, ~/.claude, ~/.local/share/opencode) unmasked.
+  // Restricted mode (moderate protection): masks plugin-managed isolated homes and ~/.ssh,
+  // leaves workspace .env readable by default in read-only mode (and ro-bound in workspace-write mode, unless maskWorkspaceEnv: true),
+  // and leaves host CLI directories (~/.codex, ~/.gemini, ~/.claude, ~/.local/share/opencode) unmasked.
   const restrictedMasks = buildDelegatedBwrapMaskArgs({
     ...options,
     activeAccountHome: active,
@@ -303,7 +305,21 @@ test('delegated masks hide inactive isolated homes and standard system credentia
   });
   assert.ok(restrictedMasks.includes(codex));
   assert.ok(restrictedMasks.includes(hostSsh));
-  assert.ok(restrictedMasks.includes(join(workspaceRoot, '.env')));
+  assert.ok(!restrictedMasks.includes(join(workspaceRoot, '.env')));
+  const writableRestrictedMasks = buildDelegatedBwrapMaskArgs({
+    ...options,
+    mode: 'workspace-write',
+    activeAccountHome: active,
+    additionalWritableRoots: [active],
+  });
+  assert.ok(writableRestrictedMasks.includes(join(workspaceRoot, '.env')), 'workspace .env is ro-bound in workspace-write mode');
+  const explicitEnvMasks = buildDelegatedBwrapMaskArgs({
+    ...options,
+    maskWorkspaceEnv: true,
+    activeAccountHome: active,
+    additionalWritableRoots: [active],
+  });
+  assert.ok(explicitEnvMasks.includes(join(workspaceRoot, '.env')), 'maskWorkspaceEnv: true explicitly masks workspace .env');
   assert.ok(!restrictedMasks.includes(sharedOpenCode));
   assert.ok(!restrictedMasks.includes(hostCodex));
   assert.ok(!restrictedMasks.includes(hostGemini));

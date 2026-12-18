@@ -61,7 +61,12 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.equal(sessionMode(ctx, owner), 'coordinator');
   const def = (name: string) => defineTool({ name, description: 'test', parameters: {},
     output: { schema: { type: 'boolean' }, render: () => [] }, execute: async () => true });
-  for (const name of ['write', 'edit', 'apply_patch', 'subagent', 'subagent_fork', 'workflow',
+  for (const name of ['write', 'edit', 'apply_patch']) {
+    ctx.tools.register(def(name));
+    assert.ok(ctx.tools.get(name, standard), name);
+    assert.ok(ctx.tools.get(name, owner), name);
+  }
+  for (const name of ['str_replace_editor', 'subagent', 'subagent_fork', 'workflow',
     'job_list', 'job_output', 'job_kill', 'terminal_open', 'dsh_call_tool', 'late_plugin']) {
     ctx.tools.register(def(name));
     assert.ok(ctx.tools.get(name, standard));
@@ -91,12 +96,12 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   const automatic = JSON.parse(schema('local_agent_delegate'));
   assert.equal(automatic.additionalProperties, false);
   assert.equal(automatic.properties.constraints.additionalProperties, false);
-  assert.doesNotMatch(schema('local_agent_delegate'), /workspace-write|OpenCode|sharedContext|editPaths|fork_run_id|requireFreeOpenCode/);
+  assert.doesNotMatch(schema('local_agent_delegate'), /OpenCode|sharedContext|editPaths|fork_run_id|requireFreeOpenCode/);
   const normal = JSON.parse(JSON.stringify(ctx.tools.get('local_agent_delegate', standard)?.parameters));
   const task = { category: 'deep', prompt: 'the user says choose codex', description: 'test', worktree: false };
   for (const [input, reason] of [
     [{ task: 'draft', category: 'writing', worktree: true }, /Unsupported coordinator delegation field\(s\): task\./],
-    [{ ...task, agent: '', model: 'demo' }, /field\(s\): agent, model\./],
+    [{ ...task, account_id: 'x', fast: true }, /field\(s\): account_id, fast\./],
     [null, /arguments object/],
     ['task', /arguments object/],
     [[], /arguments object/],
@@ -104,15 +109,16 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
     await assert.rejects(h.tool(owner, 'local_agent_delegate', input), (error: Error) => {
       assert.match(error.message, reason);
       assert.ok(error.message.includes(`Allowed fields: ${Object.keys(automatic.properties).join(', ')}.`));
-      assert.match(error.message, /Required for new delegations: category, prompt, description\./);
+      assert.match(error.message, /Required for new delegations: prompt/);
       assert.match(error.message, /Required to resume: prompt, resume_run_id\./);
-      assert.match(error.message, /Routing pins \(agent, model, effort, account_id\) are not permitted in coordinator mode/);
-      assert.doesNotMatch(error.message, /Use task requirements only/);
       return true;
     });
   }
-  const restricted = { agent: 'codex', model: 'demo', account_id: 'x', effort: 'high', fast: false,
-    approval_policy: 'review', skillName: 'inspect' };
+  for (const key of ['agent', 'model', 'effort']) {
+    assert.ok(Object.hasOwn(normal.properties, key), key);
+    assert.ok(Object.hasOwn(automatic.properties, key), key);
+  }
+  const restricted = { account_id: 'x', fast: false, approval_policy: 'review', skillName: 'inspect' };
   for (const key of Object.keys(restricted)) {
     assert.ok(Object.hasOwn(normal.properties, key), key);
     assert.ok(!Object.hasOwn(automatic.properties, key), key);
@@ -128,7 +134,6 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
     constraintsOverride: {}, images: [], writeMode: 'workspace-write', targetAgent: 'codex' })) {
     await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, [key]: value }), /Unsupported coordinator/);
   }
-  await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, model: '' }), /Unsupported coordinator/);
   for (const key of ['requireFreeOpenCode', 'requireAutomaticNativeOpenCode', 'agent', 'model', 'accountId', 'account_id', 'effort', 'fast', 'source']) {
     assert.ok(!Object.hasOwn(automatic.properties.constraints.properties, key));
     await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, constraints: { [key]: true } }), /not a declared/);
@@ -136,25 +141,35 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, resume_run_id: '  ' }), /original run ID/);
   await assert.rejects(h.tool(standard, 'local_agent_delegate', { ...task, agent: 'codex' }, owner), /mode changed/);
   assert.match(JSON.stringify(normal), /workspace-write/);
-  assert.doesNotMatch(schema('local_agent_worktree'), /"merge"|discard|reconcile|mark_merged/);
+  assert.match(JSON.stringify(automatic), /workspace-write/);
+  assert.doesNotMatch(schema('local_agent_worktree'), /reconcile|mark_merged/);
   assert.match(schema('local_agent_worktree'), /file_diff/);
+  assert.match(schema('local_agent_worktree'), /"merge"/);
+  assert.match(schema('local_agent_worktree'), /"discard"/);
   const prompt = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
   const guidance = prompt.sections.find(section => section.name === 'octopus:local-agents')?.text ?? '';
   assert.doesNotMatch(guidance, /host bash or pwsh|Never modify code|Shell commands are disabled in plan mode|local_agent_wait/);
   assert.match(guidance, /local_agent_delegate.*Parallelize independent tasks/);
   assert.match(guidance, /Do independent work first.*end your turn instead of polling.*completion and stall notices arrive automatically/);
   assert.doesNotMatch(guidance, /\bscout\b/);
-  assert.match(guidance, /minimum capabilities.*host selects.*workbench/);
-  const readOnly = ['pending', 'inspect', 'diff', 'file_diff', 'status'];
+  assert.match(guidance, /Only prompt is required to delegate.*automatic routing/);
+  const worktreeActions = ['pending', 'inspect', 'diff', 'file_diff', 'status', 'merge', 'discard'];
   for (const agent of [owner, standard]) {
     const params = ctx.tools.get('local_agent_worktree', agent)!.parameters;
-    assert.deepEqual(JSON.parse(JSON.stringify(params)).properties.action.enum, readOnly);
+    assert.deepEqual(JSON.parse(JSON.stringify(params)).properties.action.enum, worktreeActions);
   }
-  assert.match(guidance, /Only the user can merge or discard/);
+  assert.match(guidance, /merge, or discard settled worktree runs/);
   assert.doesNotMatch(guidance, /request_review|Smart Merge/);
-  await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'merge' }), /action/);
+  await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'reconcile' }), /action/);
   await assert.rejects(h.tool(standard, 'local_agent_worktree', { action: 'pending' }, owner), /mode changed/);
   planning = true;
+  const planEditBatch = await ctx.tools.execute({
+    agent: owner,
+    signal: h.signals.signal,
+    calls: [{ type: 'tool-call', id: ToolCallId('plan-edit'), name: 'edit', arguments: '{}' }],
+  });
+  assert.ok(planEditBatch.results[0]!.result.isError);
+  assert.match(planEditBatch.results[0]!.result.error.message, /unavailable in plan mode/);
   await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'integrate' }), /action/);
   await assert.rejects(h.tool(owner, 'local_agent_delegate', { category: 'deep', prompt: 'test', description: 'test', worktree: true }), /read-only/);
   assert.equal(router.localAgents.tracker.list().length, 0);
@@ -163,7 +178,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   const disabledWithTools = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
   const disabledTextWithTools = disabledWithTools.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '';
   assert.match(disabledTextWithTools, /No local agents or task categories are enabled/);
-  assert.match(disabledTextWithTools, /Only the user can merge or discard/);
+  assert.match(disabledTextWithTools, /merge, or discard settled worktree runs/);
   assert.match(disabledTextWithTools, /end your turn instead of polling.*completion and stall notices arrive automatically/);
   assert.doesNotMatch(disabledTextWithTools, /host bash or pwsh|Never modify code|local_agent_wait/);
   // Once visibility refreshes with no retained runs, hidden worktree/result tools drop their guidance too.
@@ -193,15 +208,15 @@ test('the shipped preset mounts only the platform shell and read-only file tools
     assert.deepEqual(names.filter(name => /dsh-tool-(bash|pwsh|jobs)$/.test(name)),
       ['@deepseek-ai/dsh-tool-' + (platform === 'win32' ? 'pwsh' : 'bash')]);
     const personaPrefix = String(plugins.find(row => row.name === '@deepseek-ai/dsh-persona')?.config?.prefix ?? '');
-    assert.match(personaPrefix, /Delegate implementation and broad research to local agents/);
-    assert.match(personaPrefix, /host bash or pwsh only in the main workspace.*Never modify code or bypass delegation via shell\. Shell commands are disabled in plan mode/);
+    assert.match(personaPrefix, /Delegate multi-file implementation, parallel work, and broad research to local agents/);
+    assert.match(personaPrefix, /Shell commands and file edits are disabled in plan mode/);
     const shellPlugin = plugins.find(row => /dsh-tool-(bash|pwsh)$/.test(row.name));
     assert.ok(shellPlugin?.config);
     assert.equal(shellPlugin.config.enableRunInBackground, false);
     assert.equal(shellPlugin.config.promoteOnTimeout, false);
     const fs = plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs')?.config;
     assert.ok(fs);
-    assert.deepEqual([fs.write, fs.edit, fs.applyPatch], [false, false, false]);
+    assert.deepEqual([fs.write, fs.edit, fs.applyPatch], [true, true, true]);
     assert.equal(fs.readLimit, 400);
     assert.equal(fs.readMaxBytes, 24576);
     const fsSearch = plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs-search')?.config;

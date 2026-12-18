@@ -423,7 +423,7 @@ export class OctopusRouter {
           }
           if (visibleTools?.has('local_agent_delegate')) {
             lines.push(
-              'Describe the task and difficulty accurately. Request only the minimum capabilities required. Never add constraints to steer executor, model, account or effort. The host selects the route. For a one-time explicit choice use the workbench. Resume via resume_run_id. Do not poll.',
+              'Only prompt is required to delegate (category and description auto-derive when omitted). Omit agent, model, effort, and constraints for automatic routing; pass agent or model only when the user names one. Resume via resume_run_id. Do not poll.',
             );
           }
           return lines.join('\n');

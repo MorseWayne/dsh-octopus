@@ -989,6 +989,7 @@ test('LocalAgentTools forwards parent danger-full-access as hostFullAccess and a
   const ctx = new Context();
   t.after(() => ctx.fiber.dispose());
   let sandboxMode: 'workspace-write' | 'danger-full-access' = 'workspace-write';
+  let currentPreset = 'workspace-write';
   const owner = {
     id: 'main-root',
     ctx,
@@ -1005,6 +1006,9 @@ test('LocalAgentTools forwards parent danger-full-access as hostFullAccess and a
   } as never);
   ctx.provide('sandboxPolicy' as never, {
     resolve: () => ({ sessionId: 'main-root', mode: sandboxMode, workspaceRoot: project }),
+  } as never);
+  ctx.provide('permissionPresets' as never, {
+    current: () => currentPreset,
   } as never);
   ctx.provide('octopusProtectedRoots', () => opts);
 
@@ -1113,17 +1117,26 @@ test('LocalAgentTools forwards parent danger-full-access as hostFullAccess and a
   await assert.rejects(() => start('agy', [hostSsh]), /protected/);
   await assert.rejects(() => start('agy', [codexRoot]), /protected/);
 
-  // 2) Full-access mode (danger-full-access): forwards hostFullAccess: true to both AGY (with host read_paths)
-  // and Codex (without read_paths), preserves read-only write boundary, and still blocks Octopus internal codex-accounts store.
+  // 2) Auto mode (DSH `auto` preset sets sandboxMode = 'danger-full-access', preset = 'auto'):
+  // MUST NOT treat child agents as hostFullAccess; ~/.ssh stays blocked while normal work runs confined.
   sandboxMode = 'danger-full-access';
+  currentPreset = 'auto';
+  await assert.rejects(() => start('agy', [hostSsh]), /protected/);
+  await start('codex');
+  assert.equal(captured.length, 2);
+  assert.equal(captured[1]!.hostFullAccess, undefined);
+
+  // 3) Explicit full-access mode (`danger-full-access` preset): forwards hostFullAccess: true to both AGY (with host read_paths)
+  // and Codex (without read_paths), preserves read-only write boundary, and still blocks Octopus internal codex-accounts store.
+  currentPreset = 'danger-full-access';
   await start('agy', [hostSsh]);
   await start('codex');
-  assert.equal(captured.length, 3);
-  assert.equal(captured[1]!.hostFullAccess, true);
-  assert.equal(captured[1]!.allowWrite, false);
-  assert.ok(captured[1]!.additionalReadRoots?.includes(hostSsh));
-  assert.equal(captured[2]!.agent, 'codex');
+  assert.equal(captured.length, 4);
   assert.equal(captured[2]!.hostFullAccess, true);
   assert.equal(captured[2]!.allowWrite, false);
+  assert.ok(captured[2]!.additionalReadRoots?.includes(hostSsh));
+  assert.equal(captured[3]!.agent, 'codex');
+  assert.equal(captured[3]!.hostFullAccess, true);
+  assert.equal(captured[3]!.allowWrite, false);
   await assert.rejects(() => start('agy', [codexRoot]), /protected/);
 });

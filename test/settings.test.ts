@@ -279,7 +279,7 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     localAgents.agents.opencode.autoParticipate = true;
     edit();
     assert.equal(await editor.save(),true);
-    localAgents.writePolicy = 'worktree';
+    localAgents.writePolicy = 'read-only';
     edit();
     assert.deepEqual(editor.getSnapshot().dirtySections,['basics']);
     assert.equal(await editor.save(),true);
@@ -291,7 +291,7 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     const draft = reopened.getSnapshot().draft!;
     assert.deepEqual(draft.localAgents,localAgents);
     const next = structuredClone(draft.localAgents!);
-    next.writePolicy = 'read-only';
+    next.writePolicy = 'worktree';
     reopened.edit({...draft,localAgents:next});
     assert.deepEqual(reopened.getSnapshot().dirtySections,['basics']);
     assert.equal(await reopened.save(),true);

@@ -12,7 +12,7 @@ import { safeSlice, truncateRunText, type LocalAgentRunEvidence, type LocalAgent
 import type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 import { reviewStatus } from './root-review-pages.ts';
 
-export const coordinatorWorktreeActions = ['pending', 'inspect', 'diff', 'file_diff', 'status'] as const;
+export const coordinatorWorktreeActions = ['pending', 'inspect', 'diff', 'file_diff', 'status', 'merge', 'discard'] as const;
 
 export type LocalResultView = 'full' | 'summary' | 'content' | 'tail';
 

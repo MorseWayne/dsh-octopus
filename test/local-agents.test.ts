@@ -565,7 +565,7 @@ test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingE
   assert.equal(ok, true);
   assert.equal(revision, 2);
   assert.equal(savedValue.routing.localAgents?.priority, undefined);
-  assert.equal(savedValue.routing.localAgents?.writePolicy, 'read-only');
+  assert.equal(savedValue.routing.localAgents?.writePolicy, 'worktree');
   assert.ok(!Object.hasOwn(savedValue.routing.localAgents!, 'allowWrite'));
   assert.equal(savedValue.routing.localAgents?.agents.codex.fastMode, false);
   assert.deepEqual(savedValue.routing.localAgents?.hostCapabilities?.allowedTools, ['saved.unloaded']);
@@ -1064,10 +1064,10 @@ test('P1: isolated Git worktree lifecycle supports diff, clean merge, conflict s
 });
 
 test('three-tier writePolicy: parsing, backwards compatibility, auto-worktree matrix, and guidance', () => {
-  // Default config is read-only.
+  // Default config uses isolated Git worktrees for edits.
   const def = createDefaultLocalAgentsConfig();
-  assert.equal(def.writePolicy, 'read-only');
-  assert.equal(effectiveLocalAgentWritePolicy(def), 'read-only');
+  assert.equal(def.writePolicy, 'worktree');
+  assert.equal(effectiveLocalAgentWritePolicy(def), 'worktree');
   assert.deepEqual(parseLocalAgentsConfig({}), def);
   assert.deepEqual(effectiveLocalAgentsConfig(undefined), def);
 

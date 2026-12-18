@@ -8,6 +8,16 @@ export const DELEGATE_FIELDS: readonly string[] = ['category', 'prompt', 'descri
 export const PROMPT_LIMIT = 200_000;
 export const DESCRIPTION_LIMIT = 200;
 
+export function deriveDelegateDescription(prompt: string): string {
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map(line => line.replace(/^[\s#>*`-]+/, '').trim())
+    .find(Boolean);
+  if (!firstLine) return 'Delegated task';
+  const normalized = firstLine.replace(/\s+/g, ' ');
+  return normalized.length <= 120 ? normalized : `${normalized.slice(0, 119)}…`;
+}
+
 export function standaloneBrief({prompt, description}: DelegateArgs) {
   if (!prompt?.trim() || !description?.trim()) throw new PreparationRefused('Delegation requires a task prompt and description');
   return {prompt, description};

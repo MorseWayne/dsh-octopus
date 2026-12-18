@@ -117,6 +117,7 @@ async function openCodeRoutes(t: import('node:test').TestContext) {
   t.after(()=>f.h.close());
   const tools=f.runtime.localAgents;
   const localAgents=createDefaultLocalAgentsConfig();
+  localAgents.writePolicy='read-only';
   localAgents.agents.opencode={enabled:true,command:process.execPath};
   const update=(rule?:import('../src/core/scenario-routing.ts').ScenarioRouteRule) =>
     f.h.updatePolicy({routing:{...config,localAgents,...(rule && {scenarioRoutes:{'frontend-visual':rule}})}});
