@@ -4,6 +4,13 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.1] - 2026-12-18
+
+### Fixed
+- **AGY personal OAuth sign-in & session recovery**: Restored the personal OAuth sign-in flow in `AgyAccountsTab` (private login snapshots, loginId-scoped submit/cancel, atomic pending login for adding personal accounts), added `GET /accounts/login/active` for authenticated active session recovery while keeping SSE `activeLogin` redacted, retired terminal sessions cleanly, and added copyable `manualCommand` enterprise login instructions with enterprise re-login routed to `manual-login/prepare`.
+- **AGY OAuth popup, URL extraction & panel requests**: Hardened OAuth popup navigation by navigating pre-opened popups before clearing `opener` with `window.open` fallback and a readonly authorization URL box, required trailing whitespace and stripped OSC escape sequences when extracting Google OAuth URLs from chunked `agy acp --login` stdout, and added `same-origin` credentials, `no-store` cache, and `<base href>` relative URL resolution for AGY panel/store requests.
+- **Coordinator & AGY reverse-MCP diagnostics**: Updated `local_agent_delegate` to reject unknown/disallowed fields with explicit rejected field names and allowed/required field guidance (distinguishing fresh delegation vs resume), added native tool `parameters` schema fallback, expanded `dsh_discover_tools` to inspect any bridged tool (direct or on-demand), appended required/field hints and `dsh_discover_tools` pointers on `invalid arguments` errors, and sanitized host-layer `dsh-spill-*` external paths in coordinator mode.
+
 ## [3.3.0] - 2026-12-18
 
 ### Added
@@ -43,5 +50,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.3.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.0...v3.3.1
 [3.3.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.1.0...v3.2.0
