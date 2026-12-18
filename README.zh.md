@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[![Version 3.3.2](https://img.shields.io/badge/version-3.3.2-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.3.2) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) ![Linux only](https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
+[![Version 3.4.0](https://img.shields.io/badge/version-3.4.0-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.4.0) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) ![Linux only](https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
 
 **在 DeepSeek Harness（DSH）里把任务交给 Codex CLI、内置 Antigravity（AGY）或 OpenCode，直接在网页里看进度、审差异、合入代码。**
 
@@ -10,16 +10,16 @@
 
 [快速上手](#快速上手) · [选择会话模式](#选择会话模式) · [并行改代码](#并行改代码) · [接入代理](#接入代理) · [常见问题](#常见问题)
 
-> **3.3.2 使用变化**：仍适配 **DSH `0.3.0-rc.4`** 并**仅支持 Linux 主机**；为 AGY 反向 MCP 启用急切加载（`antigravity/alwaysLoad` 与 `eagerMcpServers: ['dsh-tools']`），将 `dsh_discover_tools` 的 `invokeVia` 统一为 `mcp_dsh-tools_<name>`，并更新引导以支持直接调用已声明的 `mcp_dsh-tools_<tool>` 工具。
+> **3.4.0 使用变化**：仍适配 **DSH `0.3.0-rc.4`** 并**仅支持 Linux 主机**；将 OpenCode 迁移至通用 ACP 并保留既有路由偏好，按宿主实时 `Auto` 与 `danger-full-access` 预设对齐委派权限并保留凭据掩码，放开 Coordinator 直接编辑与 `local_agent_worktree` 原子合入/丢弃，并新增脱敏会话上下文投影与子代理双向 `ask_coordinator` / `resume_run_id` 续跑。
 
 ## 快速上手
 
 ### 1. 安装并接入一个 Agent
 
-本版适配 **DSH `0.3.0-rc.4`** 和 **Node.js 24 或更高版本**，且**仅支持 Linux 主机**（不支持原生 Windows 和 macOS；Windows 用户请在 WSL2 中运行 DSH）。已安装 3.3.2 可以跳过命令。要安装与本文一致的版本，在运行 DSH 的 Linux 主机上执行：
+本版适配 **DSH `0.3.0-rc.4`** 和 **Node.js 24 或更高版本**，且**仅支持 Linux 主机**（不支持原生 Windows 和 macOS；Windows 用户请在 WSL2 中运行 DSH）。已安装 3.4.0 可以跳过命令。要安装与本文一致的版本，在运行 DSH 的 Linux 主机上执行：
 
 ```bash
-git clone --depth 1 --branch v3.3.2 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.4.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus
 npm ci
 npm run build
@@ -178,10 +178,10 @@ AGY 根据 Google 返回的地区限制错误暂停使用对应账号，默认�
 
 ## 安装与升级
 
-在插件市场搜索 **DSH Octopus**，安装前核对版本和宿主要求。如果 [npm](https://www.npmjs.com/package/dsh-octopus) 已提供目标版本，也可以在 **插件 → 添加插件** 输入 `dsh-octopus@3.3.2`，或使用以下命令。若提示版本不存在，请按[快速上手](#快速上手)从 Git 标签安装，不要用旧版 `latest` 代替。
+在插件市场搜索 **DSH Octopus**，安装前核对版本和宿主要求。如果 [npm](https://www.npmjs.com/package/dsh-octopus) 已提供目标版本，也可以在 **插件 → 添加插件** 输入 `dsh-octopus@3.4.0`，或使用以下命令。若提示版本不存在，请按[快速上手](#快速上手)从 Git 标签安装，不要用旧版 `latest` 代替。
 
 ```bash
-dsh plugin --profile web add dsh-octopus@3.3.2
+dsh plugin --profile web add dsh-octopus@3.4.0
 ```
 
 **升级说明**：从 2.x 升级时请核对暂停的旧 DSH 目标和 OpenCode 绑定，重新选择本地模型。旧 V3 委派偏好仍保留，但不决定主助手角色。旧包名为 `dsh-team-router`，当前包名为 `dsh-octopus`。默认数据目录为 `~/.dsh/storages/octopus/`，内置 AGY 使用其下的 `agy-acp/`。在目标目录尚不存在等条件满足时，插件会尝试一次性迁移旧目录，不会合并两份现有数据。切换到内置 AGY 前先停用独立的 `@morsewayne/dsh-agy-acp`，避免由独立插件继续接管入口。

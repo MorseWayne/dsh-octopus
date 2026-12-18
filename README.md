@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh.md)
 
-[![Version 3.3.2](https://img.shields.io/badge/version-3.3.2-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.3.2) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) ![Linux only](https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
+[![Version 3.4.0](https://img.shields.io/badge/version-3.4.0-547DAE?style=flat-square)](https://github.com/MorseWayne/dsh-octopus/tree/v3.4.0) ![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-3B8276?style=flat-square) ![Node.js 24+](https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square) ![Linux only](https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square) [![MIT](https://img.shields.io/badge/license-MIT-7889B6?style=flat-square)](LICENSE)
 
 **Delegate to Codex CLI, embedded Antigravity (AGY), or OpenCode from DeepSeek Harness (DSH). Follow each task, review diffs, and merge changes in the same web interface.**
 
@@ -10,16 +10,16 @@ Suppose a page keeps retrying requests after a login expires. Send one agent to 
 
 [Quick start](#quick-start) · [Choose a session mode](#choose-a-session-mode) · [Parallel edits](#parallel-edits) · [Connect an agent](#connect-an-agent) · [Troubleshooting](#troubleshooting)
 
-> **What's new in 3.3.2:** Still targeting **DSH `0.3.0-rc.4`** on **Linux hosts only**, this release enables AGY reverse-MCP eager loading (`antigravity/alwaysLoad` and `eagerMcpServers: ['dsh-tools']`), aligns `dsh_discover_tools` `invokeVia` to `mcp_dsh-tools_<name>`, and updates AGY guidance to call declared `mcp_dsh-tools_<tool>` tools directly.
+> **What's new in 3.4.0:** Still targeting **DSH `0.3.0-rc.4`** on **Linux hosts only**, this release moves OpenCode onto generic ACP while preserving route preferences, honors live DSH `Auto` vs `danger-full-access` presets with host credential masks intact, enables Coordinator direct edits and atomic `local_agent_worktree` merge/discard, and adds redacted session context projection with bidirectional child `ask_coordinator` / `resume_run_id` continuation.
 
 ## Quick start
 
 ### 1. Install and connect one agent
 
-This version targets **DSH `0.3.0-rc.4`**, **Node.js 24 or later**, and **Linux hosts only** (native Windows and macOS are not supported; Windows users should run DSH in WSL2). Already on 3.3.2? Skip the commands. Otherwise, run these on the Linux machine hosting DSH to install the version described here:
+This version targets **DSH `0.3.0-rc.4`**, **Node.js 24 or later**, and **Linux hosts only** (native Windows and macOS are not supported; Windows users should run DSH in WSL2). Already on 3.4.0? Skip the commands. Otherwise, run these on the Linux machine hosting DSH to install the version described here:
 
 ```bash
-git clone --depth 1 --branch v3.3.2 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.4.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus
 npm ci
 npm run build
@@ -180,10 +180,10 @@ Use `local_agent_status` to inspect capabilities and active session concurrency,
 
 ## Installation and upgrades
 
-Search for **DSH Octopus** in the plugin market and check the version and host requirements. If the target version is available on [npm](https://www.npmjs.com/package/dsh-octopus), enter `dsh-octopus@3.3.2` in **Plugins → Add plugin**, or use the command below. If the version isn't available, follow the [quick start](#quick-start) to install the Git tag rather than substituting an older `latest` release.
+Search for **DSH Octopus** in the plugin market and check the version and host requirements. If the target version is available on [npm](https://www.npmjs.com/package/dsh-octopus), enter `dsh-octopus@3.4.0` in **Plugins → Add plugin**, or use the command below. If the version isn't available, follow the [quick start](#quick-start) to install the Git tag rather than substituting an older `latest` release.
 
 ```bash
-dsh plugin --profile web add dsh-octopus@3.3.2
+dsh plugin --profile web add dsh-octopus@3.4.0
 ```
 
 **Upgrading:** From 2.x, check paused DSH-native routes and replace legacy OpenCode bindings with signed-in local models. Older V3 preferences are retained but no longer select the assistant's role. The former package was `dsh-team-router`; the current package is `dsh-octopus`. State defaults to `~/.dsh/storages/octopus/`, with embedded AGY under `agy-acp/`. Eligible legacy directories migrate once if the destination doesn't exist. Octopus won't merge two existing stores. To use embedded AGY, disable standalone `@morsewayne/dsh-agy-acp` first; otherwise the standalone plugin can retain control of the integration.

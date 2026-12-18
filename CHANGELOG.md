@@ -4,6 +4,21 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.0] - 2026-12-19
+
+### Added
+- **Unshackled Coordinator & atomic worktree actions**: Enabled Coordinator direct edit tools (`write` / `edit` / `apply_patch`), added atomic `merge` and `discard` actions to `local_agent_worktree`, made `category` and `description` optional on `local_agent_delegate`, and promoted whitelisted host bridge tools to flat eager exposure.
+- **Session context projection & bidirectional child interaction**: Added redacted main-session context projection (`session-overview.md`) alongside bidirectional `ask_coordinator` / ACP `interaction_*` wakeup notices and native thread continuation via `resume_run_id`.
+
+### Changed
+- **Generic ACP OpenCode & simplified routing**: Moved OpenCode integration onto the generic ACP adapter while preserving existing route preferences, and removed online benchmark collection and active AGY egress probes.
+- **Aligned live DSH Auto & delegated permissions**: Honored live DSH `permissionPresets` (`auto` vs `danger-full-access`) for coordinator shell access and delegated turns, defaulted `writePolicy` to `worktree` (narrowing automatically in read-only/plan sessions), preserved host credential masks without misclassifying `auto` as `hostFullAccess`, and allowed read-only binding of workspace `.env*` and non-sensitive local paths.
+- **Confinement & Codex / AGY runtime hardening**: Decoupled host trust mode from delegated write boundaries, enabled native Codex auto-review under confinement with warm AGY auto-review helper connection pooling, kept AGY shell helpers in per-process tmpfs even when the host account lacks a bin directory, and distinguished slow account checks from confirmed sign-outs.
+
+### Fixed
+- **Crash recovery & sandbox mask hardening**: Fixed run crash recovery and worktree state maintenance (`local-agent-tracker` / `local-agent-worktree-maintenance`), and hardened `bwrap` masks and path policies for home-directory coordination isolation.
+- **AGY interrupted shell-receipt recovery & host spill sanitization**: Added live step-chain verification (`createShellReceiptRecovery`) to recover completed `bash` / `pwsh` receipts without re-executing commands after an AGY connection drop, retained bounded receipt summaries in cold-bind conversation digests, and generalized `sanitizeHostSpill` to redact both `dsh-spill-*` and `dsh-subprocess-*` external host paths.
+
 ## [3.3.2] - 2026-12-18
 
 ### Changed
@@ -55,6 +70,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.4.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.2...v3.4.0
 [3.3.2]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.1...v3.3.2
 [3.3.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.0...v3.3.1
 [3.3.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.2.0...v3.3.0
