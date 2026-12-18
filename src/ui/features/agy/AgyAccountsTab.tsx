@@ -1,6 +1,11 @@
 import * as React from 'react';
 import { isAgyAccountAuthenticated } from '../../../core/agy-account-routing.ts';
-import type { AccountHealthSnapshot, QuotaBucketState, StatusSnapshot } from '../../../core/agy-types.ts';
+import type {
+  AccountHealthSnapshot,
+  AccountLoginSessionSnapshot,
+  QuotaBucketState,
+  StatusSnapshot,
+} from '../../../core/agy-types.ts';
 import {
   ActionButton,
   Field,
@@ -25,9 +30,10 @@ import {
   summarizeAccountLastError,
 } from '../../store/agy/account-display.ts';
 import {
-  addManagedAccount,
   cancelAccountLogin,
   copyToClipboard,
+  fetchAccountLoginState,
+  fetchActiveAccountLogin,
   prepareManualEnterpriseLogin,
   refreshAccountAuth,
   removeManagedAccount,
@@ -113,6 +119,98 @@ function extractQuotaBars(acc: AccountHealthSnapshot, now: number, locale: 'zh' 
   return out;
 }
 
+function isActivePersonalLoginState(state: AccountLoginSessionSnapshot['state']): boolean {
+  return state === 'starting' || state === 'awaiting_code' || state === 'exchanging' || state === 'verifying';
+}
+
+function isGoogleOAuthUrl(url: string | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'accounts.google.com';
+  } catch {
+    return false;
+  }
+}
+
+function loginStateLabel(state: AccountLoginSessionSnapshot['state'], zh: boolean): string {
+  switch (state) {
+    case 'starting':
+      return zh ? '正在生成授权链接…' : 'Preparing authorization link…';
+    case 'awaiting_code':
+      return zh ? '等待输入授权码' : 'Awaiting authorization code';
+    case 'exchanging':
+      return zh ? '正在验证授权码…' : 'Verifying authorization code…';
+    case 'verifying':
+      return zh ? '正在确认登录状态…' : 'Verifying sign-in…';
+    case 'succeeded':
+      return zh ? '已完成' : 'Completed';
+    case 'failed':
+      return zh ? '登录失败' : 'Failed';
+    case 'cancelled':
+      return zh ? '已取消' : 'Cancelled';
+    default:
+      return state;
+  }
+}
+
+function openOAuthPopupShell(zh: boolean): Window | null {
+  if (typeof window === 'undefined' || typeof window.open !== 'function') return null;
+  try {
+    const popup = window.open('', '_blank');
+    if (!popup) return null;
+    try {
+      if (popup.document) {
+        popup.document.title = zh ? '正在打开 Google 登录…' : 'Opening Google Sign-In…';
+        if (popup.document.body) {
+          popup.document.body.textContent = zh
+            ? '正在生成 Google 授权链接，请稍候…'
+            : 'Preparing Google authorization link…';
+        }
+      }
+    } catch {
+      // ignore restricted popup document
+    }
+    return popup;
+  } catch {
+    return null;
+  }
+}
+
+function navigateOAuthPopup(popup: Window | null, authUrl: string): boolean {
+  if (!popup || popup.closed) return false;
+  try {
+    popup.opener = null;
+    if (popup.location && typeof popup.location.replace === 'function') {
+      popup.location.replace(authUrl);
+      return true;
+    }
+    if (popup.location) {
+      popup.location.href = authUrl;
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function closeOAuthPopup(popup: Window | null): void {
+  if (!popup || popup.closed) return;
+  try {
+    popup.close();
+  } catch {
+    // ignore
+  }
+}
+
+interface ManualEnterpriseGuide {
+  accountId: string;
+  label: string;
+  gcpProjectId?: string | undefined;
+  command: string;
+}
+
 export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAccountsChanged }: AgyAccountsTabProps) {
   const zh = locale === 'zh';
   const t = (cn: string, en: string) => (zh ? cn : en);
@@ -123,7 +221,11 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
   const [addingKind, setAddingKind] = React.useState<'personal' | 'enterprise' | null>(null);
   const [newLabel, setNewLabel] = React.useState('');
   const [enterpriseProject, setEnterpriseProject] = React.useState('');
+  const [loginSession, setLoginSession] = React.useState<AccountLoginSessionSnapshot | null>(null);
+  const [loginSyncFailed, setLoginSyncFailed] = React.useState(false);
   const [authCode, setAuthCode] = React.useState('');
+  const [manualEnterprise, setManualEnterprise] = React.useState<ManualEnterpriseGuide | null>(null);
+  const [copiedKind, setCopiedKind] = React.useState<'' | 'url' | 'cmd'>('');
   const [confirmRemoveId, setConfirmRemoveId] = React.useState<string | null>(null);
   const [confirmResetUsage, setConfirmResetUsage] = React.useState(false);
 
@@ -133,6 +235,12 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
   const mountedRef = React.useRef(true);
   const autoQuotaInFlightRef = React.useRef<Set<string>>(new Set());
   const autoQuotaCooldownRef = React.useRef<Map<string, number>>(new Map());
+  const loginOpSeqRef = React.useRef(0);
+  const loginBusyRef = React.useRef(false);
+  const activeSyncInFlightRef = React.useRef(false);
+  const checkedEndedLoginIdRef = React.useRef('');
+  const prevPublicActiveRef = React.useRef(false);
+  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const onStatusUpdateRef = React.useRef(onStatusUpdate);
   onStatusUpdateRef.current = onStatusUpdate;
   const onAccountsChangedRef = React.useRef(onAccountsChanged);
@@ -142,6 +250,10 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -157,10 +269,106 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
   }, [focusHint]);
 
   const accounts = React.useMemo(() => status?.accounts ?? [], [status?.accounts]);
-  const activeLogin = status?.activeLogin ?? null;
+  const publicActiveLogin = status?.activeLogin ?? null;
+  const hasPublicPersonalActive = Boolean(
+    publicActiveLogin &&
+    publicActiveLogin.authMethod !== 'oauth-business' &&
+    isActivePersonalLoginState(publicActiveLogin.state),
+  );
+  const displayLogin = loginSession ?? (hasPublicPersonalActive ? publicActiveLogin : null);
+  const validAuthUrl = isGoogleOAuthUrl(displayLogin?.authUrl) ? displayLogin.authUrl : null;
   const envSnap = status?.environment;
   const binFound = Boolean(envSnap?.agyFound || status?.agentVersion || status?.config.agyBin);
   const installing = envSnap?.installTask?.state === 'running';
+
+  const syncActiveLogin = React.useCallback(async () => {
+    if (activeSyncInFlightRef.current) return;
+    activeSyncInFlightRef.current = true;
+    setLoginSyncFailed(false);
+    const opSeq = loginOpSeqRef.current;
+    try {
+      const res = await fetchActiveAccountLogin();
+      if (!mountedRef.current || loginOpSeqRef.current !== opSeq) return;
+      if (!res.ok) {
+        setLoginSyncFailed(true);
+        return;
+      }
+      if (res.login && res.login.authMethod !== 'oauth-business' && isActivePersonalLoginState(res.login.state)) {
+        setLoginSession(res.login);
+      } else {
+        setLoginSession(null);
+      }
+    } finally {
+      activeSyncInFlightRef.current = false;
+    }
+  }, []);
+
+  const syncActiveLoginRef = React.useRef(syncActiveLogin);
+  syncActiveLoginRef.current = syncActiveLogin;
+
+  // Sync active personal OAuth session from the private endpoint on mount / refresh / SSE transitions.
+  React.useEffect(() => {
+    const wasPublicActive = prevPublicActiveRef.current;
+    prevPublicActiveRef.current = hasPublicPersonalActive;
+    if (typeof window === 'undefined' || loginBusyRef.current) return;
+
+    if (hasPublicPersonalActive && publicActiveLogin) {
+      const needsSync =
+        !loginSession ||
+        !loginSession.loginId ||
+        loginSession.state !== publicActiveLogin.state ||
+        loginSession.stepVersion !== publicActiveLogin.stepVersion ||
+        loginSession.accountId !== publicActiveLogin.accountId;
+      if (!needsSync || activeSyncInFlightRef.current) return;
+      void syncActiveLoginRef.current();
+      return;
+    }
+
+    if (wasPublicActive && !hasPublicPersonalActive && loginSession) {
+      const endedId = loginSession.loginId;
+      if (!endedId) {
+        setLoginSession(null);
+        setAuthCode('');
+        return;
+      }
+      if (checkedEndedLoginIdRef.current === endedId) return;
+      checkedEndedLoginIdRef.current = endedId;
+      const opSeq = loginOpSeqRef.current;
+      void fetchAccountLoginState(endedId).then(res => {
+        if (!mountedRef.current || loginOpSeqRef.current !== opSeq) return;
+        if (res.ok && res.login) {
+          if (isActivePersonalLoginState(res.login.state)) {
+            setLoginSession(res.login);
+            return;
+          }
+          setLoginSession(null);
+          setAuthCode('');
+          if (res.login.state === 'succeeded') {
+            setNotice({ tone: 'ok', text: res.login.message });
+            onAccountsChangedRef.current?.();
+          } else if (res.login.state === 'failed') {
+            setNotice({ tone: 'danger', text: res.login.message });
+          } else if (res.login.state === 'cancelled') {
+            setNotice({ tone: 'warn', text: res.login.message });
+          }
+          return;
+        }
+        if (res.notFound) {
+          setLoginSession(null);
+          setAuthCode('');
+        }
+      });
+    }
+  }, [
+    hasPublicPersonalActive,
+    loginSession?.accountId,
+    loginSession?.loginId,
+    loginSession?.state,
+    loginSession?.stepVersion,
+    publicActiveLogin?.accountId,
+    publicActiveLogin?.state,
+    publicActiveLogin?.stepVersion,
+  ]);
 
   React.useEffect(() => {
     let earliest: number | undefined;
@@ -218,66 +426,244 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
     }
   }, [accounts, binFound, envSnap?.agyFound, status?.enabled]);
 
-  async function handleAddPersonal(e: React.FormEvent) {
-    e.preventDefault();
-    const label = newLabel.trim() || t('个人账号', 'Personal Account');
-    setBusyId('add');
-    setNotice(null);
-    const created = await addManagedAccount({ label });
-    if (!created.ok || !created.account) {
-      setBusyId(null);
-      setNotice({ tone: 'danger', text: created.error ?? t('创建账号失败', 'Failed to create account') });
-      return;
-    }
-    if (created.status) onStatusUpdate(created.status);
-    onAccountsChanged?.();
-    const started = await startPersonalAccountLogin({ accountId: created.account.id });
-    setBusyId(null);
-    if (started.status) onStatusUpdate(started.status);
-    if (!started.ok) {
-      setNotice({ tone: 'warn', text: started.error ?? t('账号已创建，请点击登录完成授权', 'Account created; click Sign in to authorize') });
+  async function handleCopy(kind: 'url' | 'cmd', value: string) {
+    const ok = await copyToClipboard(value);
+    if (!mountedRef.current) return;
+    if (ok) {
+      setCopiedKind(kind);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setCopiedKind(prev => (prev === kind ? '' : prev));
+      }, 2000);
     } else {
-      onAccountsChanged?.();
-      setNotice({ tone: 'ok', text: t('已发起个人账号 OAuth 登录，请在浏览器完成授权', 'Started OAuth sign-in; complete authorization in your browser') });
-      setAddingKind(null);
-      setNewLabel('');
+      setNotice({
+        tone: 'warn',
+        text: kind === 'url'
+          ? t('未能复制到剪贴板，请直接点击「打开授权页」。', 'Could not copy link; click "Open authorization page" instead.')
+          : t('未能复制到剪贴板，请手动选中上方命令复制。', 'Could not copy command; select and copy it manually.'),
+      });
     }
   }
 
-  async function handlePrepareEnterprise(e: React.FormEvent) {
+  async function launchPersonalLogin(opts: {
+    accountId?: string | undefined;
+    label?: string | undefined;
+    busyKey: string;
+  }) {
+    const opSeq = ++loginOpSeqRef.current;
+    checkedEndedLoginIdRef.current = '';
+    loginBusyRef.current = true;
+    setBusyId(opts.busyKey);
+    setNotice(null);
+    setAuthCode('');
+
+    const popup = openOAuthPopupShell(zh);
+    try {
+      const started = await startPersonalAccountLogin({
+        accountId: opts.accountId,
+        label: opts.label,
+      });
+      if (!mountedRef.current || loginOpSeqRef.current !== opSeq) {
+        closeOAuthPopup(popup);
+        return;
+      }
+      if (started.status) onStatusUpdateRef.current(started.status);
+      if (!started.ok || !started.login) {
+        closeOAuthPopup(popup);
+        setNotice({
+          tone: 'danger',
+          text: started.error ?? t('启动 Google OAuth 登录失败，请重试', 'Failed to start Google OAuth sign-in'),
+        });
+        return;
+      }
+
+      setLoginSession(started.login);
+      setAddingKind(null);
+      setNewLabel('');
+      onAccountsChangedRef.current?.();
+
+      const authUrl = isGoogleOAuthUrl(started.login.authUrl) ? started.login.authUrl : null;
+      if (authUrl) {
+        const navigated = navigateOAuthPopup(popup, authUrl);
+        if (!navigated) closeOAuthPopup(popup);
+        setNotice(
+          navigated
+            ? {
+                tone: 'ok',
+                text: t(
+                  '已在新标签页打开 Google 授权页，完成授权后将授权码或回调链接粘贴到下方即可（也可点击下方按钮重新打开或复制链接）。',
+                  'Opened Google authorization in a new tab. Paste the authorization code or callback URL below once done.',
+                ),
+              }
+            : {
+                tone: 'warn',
+                text: t(
+                  '浏览器拦截了自动弹出窗口，请点击下方「打开授权页」或「复制链接」在浏览器完成授权。',
+                  'Popup was blocked by the browser. Use "Open authorization page" or "Copy URL" below to continue.',
+                ),
+              },
+        );
+      } else {
+        closeOAuthPopup(popup);
+        setNotice({
+          tone: 'warn',
+          text: t(
+            '登录会话已启动但未收到有效的 Google 授权链接，请取消后重试。',
+            'Login started without a valid Google authorization URL. Cancel and try again.',
+          ),
+        });
+      }
+    } catch {
+      closeOAuthPopup(popup);
+      if (mountedRef.current && loginOpSeqRef.current === opSeq) {
+        setNotice({ tone: 'danger', text: t('启动 Google 登录失败，请重试', 'Failed to start Google sign-in') });
+      }
+    } finally {
+      if (loginOpSeqRef.current === opSeq) {
+        loginBusyRef.current = false;
+        if (mountedRef.current) setBusyId(null);
+      }
+    }
+  }
+
+  async function handleAddPersonal(e: React.FormEvent) {
     e.preventDefault();
-    setBusyId('add-ent');
+    const label = newLabel.trim() || undefined;
+    await launchPersonalLogin({ label, busyKey: 'add' });
+  }
+
+  async function handlePrepareEnterpriseFor(input: {
+    accountId?: string | undefined;
+    label?: string | undefined;
+    gcpProjectId?: string | undefined;
+    busyKey: string;
+    clearForm?: boolean;
+  }) {
+    setBusyId(input.busyKey);
     setNotice(null);
     const res = await prepareManualEnterpriseLogin({
-      label: newLabel.trim() || t('企业账号', 'Enterprise Account'),
-      gcpProjectId: enterpriseProject.trim(),
-      gcpLocation: 'global',
+      accountId: input.accountId,
+      label: input.label,
+      gcpProjectId: input.gcpProjectId,
+      gcpLocation: input.accountId ? undefined : 'global',
     });
+    if (!mountedRef.current) return;
     setBusyId(null);
-    if (res.status) onStatusUpdate(res.status);
+    if (res.status) onStatusUpdateRef.current(res.status);
     if (!res.ok) {
       setNotice({ tone: 'danger', text: res.error ?? t('准备企业登录失败', 'Failed to prepare enterprise login') });
-    } else {
-      onAccountsChanged?.();
-      setNotice({ tone: 'ok', text: t('已生成企业账号隔离目录，请按终端提示完成认证后点击刷新状态', 'Prepared enterprise account store; finish CLI login then refresh status') });
+      return;
+    }
+    onAccountsChangedRef.current?.();
+    const targetId = res.accountId ?? input.accountId ?? '';
+    const matched = (res.status?.accounts ?? accounts).find(a => a.id === targetId);
+    if (res.manualCommand) {
+      setManualEnterprise({
+        accountId: targetId,
+        label: matched?.label || input.label || targetId || t('企业账号', 'Enterprise Account'),
+        gcpProjectId: matched?.gcpProjectId || input.gcpProjectId,
+        command: res.manualCommand,
+      });
+    }
+    setNotice({
+      tone: 'ok',
+      text: t(
+        '已生成企业账号终端登录命令，请在宿主机终端完成认证后点击「刷新认证状态」。',
+        'Generated enterprise terminal sign-in command. Run it on the host terminal, then click "Refresh auth status".',
+      ),
+    });
+    if (input.clearForm) {
       setAddingKind(null);
       setNewLabel('');
       setEnterpriseProject('');
     }
   }
 
-  async function handleSubmitCode(accountId: string) {
-    if (!authCode.trim()) return;
-    setBusyId(`code:${accountId}`);
-    const res = await submitAccountLoginCode(accountId, authCode.trim());
-    setBusyId(null);
-    if (res.status) onStatusUpdate(res.status);
-    if (res.ok) {
-      setAuthCode('');
-      onAccountsChanged?.();
-      setNotice({ tone: 'ok', text: t('授权码已提交，正在确认登录状态', 'Authorization submitted') });
-    } else {
-      setNotice({ tone: 'danger', text: res.error ?? t('授权码提交失败', 'Failed to submit code') });
+  async function handlePrepareEnterprise(e: React.FormEvent) {
+    e.preventDefault();
+    await handlePrepareEnterpriseFor({
+      label: newLabel.trim() || t('企业账号', 'Enterprise Account'),
+      gcpProjectId: enterpriseProject.trim(),
+      busyKey: 'add-ent',
+      clearForm: true,
+    });
+  }
+
+  async function handleSubmitCode() {
+    const trimmed = authCode.trim();
+    if (!trimmed) return;
+    const opSeq = ++loginOpSeqRef.current;
+    loginBusyRef.current = true;
+    setBusyId('login:submit');
+    setNotice(null);
+    try {
+      let loginId = loginSession?.loginId?.trim() || '';
+      if (!loginId) {
+        const activeRes = await fetchActiveAccountLogin();
+        if (!mountedRef.current || loginOpSeqRef.current !== opSeq) return;
+        if (activeRes.ok && activeRes.login?.loginId) {
+          loginId = activeRes.login.loginId;
+          setLoginSession(activeRes.login);
+        }
+      }
+      if (!loginId) {
+        setLoginSession(null);
+        setNotice({
+          tone: 'danger',
+          text: t('当前登录会话不存在或已过期，请重新点击「登录」获取新链接。', 'Sign-in session expired. Click Sign in to start a new one.'),
+        });
+        return;
+      }
+
+      const res = await submitAccountLoginCode(loginId, trimmed);
+      if (!mountedRef.current || loginOpSeqRef.current !== opSeq) return;
+      if (res.status) onStatusUpdateRef.current(res.status);
+      if (res.ok) {
+        setAuthCode('');
+        setLoginSession(null);
+        onAccountsChangedRef.current?.();
+        setNotice({
+          tone: 'ok',
+          text: res.login?.message || t('账号登录成功！', 'Account signed in successfully.'),
+        });
+      } else {
+        setLoginSession(null);
+        setNotice({
+          tone: 'danger',
+          text: res.error ?? t('授权码提交失败，请重新发起登录', 'Failed to verify authorization code. Please sign in again.'),
+        });
+      }
+    } finally {
+      if (loginOpSeqRef.current === opSeq) {
+        loginBusyRef.current = false;
+        if (mountedRef.current) setBusyId(null);
+      }
+    }
+  }
+
+  async function handleCancelLogin() {
+    const opSeq = ++loginOpSeqRef.current;
+    loginBusyRef.current = true;
+    setBusyId('cancel-login');
+    setNotice(null);
+    try {
+      const targetLoginId = loginSession?.loginId?.trim() || undefined;
+      const res = await cancelAccountLogin(targetLoginId);
+      if (!mountedRef.current || loginOpSeqRef.current !== opSeq) return;
+      if (res.status) onStatusUpdateRef.current(res.status);
+      if (res.ok) {
+        setLoginSession(null);
+        setAuthCode('');
+        onAccountsChangedRef.current?.();
+        setNotice({ tone: 'neutral', text: t('已取消登录', 'Sign-in cancelled') });
+      } else {
+        setNotice({ tone: 'danger', text: res.error ?? t('取消登录失败，请重试', 'Failed to cancel sign-in') });
+      }
+    } finally {
+      if (loginOpSeqRef.current === opSeq) {
+        loginBusyRef.current = false;
+        if (mountedRef.current) setBusyId(null);
+      }
     }
   }
 
@@ -337,58 +723,175 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
 
       {notice ? <NoticeBanner tone={notice.tone}>{notice.text}</NoticeBanner> : null}
 
-      {activeLogin ? (
+      {displayLogin ? (
         <Surface>
           <SectionHeader
             title={t('正在登录账号', 'Account sign-in in progress')}
-            description={`${activeLogin.accountLabel || activeLogin.accountId} · ${activeLogin.state}`}
+            description={`${displayLogin.accountLabel || displayLogin.accountId} · ${loginStateLabel(displayLogin.state, zh)}`}
             actions={
               <ActionButton
                 size="sm"
                 tone="danger"
-                disabled={busyId !== null}
-                onClick={async () => {
-                  setBusyId('cancel-login');
-                  const res = await cancelAccountLogin(activeLogin.accountId);
-                  setBusyId(null);
-                  if (res.status) onStatusUpdate(res.status);
-                  if (res.ok) onAccountsChanged?.();
-                }}
+                disabled={busyId === 'cancel-login' || busyId === 'login:submit'}
+                onClick={() => void handleCancelLogin()}
               >
-                {t('取消登录', 'Cancel')}
+                {busyId === 'cancel-login' ? t('正在取消…', 'Cancelling…') : t('取消登录', 'Cancel')}
               </ActionButton>
             }
           />
-          {activeLogin.authUrl ? (
+          {validAuthUrl ? (
             <div className="oct-ds-inline">
-              <a href={activeLogin.authUrl} target="_blank" rel="noreferrer" className="oct-ds-btn" data-tone="primary" data-size="sm">
+              <a
+                href={validAuthUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="oct-ds-btn"
+                data-tone="primary"
+                data-size="sm"
+              >
                 {t('打开授权页', 'Open authorization page')}
               </a>
-              <ActionButton size="sm" onClick={() => void copyToClipboard(activeLogin.authUrl!)}>
-                {t('复制链接', 'Copy URL')}
+              <ActionButton size="sm" onClick={() => void handleCopy('url', validAuthUrl)}>
+                {copiedKind === 'url' ? t('已复制链接', 'Link copied') : t('复制链接', 'Copy URL')}
               </ActionButton>
             </div>
+          ) : !loginSession ? (
+            <div className="oct-ds-inline">
+              <span className="oct-ds-hint">
+                {loginSyncFailed
+                  ? t('未能获取当前登录会话的授权链接，请重试或取消重新登录。', 'Could not restore the active authorization link. Retry or cancel to restart.')
+                  : t('正在同步当前登录会话的授权链接…', 'Restoring active sign-in session…')}
+              </span>
+              {loginSyncFailed ? (
+                <ActionButton size="sm" disabled={busyId !== null} onClick={() => void syncActiveLogin()}>
+                  {t('重试加载链接', 'Retry')}
+                </ActionButton>
+              ) : null}
+            </div>
           ) : null}
-          {activeLogin.state === 'awaiting_code' ? (
-            <div className="oct-ds-row">
+          {displayLogin.state === 'awaiting_code' ? (
+            <form
+              className="oct-ds-row"
+              onSubmit={e => {
+                e.preventDefault();
+                void handleSubmitCode();
+              }}
+            >
               <input
                 className="oct-ds-input oct-ds-mono"
                 style={{ flex: '1 1 240px' }}
                 placeholder={t('粘贴回调链接或授权码…', 'Paste callback URL or authorization code…')}
                 value={authCode}
+                disabled={busyId !== null}
                 onChange={e => setAuthCode(e.target.value)}
               />
               <ActionButton
+                type="submit"
                 tone="primary"
                 size="sm"
                 disabled={!authCode.trim() || busyId !== null}
-                onClick={() => void handleSubmitCode(activeLogin.accountId)}
               >
-                {t('提交授权', 'Submit')}
+                {busyId === 'login:submit' ? t('验证中…', 'Verifying…') : t('提交授权', 'Submit')}
               </ActionButton>
+            </form>
+          ) : null}
+          {displayLogin.message ? (
+            <div className="oct-ds-hint" style={{ color: displayLogin.state === 'failed' ? 'var(--oct-danger)' : undefined }}>
+              {displayLogin.message}
             </div>
           ) : null}
-          {activeLogin.message ? <div className="oct-ds-hint" style={{ color: activeLogin.state === 'failed' ? 'var(--oct-danger)' : undefined }}>{activeLogin.message}</div> : null}
+        </Surface>
+      ) : null}
+
+      {manualEnterprise ? (
+        <Surface>
+          <SectionHeader
+            title={t('企业账号终端登录命令', 'Enterprise terminal sign-in command')}
+            description={
+              manualEnterprise.gcpProjectId
+                ? `${manualEnterprise.label} · ${manualEnterprise.gcpProjectId}`
+                : manualEnterprise.label
+            }
+            actions={
+              <div className="oct-ds-inline">
+                <ActionButton size="sm" onClick={() => void handleCopy('cmd', manualEnterprise.command)}>
+                  {copiedKind === 'cmd' ? t('已复制命令', 'Command copied') : t('复制命令', 'Copy command')}
+                </ActionButton>
+                {manualEnterprise.accountId ? (
+                  <ActionButton
+                    size="sm"
+                    tone="primary"
+                    disabled={busyId !== null}
+                    onClick={async () => {
+                      setBusyId(`manual-refresh:${manualEnterprise.accountId}`);
+                      setNotice(null);
+                      const res = await refreshAccountAuth(manualEnterprise.accountId);
+                      if (!mountedRef.current) return;
+                      setBusyId(null);
+                      if (res.status) onStatusUpdateRef.current(res.status);
+                      if (res.ok) {
+                        setNow(Date.now());
+                        onAccountsChangedRef.current?.();
+                        const updated = res.status?.accounts.find(a => a.id === manualEnterprise.accountId);
+                        if (updated && isAgyAccountAuthenticated(updated)) {
+                          setManualEnterprise(null);
+                          setNotice({
+                            tone: 'ok',
+                            text: t(
+                              `企业账号「${updated.label}」认证已就绪。`,
+                              `Enterprise account "${updated.label}" is now verified.`,
+                            ),
+                          });
+                        } else {
+                          setNotice({
+                            tone: 'warn',
+                            text: t(
+                              '已刷新状态，但尚未通过在线认证，请确认终端登录完成后再试。',
+                              'Status refreshed, but online verification has not succeeded yet. Finish terminal sign-in and retry.',
+                            ),
+                          });
+                        }
+                      } else {
+                        setNotice({
+                          tone: 'danger',
+                          text: res.error ?? t('刷新企业账号认证状态失败，请先在终端完成登录。', 'Failed to refresh enterprise auth status.'),
+                        });
+                      }
+                    }}
+                  >
+                    {busyId === `manual-refresh:${manualEnterprise.accountId}`
+                      ? t('刷新中…', 'Refreshing…')
+                      : t('刷新认证状态', 'Refresh auth status')}
+                  </ActionButton>
+                ) : null}
+                <ActionButton size="sm" onClick={() => setManualEnterprise(null)}>
+                  {t('关闭', 'Dismiss')}
+                </ActionButton>
+              </div>
+            }
+          />
+          <pre
+            className="oct-ds-mono"
+            style={{
+              margin: 0,
+              padding: '10px 12px',
+              borderRadius: 'var(--oct-radius-sm)',
+              border: '1px solid var(--oct-border)',
+              background: 'var(--oct-surface-raised)',
+              fontSize: 'var(--oct-text-sm)',
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-all',
+              userSelect: 'all',
+            }}
+          >
+            {manualEnterprise.command}
+          </pre>
+          <div className="oct-ds-hint">
+            {t(
+              '在宿主机终端运行上方命令完成 Google Cloud 企业账号认证，完成后点击「刷新认证状态」校验凭据。',
+              'Run the command above in a host terminal to complete enterprise authentication, then click "Refresh auth status".',
+            )}
+          </div>
         </Surface>
       ) : null}
 
@@ -426,7 +929,10 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
       {addingKind === 'personal' ? (
         <Surface>
           <form className="oct-ds-stack" onSubmit={handleAddPersonal}>
-            <Field label={t('账号备注名', 'Account label')}>
+            <Field
+              label={t('账号备注名（可选）', 'Account label (optional)')}
+              hint={t('留空时将在登录成功后自动使用 Google 邮箱命名，取消或失败不会残留未登录账号。', 'Leave blank to use your Google email automatically. Cancelling leaves no empty account behind.')}
+            >
               <input
                 className="oct-ds-input"
                 value={newLabel}
@@ -436,7 +942,7 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
             </Field>
             <div className="oct-ds-inline">
               <ActionButton type="submit" tone="primary" size="sm" disabled={busyId !== null}>
-                {t('创建并发起 OAuth 登录', 'Create & sign in')}
+                {busyId === 'add' ? t('正在发起登录…', 'Starting sign-in…') : t('发起 Google OAuth 登录', 'Sign in with Google')}
               </ActionButton>
               <ActionButton size="sm" onClick={() => setAddingKind(null)}>
                 {t('取消', 'Cancel')}
@@ -557,13 +1063,17 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                   <ActionButton
                     size="sm"
                     disabled={busyId !== null}
-                    onClick={async () => {
-                      setBusyId(`relogin:${acc.id}`);
-                      const res = await startPersonalAccountLogin({ accountId: acc.id });
-                      setBusyId(null);
-                      if (res.status) onStatusUpdate(res.status);
-                      if (res.ok) onAccountsChanged?.();
-                      else setNotice({ tone: 'danger', text: res.error ?? t('登录启动失败', 'Failed to start login') });
+                    onClick={() => {
+                      if (acc.authMethod === 'oauth-business') {
+                        void handlePrepareEnterpriseFor({
+                          accountId: acc.id,
+                          label: acc.label,
+                          gcpProjectId: acc.gcpProjectId,
+                          busyKey: `relogin:${acc.id}`,
+                        });
+                      } else {
+                        void launchPersonalLogin({ accountId: acc.id, busyKey: `relogin:${acc.id}` });
+                      }
                     }}
                   >
                     {isAgyAccountAuthenticated(acc) ? t('重新登录', 'Re-login') : t('登录', 'Sign in')}
@@ -652,7 +1162,10 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                           setBusyId(null);
                           setConfirmRemoveId(null);
                           if (res.status) onStatusUpdate(res.status);
-                          if (res.ok) onAccountsChanged?.();
+                          if (res.ok) {
+                            setManualEnterprise(prev => (prev?.accountId === acc.id ? null : prev));
+                            onAccountsChanged?.();
+                          }
                         }}
                       >
                         {t('确认删除', 'Confirm remove')}

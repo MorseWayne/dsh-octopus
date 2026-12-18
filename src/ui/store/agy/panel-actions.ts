@@ -1,5 +1,6 @@
 import { emptyUsageCounter } from '../../../core/agy-account-usage.ts'
 import type {
+  AccountLoginSessionSnapshot,
   AccountUsageSnapshot,
   UsageCounter,
   AgyInstallTaskSnapshot,
@@ -9,8 +10,9 @@ import type {
   ModelAccountRoutingConfig,
   StatusSnapshot,
 } from '../../../core/agy-types.ts'
-import type { LoginSessionSnapshot } from './enterprise-login-state.ts'
 import { isValidSnapshot } from './status-store.ts'
+
+export type LoginSessionSnapshot = AccountLoginSessionSnapshot
 
 export interface PostJsonResult<TExtra = Record<string, unknown>> {
   ok: boolean
@@ -228,7 +230,7 @@ export async function selectActiveAccount(
 }
 
 export async function startPersonalAccountLogin(
-  input?: { accountId?: string | undefined; proxyUrl?: string | undefined },
+  input?: { accountId?: string | undefined; label?: string | undefined; proxyUrl?: string | undefined },
   request = fetch,
 ): Promise<{
   ok: boolean
@@ -239,6 +241,7 @@ export async function startPersonalAccountLogin(
 }> {
   const payload: Record<string, unknown> = { authMethod: 'oauth-personal' }
   if (input?.accountId?.trim()) payload.accountId = input.accountId.trim()
+  if (input?.label?.trim()) payload.label = input.label.trim()
   if (input?.proxyUrl?.trim()) payload.proxyUrl = input.proxyUrl.trim()
   const res = await postJson<{ login?: LoginSessionSnapshot | undefined }>(
     '/plugins/agy-acp/accounts/login/start',
@@ -251,6 +254,35 @@ export async function startPersonalAccountLogin(
     login: res.data?.login,
     status: res.status,
     error: res.error,
+  }
+}
+
+export async function fetchActiveAccountLogin(
+  request = fetch,
+): Promise<{
+  ok: boolean
+  httpStatus?: number
+  login?: LoginSessionSnapshot | null | undefined
+  status?: StatusSnapshot | undefined
+  error?: string | undefined
+}> {
+  try {
+    const res = await request('/plugins/agy-acp/accounts/login/active')
+    let data: { login?: LoginSessionSnapshot | null | undefined; status?: StatusSnapshot | undefined; error?: string | undefined } | undefined
+    try {
+      data = (await res.json()) as { login?: LoginSessionSnapshot | null | undefined; status?: StatusSnapshot | undefined; error?: string | undefined }
+    } catch {
+      // ignore non-JSON body
+    }
+    return {
+      ok: res.ok,
+      httpStatus: res.status,
+      ...(data && 'login' in data ? { login: data.login ?? null } : {}),
+      ...(isValidSnapshot(data?.status) ? { status: data.status } : {}),
+      ...(typeof data?.error === 'string' && data.error.trim() ? { error: data.error.trim() } : {}),
+    }
+  } catch {
+    return { ok: false, error: '未能连接到插件，请重试' }
   }
 }
 
@@ -368,14 +400,12 @@ export async function refreshAccountAuth(
 }
 
 export async function cancelAccountLogin(
-  loginId: string,
+  loginId?: string,
   request = fetch,
 ): Promise<{ ok: boolean; httpStatus?: number; status?: StatusSnapshot | undefined; error?: string | undefined }> {
   const cleanId = typeof loginId === 'string' ? loginId.trim() : ''
-  if (!cleanId) {
-    return { ok: false, error: '缺少登录会话标识，无法取消登录。' }
-  }
-  const res = await postJson('/plugins/agy-acp/accounts/login/cancel', { loginId: cleanId }, request)
+  const payload: Record<string, unknown> = cleanId ? { loginId: cleanId } : {}
+  const res = await postJson('/plugins/agy-acp/accounts/login/cancel', payload, request)
   return {
     ok: res.ok,
     ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),

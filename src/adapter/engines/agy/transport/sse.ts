@@ -47,11 +47,12 @@ export interface AcpRoutesOptions {
   selectAccount?: (accountId: string | null) => Promise<void> | void
   removeAccount?: (accountId: string, opts?: { purgeData?: boolean }) => Promise<void>
   getPrivateLogin?: (loginId:string) => AccountLoginSessionSnapshot | null
+  getActiveLogin?: () => AccountLoginSessionSnapshot | null
   prepareManualLogin?: (input: LoginInput) => {accountId:string; manualCommand:string}
   refreshAuth?: (accountId:string, source?: 'current') => Promise<void>
   startAccountLogin?: (input: LoginInput) => Promise<AccountLoginSessionSnapshot>
   submitAccountLoginCode?: (loginId: string, code: string, stepVersion?: number) => Promise<AccountLoginSessionSnapshot>
-  cancelAccountLogin?: (loginId: string) => void
+  cancelAccountLogin?: (loginId?: string) => void
 }
 
 export interface ExactRouteSpec {
@@ -733,6 +734,11 @@ export function registerAcpRoutes(
     }
   })
 
+  addRoute('GET', '/accounts/login/active', (_req, res) => {
+    const login = opts?.getActiveLogin?.() ?? null
+    sendJson(res, 200, { ok: true, login, status: pool.getStatus() })
+  })
+
   addRoute('GET','/accounts/login/state',(req,res) => {
     const loginId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('loginId')
     const login = loginId && opts?.getPrivateLogin?.(loginId)
@@ -769,11 +775,11 @@ export function registerAcpRoutes(
       sendJson(res, status, { error: err instanceof Error ? err.message : '无效的 JSON 请求' })
       return
     }
-    const loginId = typeof body.loginId === 'string' && body.loginId.trim() ? body.loginId.trim() : undefined
-    if (!loginId) {
-      sendJson(res, 400, { error: '缺少当前窗口的登录会话标识' })
+    if (body.loginId !== undefined && typeof body.loginId !== 'string') {
+      sendJson(res, 400, { error: '登录会话标识格式无效' })
       return
     }
+    const loginId = typeof body.loginId === 'string' && body.loginId.trim() ? body.loginId.trim() : undefined
     opts?.cancelAccountLogin?.(loginId)
     sendJson(res, 200, { ok: true, status: pool.getStatus() })
   })

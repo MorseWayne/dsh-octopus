@@ -128,6 +128,20 @@ export class AccountLoginManager extends EventEmitter {
     return active ? structuredClone(active) : null
   }
 
+  getActivePersonalSnapshot(): AccountLoginSessionSnapshot | null {
+    const s = this.active?.snapshot
+    if (!s || s.authMethod === 'oauth-business') return null
+    return structuredClone(s)
+  }
+
+  private retireActive(handle: ActiveLoginHandle): void {
+    delete handle.snapshot.authUrl
+    if (this.active === handle) {
+      this.last = structuredClone(handle.snapshot)
+      this.active = null
+    }
+  }
+
   getPublicSnapshot(): AccountLoginSessionSnapshot | null {
     const s = this.getActiveSnapshot()
     if (!s) return null
@@ -300,12 +314,14 @@ export class AccountLoginManager extends EventEmitter {
                 : sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 200)
             handle.snapshot.state = 'failed'
             handle.snapshot.message = msg || '登录验证失败，请重试'
+            this.retireActive(handle)
             this.emit('change')
           })
         } else {
           cleanupOnce()
           snapshot.state = 'failed'
           snapshot.message = tail || '登录进程意外终止，请点击重新发起登录'
+          this.retireActive(handle)
           this.emit('change')
         }
       }
@@ -331,8 +347,9 @@ export class AccountLoginManager extends EventEmitter {
         if (snapshot.state === 'starting' || snapshot.state === 'awaiting_code' || snapshot.state === 'exchanging') {
           snapshot.state = 'cancelled'
           snapshot.message = reason || '已取消登录'
-          this.emit('change')
         }
+        this.retireActive(handle)
+        this.emit('change')
       },
     }
 
@@ -374,9 +391,14 @@ export class AccountLoginManager extends EventEmitter {
       killProcess(child)
       handle.child = null
       cleanupOnce()
+      if (snapshot.state === 'cancelled') {
+        this.retireActive(handle)
+        throw new AccountLoginError(snapshot.message || '登录流程已被取消', 409)
+      }
       const msg = err instanceof AccountLoginError ? err.message : sanitizeDiagnosticText(String(err), 200)
       snapshot.state = 'failed'
       snapshot.message = msg || '生成登录链接失败'
+      this.retireActive(handle)
       this.emit('change')
       throw err instanceof AccountLoginError ? err : new AccountLoginError(snapshot.message, 502)
     }
@@ -435,6 +457,7 @@ export class AccountLoginManager extends EventEmitter {
       handle.snapshot.state = 'failed'
       handle.snapshot.message =
         outcome.outputTail || '授权码验证失败或已过期，请点击「重新获取链接」再试一次'
+      this.retireActive(handle)
       this.emit('change')
       throw new AccountLoginError(handle.snapshot.message, 400)
     } catch (err) {
@@ -443,12 +466,14 @@ export class AccountLoginManager extends EventEmitter {
       if (err instanceof AccountLoginError) {
         handle.snapshot.state = 'failed'
         handle.snapshot.message = err.message
+        this.retireActive(handle)
         this.emit('change')
         throw err
       }
       const msg = sanitizeDiagnosticText(String(err), 200) || '登录验证失败'
       handle.snapshot.state = 'failed'
       handle.snapshot.message = msg
+      this.retireActive(handle)
       this.emit('change')
       throw new AccountLoginError(msg, 502)
     }
@@ -469,9 +494,8 @@ export class AccountLoginManager extends EventEmitter {
     handle.snapshot.message = handle.snapshot.isNewAccount
       ? `已成功登录并添加账号「${handle.snapshot.accountLabel}」！`
       : `账号「${handle.snapshot.accountLabel}」登录成功！`
-    delete handle.snapshot.authUrl
-    const succeeded = { ...handle.snapshot }
-    if (this.active === handle) { this.last = succeeded; this.active = null }
+    this.retireActive(handle)
+    const succeeded = structuredClone(handle.snapshot)
     try {
       await this.opts.onLoginSuccess?.(succeeded.accountId)
     } catch (err) {
@@ -486,8 +510,6 @@ export class AccountLoginManager extends EventEmitter {
     if (!this.active) return
     if (loginId && this.active.snapshot.loginId !== loginId) return
     this.active.cancel('已取消登录')
-    this.last = {...this.active.snapshot, authUrl:undefined}; this.active = null
-    this.emit('change')
   }
 
   dispose(): void {

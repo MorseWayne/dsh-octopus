@@ -849,6 +849,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
         pool.evictSessionsForAccount(cleanId, new Error('该账号已被移除，当前会话已关闭。'))
       },
       getPrivateLogin: id => loginManager.getPrivateSnapshot(id),
+      getActiveLogin: () => loginManager.getActivePersonalSnapshot(),
       prepareManualLogin: input => {
         if (input.authMethod === 'oauth-personal') throw new AccountLoginError('终端登录仅用于企业账号')
         if (input.accountId) requireLoginProfile(input.accountId)
