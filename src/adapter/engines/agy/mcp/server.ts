@@ -17,7 +17,7 @@ import {
   type McpToolPolicyConfig,
 } from '../../../../core/agy-mcp-tool-policy.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
-import type { BridgeToolResult, McpToolResult } from '../../../../core/agy-mcp-result.ts'
+import { sanitizeHostSpill, type BridgeToolResult, type McpToolResult } from '../../../../core/agy-mcp-result.ts'
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 import {
   AGY_MCP_DEFAULT_INLINE_BYTES,
@@ -133,14 +133,6 @@ function argumentHint(tool: BridgeToolSchema, error: string): string {
   if (budget <= 0) return `\nSee ${DSH_DISCOVER_TOOLS_NAME} for the full schema.`
   const summary = details.length > budget ? details.slice(0, budget - 1) + '…' : details
   return summary ? `\n${summary} ${pointer}` : `\n${pointer}`
-}
-
-// DSH's own spill files live outside the coordinator workspace, even for short previews.
-function sanitizeHostSpill(text: string): string {
-  return text.replace(
-    /\(Omitted (\d+) bytes?\. Full (?:formatted )?(?:result|output) stored at:[^\r\n]*?[\\/]dsh-spill-[^\r\n]*?\)(?=[ \t]*$)/gim,
-    '[Omitted $1 bytes at host layer. Full output is outside the coordinator workspace and cannot be read or grepped directly. Narrow the request or delegate external inspection.]',
-  )
 }
 
 const gatewayTools = (coordinator: boolean): readonly NormalizedBridgeTool[] => [

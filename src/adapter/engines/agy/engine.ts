@@ -32,6 +32,7 @@ import { scopedToolView } from '../../../core/agy-mcp-step.ts'
 import { prepareMcpDeclarations, ReverseMcpBridge } from './mcp/server.ts'
 import { sessionMcpPolicy } from './mcp/session-policy.ts'
 import { AcpAdapter, resolveAutoReviewRedirectOptions } from './provider/adapter.ts'
+import { createShellReceiptRecovery } from './provider/continuation.ts'
 import { defineAgyAcpMirrorTool } from './provider/mirror-tool.ts'
 import { createReadHistoryGate } from './provider/read-history-gate.ts'
 import { defineReadHistoryTool } from './provider/read-history-tool.ts'
@@ -429,6 +430,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   }
 
   const runs = new AcpRunStore()
+  const shellRecovery = createShellReceiptRecovery()
   const sessionIndex = new SessionIndex(storeOptions('sessions.json'))
   sessionIndex.load()
   const usageStore = new UsageStore(storeOptions('usage.json'))
@@ -611,6 +613,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   })
   const adapter = new AcpAdapter({
     getMcpPolicy,
+    recoverShellReceipt: shellRecovery.claim,
     prepareMcpDeclarations,
     hasMcpBridge: key => Boolean(cfg.mcpBridge && bridges.get(key)?.isRunning),
     scopeMcpTools(key, declared, codeMode) {
@@ -703,7 +706,8 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
         return next()
       }) as never, { global: true })
     const stopPrune = sub.on('agent/pre-step' as never,
-      (async (step: Parameters<typeof historyGate.before>[0], next: () => Promise<unknown>) => {
+      (async (step: Parameters<typeof historyGate.before>[0] & Parameters<typeof shellRecovery.observe>[0], next: () => Promise<unknown>) => {
+        if (step.modelSelection?.provider === PROVIDER_ID) shellRecovery.observe(step)
         await historyGate.before(step)
         return next()
       }) as never, { global: true, prepend: true })

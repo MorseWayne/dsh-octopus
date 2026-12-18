@@ -4,6 +4,8 @@ import { copyBoundedText } from '../../../acp/payload-bounds.ts'
 import type { PromptContentBlock } from '../../../acp/protocol.ts'
 import { systemPromptBlockHash, systemPromptBlocks } from '../runtime/prompt-hashes.ts'
 import { SUBAGENT_REPLACEMENT_GUIDANCE } from '../../../../core/agy-mcp-tool-policy.ts'
+import { sanitizeHostSpill } from '../../../../core/agy-mcp-result.ts'
+import { redactCredentials } from '../../../../core/agy-sanitize.ts'
 import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
@@ -777,7 +779,10 @@ function buildConversationDigest(earlier: readonly PromptMessage[], budgetChars:
 
     const isRecentTextTurn = (msg.role === 'assistant' || msg.role === 'user') && recentConversationMessages < 2
     const maxTextChars = isRecentTextTurn ? MAX_RECENT_DIGEST_TEXT_CHARS : MAX_OLDER_DIGEST_TEXT_CHARS
-    const line = formatMessageForDigest(msg, maxTextChars)
+    // If the previous turn ended at a tool receipt, retain the command's
+    // final summary on cold bind. The total digest budget still applies.
+    const lastReceipt = i === earlier.length - 1 && msg.role === 'tool'
+    const line = formatMessageForDigest(msg, maxTextChars, lastReceipt)
     if (!line) continue
     if (msg.role === 'assistant' || msg.role === 'user') {
       recentConversationMessages++
@@ -803,10 +808,13 @@ function buildConversationDigest(earlier: readonly PromptMessage[], budgetChars:
   return tail.join('\n')
 }
 
-function formatMessageForDigest(msg: PromptMessage, maxTextChars = MAX_OLDER_DIGEST_TEXT_CHARS): string {
+function formatMessageForDigest(msg: PromptMessage, maxTextChars = MAX_OLDER_DIGEST_TEXT_CHARS, lastReceipt = false): string {
   if (msg.role === 'tool') {
     const body = extractBlocksPlainText(msg.content).trim()
     if (!body) return ''
+    if (lastReceipt && !msg.isError && typeof msg.toolCallId === 'string' && msg.toolCallId.startsWith('agyacp:')) {
+      return '[tool_result, already executed in DSH, do not repeat] ' + clipHeadTail(redactCredentials(sanitizeHostSpill(body)), 4000)
+    }
     return `[${msg.isError ? 'tool_error' : 'tool_result'}]: ${clipHeadTail(body, MAX_DIGEST_TOOL_RESULT_CHARS)}`
   }
 
@@ -899,7 +907,7 @@ function clipText(text: string, maxChars: number): string {
 }
 
 /** Keeps both head (60%) and tail (40%) so summaries and action checklists at the end survive truncation. */
-function clipHeadTail(text: string, maxChars: number, headRatio = 0.6): string {
+export function clipHeadTail(text: string, maxChars: number, headRatio = 0.6): string {
   if (text.length <= maxChars) return copyBoundedText(text)
   if (maxChars <= 64) return clipText(text, maxChars)
   const omitted = text.length - maxChars

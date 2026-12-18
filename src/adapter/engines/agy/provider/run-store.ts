@@ -158,6 +158,8 @@ export class AcpRunRecording {
 
   /** True when this recording delegates `dsh-tools` reverse MCP calls as native DSH tool steps. */
   delegatesMcp = false
+  /** One resumed prompt must not submit the already completed command again. */
+  recoveredShellCommand?: string | undefined
   listMcpTools?: McpToolView | undefined
   /** Monotonic next-to-consume index into `items`, preserved across deferred native tool spans. */
   cursor = 0
@@ -226,6 +228,7 @@ export class AcpRunRecording {
   /** Explicitly release only after the adapter consumes (or abandons) the final span. */
   releaseRecording(): void {
     this.released = true
+    this.recoveredShellCommand = undefined
     this.listMcpTools = undefined
     this.pendingToolResults.clear()
     this.seenMidTurnMessages.clear()
@@ -380,6 +383,10 @@ export class AcpRunRecording {
     if (signal?.aborted) {
       const reason = signal.reason instanceof Error ? signal.reason : new Error('Delegated MCP call aborted')
       return Promise.reject(reason)
+    }
+    if (this.recoveredShellCommand && (name === 'bash' || name === 'pwsh') &&
+        typeof args.command === 'string' && args.command.trim() === this.recoveredShellCommand.trim()) {
+      return Promise.resolve({ isError: true, content: [{ type: 'text', text: 'This command already completed. Use the recovered result. It was not executed again.' }] })
     }
     this.sawThoughtOrTool = true
     this.diagnostics.textCharsSinceTool = 0
@@ -888,6 +895,10 @@ export class AcpRunStore {
   getActiveForOwner(owner: string): AcpRunRecording | undefined {
     const rec = this.getContinuationForOwner(owner)
     return rec?.isSettled ? undefined : rec
+  }
+
+  hasOwnerRecording(owner: string): boolean {
+    return this.latestByOwner.has(owner)
   }
 
   /** A finished ACP producer may still have output to drain after a tool receipt in the same DSH turn. */

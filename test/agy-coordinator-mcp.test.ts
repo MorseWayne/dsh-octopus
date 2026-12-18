@@ -3,19 +3,21 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { NativeHarness, OfflineAdapter } from './helpers.ts'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { shellArgs, shellFixture, shells } from './coordinator-shell.ts'
-import { detectContinuation } from '../src/adapter/engines/agy/provider/continuation.ts'
+import { createShellReceiptRecovery, detectContinuation } from '../src/adapter/engines/agy/provider/continuation.ts'
 import { resolveConfig } from '../src/core/agy-config.ts'
 import {
   buildActiveReplacementGuidance, buildLazyToolCatalogGuidance, resolveEffectiveMcpToolPolicy, resolveToolExposure,
 } from '../src/core/agy-mcp-tool-policy.ts'
-import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../src/core/agy-types.ts'
+import { MIRROR_TOOL_NAME, PROVIDER_ID, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../src/core/agy-types.ts'
 import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts'
 import { prepareMcpDeclarations, ReverseMcpBridge, type BridgeToolResult } from '../src/adapter/engines/agy/mcp/server.ts'
 import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts'
 import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
-import { buildMidTurnPromptBlock } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
+import { buildMidTurnPromptBlock, buildPromptBlocks } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
 import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
 
 import {
@@ -410,6 +412,132 @@ function fixture({ root = true, enabled = true, connected = true, live = true, r
   }
   return { trace, run, stop, adapter }
 }
+
+test('same-turn shell result survives an adapter replacement during a DSH effort change without replay', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false })
+  t.after(() => h.close())
+  const { ctx } = h
+  const peer = new OfflineAdapter()
+  ctx.llm.registerAdapter([PROVIDER_ID], peer)
+  const recovery = createShellReceiptRecovery()
+  let calls = 0
+  const command = 'npm run check'
+  const output = 'first line\n' + 'a'.repeat(49_000) + '\n894 passed, 0 failed, 1 skipped' +
+    '\n(Omitted 100 bytes. Full formatted result stored at: /tmp/dsh-spill-test/output.log)'
+  const old = new AcpRunStore()
+  const next = fixture()
+  next.adapter['deps'].recoverShellReceipt = recovery.claim
+  ctx.on('agent/pre-step', async (step, proceed) => {
+    recovery.observe(step)
+    return proceed()
+  }, { global: true })
+  for (const name of ['local_agent_delegate', 'local_agent_result', 'bash']) {
+    ctx.tools.register(defineTool({ name, description: name,
+      parameters: { command: { type: 'string' } },
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+      execute: async (_, exec) => {
+        calls++
+        assert.equal(name, 'bash')
+        for (const reasoningEffort of ['low', 'high'])
+          exec.agent!.model.select({ provider: PROVIDER_ID, model: 'strong', reasoningEffort } as never)
+        return output
+      },
+    }))
+  }
+  const owner = await h.lead('recovery', undefined, PROVIDER_ID)
+  old.beginHostTurn(owner.id, 1)
+  const rec = old.create(owner.id)
+  const result = rec.enqueueMcpCall('bash', { command }).catch(() => {})
+  t.after(() => { rec.releaseRecording(); return result })
+  let requests = 0
+  let repeated: Promise<BridgeToolResult> | undefined
+  peer.stream = async function* (options) {
+    if (++requests === 1) {
+      yield* next.adapter['driveRecording'](rec, 0, { canMirrorNativeTools: true, canDelegateMcpTools: true,
+        isCodeMode: false, listMcpTools: () => all }, options.signal)
+      return
+    }
+    assert.equal(requests, 2)
+    // Effort changes alone leave the original receipt deliverable.
+    assert.ok(detectContinuation(options.messages, rec, true))
+    const replacement = next.adapter['deps'].runs
+    assert.equal(replacement.getContinuationForOwner(owner.id), undefined)
+    Object.assign(next.adapter, { startRecording(_launch: unknown, prompt: unknown) {
+      next.trace.prompt = JSON.stringify(prompt)
+      const resumed = replacement.create(owner.id)
+      queueMicrotask(() => {
+        repeated = resumed.enqueueMcpCall('bash', { command })
+        resumed.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Verified.' } })
+        resumed.finish('end_turn')
+      })
+      return { rec: resumed, turn: { permissions: { requests: 0 } } }
+    } })
+    yield* next.adapter.stream(options)
+    assert.equal(await recovery.claim(options), undefined)
+  }
+  await h.drive(owner, 'Check the current project')
+  assert.equal(requests, 2)
+  assert.equal(calls, 1)
+  assert.equal(next.trace.opens, 1)
+  assert.match(next.trace.prompt, /already completed.*894 passed, 0 failed, 1 skipped/)
+  assert.doesNotMatch(next.trace.prompt, /dsh-spill-test/)
+  assert.match(text(await repeated!), /already completed/)
+  assert.ok(next.trace.prompt.length < 12_000)
+})
+
+test('cold continuation preserves the summary of a completed shell call without host spill links', () => {
+  const callId = 'agyacp:1234abcd-abc:31'
+  const blocks = buildPromptBlocks([
+    { role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"command":"npm run check"}' }] },
+    { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'x'.repeat(49_000) +
+      '\n894 passed, 0 failed, 1 skipped\n[output truncated; full output: /tmp/dsh-subprocess-check/output.log]\n' +
+      'notice\n'.repeat(100) + '(Omitted 123 bytes. Full formatted result stored at: /tmp/dsh-spill-check/output.txt)' }] },
+    { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+  ], true)
+  const body = JSON.stringify(blocks)
+  assert.match(body, /npm run check.*already executed.*894 passed, 0 failed, 1 skipped.*Continue\./)
+  assert.doesNotMatch(body, /dsh-spill-check|dsh-subprocess-check/)
+  assert.ok(body.length < 5000)
+})
+
+test('shell recovery rejects stale, interrupted, misattributed and altered receipts', async () => {
+  const callId = 'agyacp:1234abcd-abc:31'
+  const args = JSON.stringify({ command: 'npm run check' })
+  const model = 'fixture'
+  const assistant = { role: 'assistant', id: 'reply', source: { kind: 'model', provider: PROVIDER_ID, model },
+    content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: args }] }
+  const receipt = { role: 'tool', id: 'result', toolCallId: callId, source: { kind: 'tool', callId },
+    content: [{ type: 'text', text: 'done' }], isError: false }
+  const step = (type: string, data = {}) => ({ type, data: { turn: 44, step: 7, ...data } })
+  const chain = [step('step/start'), step('assistant/message', { message: assistant }),
+    step('tool/call', { callId, name: 'bash', arguments: args }), step('tool/result', { message: receipt }),
+    step('step/end'), step('step/start', { step: 8 })]
+  async function check(events = chain, message = receipt, aborted = false) {
+    const gate = createShellReceiptRecovery()
+    const session = { id: 'main', firstLiveSeq: 0, seq: events.length, readEvents: async () => events }
+    const control = new AbortController()
+    gate.observe({ signal: control.signal, agent: { session }, turn: 44, step: 8 } as never)
+    if (aborted) control.abort()
+    return gate.claim({ provider: PROVIDER_ID, model, sessionId: 'main', signal: control.signal,
+      messages: [assistant, message] } as never)
+  }
+  assert.equal((await check())?.output, 'done')
+  assert.equal(await check(chain, receipt, true), undefined)
+  assert.equal(await check(chain, { ...receipt, isError: true }), undefined)
+  assert.equal(await check(chain.map(e => e.type === 'tool/result' ?
+    step('tool/result', { message: receipt, meta: { exitCode: 1 } }) : e)), undefined)
+  assert.equal(await check(chain, { ...receipt, content: [{ type: 'text', text: 'altered' }] }), undefined)
+  assert.equal(await check([...chain.slice(0, -1), step('step/start', { turn: 45, step: 1 })]), undefined)
+  for (const event of [step('turn/end'), step('workspace-root/change'), step('permission/preset'),
+    step('model/selection', { provider: 'other', model }), step('tool/call'), step('tool/result')]) {
+    assert.equal(await check([...chain.slice(0, 3), event, ...chain.slice(3)]), undefined, event.type)
+  }
+  const stale = fixture()
+  const chunks = await Array.fromAsync(stale.adapter.stream({ provider: PROVIDER_ID, sessionId: 'main', model, tools: all,
+    messages: [assistant, receipt] } as never))
+  assert.match(JSON.stringify(chunks), /ACP_STALE_RECEIPT/)
+  assert.equal(stale.trace.opens, 0)
+})
 
 test('coordinator uses default and direct DSH tools, worker retains native auto and standard guidance', async () => {
   const root = fixture()
