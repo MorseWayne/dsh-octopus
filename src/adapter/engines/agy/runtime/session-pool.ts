@@ -101,7 +101,7 @@ export {
   type SessionPoolDeps,
 } from './session-pool-helpers.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
-import { readAgyEnv } from '../../../agy-env.ts'
+import { readAgyEnv } from '../../../shared/agy-env.ts'
 import { inspectAccountAuthStatus } from './account-store.ts'
 import { UsageStore } from './usage-store.ts'
 import {

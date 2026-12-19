@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, constants, lstatSync, openSync, readdirSync, realpathSync, statSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyAccountFileOverrides } from '../agy-env.ts';
+import { agyAccountFileOverrides } from '../shared/agy-env.ts';
 import {
   ISOLATED_HOMES_DIRNAME,
   resolveActiveIsolatedAgent,

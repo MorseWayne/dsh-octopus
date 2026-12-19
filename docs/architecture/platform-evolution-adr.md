@@ -27,6 +27,7 @@
    - `src/core/*.ts` 平铺组织，仅可依赖同目录模块、Node 内建模块或 `zod`，严禁导入 `@deepseek-ai/*`、`src/adapter/` 或 `src/ui/`。
    - 新增执行器的专属运行证据与账号元数据一律挂载在 `adapterEvidence`（JSON 安全键值映射）与 `adapterMeta` 扩展槽中，禁止继续向核心接口追加具名引擎字段（历史内置字段隔离在 `LegacyBuiltinRunEvidence` / `LegacyOpenCode*` 中仅作磁盘兼容读取）。
 2. **共享底层禁止向上依赖具体引擎与宿主**：
+   - `src/adapter/shared/` 集中提供产品元数据与 AGY 环境变量读取逻辑，供 sandbox、ACP 和 AGY 等单向依赖。该层仅可导入 Node 内建模块、同层模块和仓库根目录的 `package.json`，同层依赖必须无环。
    - `src/adapter/sandbox/` 与 `src/adapter/acp/` 属于平台无关公共执行底座，严禁导入 `src/adapter/engines/`、`src/adapter/agents/`、`src/adapter/dsh/` 或任何 `@deepseek-ai/*` 宿主包。
    - 协议客户端、进程树清理、载荷边界与转录归一化统一位于 `src/adapter/acp/`，具体引擎（AGY / OpenCode / Generic ACP）只能单向向下依赖该层。
 3. **调度层只依赖 `AgentAdapter` SPI**：

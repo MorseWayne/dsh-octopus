@@ -1,7 +1,7 @@
 import { lstatSync, opendirSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyAccountFileOverrides } from '../agy-env.ts';
+import { agyAccountFileOverrides } from '../shared/agy-env.ts';
 
 export const SENSITIVE_PATH_SEGMENTS = new Set([
   '.git',

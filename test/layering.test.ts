@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,7 @@ import ts from 'typescript';
 // Source-only guard for the core / adapter / ui split. Host upgrades should only
 // ever require edits under src/adapter; see docs/ARCHITECTURE.md.
 const src = fileURLToPath(new URL('../src/', import.meta.url));
+const sharedRoot = join(src, 'adapter/shared');
 
 function files(dir: string): string[] {
   return readdirSync(dir).flatMap(name => {
@@ -15,6 +17,7 @@ function files(dir: string): string[] {
     return statSync(path).isDirectory() ? files(path) : /\.(?:tsx?|mjs)$/.test(name) ? [path] : [];
   });
 }
+const sharedModules = new Set(files(sharedRoot));
 const importsByFile = new Map<string, string[]>();
 function imports(path: string): string[] {
   const cached = importsByFile.get(path);
@@ -23,9 +26,11 @@ function imports(path: string): string[] {
   const result: string[] = [];
   function visit(node: ts.Node) {
     const spec = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier
-      : ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword ? node.arguments[0]
+      : ts.isExternalModuleReference(node) ? node.expression
+      : ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        ts.isIdentifier(node.expression) && node.expression.text === 'require') ? node.arguments[0]
       : ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined;
-    if (spec && ts.isStringLiteral(spec)) result.push(spec.text);
+    if (spec) result.push(ts.isStringLiteralLike(spec) ? spec.text : '<non-literal import>');
     ts.forEachChild(node, visit);
   }
   visit(source);
@@ -66,6 +71,24 @@ test('host runtime packages are only imported by the DSH adapter (UI may use cli
   }
 });
 
+test('adapter/shared only imports Node builtins, root package metadata and acyclic peers', () => {
+  const metadata = resolve(src, '../package.json');
+  const done = new Set<string>();
+  function visit(file: string, stack: string[]) {
+    assert.ok(!stack.includes(file), [...stack, file].map(p => relative(sharedRoot, p)).join(' -> '));
+    if (done.has(file)) return;
+    for (const spec of imports(file)) {
+      if (isBuiltin(spec)) continue;
+      const target = resolve(dirname(file), spec);
+      assert.ok(spec.startsWith('.') && (target === metadata || sharedModules.has(target)),
+        `${relative(src, file)} imports forbidden dependency ${spec}`);
+      if (target !== metadata) visit(target, [...stack, file]);
+    }
+    done.add(file);
+  }
+  sharedModules.forEach(file => visit(file, []));
+});
+
 test('AGY engine imports follow the sub-layer graph without cycles', () => {
   const root = join(src, 'adapter/engines/agy');
   const allowed: Record<string, string[]> = {
@@ -80,6 +103,7 @@ test('AGY engine imports follow the sub-layer graph without cycles', () => {
     for (const spec of imports(file).filter(spec => spec.startsWith('.'))) {
       const target = resolve(dirname(file), spec);
       if (dirname(target) === join(src, 'core')) continue;
+      if (sharedModules.has(target)) continue;
       if (target.startsWith(join(src, 'adapter/sandbox') + '/') || target.startsWith(join(src, 'adapter/acp') + '/')) continue;
       const to = relative(root, target).split('/')[0]!;
       assert.ok(to === from || allowed[from]?.includes(to), `${relative(root, file)} -> ${spec}`);
@@ -105,6 +129,7 @@ test('shared adapter/sandbox and adapter/acp never depend on engines, agents, ds
         const target = resolve(dirname(file), spec);
         const ok =
           target.startsWith(root + '/') ||
+          sharedModules.has(target) ||
           target.startsWith(coreRoot + '/') ||
           (allowSandbox && target.startsWith(sandboxRoot + '/'));
         assert.ok(ok, `${relative(src, file)} must stay within shared layers, got ${spec} (${relative(src, target)})`);

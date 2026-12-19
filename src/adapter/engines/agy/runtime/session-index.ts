@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { AccountSource } from '../../../../core/agy-types.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
-import { readAgyEnv } from '../../../agy-env.ts'
+import { readAgyEnv } from '../../../shared/agy-env.ts'
 
 const MAX_INDEX_FILE_BYTES = 256 * 1024
 const DEFAULT_MAX_ENTRIES = 200

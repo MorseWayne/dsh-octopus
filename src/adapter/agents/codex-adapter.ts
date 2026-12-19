@@ -1,5 +1,5 @@
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
-import { CODEX_CLIENT_INFO } from '../product.ts';
+import { CODEX_CLIENT_INFO } from '../shared/product.ts';
 import { CODEX_PROBE_TIMEOUT_MS } from '../../core/local-agent-accounts.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { spawn } from 'node:child_process';

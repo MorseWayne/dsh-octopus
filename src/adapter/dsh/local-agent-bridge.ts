@@ -1,4 +1,4 @@
-import { OCTOPUS_VERSION } from '../product.ts';
+import { OCTOPUS_VERSION } from '../shared/product.ts';
 import { workerUsage } from './tool-usage.ts';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';

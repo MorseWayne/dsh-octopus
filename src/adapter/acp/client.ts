@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
-import { OCTOPUS_CLIENT_INFO } from '../product.ts'
+import { OCTOPUS_CLIENT_INFO } from '../shared/product.ts'
 import { spawnOwnedProcess } from './process-tree.ts'
 import { logDiagnostic, normalizeStopReason, PROMPT_ACTIVITY_UPDATES, type PromptDiagnostics } from './prompt-diagnostics.ts'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { sanitizePersistedConfigObject, validateConfigPatchInput } from '../../../../core/agy-config.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { PersistedConfigPatch } from '../../../../core/agy-types.ts'
-import { readAgyEnv } from '../../../agy-env.ts'
+import { readAgyEnv } from '../../../shared/agy-env.ts'
 
 const MAX_CONFIG_FILE_BYTES = 64 * 1024
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/

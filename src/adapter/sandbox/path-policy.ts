@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyAccountFileOverrides } from '../agy-env.ts';
+import { agyAccountFileOverrides } from '../shared/agy-env.ts';
 import {
   activeProtectedSubtreeRoots,
   agyAccountRoots,

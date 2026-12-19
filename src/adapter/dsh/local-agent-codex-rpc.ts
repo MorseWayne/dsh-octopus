@@ -1,7 +1,7 @@
 import { tokenCount } from '../../core/local-agent-telemetry.ts';
 import { LocalTurnFailure } from '../../core/local-turn-failure.ts';
 import { existsSync } from 'node:fs';
-import { CODEX_CLIENT_INFO } from '../product.ts';
+import { CODEX_CLIENT_INFO } from '../shared/product.ts';
 import { isolatedHome } from '../sandbox/isolated-home.ts';
 import { resolveHostCodexHome, syncCodexHostConfig } from './codex-host-config.ts';
 import { spawn } from 'node:child_process';

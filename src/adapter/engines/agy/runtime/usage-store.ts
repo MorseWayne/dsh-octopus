@@ -5,7 +5,7 @@ import path from 'node:path'
 import { classifyModelFamily, MODEL_FAMILY_ORDER } from '../../../../core/agy-account-routing.ts'
 import { addUsageCounters, emptyUsageCounter, localDateKey, USAGE_RETENTION_DAYS } from '../../../../core/agy-account-usage.ts'
 import type { AccountUsageEntry, AccountUsageSnapshot, AccountUsageWindowSnapshot, ModelFamily, UsageCounter } from '../../../../core/agy-types.ts'
-import { readAgyEnv } from '../../../agy-env.ts'
+import { readAgyEnv } from '../../../shared/agy-env.ts'
 
 const MAX_BYTES = 2 * 1024 * 1024
 const ZERO = emptyUsageCounter()

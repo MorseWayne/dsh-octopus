@@ -34,7 +34,7 @@ import {
 } from './account-credentials.ts'
 import { replaceAuthLeaves, type AuthLeaf } from './account-auth-transaction.ts'
 import { fetchViaEnvProxy } from './env-http-fetch.ts'
-import { readAgyEnv } from '../../../agy-env.ts'
+import { readAgyEnv } from '../../../shared/agy-env.ts'
 
 const MAX_ACCOUNTS_FILE_BYTES = 128 * 1024
 const MAX_MANAGED_ACCOUNTS = 32

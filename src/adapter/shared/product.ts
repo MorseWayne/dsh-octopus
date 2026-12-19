@@ -1,4 +1,4 @@
-import pkg from '../../package.json' with { type: 'json' };
+import pkg from '../../../package.json' with { type: 'json' };
 
 export const OCTOPUS_VERSION = pkg.version;
 export const OCTOPUS_CLIENT_INFO = { name: pkg.name, version: OCTOPUS_VERSION } as const;
