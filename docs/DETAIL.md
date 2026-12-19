@@ -1,3 +1,242 @@
+# DSH Octopus — Complete Technical & Operations Guide
+
+**English** · [简体中文](DETAIL.zh.md)
+
+[← Back to README](../README.md) · [Architecture & Release Checks](ARCHITECTURE.md) · [Security Model](../SECURITY.md) · [OpenCode Guide (中文)](opencode.zh.md)
+
 ![Octopus Coordinator splits a request into separate Git worktrees for the implementation and tests. Review the combined diff in Workbench before merging into local main.](dispatch.svg)
 
-> **Platform support:** DSH Octopus currently supports **Linux hosts only**. Native Windows and macOS are not supported (Windows users should run DSH inside WSL2).
+> **Platform & compatibility:** Targets **DSH `0.3.0-rc.4`**, **Node.js 24+**, and **Linux hosts only**. Native Windows and macOS are not supported (Windows users should run DSH inside WSL2).
+
+## Table of Contents
+
+- [Release Highlights (v3.5.0)](#release-highlights-v350)
+- [Quick Start & First-Run Verification](#quick-start--first-run-verification)
+- [Session Modes & Sandbox Boundaries](#session-modes--sandbox-boundaries)
+- [Parallel Edits, Write Policies & Batch Merge](#parallel-edits-write-policies--batch-merge)
+- [Agents & Accounts (Codex CLI, AGY, OpenCode)](#agents--accounts-codex-cli-agy-opencode)
+- [Coordinator Tools, Worker Grants & Tool Display](#coordinator-tools-worker-grants--tool-display)
+- [Scenario Routing, Session Storage & Cleanup](#scenario-routing-session-storage--cleanup)
+- [Tool Reference & Async Coordinator Semantics](#tool-reference--async-coordinator-semantics)
+- [Troubleshooting](#troubleshooting)
+- [Installation, Upgrades & Development](#installation-upgrades--development)
+
+---
+
+## Release Highlights (v3.5.0)
+
+- **Unified Coordinator Tool Display:** Aligns native DSH and embedded AGY coordinator tool exposure (`routing.toolExposure`, `octopus_show_tools`, sortable previews, budget checks, and idle-connection declaration-signature reuse).
+- **Expanded Coordinator Capabilities with Guardrails:** Opens DSH plugin and MCP tools inside Coordinator sessions while keeping native subagent orchestration, independent workflows, terminal control, and native worktree management restricted.
+- **Metadata-Only Usage & Change History:** Adds tool call statistics and declaration-change comparison without capturing payload contents.
+- **Tightened Read-Only & Bridge Isolation:** Hardens `constraints.requiresStrictReadOnly` sharing and step-identity approval checks on the reverse MCP bridge.
+
+---
+
+## Quick Start & First-Run Verification
+
+1. Install via the **DSH Plugin Market** (search **DSH Octopus**) or CLI (`dsh plugin --profile web add dsh-octopus`, replacing `web` with your DSH profile), enable the plugin, and restart/refresh DSH if prompted.
+2. Open a project, go to **Dispatch Center → Agents & accounts**, enable one agent configured on the DSH host, and click **Save changes → Refresh detection**. You do not need all three agents.
+3. Run diagnostics and route preview in the project's main chat:
+   ```text
+   /octo status
+   /octo preview scout
+   ```
+   - `/octo status` reports the current session mode and agent readiness.
+   - `/octo preview scout` evaluates **saved settings** for a read-only investigation, showing the selected route and why other candidates were excluded without calling a model.
+   - If no agent is ready, run `/octo doctor`.
+4. Test a read-only delegation in **Standard** mode:
+   > Use Octopus to delegate a read-only investigation (scout) to a local agent. Find out why requests keep retrying after a login expires. Cite files and lines, give reproduction steps, and separate evidence from hypotheses. Listing files and searching text is enough. Don't run commands or edit files.
+5. Open **Dispatch Center → Workbench** (or run `/octo runs`) to inspect the assigned agent, model, tool calls, and delivery receipt. **A finished task isn't proof of a fix**—verify cited files, line numbers, and reproduction steps first.
+
+---
+
+## Session Modes & Sandbox Boundaries
+
+| How you want to work | Mode | Who does the work |
+| --- | --- | --- |
+| Work directly with your assistant and bring in help when needed | **Standard** | The assistant keeps its development tools and delegates only when you ask. |
+| Give the assistant a goal and let it split, assign, and review the work | **Octopus Coordinator** | The coordinator can edit files directly, delegate independent tasks in parallel, and review the results. |
+
+### Switching Modes
+
+Open **Dispatch Center → Work style → Default mode for new sessions**:
+
+- **Try it once:** In a blank session, choose **Switch only this session to Octopus Coordinator**. This leaves the global default unchanged.
+- **Use it for new sessions:** Select **Octopus Coordinator**. DSH saves this choice immediately without saving unrelated drafts or modifying existing sessions.
+- **Already sent a message?** The mode is locked. Select your desired default, then choose **Start a new session in …**. If another DSH preset is set as the default, Octopus displays it without replacing it.
+
+### Auto Mode, Native Auto-Review & Sandbox Boundaries
+
+- **Permission preset inheritance:** When the main assistant uses **Auto**, Octopus reads the owning session's current permission preset on each new task, resume, and handoff. AGY and generic ACP apply the turn's tool policy; stricter AGY settings still apply. Workspace `.env` files may be readable, so keep private secrets outside the workspace in protected storage.
+- **Codex native Auto-review:** Codex uses [native Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review) inside the outer Linux sandbox. Look for `Codex native auto-review enabled` in the task transcript. Eligible requests (such as commands matching a Codex `prompt` rule) go to the reviewer, while already permitted actions run directly. Reviewer approval cannot expand the worktree's write boundary.
+  - If Codex does not confirm the reviewer, Octopus stops before submitting the prompt—check your CLI version and organization/workspace policy.
+  - Without an outer Linux sandbox, Octopus retains the native Codex sandbox, disables escalation with `never`, and displays a warning.
+- **Routing vs. write policy:** **Automatic routing** selects the executor; **Write policy** sets the writable area. Switching the main assistant to Auto leaves agent automatic-routing participation unchanged.
+- **Home directory shell rules:** At your home directory (`~`), the coordinator exposes the host shell only in DSH **Auto** or **Full Access**. Auto submits commands to DSH for review and runs approved commands directly on the host; Full Access skips review. **Plan** mode disables shell commands and file edits. Other broad or protected directories remain unavailable as coordinator shell working directories.
+- **Working directory for delegation:** In a project, **Octopus Coordinator** only needs a `prompt` for `local_agent_delegate`. From your home directory, specify a physical subproject in `cwd` for new tasks and route previews. Omit `agent` and `model` for automatic routing, or supply `agent`, `model`, and `effort` for explicit user requests (also selectable in **Workbench → New task**).
+
+---
+
+## Parallel Edits, Write Policies & Batch Merge
+
+### Multi-Worktree Workflow
+
+1. Confirm the project is a Git repository in a session with write access. Set **Work style → File write policy → Isolated branch (Worktree)** and click **Save changes**.
+2. Give the coordinator a multi-part goal (for example: agree on concurrent token-refresh behavior first, split the request-logic fix and regression tests into two parallel worktrees, report changes/checks/unverified items, and leave both worktrees for review).
+3. **Follow the work:** Open both task cards in **Workbench**. Use **Steer now** on supported active runs to correct course, or **Queue** a follow-up for the next turn. **Hand off** to another agent when needed—the receiving agent gets editing access to an eligible worktree only if you explicitly transfer it.
+4. **Review the diffs:** Each diff shows net changes against that task's starting point. Leave line comments (for example, *"If refresh fails, pending requests must also finish."*) and continue with the original agent when supported. Because worktrees are isolated, the test branch may fail until combined with the fix.
+5. **Merge changes:** In **Worktrees → Batch merge**, select the repository, local target branch, and both tasks (selection starts empty). Click **Review merge**, verify files and optional commit message, then confirm. For a single task, click **Merge** on its card.
+
+### Write Policies, Uncommitted Baseline & Merge Scope
+
+- **Isolated worktrees are the default for edits.** `scout` and `code-review` default to read-only. Read-only and planning sessions narrow standard delegation to read-only.
+- **Isolated branch (Worktree)** starts from `HEAD` by default. If a fix depends on local uncommitted edits, enable **Copy uncommitted changes into new worktrees** before dispatch or commit the baseline first. Shared ignored directories and setup commands can also be configured.
+- **Direct workspace write** applies only to eligible Standard sessions. Coordinator edits always use isolated worktrees even when the global policy permits direct writes.
+- **Batch merge grouping & limits:** A batch can include up to **100** eligible worktrees from sessions you control. Tasks sharing one repository (the same Git common directory) and one local target branch form one group, producing **one squash commit** per group. Submit other groups separately. Conflicts, overlapping local edits, partial staging, or changed snapshots block the entire group before the branch moves.
+- **Target branch detection:** Octopus checks for a local branch matching the cached `origin/HEAD`, then an unambiguous `main` or `master`, or lets you pick another existing local branch. Octopus excludes its own work branches and never fetches, switches branches, or pushes during a merge.
+- **Merge verification & recovery:** Merge runs Git safety checks without calling models or project scripts—run tests separately afterward. If the UI reply is lost, click **Check merge result**, inspect target history, and use **Refresh & reconcile** in **Worktrees**. Recovery completes a recorded checkout sync only after verifying publication and never resubmits the commit.
+- **Post-merge cleanup:** **Automatically clean up worktrees after future manual merges** is off by default. It can be toggled in **Work style** or the merge success dialog and saves immediately, independent of other drafts and storage cleanup. Cleanup verifies the batch receipt, target commit, and source state; changed or unverifiable worktrees stay in place. Retry only retained items and inspect partial cleanup in task history.
+
+---
+
+## Agents & Accounts (Codex CLI, AGY, OpenCode)
+
+Open **Dispatch Center → Agents & accounts**. "Local" refers to the machine running DSH, which may differ from the machine running your browser. Octopus dispatches to local coding agents; DSH manages its own native subagents and Teams separately.
+
+| Agent | Setup | Operational Notes |
+| --- | --- | --- |
+| **Codex CLI** | Keep your CLI login or custom provider. Add separate ChatGPT accounts under **Manage accounts**. | When accounts are equally suitable, Octopus prefers your CLI login. Enter device codes only on the OpenAI sign-in page. Removing a managed account deletes its local credentials and Codex sessions. |
+| **Embedded Antigravity (AGY)** | Sign in under **Manage accounts** and monitor 5-hour and 7-day quota windows by model group. | Can run delegated tasks or provide the main chat model. Serving as coordinator requires isolation & reverse MCP bridge setup below. |
+| **OpenCode & Generic ACP** | Under **Generic ACP Agents**, add **+ OpenCode (ACP)**, verify the `opencode acp` command, and save. | Initially available only via explicit selection or a saved rule. Enable **Auto route** to include it in automatic dispatch. |
+
+### OpenCode Setup & Migration
+
+- Previously enabled OpenCode entries migrate automatically to a generic ACP preset preserving their command and routing preferences.
+- Verify model IDs and credentials; the ACP preset uses a separate session database. Migration leaves existing provider bindings and login databases in place and does not forward provider API keys from the host environment. See [opencode.zh.md](opencode.zh.md) for detailed setup instructions.
+- Refresh agent status after saving to verify model, image, and HTTP MCP support. For tasks requiring DSH tools, configure **Shared tools** and request `constraints.requiresMcpBridge`. Real dispatches can send code, images, and tool output to the provider and incur charges.
+
+### AGY: Main Chat vs. Delegated Tasks
+
+AGY reacts to upstream geolocation/region errors by pausing the affected account for **60 seconds** by default. Octopus makes no separate IP or geolocation checks.
+
+- **As coordinator:** Enable embedded AGY and turn on **Manage accounts → Engine & Bridge → Reverse MCP bridge for AGY main chat**. Requires Linux `bwrap` and an isolated managed account with file-backed credentials. Octopus does not fall back to unrestricted AGY if isolation fails. Run `/octo doctor` for diagnostics.
+- **Host shell through AGY:** AGY calls `mcp_dsh-tools_dsh_discover_tools` to inspect the shell declared for the current step and `mcp_dsh-tools_dsh_call_tool` to invoke it (using `call_mcp_tool` on `dsh-tools` only if the host proxies these tools). DSH enforces the same Plan mode guard; AGY native commands, direct edits, native subagents, and other MCP servers stay disabled.
+- **As a worker:** Configure DSH tools for Codex and AGY under **Agents & accounts → Shared tools**. Grants are turn-scoped. Saving a narrower policy immediately blocks revoked calls and withholds outstanding results.
+- **Wrong account or stale model catalog:** Re-authenticate on the intended account card and verify the Google email on the authorization page. To refresh models, expand **Bridge configuration** and click refresh in the model and reasoning section (refreshing does not switch identities).
+
+---
+
+## Coordinator Tools, Worker Grants & Tool Display
+
+### Coordinator Tools & Worker Shared-Tool Grants
+
+- **Coordinator capabilities:** The coordinator can use plugins and MCP tools available in its DSH session. Native subagent orchestration, independent workflows, terminal control, and native worktree management remain restricted. Active or pending Plan mode restricts tools to investigation and coordination. Newly added or replaced tool definitions become available on the next model step.
+- **Worker shared tools (`Agents & accounts → Shared tools`):** Controls which host tools workers may receive. The catalog aggregates available choices across root sessions. Selecting a tool does not alter the main assistant's access or start stopped servers. Select the owning session in a route preview to inspect expected tools; task details show turn-start grants under **Route details**.
+- **Enforcement & strict read-only:** Every shared call still requires DSH approvals and plugin checks. `constraints.requiresMcpBridge` requires a usable bridge without guaranteeing a specific tool. Ordinary read-only tasks may receive additional selected tools that run on the host (capable of network access or external writes). `constraints.requiresStrictReadOnly` narrows sharing strictly to permitted built-in read-only groups and Mnemon read tools. Selections match exact names; removing a grant narrows active access immediately, while additions take effect on the next turn.
+
+### Tool Display (`routing.toolExposure`)
+
+Open **Octopus → Work style → Tool display → Manage tools and view usage** in a coordinator chat:
+
+- **Sorting & previews:** Click a tool name for its history. Click column headers to sort by name, schema size, calls, frequency, or last use (click again to reverse; use the sort menu and arrow on narrow screens). Sorting preserves search and filters and applies without saving. Preferences apply across all coordinator chats in one profile and can be edited in AGY chats, standard chats, Plan mode, or with no open chat. **Current chat** displays live runtime status; **DSH preview** and **AGY preview** evaluate the same draft without switching models or granting access. Standard chats and workers keep their own mechanisms.
+
+| Preference | Native DSH Coordinator | AGY Coordinator |
+| --- | --- | --- |
+| **Auto (default)** | Independent MCP and plugin definitions share a soft **16 KiB** budget. Activated tools stay available across turns for the same agent and tool identity. | Uses the default coordinator tool groups. |
+| **Always direct** | Pins a declaration even if total schemas exceed the soft budget. | Declares directly over MCP and shortens descriptions as needed. |
+| **On demand** | Uses `octopus_show_tools` to activate a tool for the remainder of the current turn; call by original name from the next step. | Uses the existing `dsh_discover_tools` and `dsh_call_tool` gateways. |
+
+- **Application & connection lifecycle:** Saving applies changes on the next native step. AGY checks direct declarations before a fresh prompt: a changed direct list replaces that chat's idle connection, whereas lazy-only updates travel via the system prompt; active turns finish on their original connection. **Engine defaults** pauses overrides while keeping them editable.
+- **Publication & budgets:** **Published** indicates the bridge returned its tool list. AGY totals count direct tools and gateways (excluding the name index, internal tools, and AGY built-ins). Open **Last declaration change** to compare host declarations against bridge updates (missing historical summaries are marked as reconstructed). Previews enforce AGY's **20,000-byte** budget—resolve over-budget pins before saving. If a plugin upgrade causes pins to exceed the budget, AGY reports the conflicts and falls back to default direct declarations while preserving manual deferrals; an oversized required baseline still fails preflight.
+- **Configuration schema:** `routing.toolExposure.mode` accepts `adaptive` (default) or `native` (engine defaults). Optional `overrides` maps exact tool names to `direct` or `deferred`. Unified preferences store `scope: coordinators`; legacy overrides without this field remain native-only until you preview, choose **Apply to AGY coordinators too**, and save.
+- **Guardrails & legacy migration:** Display preferences leave DSH approvals, Plan mode, and worker grants unchanged; required controls and host-managed tools stay protected. DSH's `load_tools` still handles servers configured for `on-demand` loading—for first-dispatch worker sharing, register the server with `eager` and configure **Shared tools**. Keep legacy `dsh-octopus/lazy-tools` disabled. Schema sizes estimate JSON bytes (AGY includes per-tool wrapper overhead); actual token usage depends on protocol, history, and caching.
+
+### Tool Usage Statistics
+
+- **Coordinator view:** Defaults to the active chat, with independent filters for main engine, display state, usage, and manual preferences. The **7-** and **30-day** windows aggregate coordinator sessions created in the same directory while skipping inherited fork events. Frequency measures the share of turns using a tool (repeated calls in one turn each increment count). Outcomes reflect tool results. Click a tool name for timestamps, callers, outcomes, and daily trends; click **Refresh** to reload.
+- **Worker view:** Covers shared bridge calls recorded from v3.5.0 onward across separate worker turns (earlier worker calls cannot be reconstructed, so the first available record timestamp is displayed). Granting or activating a tool does not count as calling the target tool. Usage statistics never affect display or routing decisions.
+
+---
+
+## Scenario Routing, Session Storage & Cleanup
+
+- **Setting routes:** In **Scenario routing**, assign a primary, fallback, and reasoning effort per category (13 built-in categories plus custom categories). Use **Fill empty scenarios** to preserve existing selections, or **Preview replacements** to inspect changes before applying to the draft and saving. If a required shell probe fails or extra `read_paths` are needed, the router checks fallback eligibility.
+- **Participants & saving:** Codex and AGY participate in automatic routing by default; OpenCode is opt-in. Unchecked agents remain selectable in Standard mode, Workbench, or saved rules. Agent switches, write policy, sharing, and routes require **Save changes**; account actions apply immediately, and AGY engine settings save separately.
+- **Route selection & preview:** Automatic routing checks the saved primary and fallback first, then eligible exceptions and category preferences, using the default model as tie-breaker—no online benchmarks required. Run **Scenario routing → Preview local execution** or `/octo preview debugging` to inspect saved settings without running inference. After a failure, check the original receipt—fallback rules never replay a submitted request. Inspect **Route details** in task records for dispatch source, selection method, and excluded candidates.
+- **Sessions & cleanup:** In **Sessions**, filter by project, agent, title, model, or ID; restore archived sessions before resuming. **Worktrees** displays pending changes and cleanup status. Deleting a session removes Octopus history and attachments and by default attempts to archive the linked Codex thread or delete the linked AGY session (overridable in the delete confirmation dialog; review worktree warnings first).
+- **Session Storage & Native Cleanup (`Agents & accounts`):**
+  - Choose **shared** or **isolated** storage for new Codex CLI sessions (existing sessions retain their original path; isolated homes require a separate sign-in or environment API key).
+  - Shared Codex threads are automatically archived by default after a successful turn with no queued follow-ups and restored on resume. Codex archiving can affect child threads; restoring affects only the selected thread. AGY and OpenCode renames/archives are local to Octopus.
+  - Codex task titles default to a `🐙` prefix (editable or clearable in the same section); title sync reads an existing native title or fills a blank one.
+  - Persistent storage keeps the 40 most recent runs ready and loads older bound, renamed, or archived sessions on demand, retaining up to **32 turn results** and **240 transcript items** per record without scanning private conversations.
+
+---
+
+## Tool Reference & Async Coordinator Semantics
+
+Ordinary chat requires no manual JSON parameters. The coordinator expresses requirements via `local_agent_delegate` while each adapter declares supported operations:
+
+```json
+{"constraints":{"writeMode":"read-only","requiresDirectoryListing":true,"requiresWorkspaceSearch":true}}
+```
+
+- **Capability constraints:** Add `requiresShell: true` only when command execution is needed. When Git history or installed dependencies are required (e.g., to run tests), explicitly declare those constraints and verify the executor's environment—mentioning `git log` or tests in prose does not grant capabilities.
+- **Tool suite:**
+  - `local_agent_delegate`: Dispatch a new task (`prompt`, optional `cwd`, `agent`, `model`, `effort`, `constraints`) or continue an existing binding via `resume_run_id` (plus optional `delivery: "steer" | "queue"` when active). Permissions are re-evaluated every turn—request shell access, shared tools, and extra `read_paths` again as needed.
+  - `local_agent_status`: Inspect adapter capabilities and active session concurrency.
+  - `local_agent_result`: Retrieve receipts and outputs by `run_id`, batch `runs`, or empty arguments to list session runs (supports optional `turn` and `view: full | summary | content | tail`, plus cold-storage lookup).
+  - `local_agent_cancel`: Stop single (`run_id`) or batch (`runs`) tasks, with optional `turn`.
+  - `local_agent_worktree`: Inspect worktree state and review snapshots (`run_id`, optional `turn`, auto-inlined small diffs, batch `paths`).
+- **Async Coordinator execution:** **Octopus Coordinator** is purely event-driven: it dispatches independent background tasks in parallel, completes any standalone work, and yields immediately without blocking the session. Users can interject at any time; completion and stall notices wake the session automatically (`wakeOnResult`). In **Goal** mode, the host waits cleanly at the `agent/turn-stopping` boundary while background runs finish without consuming extra Goal rounds.
+
+---
+
+## Troubleshooting
+
+| Symptom | First Check |
+| --- | --- |
+| Automatic routing is on, but the assistant does the work itself | Check `/octo status`. Ask explicitly in Standard mode, or start an **Octopus Coordinator** session for proactive delegation. |
+| Changing the default didn't change my chat | Only new sessions inherit the default. Switch a single blank session before sending its first message. |
+| The CLI isn't found, or a listed model can't take the task | Run `/octo doctor`. Verify the executable on the DSH host, sign-in, quota, and required tools. A catalog listing does not guarantee authorization for this turn. |
+| OpenCode cannot start a task | Verify the ACP command, model ID, credentials, and sandbox. See [opencode.zh.md](opencode.zh.md). |
+| A task finished, but the checkout looks unchanged | Check the write policy and selected local target branch. Review an isolated worktree and explicitly confirm its merge. A branch without a checkout updates only its Git ref. |
+
+---
+
+## Installation, Upgrades & Development
+
+### Installation Options
+
+1. **DSH Plugin Market:** Search **DSH Octopus** and verify host compatibility (`DSH 0.3.0-rc.4`, `Node.js 24+`, Linux).
+2. **npm CLI / Web UI:** Run `dsh plugin --profile web add dsh-octopus` (or enter `dsh-octopus` in **Plugins → Add plugin**). Check available versions on [npm](https://www.npmjs.com/package/dsh-octopus).
+3. **Git Source (`link:$PWD`):** Useful for unreleased tags or local development:
+   ```bash
+   git clone --depth 1 --branch v3.5.0 https://github.com/MorseWayne/dsh-octopus.git
+   cd dsh-octopus
+   npm ci
+   npm run build
+   dsh plugin --profile web add "link:$PWD"
+   ```
+
+### Upgrading
+
+- **From 2.x:** Check paused DSH-native routes and replace legacy OpenCode bindings with signed-in local models. Older V3 preferences are retained for compatibility but no longer select the assistant's role.
+- **Package & state directory:** The former package was `dsh-team-router`; the current package is `dsh-octopus`. State defaults to `~/.dsh/storages/octopus/` with embedded AGY under `agy-acp/`. Eligible legacy directories migrate once if the destination does not exist; Octopus never merges two existing stores.
+- **Standalone AGY conflict:** Before using embedded AGY, disable standalone `@morsewayne/dsh-agy-acp`; otherwise, the standalone plugin can retain control of the integration.
+
+### Development & Test Commands
+
+```bash
+npm run test:fast                    # Quick unit checks
+npm run test:focus -- routing        # Match test file names
+npm run test:integration             # Integration suites
+npm run typecheck                    # TypeScript checks
+npm run check                        # Build and run all Node tests
+npm run test:ui                      # Local DSH Web and Chromium checks
+```
+
+### Further References
+
+- [Architecture & Release Checks](ARCHITECTURE.md) · [Workbench Architecture](architecture/dsh-octopus.md) · [Delivery Receipts & AGY Metrics (中文)](local-agent-delivery.zh.md)
+- [Security Model](../SECURITY.md) · [Plugin Registration](../cordis.patch.yml) · [Changelog](../CHANGELOG.md) · [MIT License](../LICENSE)
+- Looking for standalone multi-agent environments outside DSH? Explore [Orca](https://github.com/stablyai/orca), [T3 Code](https://github.com/pingdotgg/t3code), or [Herdr](https://github.com/herdrdev/herdr).
