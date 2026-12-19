@@ -444,7 +444,11 @@ test('AGY replaces only missing native sessions with an authorized history promp
   const run = t.mock.method(engine.delegation, 'runReadOnly');
   const create = t.mock.method(AcpClient.prototype, 'sessionNew');
   const send = t.mock.method(AcpClient.prototype, 'sessionPrompt');
-  const native = await adapter.executeTurn(withHistory);
+  const executions: number[] = [];
+  const native = await adapter.executeTurn({ ...withHistory, onAgyPhase(phase) {
+    if (phase === 'execution') executions.push(send.mock.callCount());
+  } });
+  assert.deepEqual(executions, [0]);
   assert.equal(native.threadId, first.threadId);
   assert.equal(native.continuationMode, 'resumed_thread');
   assert.equal(native.resumedVia, 'load');
@@ -477,6 +481,46 @@ test('AGY replaces only missing native sessions with an authorized history promp
   load.mock.mockImplementation(async () => { throw new AcpRpcError(-32601, 'Method not found'); });
   assert.equal((await adapter.executeTurn(withHistory)).continuationMode, 'restarted_with_history');
   assert.equal(create.mock.callCount(), 2);
+});
+
+test('AGY gates only the first prompt after replacing an expired session', async t => {
+  const { engine, root, cwd } = await readOnlyHarness(t);
+  const adapter = createEmbeddedAgyAdapter(engine);
+  await adapter.probe({ enabled: true });
+  const create = t.mock.method(AcpClient.prototype, 'sessionNew');
+  const send = t.mock.method(AcpClient.prototype, 'sessionPrompt');
+  const phases: string[] = [];
+  const request = {
+    agent: 'agy' as const, parentAgent: root, accountId: 'acct-a', command: peer, cliModel: 'claude-opus',
+    cwd, allowWrite: false, timeoutMs: 10000, signal: new AbortController().signal,
+    resumeThreadId: 'acct-a-expired', fallbackHistoryContext: 'Prior report', prompt: 'Latest request: receipt-case recover',
+    onAgyPhase(phase: string) {
+      if (phase === 'ready' || phase === 'execution') phases.push(phase);
+      if (phase === 'execution') assert.equal(send.mock.callCount(), 0);
+    },
+  };
+
+  // The discovery peer advertises gpt-stale, but the confined account does not.
+  await assert.rejects(adapter.executeTurn({ ...request, cliModel: 'gpt-stale' }), /account-specific model selection.*gpt-stale/);
+  assert.equal(create.mock.callCount(), 1);
+  assert.deepEqual(phases, ['ready']);
+  assert.equal(send.mock.callCount(), 0);
+
+  await assert.rejects(adapter.executeTurn({ ...request, onAgyPhase(phase) {
+    if (phase === 'execution') throw new Error('Could not persist acceptance');
+  } }), /Could not persist acceptance/);
+  assert.equal(send.mock.callCount(), 0);
+
+  phases.length = 0;
+  const result = await adapter.executeTurn(request);
+  assert.equal(result.continuationMode, 'restarted_with_history');
+  assert.deepEqual(phases, ['ready', 'execution']);
+  assert.equal(send.mock.callCount(), 2);
+  const [first, recovery] = send.mock.calls.map(call => call.arguments[0].prompt);
+  assert.deepEqual(first, [{ type: 'text', text: `Prior report\n\n${request.prompt}` }]);
+  assert.ok(recovery?.[0]?.type === 'text');
+  assert.match(recovery[0].text, /^\[System notice\]/);
+  assert.ok(recovery.every(block => block.type !== 'text' || !block.text.includes(request.prompt)));
 });
 
 test('embedded probe applies strict routes across observed and unprobed accounts', async () => {

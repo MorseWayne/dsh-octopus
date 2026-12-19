@@ -71,7 +71,9 @@ import {
   presentLocalAgentWorktreeCall,
   presentLocalAgentWorktreeResult,
 } from '../local-agent-presenters.ts';
-import type { LocalAgentQueueRequest, LocalAgentResumeOptions } from '../local-agent-run-routes.ts';
+import { UNKNOWN_DELIVERY } from '../local-agent-delivery.ts';
+import { queueToolCallId, type ToolQueueRequest } from './handoff-queue.ts';
+import type { LocalAgentResumeOptions } from '../local-agent-run-routes.ts';
 import type { LocalAgentRunTracker } from '../local-agent-tracker.ts';
 import type { CompletedLocalTurn, LocalAgentTurnDriver } from '../local-agent-turn-driver.ts';
 import type { LocalAgentWorktreeMaintenance } from '../local-agent-worktree-maintenance.ts';
@@ -141,7 +143,7 @@ export interface ToolRegistrationHost {
   ): Promise<Record<string, unknown>>;
   queueActionFromTool(
     runId: string,
-    req: LocalAgentQueueRequest,
+    req: ToolQueueRequest,
     notify?: boolean,
   ): Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }>;
   startResumedTurn(
@@ -1021,6 +1023,19 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
       const callId = exec.callId ? String(exec.callId) : randomUUID();
       const admitted = host.tracker.admittedCall(String(caller.id), callId);
+      if (admitted?.delivery) {
+        if (admitted.delivery === 'unknown') throw new PreparationRefused(UNKNOWN_DELIVERY);
+        if (admitted.delivery === 'sending') throw new PreparationRefused('Delivery in progress. Do not resend.');
+        if (admitted.delivery === 'not_sent') throw new PreparationRefused('Delivery was not sent.');
+        if (!delivery || resumeRunId !== admitted.runId)
+          throw new PreparationRefused('Delivery already admitted for another request.');
+        host.tracker.assertRunPersisted(admitted.runId);
+        return {
+          runId: admitted.runId, turn: admitted.turn, replayed: true,
+          status: admitted.delivery,
+          ...(admitted.delivery === 'steered' && { steered: true }),
+        };
+      }
       if (admitted) {
         const prior = host.tracker.turnResult(admitted.runId, admitted.turn);
         const current = host.tracker.get(admitted.runId, false);
@@ -1098,6 +1113,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           const action = delivery === 'steer' ? 'steer' : 'enqueue';
           const queuedRes = await host.queueActionFromTool(resumeRunId, {
             action,
+            ...(exec.callId && { [queueToolCallId]: callId }),
             prompt,
             expectedTurn: existing.turns ?? 1,
             ...(requestedModel ? { model: requestedModel } : {}),

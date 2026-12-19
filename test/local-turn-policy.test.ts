@@ -72,7 +72,7 @@ function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard', 
   }));
   const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry(adapters) });
   const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
-  let registry: { get(name: string, owner: unknown): { execute(input: object, exec: object): Promise<{runId: string}> } };
+  let registry: { get(name: string, owner: unknown): { execute(input: object, exec: object): Promise<{runId: string; replayed?: boolean; status?: string}> } };
   const ctx = {
     agents: { get: () => state.owner, list: () => [state.owner] },
     get: (name: string) => name === 'sandboxPolicy' ? { resolve: () => policy }
@@ -88,9 +88,9 @@ function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard', 
   tools.stopMaintenanceTimers();
   tools.refresh(owner as never);
   let seq = 0;
-  const delegate = (input: object) => registry.get('local_agent_delegate', owner).execute({
+  const delegate = (input: object, callId = 'call-' + ++seq) => registry.get('local_agent_delegate', owner).execute({
     prompt: 'read', description: 'test', category: 'scout', run_in_background: false, ...input,
-  }, { agent: owner, signal: new AbortController().signal, callId: 'call-' + ++seq });
+  }, { agent: owner, signal: new AbortController().signal, callId });
   const wait = (id: string, turn: number) => t.waitFor(() => assert.ok(tracker.turnResult(id, turn)));
   t.after(() => {
     tracker.flushToDisk();
@@ -1022,6 +1022,193 @@ test('uncertain live steer pauses delivery without cancellation or replay: ' + r
   assert.equal(new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') }).get(runId)?.queuePaused, true);
 });
 
+for (const delivery of ['steer', 'queue'] as const)
+test('tool replay sends once per call across live delivery, drain and restart: ' + delivery, async t => {
+  const { tools, delegate, tracker, wait, dir } = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  const received: string[] = [];
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    req.onPromptSending?.();
+    req.onEvent?.({ kind: 'meta', summary: 'accepted', promptAccepted: true, threadId: 'native' });
+    if (req.turnIndex === 1) {
+      req.onLiveControl?.({ interrupt: async () => {}, steer: async text => { received.push(text); return true; } });
+      await gate.promise;
+    } else received.push(req.prompt.split('\n').at(-1)!);
+    return { threadId: 'native', response: 'done', durationMs: 1 };
+  };
+  const { runId } = await delegate({ agent: 'codex', run_in_background: true });
+  const send = (id: string) => delegate({ resume_run_id: runId, delivery, prompt: 'B', run_in_background: true }, id);
+  try {
+    await t.waitFor(() => assert.equal(tracker.deliveryState(runId)?.inputs[0]?.status, 'accepted'));
+    const results = await Promise.allSettled([send('first'), send('first')]);
+    assert.ok(results.some(result => result.status === 'fulfilled'));
+    assert.equal((await send('first')).replayed, true);
+    await send('second');
+    if (delivery === 'queue') assert.equal(tracker.get(runId)?.queuedPrompts?.length, 2);
+  } finally { gate.resolve(); }
+  const last = delivery === 'steer' ? 1 : 3;
+  await wait(runId, last);
+  const replay = await send('first');
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.status, delivery === 'steer' ? 'steered' : 'queued');
+  assert.deepEqual(received, ['B', 'B']);
+  assert.equal(tracker.get(runId)?.turns, last);
+  const restored = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  assert.equal(restored.admittedCall('owner', 'first')?.turn, delivery === 'steer' ? 1 : 2);
+  assert.equal(restored.admittedCall('owner', 'second')?.turn, last);
+  assert.equal(restored.admittedCall('other', 'first'), undefined);
+});
+
+test('concurrent steers on different runs share the session call identity', async t => {
+  const { tools, delegate, wait } = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  const steer = t.mock.fn(async () => true);
+  let ready = 0;
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    req.onLiveControl?.({ interrupt: async () => {}, steer });
+    ready++;
+    await gate.promise;
+    return { response: 'done', durationMs: 1 };
+  };
+  const runs = await Promise.all([1, 2].map(() => delegate({ agent: 'codex', run_in_background: true })));
+  try {
+    await t.waitFor(() => assert.equal(ready, 2));
+    const results = await Promise.allSettled(runs.map(({ runId }) =>
+      delegate({ resume_run_id: runId, delivery: 'steer', run_in_background: true }, 'one-call')));
+    assert.ok(results.some(result => result.status === 'fulfilled'));
+    assert.equal(steer.mock.callCount(), 1);
+  } finally { gate.resolve(); }
+  await Promise.all(runs.map(({ runId }) => wait(runId, 1)));
+});
+
+test('UI cannot claim tool IDs and manual removal survives redelivery and restart', async t => {
+  const { tools, tracker, delegate, dir } = fixture(t);
+  const { runId } = await delegate({ agent: 'codex' });
+  tracker.enqueuePrompt(runId, { prompt: 'first' });
+  tracker.setQueuePaused(runId, true);
+  const forged = { action: 'enqueue' as const, prompt: 'UI', callId: 'reserved', notify: true };
+  assert.ok((await tools.queueActionFromUi(runId, forged)).ok);
+  assert.equal(tracker.admittedCall('owner', 'reserved'), undefined);
+  const enqueue = () => delegate({ resume_run_id: runId, delivery: 'queue', run_in_background: true }, 'reserved');
+  await enqueue();
+  const items = tracker.get(runId)?.queuedPrompts!;
+  assert.equal(items.length, 3);
+  assert.ok(!JSON.stringify(items).includes('reserved'));
+  assert.ok((await tools.queueActionFromUi(runId, { action: 'clear' })).ok);
+  await assert.rejects(enqueue(), /not sent|removed/i);
+  const restored = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  assert.equal(restored.admittedCall('owner', 'reserved')?.delivery, 'not_sent');
+});
+
+test('immediate tool resume rejects replay during submission and after lost acknowledgement', async t => {
+  const { tools, tracker, delegate, wait, dir } = fixture(t);
+  const { runId } = await delegate({ agent: 'codex' });
+  const gate = Promise.withResolvers<void>();
+  const sent = t.mock.fn();
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    req.onPromptSending?.();
+    sent();
+    await gate.promise;
+    throw new Error('lost acknowledgement');
+  };
+  const enqueue = () => delegate({ resume_run_id: runId, delivery: 'queue', run_in_background: true }, 'lost');
+  try {
+    await enqueue();
+    await t.waitFor(() => assert.equal(sent.mock.callCount(), 1));
+    await assert.rejects(enqueue(), /in progress/i);
+  } finally { gate.resolve(); }
+  await wait(runId, 2);
+  await assert.rejects(enqueue(), /delivery unknown/i);
+  assert.equal(sent.mock.callCount(), 1);
+  const restored = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  assert.equal(restored.admittedCall('owner', 'lost')?.delivery, 'unknown');
+});
+
+for (const action of ['remove', 'clear'] as const)
+test('deleting prepared input prevents the queued RPC: ' + action, async t => {
+  const { tools, tracker, delegate, wait } = fixture(t);
+  const { runId } = await delegate({ agent: 'codex' });
+  const gate = Promise.withResolvers<void>();
+  const sent: string[] = [];
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    await gate.promise;
+    req.onPromptSending?.();
+    sent.push(req.prompt.split('\n').at(-1)!);
+    return { response: 'done', durationMs: 1 };
+  };
+  const item = tracker.enqueuePrompt(runId, { prompt: 'B' })!;
+  assert.ok((await tools.queueActionFromUi(runId, { action: 'resume-queue' })).ok);
+  try {
+    assert.equal(tracker.deliveryState(runId)?.inputs.at(-1)?.status, 'prepared');
+    assert.ok((await tools.queueActionFromUi(runId, { action, itemId: item.id })).ok);
+    tracker.enqueuePrompt(runId, { prompt: 'B' });
+  } finally { gate.resolve(); }
+  await wait(runId, 2);
+  assert.deepEqual(sent, []);
+  assert.match(tracker.turnResult(runId, 2)?.error ?? '', /queued prompt/i);
+  assert.equal(tracker.deliveryBlocker(runId), undefined);
+  assert.ok((await tools.queueActionFromUi(runId, { action: 'resume-queue' })).ok);
+  await wait(runId, 3);
+  assert.deepEqual(sent, ['B']);
+});
+
+for (const operation of ['steer', 'model', 'remove', 'clear'] as const)
+test('sending queue item keeps ownership and images: ' + operation, async t => {
+  const { tools, tracker, delegate, wait } = fixture(t);
+  const { runId } = await delegate({ agent: 'codex' });
+  const gate = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<LocalAgentExecutionRequest>();
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    req.onPromptSending?.();
+    ready.resolve(req);
+    await gate.promise;
+    return { response: 'done', durationMs: 1 };
+  };
+  const item = tracker.enqueuePrompt(runId, { prompt: 'B', images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] })!;
+  assert.ok((await tools.queueActionFromUi(runId, { action: 'resume-queue' })).ok);
+  const req = await ready.promise;
+  try {
+    const result = await tools.queueActionFromUi(runId, operation === 'model'
+      ? { action: 'steer', itemId: item.id, model: 'model' } : { action: operation, itemId: item.id });
+    assert.ok(!result.ok && result.status === 409 && /already being sent/i.test(result.error), JSON.stringify(result));
+    assert.equal(req.signal.aborted, false);
+    assert.deepEqual(tracker.get(runId)?.queuedPrompts, [item]);
+    assert.equal(tracker.resolveImages(runId, item.images!)[0]?.dataBase64, 'YWJj');
+  } finally { gate.resolve(); }
+  await wait(runId, 2);
+  assert.equal(tracker.deliveryState(runId)?.inputs.at(-1)?.status, 'accepted');
+  assert.equal(tracker.deliveryBlocker(runId), undefined);
+});
+
+test('live steer protects only its own queued image until acknowledgement', async t => {
+  const { tools, tracker, delegate, wait } = fixture(t);
+  const finish = Promise.withResolvers<void>();
+  const ack = Promise.withResolvers<boolean>();
+  const steer = t.mock.fn(() => ack.promise);
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    req.onLiveControl?.({ interrupt: async () => {}, steer });
+    await finish.promise;
+    return { response: 'done', durationMs: 1 };
+  };
+  const { runId } = await delegate({ agent: 'codex', run_in_background: true });
+  const item = tracker.enqueuePrompt(runId, { prompt: 'B', images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] })!;
+  const other = tracker.enqueuePrompt(runId, { prompt: 'C' })!;
+  try {
+    const result = tools.queueActionFromUi(runId, { action: 'steer', itemId: item.id });
+    await t.waitFor(() => assert.equal(steer.mock.callCount(), 1));
+    assert.ok((await tools.queueActionFromUi(runId, { action: 'remove', itemId: other.id })).ok);
+    for (const action of ['remove', 'clear'] as const) {
+      const blocked = await tools.queueActionFromUi(runId, { action, itemId: item.id });
+      assert.ok(!blocked.ok && blocked.status === 409);
+    }
+    ack.resolve(true);
+    assert.ok((await result).ok);
+    assert.equal(tracker.get(runId)?.queuedPrompts, undefined);
+    assert.equal(tracker.readImage(runId, item.images![0]!.id!)?.data.toString(), 'abc');
+  } finally { ack.resolve(true); finish.resolve(); }
+  await wait(runId, 1);
+});
+
 test('same-text steers have distinct identities and late confirmation preserves admission order', async t => {
   const { tools, tracker, delegate, wait, dir } = fixture(t);
   const gate = Promise.withResolvers<void>();
@@ -1119,7 +1306,8 @@ test('a failed pre-send checkpoint prevents both live and normal RPCs', async t 
   }
 });
 
-test('only an explicit not_sent result allows cancellation and a single redirect', async t => {
+for (const origin of ['ui', 'tool'] as const)
+test('only an explicit not_sent result allows cancellation and a single redirect: ' + origin, async t => {
   const { tools, tracker, delegate, wait, calls } = fixture(t);
   tools.adapterRegistry.get('codex').executeTurn = async req => {
     calls.push(req);
@@ -1132,8 +1320,15 @@ test('only an explicit not_sent result allows cancellation and a single redirect
   };
   const { runId } = await delegate({ agent: 'codex', run_in_background: true });
   await t.waitFor(() => assert.equal(calls.length, 1));
-  assert.ok((await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'redirect' })).ok);
+  const redirect = () => delegate({ resume_run_id: runId, delivery: 'steer', prompt: 'redirect', run_in_background: true }, 'redirect');
+  if (origin === 'tool') await redirect();
+  else assert.ok((await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'redirect' })).ok);
   await wait(runId, 2);
+  if (origin === 'tool') {
+    const replay = await redirect();
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.status, 'steered');
+  }
   assert.equal(calls.length, 2);
   assert.equal(calls[1]?.resumeThreadId, 'bound');
   assert.equal(tracker.get(runId)?.queuedPrompts, undefined);

@@ -149,6 +149,10 @@ function normalizeLiveSteerResult(result: LiveSteerResult | boolean): LiveSteerR
   return { status: 'unknown' };
 }
 
+// Only the delegate tool can attach host identity. JSON requests cannot set it.
+export const queueToolCallId = Symbol('queueToolCallId');
+export type ToolQueueRequest = LocalAgentQueueRequest & { [queueToolCallId]?: string };
+
 export async function runQueueActionFromUi(
   host: HandoffQueueHost,
   runId: string,
@@ -161,7 +165,7 @@ export async function runQueueActionFromUi(
   }
 }
 
-async function applyQueueAction(host: HandoffQueueHost, runId: string, req: LocalAgentQueueRequest,
+async function applyQueueAction(host: HandoffQueueHost, runId: string, req: ToolQueueRequest,
   notify: boolean): ReturnType<typeof runQueueActionFromUi> {
   const existing = host.tracker.get(runId, false);
   if (!existing) return { ok: false, status: 404, error: 'Run not found' };
@@ -233,38 +237,47 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Loca
 
   if (promptText.length > MAX_QUEUE_CHARS)
     return { ok: false, status: 400, error: `Queued prompt exceeds ${MAX_QUEUE_CHARS} characters` };
-  if (req.action === 'enqueue') {
-    if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) {
-      const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, undefined, notify);
-      if (!started.ok) return started;
-      return { ok: true, runId, turn: started.turn };
+  const callId = req[queueToolCallId];
+  const enqueue = () => host.tracker.enqueuePrompt(runId, {
+    prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(notify && { notify }),
+  }, callId ? { callId, action: req.action === 'steer' ? 'steer' : 'enqueue' } : undefined);
+  const resume = async (): ReturnType<typeof runQueueActionFromUi> => {
+    // Even immediate tool resumes need an identity that survives queue drain.
+    const added = callId ? enqueue() : undefined;
+    if (callId && !added) return { ok: false, status: 409, error: 'Follow-up queue is full' };
+    const itemId = added?.id ?? req.itemId;
+    const started = await host.resumeRunFromUi(runId, promptText, {
+      ...modelOpt, ...effortOpt, ...(added?.images ? { images: added.images } : imageOpt),
+    }, itemId, notify || queued?.notify);
+    if (!started.ok) {
+      if (added) host.tracker.removeQueuedPrompt(runId, added.id);
+      return started;
     }
-    const added = host.tracker.enqueuePrompt(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(notify ? { notify: true } : {}) });
-    if (!added) return { ok: false, status: 409, error: 'Follow-up queue is full' };
+    return { ok: true, runId, ...(req.action === 'steer' && { steered: true }), turn: started.turn };
+  };
+  if (req.action === 'enqueue') {
+    if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) return resume();
+    if (!enqueue()) return { ok: false, status: 409, error: 'Follow-up queue is full' };
     const latest = host.tracker.get(runId, false);
     return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
   }
 
   // action === 'steer'
-  if (!isLocalAgentRunLive(existing.phase)) {
-    const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId, notify || queued?.notify);
-    if (!started.ok) return started;
-    return { ok: true, runId, steered: true, turn: started.turn };
-  }
+  const observedTurn = existing.turns ?? 1;
+  host.tracker.assertSteerTarget(runId, observedTurn, req.itemId);
+  if (!isLocalAgentRunLive(existing.phase)) return resume();
   if (host.pendingSteers.has(runId) || host.steeringRuns.has(runId)) return { ok: false, status: 409, error: 'A steer is already pending' };
   host.steeringRuns.add(runId);
   const pins: Array<() => void> = [];
   if (images.some(image => image.id)) pins.push(host.tracker.pinImages(runId, images));
   let transferred = false;
   try {
-    const observedTurn = existing.turns ?? 1;
     const owner = existing.sessionId ? host.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
     const reuseLiveCache = !model && !effort && !!host.liveControls.get(runId)?.steer;
     const plan = await host.prepareContinuation(existing, owner, { ...modelOpt, ...effortOpt, ...imageOpt }, host.lifetimeSignal, undefined, false, !reuseLiveCache);
     if (existing.worktree) await verifyManagedWorktree(existing.worktree);
     plan.recheck();
-    if (req.itemId && !host.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === req.itemId))
-      return { ok: false, status: 409, error: 'Queued prompt changed' };
+    host.tracker.assertSteerTarget(runId, observedTurn, req.itemId);
     if (!model && !effort) {
       const liveControl = host.liveControls.get(runId);
       const refs = images.length ? host.tracker.storeImages(runId, images) : [];
@@ -272,7 +285,7 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Loca
       if (refs.length) imageOpt = { images: refs };
       const executionImages = refs.length ? host.tracker.resolveImages(runId, refs, existing.agent !== 'codex') : [];
       if (liveControl?.steer) {
-        const id = host.tracker.beginSteer(runId, observedTurn, promptText, req.itemId);
+        const id = host.tracker.beginSteer(runId, observedTurn, promptText, req.itemId, callId);
         let result: LiveSteerResult;
         try { result = normalizeLiveSteerResult(await liveControl.steer(promptText, executionImages)); }
         catch { result = { status: 'unknown' }; }
@@ -293,19 +306,12 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Loca
       const afterSteer = host.tracker.get(runId, false);
       if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
       if (afterSteer.turns !== observedTurn) return { ok: false, status: 409, error: 'selection_stale' };
-      if (!isLocalAgentRunLive(afterSteer.phase)) {
-        const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId, notify || queued?.notify);
-        if (!started.ok) return started;
-        return { ok: true, runId, steered: true, turn: started.turn };
-      }
+      if (!isLocalAgentRunLive(afterSteer.phase)) return resume();
     }
     plan.recheck();
-    if (req.itemId && !host.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === req.itemId))
-      return { ok: false, status: 409, error: 'Queued prompt changed' };
+    host.tracker.assertSteerTarget(runId, observedTurn, req.itemId);
     // A fallback must survive a crash between cancellation and resume.
-    const itemId = req.itemId ?? host.tracker.enqueuePrompt(runId, {
-      prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(notify && { notify }),
-    })?.id;
+    const itemId = req.itemId ?? enqueue()?.id;
     if (!itemId) return { ok: false, status: 409, error: 'Follow-up queue is full' };
     const releaseImages = () => { for (const release of pins) release(); };
     host.pendingSteers.set(runId, {

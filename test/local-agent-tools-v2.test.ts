@@ -523,11 +523,14 @@ test('tool surfaces uncertain delivery instead of acknowledging steer', async t 
     prompt: 'LIVE_STEER LOST_ACK HOLD:pending', worktree: false,
   });
   await t.waitFor(() => assert.ok(gates.has('pending')));
+  const tool = h.ctx.tools.get('local_agent_delegate', owner)!;
+  const send = () => tool.execute({
+    resume_run_id: runId, delivery: 'steer', prompt: 'send once',
+  }, { agent: owner, signal: new AbortController().signal, callId: 'lost-ack' } as never);
   try {
-    await assert.rejects(h.tool(owner, 'local_agent_delegate', {
-      resume_run_id: runId, delivery: 'steer', prompt: 'send once',
-    }), /delivery unknown/i);
-    assert.deepEqual(steered, ['send once']);
+    await assert.rejects(send(), /delivery unknown/i);
   } finally { gates.get('pending')!.resolve('done'); }
   await waitTurn(runId, 1);
+  await assert.rejects(send(), /delivery unknown/i);
+  assert.deepEqual(steered, ['send once']);
 });

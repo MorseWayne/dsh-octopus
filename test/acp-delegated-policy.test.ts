@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,6 +11,8 @@ import {
   OPENCODE_MINIMUM_VERSION,
 } from '../src/adapter/acp/index.ts';
 import type { RequestPermissionParams } from '../src/adapter/acp/index.ts';
+import { SessionContextStore } from '../src/adapter/dsh/session-context-store.ts';
+import { createAgentConfinement } from '../src/adapter/sandbox/confinement.ts';
 
 function makeReq(toolCall: Partial<RequestPermissionParams['toolCall']>): RequestPermissionParams {
   return {
@@ -227,6 +230,58 @@ test('decideDelegatedPermission honors Plan B host CLI read_paths and hostFullAc
     ).denied,
     undefined,
   );
+});
+
+test('Linux bwrap exposes only the granted turn view, read-only even in a writable workspace', async t => {
+  const confinement = createAgentConfinement();
+  if (!confinement.canConfine()) return t.skip('Linux bwrap unavailable');
+
+  const base = mkdtempSync('/tmp/octopus-turn-view-');
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const hostHome = join(base, 'home');
+  const stateDir = join(hostHome, '.dsh', 'storages', 'octopus');
+  const workspaceRoot = join(base, 'workspace');
+  mkdirSync(workspaceRoot);
+  // Keep account path overrides out of both mask discovery and the child.
+  const original = process.env;
+  process.env = { HOME: hostHome, DSH_HOME: join(hostHome, '.dsh') };
+  t.after(() => { process.env = original; });
+
+  const store = new SessionContextStore(stateDir);
+  store.writeBrief('parent', 'private.md', 'private');
+  const persistent = store.briefFilePath('parent', 'private.md')!;
+  const current = store.createTurnView(new Map([['brief.md', 'current']]))!;
+  const other = store.createTurnView(new Map([['brief.md', 'other']]))!;
+  assert.equal(readFileSync(other.files[0]!, 'utf8'), 'other');
+  assert.equal(readFileSync(persistent, 'utf8').trim(), 'private');
+
+  const probe = `
+    import assert from 'node:assert/strict';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import { dirname, join } from 'node:path';
+    const [mode, current, other, persistent] = process.argv.slice(1);
+    const readOnly = { code: /^(EROFS|EACCES|EPERM)$/ };
+    assert.equal(readFileSync(current, 'utf8'), 'current');
+    assert.throws(() => writeFileSync(current, 'overwrite'), readOnly);
+    assert.throws(() => writeFileSync(join(dirname(current), 'new.md'), 'create'), readOnly);
+    for (const path of [other, persistent]) {
+      assert.throws(() => readFileSync(path), { code: /^(ENOENT|EACCES|EPERM)$/ }, path);
+    }
+    const edit = () => writeFileSync('edit.txt', 'edited');
+    if (mode === 'workspace-write') edit();
+    else assert.throws(edit, readOnly);
+  `;
+  for (const mode of ['read-only', 'workspace-write'] as const) {
+    const launch = await confinement.prepare(
+      [process.execPath, '--input-type=module', '-e', probe, mode, current.files[0]!, other.files[0]!, persistent],
+      { sessionId: 'child', mode, workspaceRoot, stateDir, hostHome, executablePath: process.execPath,
+        additionalReadRoots: [current.root] },
+    );
+    assert.equal(launch.backend, 'bwrap');
+    const result = spawnSync(launch.argv[0]!, launch.argv.slice(1), { cwd: launch.cwd, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+  }
+  assert.equal(readFileSync(join(workspaceRoot, 'edit.txt'), 'utf8'), 'edited');
 });
 
 test('decideDelegatedPermission captures structured interaction_* questions for coordinator hand-back', () => {

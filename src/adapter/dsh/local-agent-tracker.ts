@@ -7,7 +7,7 @@ import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason, type SessionSummary } from '../../core/agent-sessions.ts';
 import { assessLocalDelivery, type LocalPendingQuestion, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { DelegatedContextSummary } from '../../core/delegation-context.ts';
@@ -826,6 +826,8 @@ export class LocalAgentRunTracker {
 
   private checkpointSending(rec: MutableRunRecord, input: DeliveryInput) {
     const { runId } = rec.snapshot;
+    if (input.queuedItemId && !rec.snapshot.queuedPrompts?.some(item => item.id === input.queuedItemId))
+      throw new Error('Queued prompt was removed before submission');
     input.status = 'sending';
     this.schedulePersist(runId);
     try { this.assertRunPersisted(runId); }
@@ -857,13 +859,20 @@ export class LocalAgentRunTracker {
     this.schedulePersist(runId, true);
   }
 
-  beginSteer(runId: string, turn: number, prompt: string, itemId?: string) {
+  assertSteerTarget(runId: string, turn: number, itemId?: string) {
+    const rec = this.records.get(runId);
+    if (!rec || (rec.snapshot.turns ?? 1) !== turn) throw new Error('selection_stale');
+    if (!itemId) return;
+    if (!rec.snapshot.queuedPrompts?.some(item => item.id === itemId)) throw new Error('Queued prompt changed');
+    if (turnInput(rec, turn)?.queuedItemId === itemId) throw new Error('Queued prompt is already being sent');
+  }
+
+  beginSteer(runId: string, turn: number, prompt: string, itemId?: string, callId?: string) {
     const rec = this.records.get(runId);
     if (!rec || !this.isLiveTurn(runId, turn) || rec.cancelling || this.deliveryBlocker(runId))
       throw new Error('Cannot steer this turn');
-    if (itemId && turnInput(rec, turn)?.queuedItemId === itemId)
-      throw new Error('Queued prompt is already being sent');
-    const id = 'steer-' + randomUUID();
+    this.assertSteerTarget(runId, turn, itemId);
+    const id = 'steer-' + (callId ? this.newDeliveryKey(rec, callId) : randomUUID());
     const input = addInput(rec.delivery, { id, turn, kind: 'steer' }, { prompt }, itemId);
     this.checkpointSending(rec, input);
     return id;
@@ -1516,26 +1525,55 @@ export class LocalAgentRunTracker {
     };
   }
 
-  admittedCall(sessionId: string, callId: string): { runId: string; turn: number } | undefined {
-    for (const { snapshot, history } of this.records.values()) {
+  admittedCall(sessionId: string, callId: string): {
+    runId: string; turn: number; delivery?: 'steered' | 'queued' | 'sending' | 'unknown' | 'not_sent';
+  } | undefined {
+    const key = deliveryKey(sessionId, callId);
+    const queuePrefix = `q-${key}-`;
+    for (const { snapshot, history, delivery, transcript } of this.records.values()) {
       if (snapshot.sessionId !== sessionId) continue;
       if (snapshot.callId === callId) return { runId: snapshot.runId, turn: 1 };
       if (snapshot.turnCallId === callId) return { runId: snapshot.runId, turn: snapshot.turns ?? 1 };
       const prior = history.index().find(ref => ref.callId === callId);
       if (prior) return { runId: snapshot.runId, turn: prior.turn };
+      // A queued input keeps its item ID after acknowledgement. Its own receipt
+      // takes precedence over both the pending entry and the enclosing turn.
+      const input = delivery.inputs.findLast(item => !item.sourceRunId &&
+        (item.id === `steer-${key}` || item.queuedItemId?.startsWith(queuePrefix)));
+      const turn = input?.turn ?? snapshot.turns ?? 1;
+      if (input && input.status !== 'prepared' && input.status !== 'accepted')
+        return { runId: snapshot.runId, turn, delivery: input.status };
+      const queued = snapshot.queuedPrompts?.find(item => item.id.startsWith(queuePrefix));
+      if (input?.status === 'accepted' || queued) {
+        const itemId = input?.queuedItemId ?? queued?.id;
+        const steered = input?.id === `steer-${key}` || itemId?.startsWith(queuePrefix + 'steer-');
+        return { runId: snapshot.runId, turn, delivery: steered ? 'steered' : 'queued' };
+      }
+      if (input || transcript.some(item => item.kind === 'status' && item.id.startsWith(`removed-${queuePrefix}`)))
+        return { runId: snapshot.runId, turn, delivery: 'not_sent' };
     }
+  }
+
+  // Recheck synchronously after asynchronous preflight, including across runs.
+  private newDeliveryKey(rec: MutableRunRecord, callId: string) {
+    const { sessionId } = rec.snapshot;
+    if (!sessionId || this.admittedCall(sessionId, callId)) throw new Error('Delivery already admitted');
+    return deliveryKey(sessionId, callId);
   }
 
   enqueuePrompt(
     runId: string,
     item: { prompt: string; model?: string; effort?: string; images?: LocalAgentImageAttachment[]; notify?: boolean },
+    tool?: { callId: string; action: 'steer' | 'enqueue' },
   ): LocalAgentQueuedPrompt | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
     const list = rec.snapshot.queuedPrompts ?? [];
     if (item.prompt.length > MAX_QUEUE_CHARS || list.length >= MAX_QUEUED_PROMPTS_PER_RUN) return undefined;
+    // The suffix distinguishes separate queue entries even after a removal.
+    const prefix = tool ? `q-${this.newDeliveryKey(rec, tool.callId)}-${tool.action}` : 'q';
     const entry: LocalAgentQueuedPrompt = {
-      id: `q-${randomUUID()}`,
+      id: `${prefix}-${randomUUID()}`,
       prompt: item.prompt,
       ...(item.images?.length ? { images: this.storeImages(runId, item.images) } : {}),
       createdAt: Date.now(),
@@ -1577,12 +1615,24 @@ export class LocalAgentRunTracker {
   private replaceQueue(rec: MutableRunRecord, items: LocalAgentQueuedPrompt[], paused = false) {
     const snapshot = rec.snapshot;
     const { runId, queuedPrompts, queuePaused } = snapshot;
+    const removed = queuedPrompts?.filter(old => !items.some(item => item.id === old.id)) ?? [];
+    if (removed.length && rec.delivery.inputs.some(input => !input.sourceRunId && input.status === 'sending' &&
+        removed.some(item => item.id === input.queuedItemId)))
+      throw new Error('Queued prompt is already being sent');
     if (items.length) snapshot.queuedPrompts = items;
     else delete snapshot.queuedPrompts;
     if (this.deliveryBlocker(runId) || (paused && items.length)) snapshot.queuePaused = true;
     else delete snapshot.queuePaused;
     snapshot.updatedAt = Date.now();
-    if (this.store && items.length < (queuedPrompts?.length ?? 0)) this.pendingImagePrunes.add(runId);
+    // A withdrawn tool call has no accepted input. Keep its cancellation in the
+    // bounded transcript so replay cannot silently restore a deleted prompt.
+    for (const item of removed) {
+      if (item.notify) this.upsertTranscript(runId, {
+        id: 'removed-' + item.id, kind: 'status', at: snapshot.updatedAt,
+        title: 'Queued follow-up removed', tone: 'neutral',
+      });
+    }
+    if (this.store && removed.length) this.pendingImagePrunes.add(runId);
     this.schedulePersist(runId, true);
     // A failed enqueue must never drain. Removals and pauses stay dirty for
     // retry, so image pruning waits for a successful manifest commit.
@@ -1934,6 +1984,11 @@ export class LocalAgentRunTracker {
       }
     }
   }
+}
+
+// Keep raw host call IDs out of UI-visible queue and transcript identifiers.
+function deliveryKey(sessionId: string, callId: string) {
+  return createHash('sha256').update(JSON.stringify([sessionId, callId])).digest('base64url');
 }
 
 function turnInput(rec: MutableRunRecord, turn: number) {
