@@ -1,6 +1,10 @@
 import * as React from 'react';
 import { pendingPublication, type LocalAgentRunSnapshot as Run, type LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
-import { canOpenLocalAgentRunInSidebar, discardLocalAgentWorktree, openLocalAgentRunInSidebar, observeLocalAgentRunsList, useLocalAgentRuns } from './local-agent-runs-client.ts';
+import { canOpenLocalAgentRunInSidebar, discardLocalAgentWorktree, useDiscardConfirmation, openLocalAgentRunInSidebar, observeLocalAgentRunsList, useLocalAgentRuns } from './local-agent-runs-client.ts';
+import { DeliveryHistory } from './DeliveryHistory.tsx';
+import { deliveryBatches, deliveryOpen } from '../core/delivery.ts';
+import { DeliveryCards, GroupPicker, RecoveryActions } from './DeliveryCard.tsx';
+import { deliveryStyles } from './delivery-styles.ts';
 import { ManualMergeButton } from './ManualMerge.tsx';
 import { pendingFor, pendingMerges, subscribePending } from './pending-merge.ts';
 import { WorktreeHistory, worktreeHistoryStyles } from './WorktreeMergeNotice.tsx';
@@ -12,6 +16,7 @@ export { hasPendingWorktree };
 type PendingRun = Run & { worktree: LocalAgentWorktreeInfo };
 
 export const worktreeActionStyles = `
+${deliveryStyles}
 .wt-dock-shell,
 .wt-sidebar-root,
 .wt-actions,
@@ -66,11 +71,10 @@ export const worktreeActionStyles = `
   line-height: 1.45;
   color: var(--wt-text);
 }
-.wt-sidebar-root .wt-task-panel {
-  background: var(--wt-surface);
-  border: 1px solid var(--wt-border);
-  border-radius: 10px;
-  overflow: hidden;
+.wt-sidebar-root .wt-task-panel > summary {
+  padding: 4px 6px;
+  border-radius: var(--dsw-radius-sm, 6px);
+  font: var(--dsw-font-xs-13, 13px/20px system-ui, sans-serif);
 }
 .wt-tray > .wt-history-panel:not(:first-child) {
   border-top: 1px solid var(--wt-border);
@@ -451,7 +455,7 @@ export const worktreeActionStyles = `
   flex-direction: column;
   align-items: stretch;
   gap: 7px;
-  padding: 9px 10px;
+  padding: 6px;
 }
 .wt-sidebar-root .wt-item-main {
   flex: 0 1 auto;
@@ -551,18 +555,19 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, onV
   const read = () => getActiveWorktreeAction(run.runId);
   const busy = React.useSyncExternalStore(subscribeWorktreeAction, read, read);
   React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
-  const [confirm, setConfirm] = React.useState(false);
+  const { prepare, pin: confirm, cancel, preparing, error: pinError } = useDiscardConfirmation(run);
   const [error, setError] = React.useState('');
   const pending = pendingFor(run);
   const blockReason = !pending ? manualMergeBlockReason(run) : undefined;
   const blockInfo = blockReason ? manualMergeBlockCopy(blockReason, run, t) : undefined;
-  const locked = disabled || !!busy || pendingPublication(run.worktree) || !!run.queuedPrompts?.length;
+  const interrupted = !!run.returnedFromRunId || run.phase === 'failed' || run.phase === 'killed';
+  const locked = disabled || preparing || !!busy || pendingPublication(run.worktree) || !!run.queuedPrompts?.length;
   const discardPrompt = t('wtDiscardPrompt', { branch: run.worktree.branch });
   const remove = async () => {
-    if (locked || !tryAcquireWorktreeAction(run.runId, 'discard')) return;
+    if (!confirm || locked || !tryAcquireWorktreeAction(run.runId, 'discard')) return;
     try {
-      const res = await discardLocalAgentWorktree(run.runId);
-      setConfirm(false);
+      const res = await discardLocalAgentWorktree(run.runId, confirm);
+      cancel();
       if (!res.ok) setError(res.error);
       else {
         if (run.sessionId) void observeLocalAgentRunsList(run.sessionId).refresh();
@@ -577,7 +582,7 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, onV
         <button type="button" className="wt-destructive" disabled={locked} onClick={() => void remove()}>
           <span>{t('localAgentsWorktreeConfirmDiscard')}</span>
         </button>
-        <button type="button" className="wt-cancel" onClick={() => setConfirm(false)}>
+        <button type="button" className="wt-cancel" onClick={() => cancel()}>
           <span>{t('localAgentsWorktreeCancel')}</span>
         </button>
       </div> : <>
@@ -586,7 +591,8 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, onV
           <DiffIcon /><span>{t('wtViewDiff')}</span>
         </button>
         <ManualMergeButton run={run} t={t} className="wt-merge" disabled={locked} icon={<MergeIcon />}/>
-        {blockInfo && (
+        {interrupted && !pending && <RecoveryActions run={run} t={t} disabled={locked}/>}
+        {blockInfo && !interrupted && (
           <span
             className="wt-pill wt-pill-blocked"
             data-merge-blocked={blockReason}
@@ -596,14 +602,14 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, onV
             {blockInfo.label}
           </span>
         )}
-        {discard && <button type="button" className="wt-discard" disabled={locked}
-          onClick={() => setConfirm(true)}>
+        {discard && !interrupted && <button type="button" className="wt-discard" disabled={locked || !!pending}
+          onClick={() => void prepare()}>
           <TrashIcon /><span>{t(busy === 'discard' ? 'octopusDeleting' : 'wtDiscard')}</span>
         </button>}
       </>}
     </div>
     <WorktreeHistory worktree={run.worktree} t={t}/>
-    {error && <div className="wt-feedback" role="alert">{error}</div>}
+    {(error || pinError) && <div className="wt-feedback" role="alert">{t('wtDiscardBlocked')}</div>}
   </>;
 }
 
@@ -625,6 +631,10 @@ function PendingWorktreeRow({ run, t, disabled, onView }: {
         ) : (
           <strong className="wt-title" title={titleText}>{titleText}</strong>
         )}
+        {(!!run.returnedFromRunId || run.phase === 'failed' || run.phase === 'killed') && <span className="wt-meta">
+          {t(run.phase === 'failed' ? 'dlFailed' : 'dlPaused')} · {run.evidence?.changedFiles?.length && !run.evidence.changedFilesTruncated
+            ? t('dlSaved', { count: run.evidence.changedFiles.length }) : t('dlKept')}
+        </span>}
         {(run.agentLabel || branch) && (
           <span className="wt-meta">
             {run.agentLabel && <span className="wt-chip wt-chip-agent">{run.agentLabel}</span>}
@@ -647,12 +657,20 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
 }) {
   const { runs, error } = useLocalAgentRuns(sessionId);
   const scoped = runs.filter(r => r.sessionId === sessionId && !r.sessionArchived);
-  const pending = scoped.filter(hasPendingWorktree);
-  const history = scoped.filter(r => r.worktree && !pending.includes(r as PendingRun) &&
+  const pending = scoped.filter(r => !r.deliveryGroup && (!r.verification || r.worktree?.reconcileState !== 'empty')).filter(hasPendingWorktree);
+  const groupable = pending.filter(r => !r.verification && !pendingFor(r) && !pendingPublication(r.worktree) && !!r.turns);
+  const grouped = scoped.some(deliveryOpen);
+  React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
+  const deliveries = deliveryBatches(scoped).filter(batch => !batch.members.some(pendingFor));
+  const delivered = new Set(deliveries.flatMap(b => b.members.map(r => r.runId)));
+  const history = scoped.filter(r => !delivered.has(r.runId) && !deliveryOpen(r) && r.worktree && !pending.includes(r as PendingRun) &&
     (r.worktree.agentMerge || r.worktree.status === 'merged'));
-  if (!pending.length && !history.length) return null;
+  if (!grouped && !pending.length && !history.length && !deliveries.length) return null;
   const singleDockRow = !sidebar && pending.length === 1;
   const content = <>
+    {grouped && <DeliveryCards runs={scoped} t={t} disabled={!!error} onView={onView}/>}
+    {groupable.length > 1 && <GroupPicker key={JSON.stringify(groupable.map(r => [r.runId, r.turns]))}
+      runs={groupable} t={t} disabled={!!error}/>}
     {singleDockRow ? (
       <div
         className="wt-task wt-task-single"
@@ -686,6 +704,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
         </li>)}</ul>
       </details>
     ) : null}
+    {deliveries.map(batch => <DeliveryHistory key={batch.batchId} batch={batch} t={t} sidebar={!!sidebar}/>)}
     {history.length > 0 && <details className="wt-task-panel wt-history-panel">
       <summary>
         <span className="wt-panel-lead">

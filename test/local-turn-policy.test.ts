@@ -939,3 +939,33 @@ test('fresh fallback persists account and boundary evidence in the same update a
     ['B', 'read-only', 'B', 'read-only', 'account-unsupported'],
   ]);
 });
+
+test('a delegated delivery recovers on its original checkout, notifies its owner and keeps the group on transfer', async t => {
+  const { delegate, tools, state, cwd, wait, tracker, calls } = fixture(t);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git('init', '-qb', 'main');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@local', 'commit', '--allow-empty', '-qm', 'base');
+  const notices: unknown[] = [];
+  Object.assign(state.owner, { status: 'idle', followup: (msg: unknown) => notices.push(msg) });
+  const failure = t.mock.method(tools.adapterRegistry.get('codex'), 'executeTurn', async () => { throw Error('interrupted'); });
+  const { runId } = await delegate({ category: 'deep', agent: 'codex', cwd, worktree: true, run_in_background: true,
+    prompt: 'Keep prior edits', delivery_group: 'Import rows' });
+  await wait(runId, 1);
+  const failed = tracker.get(runId)!;
+  assert.equal(failed.deliveryGroup, 'Import rows');
+  assert.equal(failed.phase, 'failed');
+  assert.ok(failed.worktree?.path);
+  assert.match(JSON.stringify(notices[0]), /resume_run_id/);
+  failure.mock.restore();
+  assert.ok((await tools.resumeRunFromUi(runId, 'continue', { expectedTurn: 1 })).ok);
+  await wait(runId, 2);
+  assert.equal(calls.at(-1)?.cwd, failed.worktree.path);
+  assert.equal(notices.length, 2);
+  assert.equal((await tools.resumeRunFromUi(runId, 'stale', { expectedTurn: 1 })).ok, false);
+  const next = await tools.handoffRunFromUi(runId, { targetAgent: 'agy', expectedTurn: 2, shareWorktree: true });
+  assert.ok(next.ok, JSON.stringify(next));
+  await wait(next.runId, 1);
+  assert.equal(tracker.get(next.runId)?.worktree?.path, failed.worktree.path);
+  assert.equal(tracker.get(next.runId)?.deliveryGroup, 'Import rows');
+  assert.equal(notices.length, 3);
+});

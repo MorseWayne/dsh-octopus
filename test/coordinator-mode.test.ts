@@ -167,7 +167,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.match(guidance, /Do independent work first.*end your turn instead of polling.*completion and stall notices arrive automatically/);
   assert.doesNotMatch(guidance, /\bscout\b/);
   assert.match(guidance, /Only prompt is required to delegate.*automatic routing/);
-  const worktreeActions = ['pending', 'inspect', 'diff', 'file_diff', 'status', 'merge', 'discard'];
+  const worktreeActions = ['pending', 'inspect', 'diff', 'file_diff', 'status', 'preflight', 'merge', 'discard'];
   for (const agent of [owner, standard]) {
     const params = ctx.tools.get('local_agent_worktree', agent)!.parameters;
     assert.deepEqual(JSON.parse(JSON.stringify(params)).properties.action.enum, worktreeActions);

@@ -102,13 +102,14 @@ export function LocalAgentSessionView({ t, useTabInfo }: LocalAgentSidebarTabPro
     );
   }
   // Key by runId so tab reuse never leaks scroll pin, stopping, composer, or diff state across runs.
-  const initialDiffOpen = new URL(tab.contentId).searchParams.get('view') === 'diff';
-  return <LocalAgentSessionInner key={tab.contentId} runId={runId} initialDiffOpen={initialDiffOpen} t={t} />;
+  const view = new URL(tab.contentId).searchParams.get('view');
+  return <LocalAgentSessionInner key={tab.contentId} runId={runId} initialDiffOpen={view === 'diff'} initialHandoff={view === 'handoff'} t={t} />;
 }
 
 export interface LocalAgentSessionInnerProps {
   runId: string;
   initialDiffOpen?: boolean;
+  initialHandoff?: boolean;
   t: Translate;
   workbench?: boolean;
   statusStore?: ReturnType<typeof createStatusView>;
@@ -233,6 +234,7 @@ const emptyStatuses: LocalAgentStatus[] = [];
 export function LocalAgentSessionInner({
   runId,
   initialDiffOpen = false,
+  initialHandoff = false,
   t,
   workbench = false,
   statusStore,
@@ -270,12 +272,14 @@ export function LocalAgentSessionInner({
   const agentStatuses = rawAgentStatuses;
   const [selectedModel, setSelectedModel] = React.useState('');
   const [selectedEffort, setSelectedEffort] = React.useState('');
-  const [handoffOpen, setHandoffOpen] = React.useState(false);
+  const preferTransfer = run?.worktree?.status === 'active' && !run.verification &&
+    (run.phase === 'failed' || run.phase === 'killed' || !!run.returnedFromRunId);
+  const [handoffOpen, setHandoffOpen] = React.useState(initialHandoff);
   const [handoffTarget, setHandoffTarget] = React.useState<LocalAgentId>('');
   const [handoffModel, setHandoffModel] = React.useState('');
   const [handoffEffort, setHandoffEffort] = React.useState('');
   const [handoffApproval, setHandoffApproval] = React.useState<DelegatedApprovalPolicy | ''>('');
-  const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(false);
+  const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(initialHandoff);
   const [handoffNote, setHandoffNote] = React.useState('');
   const [handoffBusy, setHandoffBusy] = React.useState(false);
   const [handoffError, setHandoffError] = React.useState<string | null>(null);
@@ -335,13 +339,18 @@ export function LocalAgentSessionInner({
   }, [run, live]);
 
   React.useEffect(() => {
-    if (!run?.agent || handoffOpen) return;
+    if (!run?.agent) return;
+    if (handoffOpen) {
+      if (initialHandoff && !handoffTarget) setHandoffTarget(suggestedHandoffTarget(
+        rawAgentStatuses.filter(s => s.manifest?.supportsWorktreeConfinement), run.agent));
+      return;
+    }
     setHandoffTarget(suggestedHandoffTarget(rawAgentStatuses, run.agent));
     setHandoffApproval('');
-    setHandoffShareWorktree(false);
+    setHandoffShareWorktree(preferTransfer);
     setHandoffModel('');
     setHandoffEffort('');
-  }, [run?.agent, run?.runId, run?.turns, rawAgentStatuses, handoffOpen]);
+  }, [run?.agent, run?.runId, run?.turns, rawAgentStatuses, handoffOpen, initialHandoff, handoffTarget, preferTransfer]);
 
   React.useEffect(() => {
     if (!live) {
@@ -416,14 +425,15 @@ export function LocalAgentSessionInner({
   const currentAgentStatus = run?.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
   // Handoff does not export a native session to another task.
   const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
-  const canTransferWorktree = run?.worktree?.status === 'active' && !pendingPublication(run.worktree) &&
+  const canTransferWorktree = !run?.verification && run?.worktree?.status === 'active' && !pendingPublication(run.worktree) &&
     handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true;
   const handleConfirmHandoff = async () => {
-    if (!run || live || handoffBusy || !handoffTarget) return;
+    if (!run || live || handoffBusy || !handoffTarget || (handoffShareWorktree && !canTransferWorktree)) return;
     setHandoffBusy(true);
     setHandoffError(null);
     const res = await handoff({
       targetAgent: handoffTarget,
+      ...(run.turns && { expectedTurn: run.turns }),
       ...(handoffModel ? { model: handoffModel } : {}),
       ...(handoffEffort ? { effort: handoffEffort } : {}),
       ...(handoffNote.trim() ? { prompt: handoffNote.trim() } : {}),
@@ -557,7 +567,7 @@ export function LocalAgentSessionInner({
                 className="dtr-sv-btn"
                 onClick={() => {
                   setHandoffApproval('');
-                  setHandoffShareWorktree(false);
+                  setHandoffShareWorktree(preferTransfer);
                   setHandoffOpen(v => !v);
                   setHandoffError(null);
                 }}
@@ -649,7 +659,7 @@ export function LocalAgentSessionInner({
               disabled={handoffBusy}
               onChange={next => {
                 setHandoffTarget(next as LocalAgentId);
-                setHandoffShareWorktree(false);
+                setHandoffShareWorktree(preferTransfer);
                 setHandoffApproval('');
                 setHandoffModel('');
                 setHandoffEffort('');
@@ -701,6 +711,7 @@ export function LocalAgentSessionInner({
             )}
           </div>
 
+          {handoffShareWorktree && !canTransferWorktree && <small role="alert">{t('wtCannotTransfer')}</small>}
           {canTransferWorktree && (
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
@@ -736,7 +747,7 @@ export function LocalAgentSessionInner({
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-primary"
-              disabled={handoffBusy || !handoffTarget}
+              disabled={handoffBusy || !handoffTarget || (handoffShareWorktree && !canTransferWorktree)}
               onClick={() => { void handleConfirmHandoff(); }}
             >
               {handoffBusy ? t('localAgentsHandoffBusy') : t('localAgentsHandoffConfirm')}

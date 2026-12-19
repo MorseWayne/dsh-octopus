@@ -330,7 +330,10 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
               startedAt: run.startedAt,
               updatedAt: run.updatedAt,
               ...(run.finishedAt ? { finishedAt: run.finishedAt } : {}),
-              ...(run.worktree ? { worktreeStatus: run.worktree.status } : {}),
+              ...(run.deliveryGroup && { deliveryGroup: run.deliveryGroup }),
+              ...(run.handoffFromRunId && { handoffFrom: run.handoffFromRunId }),
+              ...(run.worktree ? { worktreeStatus: run.worktree.status, canResume: run.canResume,
+                ...(run.worktree.handedOffToRunId && { ownerRunId: run.worktree.handedOffToRunId }) } : {}),
               ...(run.queuedPrompts?.length ? { queuedPromptsCount: run.queuedPrompts.length } : {}),
               ...(live ? { progress: localTurnProgress(run) } : (run.receipt ? { receipt: run.receipt } : {})),
             };
@@ -542,12 +545,12 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   const worktreeTool = (coordinator: boolean) => defineTool({
     name: LOCAL_AGENT_WORKTREE_TOOL,
-    description: 'Inspect, review diffs, merge (atomic squash into target branch + checkout sync), or discard isolated Git worktree runs. Read-only for pending/inspect/diff/file_diff/status; use inspect (auto-inlines small diffs <=12 KiB / <=5 files) before merge.',
+    description: 'Inspect, review diffs, preflight a batch without publishing, merge (atomic squash into target branch + checkout sync), or discard isolated Git worktree runs. Read-only for pending/inspect/diff/file_diff/status; inspect before merge. Discard requires explicit user consent and two calls: preview then repeat with returned members.',
     parameters: {
       action: { type: 'string', required: true, enum: [...coordinatorWorktreeActions] },
       run_id: { type: 'string', description: 'Single run ID shorthand for inspect, diff, file_diff, status, merge, or discard.' },
       turn: { type: 'integer', description: 'Optional turn number (defaults to the run’s latest turn).' },
-      snapshot: { type: 'string', description: 'Pinned snapshot hash returned by inspect (required for diff and file_diff).' },
+      snapshot: { type: 'string', description: 'Use inspect pins for diff/file_diff. Only use discard preview pins for confirmed deletion.' },
       members: {
         type: 'array',
         description: 'Alternative member list (for multi-run status, batch merge, or explicit member tuples).',
@@ -892,6 +895,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       focus_files: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative target files or path:line anchors (max 24).' },
       briefs: { type: 'array', items: { type: 'string' }, description: 'Session brief names to inline (max 6; e.g. "approved-plan.md").' },
       context_from_runs: { type: 'array', items: { type: 'string' }, description: 'Completed session run refs to attach ("lar-xxx" or "lar-xxx:2", max 4).' },
+      delivery_group: { type: 'string', description: 'Use one unique short title for all worktree tasks delivering one user request in this session (max 100 chars).' },
       inspect_run_id: { type: 'string', description: 'Read-only: inspect an active worktree run directly inside its worktree.' },
       constraints: {
         type: 'object',
@@ -950,7 +954,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         throw new PreparationRefused('Use canonical account_id instead of accountId.');
       if (Object.hasOwn(rawRecord, 'fork_run_id'))
         throw new PreparationRefused('fork_run_id is retired; start a new run or use resume_run_id.');
-      if (['taskId', 'requestedTarget', 'minContextTokens', 'readPaths', 'imagePaths', 'requireTaskReport', 'focusFiles', 'contextFromRuns', 'inspectRunId'].some(key => Object.hasOwn(rawRecord, key)))
+      if (['taskId', 'requestedTarget', 'minContextTokens', 'readPaths', 'imagePaths', 'requireTaskReport', 'focusFiles', 'contextFromRuns', 'inspectRunId', 'deliveryGroup'].some(key => Object.hasOwn(rawRecord, key)))
         throw new PreparationRefused('Unsupported delegation fields. Use the local_agent_delegate schema.');
 
       const args = delegationInput(raw);
@@ -995,6 +999,10 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const focusFiles = parseFocusFiles(args.focus_files);
       const briefRefs = parseBriefRefs(args.briefs);
       const contextFromRuns = parseContextFromRuns(args.context_from_runs);
+      if (args.delivery_group !== undefined && (typeof args.delivery_group !== 'string' ||
+          args.delivery_group.length > 100 || /[\x00-\x1f\x7f]/.test(args.delivery_group)))
+        throw new PreparationRefused('Invalid delivery_group.');
+      const deliveryGroup = args.delivery_group?.trim();
       const inspectRunId = parseInspectRunId(args.inspect_run_id);
 
       const runInBackground = args.run_in_background ?? true;
@@ -1045,6 +1053,8 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
       // Fast path: continue, steer, or queue on an existing local agent session via resume_run_id.
       if (resumeRunId) {
+        if (deliveryGroup && deliveryGroup !== host.tracker.get(resumeRunId, false)?.deliveryGroup)
+          throw new PreparationRefused('Resume preserves the original delivery_group.');
         if (inspectRunId) {
           throw new PreparationRefused('inspect_run_id cannot be combined with resume_run_id.');
         }
@@ -1193,6 +1203,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         ...(briefRefs.length ? { briefs: briefRefs } : {}),
         ...(contextFromRuns.length ? { contextFromRuns } : {}),
         ...(inspectRunId ? { inspectRunId } : {}),
+        ...(deliveryGroup && { deliveryGroup }),
       }, caller, callId, runInBackground, exec.signal, originatingStep);
       return capForeground(reply);
     },

@@ -5,9 +5,11 @@ const line = z.string().trim().min(1).max(2000);
 const entries = z.array(line).max(32);
 const workspacePath = line.refine(value => !/^(?:[/\\]|[A-Za-z]:)|[\x00-\x1f]/.test(value)
   && !value.split(/[/\\]/).some(part => part === '..' || part === '.' || !part));
+const testCount = z.number().int().nonnegative().max(1_000_000_000);
 const reportSchema = z.strictObject({
   runId: z.string(), turn: z.number().int().positive(),
   outcome: z.enum(['completed', 'partial', 'blocked']),
+  tests: z.strictObject({ passed: testCount, failed: testCount, skipped: testCount }).optional(),
   summary: line, evidence: entries, changedFiles: z.array(workspacePath).max(32), gaps: entries,
 });
 
@@ -33,6 +35,7 @@ export type LocalTurnReceipt = {
   detail?: string;
   /** Worker claim in a host-validated envelope. */
   workerOutcome?: LocalTaskReport['outcome'];
+  reportedTests?: NonNullable<LocalTaskReport['tests']>;
 };
 
 export function taskReportPrompt(runId: string, turn: number): string {
@@ -65,6 +68,8 @@ export function assessLocalDelivery(runId: string, turn: number, required: boole
   if (!parsed.success || parsed.data.runId !== runId || parsed.data.turn !== turn)
     return invalid('invalid_report', 'Invalid report fields or turn identity.');
   const report = parsed.data;
+  if (report.outcome === 'completed' && report.tests?.failed)
+    return invalid('invalid_report', 'Completed report contains failing tests.');
   if (report.outcome === 'completed' && !report.evidence.length)
     return invalid('invalid_report', 'Completed report lacks verification evidence.');
   if (report.outcome !== 'completed' && !report.gaps.length)
@@ -73,6 +78,7 @@ export function assessLocalDelivery(runId: string, turn: number, required: boole
     return invalid('invalid_report', 'Reported path lacks corroborating worktree evidence.');
   return {
     receipt: { ...base, delivery: 'report', workerOutcome: report.outcome,
+      ...(report.tests && { reportedTests: report.tests }),
       acceptance: report.outcome === 'completed' ? 'pending_review' : 'incomplete' },
     taskReport: report,
   };

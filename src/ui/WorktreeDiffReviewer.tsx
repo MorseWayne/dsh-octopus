@@ -741,7 +741,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
       {!live && worktree.status === 'active' && confirmAction === 'discard' && (
         <div className="oct-dv-subbar" data-tone="error">
           <span style={{ flex: '1 1 auto' }}>
-            {t('localAgentsWorktreeDiscard')}: <code>{worktree.branch}</code>
+            {t('wtDiscardPrompt', { branch: worktree.branch })}
           </span>
           <button
             type="button"

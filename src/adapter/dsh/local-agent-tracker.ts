@@ -89,6 +89,10 @@ export interface StartTrackedRunInput {
   cwd?: string;
   cwdIdentity?: string;
   worktree?: LocalAgentWorktreeInfo;
+  deliveryGroup?: string;
+  verification?: LocalAgentRunSnapshot['verification'];
+  notifyCoordinator?: boolean;
+  inspectsRunId?: string;
   handoffFromRunId?: string;
   agent?: LocalAgentId;
   agentLabel?: string;
@@ -656,6 +660,7 @@ export class LocalAgentRunTracker {
         wt.repoRoot !== target.worktree.repoRoot || wt.directoryIdentity !== target.worktree.directoryIdentity) return;
     // Return only ownership. Keep any edits for the original owner to inspect.
     source.worktree = { ...wt, status: 'active' };
+    source.returnedFromRunId = target.runId;
     delete source.worktree.handedOffToRunId;
     source.updatedAt = Date.now();
     source.canResume = canResumeLocalAgentRun(source);
@@ -699,6 +704,10 @@ export class LocalAgentRunTracker {
       ...(input.cwd ? { cwd: input.cwd } : {}),
       ...(input.cwdIdentity ? { cwdIdentity: input.cwdIdentity } : {}),
       ...(input.worktree ? { worktree: deepCloneJson(input.worktree) } : {}),
+      ...(input.verification && { verification: structuredClone(input.verification) }),
+      ...(input.deliveryGroup ? { deliveryGroup: input.deliveryGroup } : {}),
+      ...(input.notifyCoordinator ? { notifyCoordinator: true } : {}),
+      ...(input.inspectsRunId ? { inspectsRunId: input.inspectsRunId } : {}),
       ...(input.handoffFromRunId ? { handoffFromRunId: input.handoffFromRunId } : {}),
       ...(input.delegatedContext ? { delegatedContext: deepCloneJson(input.delegatedContext) } : {}),
       phase: 'selecting',
@@ -839,6 +848,7 @@ export class LocalAgentRunTracker {
       });
     }
     delete rec.snapshot.receipt;
+    delete rec.snapshot.returnedFromRunId;
     delete rec.snapshot.taskReport;
     delete rec.snapshot.pendingQuestion;
     delete rec.snapshot.readPaths;
@@ -917,7 +927,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'requireTaskReport' | 'evidence' | 'appliedPolicy' | 'delegatedContext' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'deliveryGroup' | 'requireTaskReport' | 'evidence' | 'appliedPolicy' | 'delegatedContext' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);
@@ -1563,6 +1573,14 @@ export class LocalAgentRunTracker {
     return rec ? cloneSnapshot(rec, includeDetail) : undefined;
   }
 
+  hasWorktreeReader(runId: string, path: string) {
+    for (const { snapshot } of this.records.values()) {
+      if (snapshot.runId !== runId && isLocalAgentRunLive(snapshot.phase) &&
+          (snapshot.inspectsRunId === runId || snapshot.verification?.sources.includes(runId) || snapshot.cwd === path)) return true;
+    }
+    return false;
+  }
+
   hasOtherWorktreeOwner(runId: string, tree: LocalAgentWorktreeInfo) {
     for (const { snapshot } of this.records.values()) {
       const other = snapshot.worktree;
@@ -1785,7 +1803,7 @@ export class LocalAgentRunTracker {
   }
 
   private keepSession(run: LocalAgentRunSnapshot) {
-    return !!this.store && !!(run.sessionArchived || run.sessionTitle || (run.agent && run.threadId) || run.worktree?.agentMerge?.manual);
+    return !!this.store && !!(run.deliveryGroup || run.verification || run.sessionArchived || run.sessionTitle || (run.agent && run.threadId) || run.worktree?.agentMerge?.manual);
   }
 
   private prune(protectId?: string): void {
@@ -1861,6 +1879,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     ...(snapshot.review ? { review: deepCloneJson(snapshot.review) } : {}),
     ...(snapshot.telemetry && { telemetry: structuredClone(snapshot.telemetry) }),
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
+    ...(snapshot.verification && { verification: structuredClone(snapshot.verification) }),
     ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
     ...(snapshot.delegatedContext ? { delegatedContext: deepCloneJson(snapshot.delegatedContext) } : {}),
     ...(snapshot.readPaths ? { readPaths: [...snapshot.readPaths] } : {}),

@@ -62,4 +62,6 @@ export function isCoordinatorPlanningTool(name: string): boolean {
 
 export const WORKTREE_REVIEW_GUIDANCE =
   'Use local_agent_worktree to inspect, diff, file_diff, merge, or discard settled worktree runs. ' +
-  'Review diffs before merging; report conflicts clearly if preflight blocks a merge.';
+  'Review diffs before merging; report conflicts clearly if preflight blocks a merge. ' +
+  'Set the same unique delivery_group title on parallel worktrees for one request. Inspect failed work before redispatch. ' +
+  'Prefer resume_run_id in place. Never replay uncertain actions, override a stop or discard progress without explicit consent.';

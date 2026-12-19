@@ -2,7 +2,7 @@ import * as React from "react";
 import { formatDiffAnnotationsPrompt, parseUnifiedDiff, type DiffAnnotation, type ParsedDiffFile, type ParsedDiffLine } from "../../../core/diff-annotations.ts";
 import { buildDiffFileTree, buildDiffFileViewModel, diffstatSegments, partitionDiffFiles, type DiffTreeNode } from "../../../core/diff-view-model.ts";
 import { pendingPublication, type LocalAgentDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from "../../../core/local-agent-runs.ts";
-import { discardLocalAgentWorktree, fetchLocalAgentDiff, fetchLocalAgentFileDiff, openLocalAgentRunInSidebar } from "../../local-agent-runs-client.ts";
+import { useDiscardConfirmation, discardLocalAgentWorktree, fetchLocalAgentDiff, fetchLocalAgentFileDiff, openLocalAgentRunInSidebar } from "../../local-agent-runs-client.ts";
 import { openWorkbench } from "../../octopus-navigation.ts";
 import { readStoredBoolean, readStoredDiffMode, STORAGE_DIFF_HIDE_GENERATED, STORAGE_DIFF_WRAP, writeStoredBoolean, writeStoredDiffMode } from "../../workbench-layout.ts";
 import { ManualMergeButton } from "../../ManualMerge.tsx";
@@ -70,14 +70,16 @@ export function useWorktreeReview({
   const [diffData, setDiffData] = React.useState<LocalAgentDiffResponse | null>(null);
   const [loadingDiff, setLoadingDiff] = React.useState(false);
   const reviewOnly = false;
-  const [confirmAction, setConfirmAction] = React.useState<'discard' | null>(null);
+  const { prepare, cancel, pin, error: pinError, preparing } = useDiscardConfirmation(run);
+  const confirmAction = pin ? 'discard' : null;
+  const setConfirmAction = (action: 'discard' | null) => { if (action) void prepare(); else cancel(); };
   const [localBusyAction, setLocalBusyAction] = React.useState<'merge' | 'discard' | 'notes' | null>(null);
   const sharedBusy = React.useSyncExternalStore(
     subscribeWorktreeAction,
     () => getActiveWorktreeAction(runId),
     () => getActiveWorktreeAction(runId),
   );
-  const busyAction: SharedWorktreeReview['busyAction'] = localBusyAction
+  const busyAction: SharedWorktreeReview['busyAction'] = preparing ? 'discard' : localBusyAction
     ?? (sharedBusy === 'merge' || sharedBusy === 'discard' ? sharedBusy : null);
   const [feedback, setFeedback] = React.useState<SharedWorktreeReview['feedback']>(null);
   const [annotations, setAnnotations] = React.useState<DiffAnnotation[]>([]);
@@ -209,6 +211,7 @@ export function useWorktreeReview({
 
   const handleDiscard = React.useCallback(async () => {
     if (!worktree || live || worktree.status !== 'active' || pendingPublication(worktree)) return;
+    if (!pin) return;
     if (!tryAcquireWorktreeAction(runId, 'discard')) {
       setFeedback({ tone: 'info', text: t('wtBusy') });
       return;
@@ -216,7 +219,7 @@ export function useWorktreeReview({
     setLocalBusyAction('discard');
     setFeedback(null);
     try {
-      const res = await discardLocalAgentWorktree(runId);
+      const res = await discardLocalAgentWorktree(runId, pin);
       setConfirmAction(null);
       if (res.ok) {
         setFeedback({ tone: 'info', text: `${t('localAgentsWorktreeDiscarded')}: ${worktree.branch}` });
@@ -232,7 +235,7 @@ export function useWorktreeReview({
       setLocalBusyAction(null);
       releaseWorktreeAction(runId);
     }
-  }, [live, onCloseViews, onMutated, runId, t, worktree]);
+  }, [live, onCloseViews, onMutated, runId, t, worktree, pin]);
   const handleSendAnnotations = React.useCallback(async () => {
     if (!worktree || reviewOnly || !canResume || annotations.length === 0 || busyAction) return;
     const prompt = formatDiffAnnotationsPrompt(annotations, worktree.branch);
@@ -260,7 +263,7 @@ export function useWorktreeReview({
     confirmAction,
     setConfirmAction,
     busyAction,
-    feedback,
+    feedback: pinError ? { tone: 'error', text: t('wtDiscardBlocked') } : feedback,
     annotations,
     saveAnnotation,
     deleteAnnotation,
@@ -494,7 +497,7 @@ export function WorktreeInspectorOverview({
       {!live && worktree.status === 'active' && review.confirmAction === 'discard' && (
         <div className="dtr-sv-merge-panel">
           <span className="dtr-sv-wt-msg" data-tone="error">
-            {t('localAgentsWorktreeDiscard')}: <code>{worktree.branch}</code>
+            {t('wtDiscardPrompt', { branch: worktree.branch })}
           </span>
           <div className="oct-ins-actions">
             <button

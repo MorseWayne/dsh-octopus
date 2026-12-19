@@ -22,16 +22,15 @@ import type {
 } from '../local-agent-run-routes.ts';
 import type { LocalAgentRunTracker } from '../local-agent-tracker.ts';
 import {
-  discardLocalAgentWorktree,
   getLocalAgentWorktreeDiff,
   getLocalAgentWorktreeFileDiff,
   InvalidDiffPath,
-  verifyManagedWorktree,
 } from '../local-agent-worktree.ts';
 import { manualMerge } from '../manual-merge.ts';
 import { forceRemoveRunWorktree } from '../worktree/force-remove.ts';
 
 export interface RouteActionsHost {
+  delivery: NonNullable<LocalAgentRouteActions['delivery']>;
   readonly tracker: LocalAgentRunTracker;
   readonly adapterRegistry: AgentAdapterRegistry;
   readonly lifetimeSignal: AbortSignal;
@@ -46,7 +45,7 @@ export interface RouteActionsHost {
   queueActionFromUi(runId: string, req: LocalAgentQueueRequest): ReturnType<NonNullable<LocalAgentRouteActions['queue']>>;
   handoffRunFromUi(runId: string, req: LocalAgentHandoffRequest, request?: Request): ReturnType<NonNullable<LocalAgentRouteActions['handoff']>>;
   manualHost(baseDir: string, signal?: AbortSignal): Parameters<typeof manualMerge>[0];
-  discardWorktreeForRun(runId: string): ReturnType<NonNullable<LocalAgentRouteActions['discard']>>;
+  discardWorktreeForRun(runId: string, turn?: number, token?: string): ReturnType<NonNullable<LocalAgentRouteActions['discard']>>;
   inspectWorktrees(): Promise<WorktreeStorageSnapshot>;
   recoverCheckouts(runId?: string): Promise<void>;
   reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }): ReturnType<NonNullable<LocalAgentRouteActions['reconcileWorktrees']>>;
@@ -90,6 +89,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
         : input.action === 'forget' ? host.withSessionWrites([input.runId], manage)
         : host.withWorktreeWrite(input.runId, () => manage());
     },
+    delivery: host.delivery,
     allowFollowUp: () => true,
     start: (req, request) => host.startRunFromUi(req, request),
     preview: (req, request) => host.previewRoute(req, host.lifetimeSignal, undefined, request),
@@ -115,13 +115,10 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
             (options?.onlySettled && current.worktree?.status === 'active'))
           return { ok: false as const, status: 409, error: 'The task changed before deletion' };
         if (current.worktree && pendingPublication(current.worktree)) return { ok: false as const, status: 409, error: 'publication_pending' };
-        if (options?.discardWorktree === true && current.worktree?.status === 'active') {
-          try {
-            await verifyManagedWorktree(current.worktree);
-            await discardLocalAgentWorktree(current.worktree);
-          } catch (err) {
-            return { ok: false as const, status: 500, error: err instanceof Error ? err.message : String(err) };
-          }
+        if (options?.discardWorktree) {
+          if (!options.pin) return { ok: false as const, status: 409, error: 'selection_stale' };
+          const result = await host.discardWorktreeForRun(runId, options.pin.turn, options.pin.token);
+          if (!result.ok) return result;
         }
         const descriptor = nativeDescriptor(current);
         if (!host.tracker.delete(runId)) return { ok: false as const, status: 409, error: 'Run is in use' };
@@ -158,7 +155,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
       host.worktreeBaseDir
         ? manualMerge(host.manualHost(host.worktreeBaseDir, signal), input)
         : Promise.resolve({ ok: false, error: 'storage_unavailable' }),
-    discard: runId => host.withWorktreeWrite(runId, () => host.discardWorktreeForRun(runId)),
+    discard: (runId, turn, token) => host.withWorktreeWrite(runId, () => host.discardWorktreeForRun(runId, turn, token)),
     worktrees: async () => {
       try {
         return { ok: true, snapshot: await host.inspectWorktrees() };

@@ -1,3 +1,4 @@
+import { installDeliveryContext } from './delivery-context.ts';
 import { previewCoordinatorBridge } from '../engines/agy/mcp/display.ts';
 import { coordinatorPreferences, managementReport } from './tool-management.ts';
 import { readUsage, registerUsage, recordPublication } from './tool-usage.ts';
@@ -318,6 +319,7 @@ export class OctopusRouter {
   }
   async start(): Promise<void> {
     this.localAgents.install();
+    await installDeliveryContext(this.ctx, this.localAgents.tracker, a => this.isLiveRoot(a));
     this.ctx.effect(
       () => installGoalTurnHold(this.ctx, this.localAgents.tracker, a => this.isLiveRoot(a), this.providerLifetime.signal),
       'octopus.goalTurnHold',

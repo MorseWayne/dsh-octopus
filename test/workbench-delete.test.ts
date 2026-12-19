@@ -15,8 +15,8 @@ import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktre
 import type { LocalAgentWorktreeInfo } from '../src/core/local-agent-runs.ts';
 
 const input = { background: true, category: 'code', description: 'Test task', readOnly: false, sessionId: 'parent' };
-function actions(tracker: LocalAgentRunTracker) {
-  return new LocalAgentTools({ logger: { warn() {} } } as never, {} as never, { tracker }).routeActions();
+function actions(tracker: LocalAgentRunTracker, stateDir?: string) {
+  return new LocalAgentTools({ logger: { warn() {} } } as never, {} as never, { tracker, ...(stateDir && { stateDir }) }).routeActions();
 }
 function post(path: string, body: string) { return new Request(`http://localhost${path}`, { method: 'POST', body }); }
 
@@ -65,25 +65,28 @@ test('deletion preserves worktrees by default, discards on request, and keeps re
   const repo = join(dir, 'repo'); mkdirSync(repo);
   const git = async (...args: string[]) => (await promisify(execFile)('git', args, { cwd: repo })).stdout;
   await git('init', '-q'); writeFileSync(join(repo, 'file'), 'base'); await git('add', 'file'); await git('-c', 'user.name=Fixture', '-c', 'user.email=f@example.invalid', 'commit', '-qm', 'base');
-  const tracker = new LocalAgentRunTracker(); const deleteRun = actions(tracker).delete!;
-  const keep = await createLocalAgentWorktree(repo, 'keep', join(dir, 'trees'));
+  const tracker = new LocalAgentRunTracker(); const ops = actions(tracker, dir); const deleteRun = ops.delete!;
+  const keep = await createLocalAgentWorktree(repo, 'keep', join(dir, 'worktrees'));
   const keepId = tracker.start({ ...input, worktree: keep }); tracker.finish(keepId, { phase: 'completed' });
   assert.equal((await deleteRun(keepId, { onlySettled: true })).ok, false);
   assert.equal((await deleteRun(keepId)).ok, true); assert.ok(existsSync(keep.path)); assert.match(await git('branch', '--list', keep.branch), /octopus\/keep/);
-  const discard = await createLocalAgentWorktree(repo, 'discard', join(dir, 'trees'));
+  const discard = await createLocalAgentWorktree(repo, 'discard', join(dir, 'worktrees'));
   const discardId = tracker.start({ ...input, worktree: discard }); tracker.finish(discardId, { phase: 'completed' });
-  assert.equal((await deleteRun(discardId, { discardWorktree: true })).ok, true); assert.equal(existsSync(discard.path), false); assert.equal((await git('branch', '--list', discard.branch)).trim(), '');
-  const active = await createLocalAgentWorktree(repo, 'active', join(dir, 'trees'));
+  assert.equal((await deleteRun(discardId, { discardWorktree: true })).ok, false);
+  const preview = await ops.discard!(discardId, 1);
+  assert.ok(preview.ok && preview.pin);
+  assert.equal((await deleteRun(discardId, { discardWorktree: true, pin: preview.pin })).ok, true); assert.equal(existsSync(discard.path), false); assert.equal((await git('branch', '--list', discard.branch)).trim(), '');
+  const active = await createLocalAgentWorktree(repo, 'active', join(dir, 'worktrees'));
   const activeId = tracker.start({ ...input, worktree: active });
   let finishActive: (() => void) | undefined;
   tracker.setCancel(activeId, () => { finishActive = () => { tracker.finish(activeId, { phase: 'killed' }); }; });
   const pendingDelete = deleteRun(activeId, { discardWorktree: true });
   assert.ok(finishActive); assert.ok(tracker.get(activeId)); assert.ok(existsSync(active.path));
   finishActive();
-  assert.equal((await pendingDelete).ok, true); assert.equal(existsSync(active.path), false);
+  assert.equal((await pendingDelete).ok, false); assert.equal(existsSync(active.path), true);
   const broken: LocalAgentWorktreeInfo = { ...discard, path: join(dir, 'missing'), repoRoot: join(dir, 'missing-repo') };
   const brokenId = tracker.start({ ...input, worktree: broken }); tracker.finish(brokenId, { phase: 'completed' });
-  const failed = await deleteRun(brokenId, { discardWorktree: true }); assert.equal(failed.ok, false); if (!failed.ok) assert.equal(failed.status, 500);
+  const failed = await deleteRun(brokenId, { discardWorktree: true }); assert.equal(failed.ok, false); if (!failed.ok) assert.equal(failed.status, 409);
   assert.ok(tracker.get(brokenId));
   const noCancelId = tracker.start(input); const noCancel = await deleteRun(noCancelId); assert.equal(noCancel.ok, false); assert.ok(tracker.get(noCancelId));
   const liveId = tracker.start(input); let cancelled = false; tracker.setCancel(liveId, () => { cancelled = true; });

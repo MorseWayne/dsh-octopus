@@ -56,6 +56,7 @@ test(
 
     const manifest = { ...BUILTIN_AGENT_MANIFESTS.codex, id: 'fixture', label: 'Fixture', multiAccount: true };
     let turns = 0;
+    let verifiedPath = '';
     let finish: (() => void) | undefined;
     const registry = new AgentAdapterRegistry([
       {
@@ -75,6 +76,10 @@ test(
           };
         },
         async executeTurn(request) {
+          if (request.prompt.includes('Verify the combined candidate')) {
+            verifiedPath = request.cwd;
+            return { durationMs: 1, response: 'Verified ' + await readFile(join(request.cwd, 'source'), 'utf8') };
+          }
           ++turns;
           await writeFile(join(request.cwd, 'source'), 'change ' + turns + '\n');
           const review = new Promise<void>((resolve) => {
@@ -233,12 +238,33 @@ test(
         assert.equal(await git('rev-parse', 'HEAD'), mainHead);
         assert.equal(await readFile(join(run.worktree.path, 'source'), 'utf8'), 'change ' + turns + '\n');
       } else if (action === 'squash') {
+        const delivery = '/api/octopus/runs/delivery';
+        const scope = { sessionId: root.id, members: [{ runId, turn: run.turns }] };
+        const grouped = await invoke(delivery, { action: 'group', title: 'Check combined edits', ...scope });
+        assert.equal(grouped.status, 200);
+        const ready = await (await invoke(endpoint, { action: 'preflight', members, strategy: 'squash',
+          targetRef: 'refs/heads/main' })).json();
+        const verification = await (await invoke(delivery, { ...scope, action: 'verify',
+          head: ready.plan.targetCommit, tree: ready.candidateTree, targetRef: ready.plan.targetRef })).json();
+        assert.ok(verification.ok, JSON.stringify(verification));
+        await t.waitFor(() => assert.ok(router.localAgents.tracker.turnResult(verification.runId, 1)));
+        const execution = router.localAgents.tracker.get(verification.runId)!;
+        assert.equal(execution.phase, 'completed', execution.error);
+        assert.notEqual(verifiedPath, run.worktree.path);
+        assert.notEqual(verifiedPath, repo);
+        assert.equal(execution.verification?.tree, ready.candidateTree);
+        assert.equal(execution.responsePreview?.trim(), 'Verified change ' + turns);
+        assert.equal(await git('rev-parse', 'HEAD'), ready.plan.targetCommit);
         const result = await (await submit()).json();
         assert.equal(result.ok, true, result.error);
         assert.equal(await git('log', '-1', '--format=%s'), 'Review squash');
         assert.equal((await submit()).status, 409);
       } else {
-        assert.equal((await invoke('/api/octopus/runs/discard', { runId })).status, 200);
+        const discard = '/api/octopus/runs/discard';
+        assert.equal((await invoke(discard, { runId })).status, 409);
+        const { pin } = await (await invoke(discard, { previewRunId: runId, turn: run.turns })).json();
+        assert.ok(pin);
+        assert.equal((await invoke(discard, { runId, ...pin })).status, 200);
         assert.equal(await readFile(join(repo, 'source'), 'utf8'), 'change ' + (turns - 1) + '\n');
       }
       assert.equal(await git('status', '--porcelain'), '');

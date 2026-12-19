@@ -1,3 +1,4 @@
+import { DELIVERY_PATH } from '../core/delivery.ts';
 import { applyLocalAgentDetailPatch, type DetailCursor } from './features/runs/detail-patch.ts';
 import { SESSION_PATH, type SessionAction, type SessionResult } from '../core/agent-sessions.ts';
 import * as React from 'react';
@@ -23,7 +24,7 @@ import {
   isLocalAgentRunLive,
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
-  type LocalAgentRunSnapshot, type LocalAgentDetailPatch,
+  type LocalAgentRunSnapshot, type LocalAgentDetailPatch, type DiscardPin,
   type LocalAgentTurnResultResponse,
 } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
@@ -43,8 +44,8 @@ export function localAgentImageUrl(runId: string, imageId: string, baseHref = ty
 export const LOCAL_AGENT_RUN_TAB_KIND = 'local-agent-run';
 export const LOCAL_AGENT_RUN_ADDRESS_PREFIX = 'dsh-resource://local-agent/run/';
 
-export function localAgentRunAddress(runId: string, view?: 'diff'): string {
-  return `${LOCAL_AGENT_RUN_ADDRESS_PREFIX}${encodeURIComponent(runId)}${view === 'diff' ? '?view=diff' : ''}`;
+export function localAgentRunAddress(runId: string, view?: 'diff' | 'handoff'): string {
+  return `${LOCAL_AGENT_RUN_ADDRESS_PREFIX}${encodeURIComponent(runId)}${view ? '?view=' + view : ''}`;
 }
 
 export function parseLocalAgentRunAddress(value: string): string | undefined {
@@ -65,7 +66,7 @@ export function parseLocalAgentRunAddress(value: string): string | undefined {
   }
 }
 
-type OpenRunHandler = (runId: string, view?: 'diff') => void;
+type OpenRunHandler = (runId: string, view?: 'diff' | 'handoff') => void;
 let sidebarOpener: OpenRunHandler | undefined;
 
 export function registerLocalAgentSidebarOpener(opener: OpenRunHandler | undefined): () => void {
@@ -79,7 +80,7 @@ export function canOpenLocalAgentRunInSidebar(): boolean {
   return sidebarOpener !== undefined;
 }
 
-export function openLocalAgentRunInSidebar(runId: string, view?: 'diff'): boolean {
+export function openLocalAgentRunInSidebar(runId: string, view?: 'diff' | 'handoff'): boolean {
   if (!sidebarOpener || !runId) return false;
   try {
     sidebarOpener(runId, view);
@@ -244,7 +245,7 @@ export async function cancelLocalAgentRun(runId: string, turn: number): Promise<
   }
 }
 
-export async function deleteLocalAgentRun(runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }): Promise<{ ok: true; runId: string } | { ok: false; error: string }> {
+export async function deleteLocalAgentRun(runId: string, options?: { discardWorktree?: boolean; pin?: DiscardPin; onlySettled?: boolean }): Promise<{ ok: true; runId: string } | { ok: false; error: string }> {
   try {
     const res = await fetchRoute(LOCAL_AGENT_DELETE_PATH, {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
@@ -261,6 +262,7 @@ export async function deleteLocalAgentRun(runId: string, options?: { discardWork
 }
 
 interface ResumeOptions {
+  expectedTurn?: number;
   accountId?: string;
   model?: string;
   effort?: string;
@@ -280,6 +282,7 @@ export async function resumeLocalAgentRun(
       body: JSON.stringify({
         runId,
         prompt,
+        ...(options?.expectedTurn && { expectedTurn: options.expectedTurn }),
         ...(options?.accountId ? { accountId: options.accountId } : {}),
         ...(options?.model ? { model: options.model } : {}),
         ...(options?.effort ? { effort: options.effort } : {}),
@@ -341,6 +344,7 @@ export async function queueLocalAgentAction(
 }
 
 interface HandoffOptions {
+  expectedTurn?: number;
   targetAgent: LocalAgentId;
   accountId?: string;
   model?: string;
@@ -414,6 +418,16 @@ export function fetchLocalAgentFileDiff(runId: string, path: string, options?: {
   return fetchDiff<LocalAgentFileDiffResponse>({ runId, file: path, ...(options?.force ? { force: '1' } : {}) }, options?.signal);
 }
 
+export async function requestDelivery(input: import('../core/delivery.ts').DeliveryRequest): Promise<import('../core/delivery.ts').DeliveryResponse> {
+  try {
+    const response = await fetchRoute(DELIVERY_PATH, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      redirect: 'error', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
+    const data = await response?.json();
+    if (response?.ok && data?.ok === true) return data;
+    return { ok: false, error: String(data?.error ?? 'unavailable') };
+  } catch { return { ok: false, error: 'connection' }; }
+}
+
 export async function requestManualMerge(input: ManualMergeRequest, signal?: AbortSignal) {
   const response = await fetchRoute(MANUAL_MERGE_PATH, {
     method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -435,26 +449,40 @@ export function refreshMergeRuns(members: ManualMember[]) {
   for (const [id, channel] of listChannels) if (id === '__all__' || sessions.has(id)) void channel.refresh();
 }
 
-export async function discardLocalAgentWorktree(
-  runId: string,
-): Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; error: string }> {
+// The preview intentionally omits runId: a pre-upgrade server must never
+// interpret the first click as an instruction to delete the checkout.
+async function discardRequest(payload: { previewRunId: string; turn: number } | ({ runId: string } & DiscardPin)) {
   try {
     const res = await fetchRoute(LOCAL_AGENT_DISCARD_PATH, {
-      method: 'POST',
-      credentials: 'same-origin',
+      method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ runId }),
-      cache: 'no-store',
+      body: JSON.stringify(payload),
     });
-    if (!res) return { ok: false, error: 'unavailable' };
-    const body = await res.json().catch(() => ({})) as { ok?: boolean; error?: string; run?: LocalAgentRunSnapshot };
-    if (!res.ok || body.ok === false) {
-      return { ok: false, error: body.error ?? `HTTP ${res.status}` };
-    }
-    return { ok: true, ...(body.run ? { run: body.run } : {}) };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'discard_failed' };
-  }
+    const body = await res?.json().catch(() => null);
+    if (!res?.ok || body?.ok !== true) return { ok: false as const, error: String(body?.error ?? 'discard_failed') };
+    return { ok: true as const, pin: body.pin as DiscardPin | undefined };
+  } catch { return { ok: false as const, error: 'discard_failed' }; }
+}
+
+export function discardLocalAgentWorktree(runId: string, pin: DiscardPin) {
+  return discardRequest({ runId, ...pin });
+}
+
+export function useDiscardConfirmation(run?: LocalAgentRunSnapshot) {
+  const [value, setValue] = React.useState<{ key: string; pin?: DiscardPin; error?: string }>();
+  const key = JSON.stringify([run?.runId, run?.turns, run?.worktree?.directoryIdentity, run?.worktree?.status, run?.phase]);
+  const current = value?.key === key ? value : undefined;
+  const cancel = () => setValue(undefined);
+  const prepare = async () => {
+    if (!run?.turns) return;
+    const pending = { key };
+    setValue(pending);
+    const response = await discardRequest({ previewRunId: run.runId, turn: run.turns });
+    const pin = response.ok && response.pin;
+    setValue(old => old !== pending ? old : pin && pin.turn === run.turns && /^[0-9a-f]{64}$/.test(pin.token)
+      ? { key, pin } : { key, error: response.ok ? 'selection_stale' : response.error });
+  };
+  return { prepare, cancel, pin: current?.pin, error: current?.error, preparing: !!current && !current.pin && !current.error };
 }
 
 type WorktreeError = { ok: false; error: string };
@@ -880,7 +908,7 @@ export function useLocalAgentRuns(sessionId?: string): {
   error?: string;
   refresh: () => void;
   cancelRun: (runId: string, turn: number) => Promise<boolean>;
-  deleteRun: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; error: string }>;
+  deleteRun: (runId: string, options?: { discardWorktree?: boolean; pin?: DiscardPin; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; error: string }>;
 } {
   const channel = React.useMemo(() => getListChannel(sessionId), [sessionId]);
   const snapshot = React.useSyncExternalStore(channel.subscribe, channel.getSnapshot, channel.getSnapshot);
@@ -890,7 +918,7 @@ export function useLocalAgentRuns(sessionId?: string): {
     if (ok) channel.refresh();
     return ok;
   }, [channel]);
-  const deleteRun = React.useCallback(async (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => {
+  const deleteRun = React.useCallback(async (runId: string, options?: { discardWorktree?: boolean; pin?: DiscardPin; onlySettled?: boolean }) => {
     const result = await deleteLocalAgentRun(runId, options);
     if (result.ok) channel.refresh();
     return result;

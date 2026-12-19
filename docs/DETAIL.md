@@ -87,6 +87,23 @@ Open **Dispatch Center → Work style → Default mode for new sessions**:
 4. **Review the diffs:** Each diff shows net changes against that task's starting point. Leave line comments (for example, *"If refresh fails, pending requests must also finish."*) and continue with the original agent when supported. Because worktrees are isolated, the test branch may fail until combined with the fix.
 5. **Merge changes:** In **Worktrees → Batch merge**, select the repository, local target branch, and both tasks (selection starts empty). Click **Review merge**, verify files and optional commit message, then confirm. For a single task, click **Merge** on its card.
 
+### Deliver one request in chat
+
+Use one short, unique `delivery_group` title (up to 100 characters) per request within a session when delegating worktree edits. To include existing tasks, open **Group tasks** below the conversation, select related worktrees and give the group a title. You can also review a selection once without saving a group. Confirm each repository separately.
+
+- **Continue in place** reuses the run and checkout. If no native thread ID exists, the worker receives task history and a summary of edits against its starting point. **Transfer with edits** opens handoff with worktree transfer selected. Confirm the receiving agent supports isolated writes.
+- Expand a group to preflight completed work. **Continue delivery** or **Ask main assistant** sends scoped run references back to the original conversation for follow-up and conflict resolution. This does not authorize publishing or deleting work.
+- **Verify together** requires separate confirmation. A local agent checks the combined candidate in its own checkout and reports the results. This can incur model costs. Verify again if the candidate or target changes.
+- **Review combined changes** shows the final net patch. Review large patches individually. Confirm the local branch to publish one squash commit. An interrupted member, conflict or changed group requires another review.
+- Discard permanently deletes the checkout, including ignored and untracked files, and the worktree branch. A stale turn, changed files, a busy checkout or incomplete inspection prevents deletion. For `local_agent_worktree`, use `preflight` to check a batch without publishing. The first `discard` returns pinned members. Repeat with those exact `members` only after explicit user confirmation.
+
+**Conflict evidence and delivery history**
+
+- A previously detected conflict stays visible during unrelated work. Changes to affected tasks require a fresh check. Publication always rechecks current snapshots and group membership under the repository lock.
+- A confirmed group appears as one delivery per batch. Open its changes, verification report or task history after cleanup. Test counts appear only when explicitly reported as structured counts by the worker.
+- With automatic cleanup enabled or explicit confirmation, Octopus independently checks the verification checkout. Reclamation requires a completed report, matching source turns, parent and candidate tree, and no additional commits or local files. Uncertain checkouts are retained with a reason. Reports remain available.
+- The owning assistant receives a compact update at its next natural step. Review, verification and manual publication do not wake the model to synchronize status.
+
 ### Write Policies, Uncommitted Baseline & Merge Scope
 
 - **Isolated worktrees are the default for edits.** `scout` and `code-review` default to read-only. Read-only and planning sessions narrow standard delegation to read-only.

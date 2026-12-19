@@ -167,6 +167,7 @@ export async function forceRemoveRunWorktree(storage: Storage, run: LocalAgentRu
   forgotten: (id: string) => boolean): Promise<{ removed: boolean }> {
   const { stateDir, worktreeBaseDir, tracker } = storage;
   const { worktree: tree, runId } = run;
+  if (tree && tracker.hasWorktreeReader(runId, tree.path)) throw new Error('run_busy');
   if (!stateDir) {
     if (tree) throw new Error('storage_unavailable');
     return { removed: false };

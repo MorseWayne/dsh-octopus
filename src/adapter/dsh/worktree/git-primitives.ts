@@ -74,6 +74,7 @@ export interface WorktreeCreateOptions {
   authorizeRepo?: (repoRoot: string) => void;
   protectedRoots?: ProtectedRootOptions | undefined;
   requireNewDirectory?: boolean;
+  verificationBase?: { repo: string; commit: string; name: string };
   worktreeSyncUncommitted?: boolean;
   worktreeBaseDir?: string;
   sharedDirs?: readonly string[];

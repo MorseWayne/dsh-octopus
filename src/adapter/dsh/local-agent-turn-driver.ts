@@ -387,6 +387,7 @@ export class LocalAgentTurnDriver {
   private deliver(entry: ActiveTurn, result: LocalAgentTurnResult): void {
     if (this.closed || entry.released || !entry.owner || !this.live(entry.owner)) return;
     const { runId, turn, status, persistenceWarning } = result;
+    const run = this.tracker.get(runId, false);
     const body = result.response ?? result.error ?? '';
     const totalChars = body.length;
     const totalBytes = Buffer.byteLength(body, 'utf8');
@@ -405,6 +406,13 @@ export class LocalAgentTurnDriver {
           runId,
           turn,
           status,
+          ...(run?.deliveryGroup && { deliveryGroup: run.deliveryGroup }),
+          ...(run?.turns === turn && run.worktree && status !== 'completed' && {
+            recovery: { worktree: run.worktree.status, canResume: run.canResume,
+              ...(run.worktree.handedOffToRunId && { ownerRunId: run.worktree.handedOffToRunId }),
+              ...(run.canResume && status === 'failed' && { resume_run_id: runId }),
+              changesKnown: !!allFiles && !result.evidence?.changedFilesTruncated },
+          }),
           ...(result.pendingQuestion ? {
             needsCoordinatorReply: true,
             pendingQuestion: result.pendingQuestion,

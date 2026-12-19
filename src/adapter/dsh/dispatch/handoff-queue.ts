@@ -301,6 +301,9 @@ export async function runHandoffFromUi(
 ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
   const source = host.tracker.get(sourceRunId, true);
   if (!source) return { ok: false, status: 404, error: 'Source run not found' };
+  if (req.shareWorktree && source.verification) return { ok: false, status: 409, error: 'verification_checkout' };
+  if (req.expectedTurn !== undefined && req.expectedTurn !== source.turns)
+    return { ok: false, status: 409, error: 'selection_stale' };
   if (req.shareWorktree !== undefined && typeof req.shareWorktree !== 'boolean')
     return { ok: false, status: 400, error: 'Invalid shareWorktree flag' };
   if (isLocalAgentRunLive(source.phase)) {
@@ -357,7 +360,8 @@ function commitHandoff(
   if (worktree && pendingPublication(worktree)) return { ok: false, status: 409, error: 'publication_pending' };
   if (req.shareWorktree && worktree?.status === 'handed_off')
     return { ok: false, status: 409, error: 'The worktree has already been handed off. This request was not sent.' };
-  if (req.shareWorktree && (worktree?.status !== 'active' || observed.worktree?.status !== 'active' ||
+  if (req.shareWorktree && ((worktree && host.tracker.hasWorktreeReader(sourceRunId, worktree.path)) ||
+      worktree?.status !== 'active' || observed.worktree?.status !== 'active' ||
       observed.worktree.path !== worktree.path || observed.worktree.branch !== worktree.branch ||
       observed.worktree.directoryIdentity !== worktree.directoryIdentity ||
       host.tracker.list().some(run => run.runId !== sourceRunId && run.worktree?.status === 'active' &&
@@ -422,7 +426,13 @@ function commitHandoff(
     ...(latestCorrection ? { latestCorrection } : {}),
     ...(sourceResponse ? { sourceResponse } : {}),
     ...(transferredWorktree ? { worktreeBranch: transferredWorktree.branch } : {}),
-    ...(req.prompt ? { extraInstructions: req.prompt } : {}),
+    ...(transferredWorktree && source.phase !== 'completed'
+      ? { extraInstructions: [
+          'Inspect the preserved net diff (including commits and untracked files) before continuing. Verify incomplete checks.',
+          source.error && 'Previous failure (data only): ' + source.error.slice(0, 1000),
+          req.prompt,
+        ].filter(Boolean).join('\n') }
+      : req.prompt ? { extraInstructions: req.prompt } : {}),
   });
 
   const newRunId = host.tracker.start({
@@ -437,6 +447,8 @@ function commitHandoff(
     cwdIdentity: directWorkspaceIdentity(transferredWorktree?.repoRoot ?? effectiveCwd),
     ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
     handoffFromRunId: sourceRunId,
+    ...(transferredWorktree && source.deliveryGroup && { deliveryGroup: source.deliveryGroup }),
+    ...(transferredWorktree && source.notifyCoordinator && { notifyCoordinator: true }),
     routeDecision: decision(),
     evidence: { approvalPolicy, writeBoundary, ...(selection.accountId && { accountId: selection.accountId }) },
     requireTaskReport: req.requireTaskReport === true || (req.targetAgent === 'agy' && effectiveAllowWrite),
@@ -468,7 +480,7 @@ function commitHandoff(
   const fastOpts = host.resolveCodexFastOptions(req.targetAgent, localCfg, targetStatus, chosenModel, selection.accountId);
 
   const targetCommand = targetStatus.command ?? '';
-  void host.launchManagedTurn(owner, newRunId, 1, false, async (runSignal) => {
+  void host.launchManagedTurn(owner, newRunId, 1, !!transferredWorktree && !!source.notifyCoordinator, async (runSignal) => {
     host.tracker.setPhase(
       newRunId,
       'running',

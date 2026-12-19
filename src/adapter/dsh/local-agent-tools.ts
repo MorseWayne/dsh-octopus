@@ -1,3 +1,7 @@
+import { deliveryMember } from '../../core/delivery.ts';
+import { deliveryDiff } from './delivery-publication.ts';
+import { handleDelivery } from './dispatch/delivery.ts';
+import { verificationBase } from './manual-merge.ts';
 import { captureRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { resolveRoutingConfig } from '../../core/routing-policy.ts';
 import { coordinatorPlanning, type sessionMode } from './coordinator-preset.ts';
@@ -1193,6 +1197,12 @@ export class LocalAgentTools {
       let recreated: LocalAgentWorktreeInfo | undefined;
       let opened: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>> | undefined;
       try {
+        if (options.expectedTurn !== undefined && options.expectedTurn !== run.turns)
+          return { ok: false as const, status: 409, error: 'selection_stale' };
+        if (run.worktree && this.tracker.hasWorktreeReader(runId, run.worktree.path))
+          return { ok: false as const, status: 409, error: 'run_busy' };
+        if (options.expectedTurn && run.queuedPrompts?.length && !queuedItemId)
+          return { ok: false as const, status: 409, error: 'run_busy' };
         const blocker = resumeBlocker(run);
         if (blocker) return { ok: false as const, status: 400, error: blocker };
         this.driver.checkAdmission(owner, runId);
@@ -1332,7 +1342,7 @@ export class LocalAgentTools {
     const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
     const started = await this.startResumedTurn(runId, owner, prompt, options, {
       ...(queuedItemId ? { queuedItemId } : {}),
-      ...(notify ? { notify: true } : {}),
+      ...((notify ?? (existing.notifyCoordinator && (existing.deliveryGroup || options?.expectedTurn))) ? { notify: true } : {}),
     });
     return started.ok ? { ok: true, runId, turn: started.turn } : started;
   }
@@ -1657,8 +1667,10 @@ export class LocalAgentTools {
       briefs?: string[];
       contextFromRuns?: ContextRunRef[];
       inspectRunId?: string;
+      deliveryGroup?: string;
     },
-    caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal, originatingStep?: ToolStep) {
+    caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal, originatingStep?: ToolStep,
+    verification?: { base: Awaited<ReturnType<typeof verificationBase>>; metadata: NonNullable<LocalAgentRunSnapshot['verification']> }) {
     const inspectRunId = args.inspectRunId;
     let inspectedTarget: Awaited<ReturnType<typeof resolveInspectedWorktree>> | undefined;
     let routeArgs = args;
@@ -1782,9 +1794,30 @@ export class LocalAgentTools {
       this.driver.checkAdmission(caller);
       if (caller && callId && this.tracker.admittedCall(String(caller.id), callId))
         throw new PreparationRefused('This local turn was already admitted. Read the retained result.');
+      if (verification && caller) {
+        const runs = this.tracker.list(String(caller.id));
+        if (runs.some(r => r.verification?.group === verification.metadata.group && isLocalAgentRunLive(r.phase)) ||
+            !verification.metadata.sources.every(id => runs.some(r => r.runId === id &&
+              r.deliveryGroup === verification.metadata.group && r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase))))
+          throw new PreparationRefused('selection_stale');
+      }
+      if (inspectRunId && inspectedTarget) {
+        await this.maintenance.awaitReaderAdmission(inspectedTarget.worktree.repoRoot, signal);
+        signal.throwIfAborted();
+        assertPolicy();
+        this.driver.checkAdmission(caller);
+        const current = this.tracker.get(inspectRunId, false);
+        if (current?.worktree?.status !== 'active' || current.worktree.directoryIdentity !== inspectedTarget.worktree.directoryIdentity ||
+            current.worktree.path !== baseCwd || !this.maintenance.acceptingReaders(current.worktree.repoRoot))
+          throw new PreparationRefused('Inspected worktree changed or is in use.');
+      }
       runId = this.tracker.start({
         ...(caller ? { sessionId: String(caller.id) } : {}),
         ...(callId ? { callId } : {}),
+        ...(requestedWorktree && args.deliveryGroup && { deliveryGroup: args.deliveryGroup }),
+        ...(inspectRunId && { inspectsRunId: inspectRunId }),
+        ...(verification && { verification: verification.metadata }),
+        ...(callId && runInBackground && { notifyCoordinator: true }),
         requireTaskReport: args.requireTaskReport === true || (finalAgent === 'agy' && initialAllowWrite),
         background: runInBackground,
         category: cat.id,
@@ -1844,6 +1877,7 @@ export class LocalAgentTools {
         try {
           worktreeInfo = await createLocalAgentWorktree(baseCwd, runId, {
             ...this.worktreeCreateOptions(localCfg),
+            ...(verification && { verificationBase: verification.base, worktreeSyncUncommitted: false, requireNewDirectory: true }),
             authorizeRepo: root => {
               runSignal.throwIfAborted();
               assertPolicy();
@@ -2022,6 +2056,39 @@ export class LocalAgentTools {
 
   routeActions(): LocalAgentRouteActions {
     return buildLocalAgentRouteActions({
+      delivery: async (input, signal) => {
+        try {
+          if (input.action === 'diff') {
+            if (!this.worktreeBaseDir) throw new Error('storage_unavailable');
+            return await deliveryDiff(this.manualHost(this.worktreeBaseDir, signal), input);
+          }
+          return await handleDelivery(input, {
+            tracker: this.tracker,
+            owner: () => {
+              const owner = this.ctx.agents?.get(SessionId(input.sessionId));
+              return owner && this.access.root(owner) ? owner : undefined;
+            },
+            verify: async (request, runs, owner) => {
+              if (!this.worktreeBaseDir) throw new Error('target_write_denied');
+              const first = runs[0]!;
+              this.checkParent(owner, 'worktree', first.worktree!.repoRoot);
+              const base = await verificationBase(this.manualHost(this.worktreeBaseDir, signal),
+                runs.map(deliveryMember), request.targetRef, request.tree, request.head);
+              const metadata = { group: first.deliveryGroup!, targetRef: request.targetRef, tree: request.tree,
+                head: request.head, sources: runs.map(r => r.runId), sourceTurns: runs.map(r => r.turns!),
+                repoId: base.repoId, candidateCommit: base.commit };
+              const receipt = await this.startPreparedTurn('workbench', {
+                cwd: base.repo, category: first.category, worktree: true, writeMode: 'worktree', requiresShell: true,
+                requireTaskReport: true, description: 'Integration check · ' + first.deliveryGroup,
+                prompt: 'Verify the combined candidate in this isolated checkout. Run relevant project tests. Do not edit source, commit or push. Report exact checks and outcomes. If a test runner gives exact counts, include optional tests: {passed, failed, skipped} as integers in your final task-report JSON. Omit counts when unknown. Use partial or blocked if any checks fail or cannot run.',
+              }, owner, undefined, true, signal, undefined, { base, metadata });
+              return receipt.runId as string;
+            },
+          });
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : 'delivery_unavailable' };
+        }
+      },
       tracker: this.tracker,
       adapterRegistry: this.adapterRegistry,
       lifetimeSignal: this.lifetime.signal,
@@ -2036,7 +2103,7 @@ export class LocalAgentTools {
       queueActionFromUi: (runId, req) => this.queueActionFromUi(runId, req),
       handoffRunFromUi: (runId, req, request) => this.handoffRunFromUi(runId, req, request),
       manualHost: (baseDir, signal) => this.manualHost(baseDir, signal),
-      discardWorktreeForRun: runId => this.discardWorktreeForRun(runId),
+      discardWorktreeForRun: (runId, turn, token) => this.maintenance.discardWorktreeForRun(runId, turn, token),
       inspectWorktrees: () => this.inspectWorktrees(),
       recoverCheckouts: runId => this.recoverCheckouts(runId),
       reconcileWorktrees: options => this.reconcileWorktrees(options),
@@ -2123,11 +2190,11 @@ export class LocalAgentTools {
       signal?: AbortSignal;
     } = {},
   ) {
-    return this.maintenance.reviewWorktrees(owner, action, members, page);
-  }
-
-  private discardWorktreeForRun(runId: string) {
-    return this.maintenance.discardWorktreeForRun(runId);
+    const review = () => this.maintenance.reviewWorktrees(owner, action, members, page);
+    if (members.length === 1 && ['inspect', 'diff', 'file_diff'].includes(action) &&
+        this.tracker.get(members[0]!.runId, false)?.sessionId === owner.id)
+      return this.withWorktreeWrite(members[0]!.runId, review);
+    return review();
   }
 
   activeAgents(mode: 'all' | 'automatic' = 'all'): LocalAgentId[] {

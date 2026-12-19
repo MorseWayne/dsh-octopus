@@ -83,7 +83,7 @@ export function manualMergeBlockCopy(
 
 // Only a preliminary filter. Ownership, repository identity and permissions come from targets.
 export function manualMember(run: Run): ManualMember | undefined {
-  if (!hasPendingWorktree(run) || run.phase !== 'completed' || run.readOnly !== false || !run.sessionId?.trim() ||
+  if (!hasPendingWorktree(run) || run.verification || run.returnedFromRunId || run.phase !== 'completed' || run.readOnly !== false || !run.sessionId?.trim() ||
       !run.turns || !Number.isSafeInteger(run.turns) || run.turns < 1 || run.queuedPrompts?.length ||
       run.receipt?.source !== 'worker' || run.receipt.policyDenials || !['answer', 'report'].includes(run.receipt.delivery) ||
       (run.evidence && run.evidence.writeBoundary !== 'worktree')) return;
@@ -102,7 +102,7 @@ export function sameReviewTree(a: Tree | undefined, b: Tree | undefined) {
 
 export function revision(run: Run) {
   const w = run.worktree;
-  return JSON.stringify([manualMember(run), run.updatedAt, w?.status, w?.branch, w?.repoRoot, w?.path, w?.directoryIdentity, w?.baseBranch,
+  return JSON.stringify([manualMember(run), run.deliveryGroup, run.updatedAt, w?.status, w?.branch, w?.repoRoot, w?.path, w?.directoryIdentity, w?.baseBranch,
     w?.baseCommit, w?.baselineCommit, w?.agentMerge?.batchId, w?.agentMerge?.snapshot, run.evidence?.changedFiles]);
 }
 
@@ -123,14 +123,14 @@ export function historySummary(tree: Tree | undefined, t: Translate) {
   return { badge, detail, status: pendingPublication(tree) ? 'needs_attention' : tree.status };
 }
 
-const actions = new Map<string, 'merge' | 'discard'>();
+const actions = new Map<string, 'merge' | 'discard' | 'resume'>();
 const listeners = new Set<() => void>();
 export function subscribeWorktreeAction(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 export function getActiveWorktreeAction(id: string) { return actions.get(id); }
-export function tryAcquireWorktreeAction(id: string, action: 'merge' | 'discard') {
+export function tryAcquireWorktreeAction(id: string, action: 'merge' | 'discard' | 'resume') {
   if (!id || actions.has(id)) return false;
   actions.set(id, action);
   listeners.forEach(f => f());

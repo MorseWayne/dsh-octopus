@@ -131,6 +131,7 @@ async function verifyIntegrationCheckout(info: LocalAgentWorktreeInfo, target = 
 
 /** A decision is valid only for this source, destination and pair of checkouts. */
 export class MergeDecisionRequired extends Error {
+  sourceIndices?: number[];
   readonly outcome: 'diverged' | 'conflict';
   readonly paths: string[];
   readonly snapshot: string;
@@ -541,6 +542,8 @@ export async function withManualCandidate<T>(
     main: string; commit: string; tree: string; paths: string[]; snapshots: string[];
     sources: Pick<ManualProof, 'head' | 'tree' | 'index' | 'adminId' | 'seal'>[];
     destination: Awaited<ReturnType<typeof targetCheckout>>; common: string;
+    review(): Promise<{ diff: string } | { diffOmitted: true }>;
+    stats(): Promise<{ additions: number; deletions: number } | undefined>;
     persist(): Promise<void>;
   }) => Promise<T>) {
   if (!members.length) throw new Error('empty_selection');
@@ -561,14 +564,22 @@ export async function withManualCandidate<T>(
 
     const git = (args: string[]) => workspaceGit(repo, args, opts.env).then(r => r.stdout.trim());
     for (const [i, member] of members.entries()) {
-      const plan = await reviewPlan(member.worktree, opts, sources[i]!);
+      const plan = await reviewPlan(member.worktree, opts, sources[i]!).catch(error => {
+        if (error instanceof MergeDecisionRequired) error.sourceIndices = [i];
+        throw error;
+      });
       if (plan.external) throw new Error('already_merged');
       let tree = plan.mergedTree;
       if (candidate !== main) {
         const patch = await git([...snapshotAuthor, 'commit-tree', tree, '-p', main, '-m', 'Selected worktree']);
         const merged = await mergeTrees(repo, main, candidate, patch, opts);
-        if (merged.conflicted) throw new MergeDecisionRequired('conflict',
-          merged.conflicts, sources[i]!.snapshot, sources[i]!.common);
+        if (merged.conflicted) {
+          const error = new MergeDecisionRequired('conflict', merged.conflicts, sources[i]!.snapshot, sources[i]!.common);
+          const paths = new Set(merged.conflicts);
+          error.sourceIndices = sources.slice(0, i + 1).flatMap((s, j) =>
+            j === i || s.changedPaths.some(p => paths.has(p)) ? [j] : []);
+          throw error;
+        }
         tree = merged.tree;
       }
       candidate = await git([...snapshotAuthor, 'commit-tree', tree, '-p', main, '-m',
@@ -592,6 +603,18 @@ export async function withManualCandidate<T>(
     return accept({ main, commit: candidate, tree: await git(['rev-parse', candidate + '^{tree}']), paths, common: first.common, destination: first.destination,
       snapshots: sources.map(s => s.snapshot),
       sources: sources.map(({ head, tree, index, adminId }) => ({ head, tree, index, adminId })),
+      review: () => readCombinedPatch(repo, main, candidate, opts.env),
+      async stats() {
+        const raw = await git([...REVIEW_DIFF_FLAGS, '--numstat', '-z', main, candidate]);
+        let additions = 0, deletions = 0;
+        for (const row of raw.split('\0').filter(Boolean)) {
+          const match = /^(\d+)\t(\d+)\t/.exec(row);
+          if (!match) return; // Binary changes have no line counts.
+          additions += Number(match[1]);
+          deletions += Number(match[2]);
+        }
+        return { additions, deletions };
+      },
       persist: () => importCandidate(repo, opts.env, main, candidate, signal) });
   });
 }
@@ -824,7 +847,7 @@ export function removeManualWorktree(info: LocalAgentWorktreeInfo, baseDir: stri
 }
 
 // Reserve the source and target refs together before moving the checkout.
-async function reserveCleanup(info: LocalAgentWorktreeInfo, proof: ManualProof, commit: string, remove: (finish: () => Promise<void>, locked: () => void) => Promise<void>) {
+async function reserveCleanup(info: LocalAgentWorktreeInfo, proof: Pick<ManualProof, 'targetRef' | 'head'>, commit: string, remove: (finish: () => Promise<void>, locked: () => void) => Promise<void>) {
   const transaction = execFileAsync('git', ['-c', 'core.hooksPath=' + devNull, 'update-ref', '--stdin'], {
     cwd: info.repoRoot, timeout: GIT_TIMEOUT_MS * 2, windowsHide: true,
   });
@@ -869,5 +892,66 @@ export async function removeIntegratedWorktree(info: LocalAgentWorktreeInfo, bas
     await runGit(info.repoRoot, ['worktree', 'remove', info.path]);
     await assertSoleBranchCheckout(info.repoRoot, info.branch, null);
     await runGit(info.repoRoot, ['update-ref', '-d', ref, head]);
+  });
+}
+
+// The private preflight and the published history share the same size and renderer limits.
+export async function readCombinedPatch(repo: string, parent: string, commit: string, env = process.env) {
+  try {
+    if (!isMergeOid(parent) || !isMergeOid(commit)) throw new Error('invalid_commit');
+    const bytes = await runGitBuffer(repo, [...workspaceGitFlags, ...REVIEW_DIFF_FLAGS, parent, commit],
+      GIT_TIMEOUT_MS, { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' });
+    if (bytes.length > 512 * 1024 || !isUtf8(bytes) || bytes.includes(0)) return { diffOmitted: true as const };
+    const diff = bytes.toString();
+    if (diff.split('\n', 10_001).length > 10_000) return { diffOmitted: true as const };
+    return { diff };
+  } catch { return { diffOmitted: true as const }; }
+}
+
+// Only a host-created verification commit can use this proof. The final squash
+// and the candidate must both be direct children of the reviewed parent.
+export function removeVerificationCheckout(info: LocalAgentWorktreeInfo, baseDir: string,
+    expected: { targetRef: string; head: string; tree: string; commit: string; candidate: string },
+    check: CleanupCheck, authorize: () => void, onRemoved: () => void) {
+  return withWorktreePathLock(info.path, async () => {
+    const { head, tree, candidate, commit, targetRef: target } = expected;
+    if (!info.directoryIdentity || dirname(info.path) !== resolve(baseDir) ||
+        !isStrictPhysicalChild(baseDir, info.path) || info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path) ||
+        info.status !== 'active' || info.agentMerge || info.baselineCommit || info.baseCommit !== candidate ||
+        targetRef(info.baseBranch) !== target || ![head, tree, candidate, commit].every(isMergeOid))
+      throw new Error('checkout_changed');
+    const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' };
+    const validate = async () => {
+      assertCleanupAllowed(baseDir, info.path);
+      const actual = await verifyIntegrationCheckout(info, target);
+      if (actual.head !== candidate || actual.main !== commit || actual.headTree !== tree ||
+          actual.targetTree !== tree || directoryIdentity(info.path) !== info.directoryIdentity) throw new Error('source_changed');
+      for (const id of new Set([candidate, commit])) {
+        const line = (await workspaceGit(info.repoRoot, ['rev-list', '--parents', '-1', id], env)).stdout.trim();
+        if (line !== id + ' ' + head) throw new Error('source_changed');
+      }
+      await assertResolverGitConfig(info.path);
+      const extra = await assertOrdinaryIndex(info.path, env, 'all');
+      if (extra.some(p => !isSetupLink(info, p)) || (await workspaceGit(info.path, ['--no-optional-locks',
+        '-c', 'core.trustctime=true', '-c', 'core.checkStat=default', 'status', '--porcelain', '-uall'], env)).stdout)
+        throw new Error('checkout_has_local_files');
+      await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
+    };
+    await check();
+    await validate();
+    await reserveCleanup(info, { targetRef: target, head: candidate }, commit, async (finish, locked) => {
+      await validate();
+      await check();
+      locked();
+      authorize();
+      await workspaceGit(info.repoRoot, ['worktree', 'remove', info.path], env);
+      try {
+        await assertSoleBranchCheckout(info.repoRoot, info.branch, null);
+        locked();
+        authorize();
+        await finish();
+      } catch { throw new CleanupIncomplete('cleanup_branch_pending'); }
+      try { onRemoved(); } catch { throw new CleanupIncomplete('cleanup_receipt_pending'); }
+    });
   });
 }

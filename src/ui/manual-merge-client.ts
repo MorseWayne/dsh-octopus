@@ -28,6 +28,7 @@ export async function sendManual(input: ManualMergeRequest, signal?: AbortSignal
       if (typeof body.error !== 'string' || !body.error.trim())
         return 'batchId' in body || 'plannedCommit' in body ? { ok: false, error: 'invalid_receipt_response' } : invalid;
       const failure: Failure = { ok: false, error: body.error,
+        ...(Array.isArray(body.affectedRuns) && { affectedRuns: body.affectedRuns.filter(id => typeof id === 'string') }),
         ...(Array.isArray(body.paths) && { paths: body.paths.filter(p => typeof p === 'string') }) };
       if ('batchId' in body || 'plannedCommit' in body || body.error === 'publication_unconfirmed') {
         if (input.action !== 'commit' || body.error !== 'publication_unconfirmed' || !validBatch(body.batchId) ||
@@ -51,11 +52,16 @@ export async function sendManual(input: ManualMergeRequest, signal?: AbortSignal
         (target.preferred === undefined || target.refs.includes(target.preferred)))) return body;
     if (body.action === 'preflight' && input.action === 'preflight') {
       const p = body.plan;
-      if (p?.targetRef === input.targetRef && isMergeOid(p.targetCommit) && p.strategy === 'squash' &&
+      if ((body.diff === undefined || typeof body.diff === 'string') &&
+          (body.candidateTree === undefined || isMergeOid(body.candidateTree)) &&
+          p?.deliveryGroup === input.deliveryGroup && p?.targetRef === input.targetRef && isMergeOid(p.targetCommit) && p.strategy === 'squash' &&
           p.commitMessage === input.commitMessage && matches(p.members) && p.members.every(m => validPin(m.snapshot)) &&
           typeof body.autoCleanup === 'boolean' && Array.isArray(body.paths) && body.paths.length &&
           body.paths.every(path => typeof path === 'string')) return body;
     }
+    if ('checks' in body && (!Array.isArray(body.checks) || body.checks.some(c => !c || typeof c.runId !== 'string' ||
+        !Number.isSafeInteger(c.turn) || typeof c.reported !== 'boolean' || !['removed','retained','partial'].includes(c.status) ||
+        (c.reason !== undefined && typeof c.reason !== 'string')))) return invalid;
     if ('items' in body && isMergeOid(body.commit) && validBatch(body.batchId) &&
         ((input.action === 'commit' && body.commit !== input.targetCommit && body.commit.length === input.targetCommit.length) || (input.action === 'cleanup' && body.batchId === input.batchId && body.commit === input.commit)) &&
         matches(body.items) && body.items.every(i => (i.status === 'retained' || i.status === 'removed' || i.status === 'partial') &&
@@ -128,8 +134,11 @@ interface FlowState {
   remaining?: ManualCleanupItem[];
   partial?: ManualCleanupItem[];
 }
+export type DeliveryReview = { name: string; ref: string; tree: string | undefined; head: string; reported: boolean };
+
 export class ManualFlow {
   readonly members: ManualMember[];
+  readonly delivery: DeliveryReview | undefined;
   runs: Run[];
   private repoId = '';
   private state: FlowState;
@@ -138,7 +147,8 @@ export class ManualFlow {
   private invalidated = false;
   private submitted: PendingMerge | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
-  constructor(runs: Run[], targetRef = '', pending = runs.map(pendingFor).find(Boolean)) {
+  constructor(runs: Run[], targetRef = '', pending = runs.map(pendingFor).find(Boolean), delivery?: DeliveryReview) {
+    this.delivery = delivery;
     this.runs = runs;
     this.submitted = pending;
     this.members = pending ? pending.members.map(({ runId, turn, sessionId }) => ({ runId, turn, sessionId }))
@@ -205,7 +215,7 @@ export class ManualFlow {
       return;
     }
     const controller = this.request = new AbortController();
-    const ready = await sendManual({ action: 'preflight', members: this.members, strategy: 'squash', targetRef,
+    const ready = await sendManual({ action: 'preflight', includeDiff: true, ...(this.delivery && { deliveryGroup: this.delivery.name }), members: this.members, strategy: 'squash', targetRef,
       ...(message.trim() && { commitMessage: message.trim() }) }, controller.signal);
     if (controller.signal.aborted) return;
     if (!ready.ok) return this.fail(ready);
@@ -311,7 +321,8 @@ export class ManualFlow {
       items.push({ ...this.members[i]!, status: r.cleanup, ...(r.cleanupReason && { reason: r.cleanupReason }) });
     }
     replacePending(sent);
-    this.accept({ ok: true, action: 'commit', batchId, commit, items }, sent.autoCleanup);
+    const checks = matched[0]?.worktree?.agentMerge?.manual?.delivery?.checks;
+    this.accept({ ok: true, action: 'commit', batchId, commit, items, ...(checks && { checks }) }, sent.autoCleanup);
   }
 
   async recheck() {

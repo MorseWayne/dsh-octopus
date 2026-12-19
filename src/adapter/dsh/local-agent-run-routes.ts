@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { NativeCleanupSummary } from '../../core/agent-sessions.ts';
 import { z } from 'zod';
-import { sameOrigin } from './account-route.ts';
+import { DELIVERY_PATH, type DeliveryRequest, type DeliveryResponse } from '../../core/delivery.ts';
+import { accountRoute, sameOrigin } from './account-route.ts';
 import { sessionsRoute, type ManageSessions } from './agent-sessions.ts';
 import { focuses, workloads } from '../../core/reviewed-routing.ts';
 import type { Context } from '@deepseek-ai/cordis';
@@ -24,6 +25,7 @@ import {
   LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
   validateLocalAgentImages,
   type LocalAgentImageAttachment,
+  type DiscardPin,
   type LocalAgentDetailPatch,
   type LocalAgentRunSnapshot,
   type LocalAgentTranscriptItem,
@@ -236,6 +238,7 @@ function getTrackerSseHub(tracker: RunRouteTracker): TrackerSseHub {
 }
 
 export interface LocalAgentResumeOptions {
+  expectedTurn?: number;
   images?: LocalAgentImageAttachment[];
   readPaths?: string[];
   requireTaskReport?: boolean;
@@ -262,6 +265,7 @@ export interface LocalAgentQueueRequest {
 }
 
 export interface LocalAgentHandoffRequest {
+  expectedTurn?: number;
   requireTaskReport?: boolean;
   accountId?: string;
   targetAgent: LocalAgentId;
@@ -273,9 +277,10 @@ export interface LocalAgentHandoffRequest {
 }
 
 export interface LocalAgentRouteActions {
+  delivery?: (input: DeliveryRequest, signal: AbortSignal) => Promise<DeliveryResponse>;
   sessions?: ManageSessions;
   allowFollowUp?: (runId: string, request: Request, path: string) => boolean;
-  delete?: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string; nativeCleanup?: NativeCleanupSummary } | { ok: false; status: number; error: string }>;
+  delete?: (runId: string, options?: { discardWorktree?: boolean; pin?: DiscardPin; onlySettled?: boolean }) => Promise<{ ok: true; runId: string; nativeCleanup?: NativeCleanupSummary } | { ok: false; status: number; error: string }>;
   start?: (req: LocalAgentStartRequest, request?: Request) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   preview?: (req: LocalAgentPreviewRequest, request?: Request) => Promise<
     | { ok: true; selection: LocalAgentPreviewSelection }
@@ -287,7 +292,7 @@ export interface LocalAgentRouteActions {
   fileDiff?: (runId: string, path: string, options: { force: boolean }) => Promise<{ ok: true; diff: LocalAgentFileDiffResponse } | { ok: false; status: number; error: string }>;
   diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
   manualMerge?: (input: ManualMergeRequest, signal?: AbortSignal) => Promise<ManualMergeResult>;
-  discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
+  discard?: (runId: string, turn?: number, token?: string) => Promise<{ ok: true; pin?: DiscardPin; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
   worktrees?: () => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
   reconcileWorktrees?: (options?: { runId?: string; autoClean?: boolean }) => Promise<
     | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
@@ -571,9 +576,9 @@ const policyAliases = {
   accountId: 'account_id', approvalPolicy: 'approval_policy', requireTaskReport: 'require_task_report',
 } as const;
 const policyFields = [...Object.keys(policyAliases), ...Object.values(policyAliases)];
-const resumeFields = new Set([...turnText, ...policyFields, 'images', ...Object.keys(workspaceRequirementSchema.shape)]);
+const resumeFields = new Set([...turnText, 'expectedTurn', ...policyFields, 'images', ...Object.keys(workspaceRequirementSchema.shape)]);
 const queueFields = new Set([...turnText, 'action', 'itemId', 'images', 'expectedTurn']);
-const handoffFields = new Set([...turnText, ...policyFields, 'targetAgent', 'shareWorktree']);
+const handoffFields = new Set([...turnText, 'expectedTurn', ...policyFields, 'targetAgent', 'shareWorktree']);
 
 function invalidTurn(error: string) {
   return Response.json({ ok: false, error }, { status: 400, headers: noStore });
@@ -645,7 +650,10 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         const requirements = workspaceRequirementSchema.safeParse(body);
         if (!requirements.success) return Response.json({ ok: false, error: 'invalid_workspace_requirements' }, { status: 400, headers: noStore });
         const hasRequirements = Object.keys(requirements.data).length > 0;
+        if (body.expectedTurn !== undefined && !z.number().int().positive().safeParse(body.expectedTurn).success)
+          return invalidTurn('invalid_turn');
         const options: LocalAgentResumeOptions = {
+          ...(typeof body.expectedTurn === 'number' && { expectedTurn: body.expectedTurn }),
           ...policy,
           // JSON can omit optional flags but cannot contain an explicit undefined.
           ...(hasRequirements ? { constraints: requirements.data as TaskConstraints } : {}),
@@ -754,7 +762,10 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
         const shareWorktree = body.shareWorktree === true;
         const policy = turnPolicy(body, true);
         if (policy instanceof Response) return policy;
+        if (body.expectedTurn !== undefined && !z.number().int().positive().safeParse(body.expectedTurn).success)
+          return invalidTurn('invalid_turn');
         const result = await actions.handoff(runId, {
+          ...(typeof body.expectedTurn === 'number' && { expectedTurn: body.expectedTurn }),
           targetAgent: body.targetAgent,
           ...policy,
           ...turnFields(body),
@@ -796,12 +807,32 @@ export function localAgentDiffRoute(actions: LocalAgentRouteActions) {
   };
 }
 
+export function deliveryRoute(handle: NonNullable<LocalAgentRouteActions['delivery']>) {
+  const id = z.string().min(1).max(256);
+  const refs = {
+    sessionId: id,
+    members: z.array(z.strictObject({ runId: id, turn: z.number().int().positive() })).min(1).max(MAX_MANUAL_MEMBERS),
+  };
+  const targetRef = z.string().max(4096).refine(s => s.startsWith('refs/heads/') && isLocalMergeBranch(s.slice(11)));
+  const oid = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
+  return accountRoute('/' + DELIVERY_PATH, z.discriminatedUnion('action', [
+    z.strictObject({ action: z.literal('diff'), ...refs, batchId: z.string().uuid() }),
+    z.strictObject({ action: z.literal('group'), ...refs, title: z.string().trim().min(1).max(100).regex(/^[^\x00-\x1f\x7f]+$/) }),
+    z.strictObject({ action: z.literal('coordinate'), ...refs, targetRef: targetRef.optional() }),
+    z.strictObject({ action: z.literal('verify'), ...refs, targetRef, head: oid, tree: oid }),
+  ]), async (input, request) => {
+    const result = await handle(input, request.signal);
+    return Response.json(result, { status: result.ok ? 200 : 409, headers: noStore });
+  }, { limit: 48 * 1024, allow: () => true });
+}
+
 export function manualMergeRoute(actions: LocalAgentRouteActions) {
   const id = z.string().min(1).max(256).refine(v => v.trim() === v);
   const member = z.strictObject({ runId: id, sessionId: id, turn: z.number().int().positive() });
   const members = z.array(member).min(1).max(MAX_MANUAL_MEMBERS);
   const oid = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
   const plan = {
+    deliveryGroup: z.string().min(1).max(100).optional(),
     strategy: z.literal('squash'),
     targetRef: z.string().max(4096).refine(v => v.startsWith('refs/heads/') && isLocalMergeBranch(v.slice(11))),
     commitMessage: z.string().max(500).refine(v => !!v.trim() && !v.includes('\0')).optional(),
@@ -809,7 +840,7 @@ export function manualMergeRoute(actions: LocalAgentRouteActions) {
   const schema = z.discriminatedUnion('action', [
     z.strictObject({ action: z.literal('settings'), autoCleanup: z.boolean().optional() }),
     z.strictObject({ action: z.literal('targets'), members }),
-    z.strictObject({ action: z.literal('preflight'), members, ...plan }),
+    z.strictObject({ action: z.literal('preflight'), members, includeDiff: z.boolean().optional(), ...plan }),
     z.strictObject({ action: z.literal('commit'), ...plan, targetCommit: oid,
       members: z.array(member.extend({ snapshot: z.string().regex(/^[a-f0-9]{64}$/) })).min(1).max(MAX_MANUAL_MEMBERS) }),
     z.strictObject({ action: z.literal('restore_backups'), member, commit: oid, targetRef: plan.targetRef }),
@@ -841,7 +872,7 @@ export function localAgentDeleteRoute(actions: LocalAgentRouteActions) {
     requestBody: 'buffered' as const,
     auth: 'required' as const,
     async fetch(request: Request): Promise<Response> {
-      const body = await request.json().catch(() => null) as { runId?: unknown; discardWorktree?: unknown; onlySettled?: unknown } | null;
+      const body = await request.json().catch(() => null) as { runId?: unknown; discardWorktree?: unknown; pin?: unknown; onlySettled?: unknown } | null;
       if (request.signal.aborted || request.method !== 'POST' || !body || typeof body !== 'object' || Array.isArray(body))
         return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
       const runId = textInput(body?.runId);
@@ -850,9 +881,11 @@ export function localAgentDeleteRoute(actions: LocalAgentRouteActions) {
         return Response.json({ ok: false, error: 'invalid_discard_worktree' }, { status: 400, headers: noStore });
       if (body.onlySettled !== undefined && typeof body.onlySettled !== 'boolean')
         return Response.json({ ok: false, error: 'invalid_only_settled' }, { status: 400, headers: noStore });
+      const pin = discardSchema.safeParse(body.pin);
+      if (body.discardWorktree && !pin.success) return Response.json({ ok: false, error: 'selection_stale' }, { status: 409, headers: noStore });
       if (!actions.delete) return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       try {
-        const result = await actions.delete(runId, { ...(typeof body.discardWorktree === 'boolean' ? { discardWorktree: body.discardWorktree } : {}), ...(typeof body.onlySettled === 'boolean' ? { onlySettled: body.onlySettled } : {}) });
+        const result = await actions.delete(runId, { ...(pin.success && { pin: pin.data }), ...(typeof body.discardWorktree === 'boolean' ? { discardWorktree: body.discardWorktree } : {}), ...(typeof body.onlySettled === 'boolean' ? { onlySettled: body.onlySettled } : {}) });
         return Response.json(result, { status: result.ok ? 200 : result.status, headers: noStore });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
@@ -861,9 +894,11 @@ export function localAgentDeleteRoute(actions: LocalAgentRouteActions) {
   };
 }
 
+const discardSchema = z.strictObject({ turn: z.number().int().positive(), token: z.string().regex(/^[0-9a-f]{64}$/) });
+
 function localAgentDiscardRoute(actions: LocalAgentRouteActions) {
   return {
-    path: `/${LOCAL_AGENT_DISCARD_PATH}`,
+    path: `/${LOCAL_AGENT_DISCARD_PATH}`, auth: 'required' as const,
     methods: ['POST'] as const,
     requestBody: 'buffered' as const,
     async fetch(request: Request): Promise<Response> {
@@ -871,10 +906,16 @@ function localAgentDiscardRoute(actions: LocalAgentRouteActions) {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
       try {
-        const body = await request.json() as { runId?: unknown };
-        const runId = textInput(body?.runId);
-        if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
-        const result = await actions.discard(runId);
+        const body = await request.json();
+        if (!sameOrigin(request, new URL(request.url))) return Response.json({ ok: false, error: 'forbidden' }, { status: 403, headers: noStore });
+        const parsed = z.union([
+          discardSchema.pick({ turn: true }).extend({ previewRunId: z.string().min(1) }),
+          discardSchema.extend({ runId: z.string().min(1) }),
+        ]).safeParse(body);
+        if (!parsed.success) return Response.json({ ok: false, error: 'selection_stale' }, { status: 409, headers: noStore });
+        const result = 'previewRunId' in parsed.data
+          ? await actions.discard(parsed.data.previewRunId, parsed.data.turn)
+          : await actions.discard(parsed.data.runId, parsed.data.turn, parsed.data.token);
         if (!result.ok) {
           return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
         }
@@ -1088,6 +1129,7 @@ export function installLocalAgentRunRoutes(
       ...(actions.handoff ? [localAgentHandoffRoute(actions)] : []),
       ...(actions.diff || actions.fileDiff ? [localAgentDiffRoute(actions)] : []),
       ...(actions.manualMerge ? [manualMergeRoute(actions)] : []),
+      ...(actions.delivery ? [deliveryRoute(actions.delivery)] : []),
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
       ...(actions.delete ? [localAgentDeleteRoute(actions)] : []),
       ...(actions.worktrees ? [localAgentWorktreesRoute(actions)] : []),

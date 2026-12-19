@@ -163,6 +163,7 @@ export type WorktreeStorageClassification =
   | 'orphan_dirty'
   | 'missing';
 
+export type DiscardPin = { turn: number; token: string };
 export type CleanupSelection = { id: string; token: string };
 export type WorktreeCleanupRequest = { mode: 'safe' } | { mode: 'selected'; selections: CleanupSelection[] };
 
@@ -197,6 +198,8 @@ export interface WorktreeStorageItem {
 // replacement at the same path after handoff or a previously orphaned checkout.
 export function currentStorageOwner(item: WorktreeStorageItem, runs: readonly LocalAgentRunSnapshot[]) {
   if (!item.directoryIdentity || item.classification === 'live' || item.classification === 'missing') return false;
+  if (runs.some(r => isLocalAgentRunLive(r.phase) && (r.cwd === item.path ||
+      (!!item.runId && (r.inspectsRunId === item.runId || r.verification?.sources.includes(item.runId)))))) return false;
   const owners = runs.filter(r => r.worktree?.path === item.path && r.worktree.status !== 'handed_off');
   if (!item.runId) return !owners.length && !runs.some(r => r.worktree?.path === item.path);
   const run = owners[0], tree = run?.worktree;
@@ -661,6 +664,13 @@ export interface LocalAgentRunSnapshot {
   transcript?: LocalAgentTranscriptItem[];
   queuedPrompts?: LocalAgentQueuedPrompt[];
   queuePaused?: boolean;
+  /** Session-local delivery label, shared by the original runs and their successors. */
+  deliveryGroup?: string;
+  verification?: { group: string; targetRef: string; head: string; tree: string; sources: string[]; sourceTurns?: number[]; repoId?: string; candidateCommit?: string };
+  notifyCoordinator?: boolean;
+  inspectsRunId?: string;
+  /** A successor could have edited the tree after this run's last receipt. */
+  returnedFromRunId?: string;
   handoffFromRunId?: string;
   continuationMode?: 'new_thread' | 'forked_thread' | 'resumed_thread' | 'restarted_with_history';
   fastApplied?: boolean;

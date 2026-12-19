@@ -34,7 +34,6 @@ import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import {
   cleanupWorktrees,
   commonGitDirectory,
-  discardLocalAgentWorktree,
   inspectRootMerge,
   isStrictPhysicalChild,
   reconcileLocalAgentWorktree,
@@ -48,6 +47,7 @@ import {
 import { cleanupStoredManual, manualMerge, recoverPublished, recoveryFailure } from './manual-merge.ts';
 import { mergeScope } from './manual-merge-policy.ts';
 import { coordinatorInspection, reviewBatchPage, reviewPage, reviewStatus } from './root-review-pages.ts';
+import { discardSelection } from './worktree/storage.ts';
 import { parseSmartCleanupVerdicts } from './worktree-smart-cleanup.ts';
 
 type Agent = NonNullable<ToolExecution['agent']>;
@@ -97,6 +97,19 @@ export class LocalAgentWorktreeMaintenance {
 
   constructor(deps: WorktreeMaintenanceDeps) {
     this.deps = deps;
+  }
+
+  async awaitReaderAdmission(repoRoot: string, signal: AbortSignal) {
+    // Wait for scans already in flight. The caller must verify the checkout
+    // and synchronous admission again before registering the live reader.
+    while (this.worktreeWrites.has(repoRoot)) {
+      signal.throwIfAborted();
+      await this.worktreeWrites.get(repoRoot)!.catch(() => {});
+    }
+  }
+
+  acceptingReaders(repoRoot: string) {
+    return !this.worktreeWrites.has(repoRoot) && !this.manualLocks.has(repoRoot);
   }
 
   hasManualLock(repoRoot: string): boolean {
@@ -325,7 +338,7 @@ export class LocalAgentWorktreeMaintenance {
             const live = this.deps.tracker.get(runId, false);
             if (
               !live ||
-              live.phase !== current.phase ||
+              this.deps.tracker.hasWorktreeReader(runId, expected.path) || live.phase !== current.phase ||
               live.worktree?.status !== (outcome.state === 'merged_external' ? 'merged' : 'active') ||
               live.turns !== current.turns ||
               live.worktree.directoryIdentity !== expected.directoryIdentity
@@ -808,7 +821,11 @@ export class LocalAgentWorktreeMaintenance {
             run.worktree?.status === 'active' &&
             !isLocalAgentRunLive(run.phase) &&
             !run.sessionArchived
-              ? [{ runId: run.runId, turn: run.turns ?? 1, description: run.description }]
+              ? [{ runId: run.runId, turn: run.turns ?? 1, description: run.description, phase: run.phase,
+                  deliveryGroup: run.deliveryGroup, canResume: run.canResume,
+                  changes: run.worktree.reconcileState ?? 'unknown',
+                  files: run.evidence?.changedFilesTruncated ? undefined : run.evidence?.changedFiles?.length,
+                  handoffFrom: run.handoffFromRunId, returnedFrom: run.returnedFromRunId }]
               : [],
           ),
         offset,
@@ -850,17 +867,30 @@ export class LocalAgentWorktreeMaintenance {
       for (const { run } of selected) {
         this.deps.checkParent(owner, 'workspace-write', run.worktree!.repoRoot);
       }
+      const preview = selected.every(m => m.snapshot === undefined);
+      if (!preview && (selected.some(m => !m.snapshot) || members.some(m => !m.turn)))
+        throw new PreparationRefused('Use the turn and discard pin of every selected task.');
+      const pins = [];
       const discarded: Array<{ runId: string; branch: string; status: 'discarded' }> = [];
-      for (const { run } of selected) {
-        const res = await this.discardWorktreeForRun(run.runId);
+      for (const { run, turn, snapshot } of selected) {
+        const res = await this.withWorktreeWrite(run.runId, () => {
+          current();
+          this.deps.checkParent(owner, 'workspace-write', run.worktree!.repoRoot);
+          return this.discardWorktreeForRun(run.runId, turn, snapshot);
+        });
         if (!res.ok) {
           throw new PreparationRefused(`Failed to discard worktree for ${run.runId}: ${res.error}`);
         }
+        if (res.pin) {
+          pins.push({ run_id: run.runId, turn, snapshot: res.pin.token });
+          continue;
+        }
         discarded.push({ runId: run.runId, branch: run.worktree!.branch, status: 'discarded' });
       }
-      return { discarded };
+      return preview ? { discarded, confirmationRequired: true, members: pins,
+        instruction: 'Nothing removed. Only after explicit user confirmation, repeat discard with these exact members.' } : { discarded };
     }
-    if (action === 'merge') {
+    if (action === 'merge' || action === 'preflight') {
       if (!this.deps.worktreeBaseDir) {
         throw new PreparationRefused('Managed worktree storage is unavailable.');
       }
@@ -907,8 +937,11 @@ export class LocalAgentWorktreeMaintenance {
           error: errCode,
           targetRef: resolvedTargetRef,
           ...(conflictPaths ? { conflictPaths } : {}),
+          ...(!preflight.ok && preflight.affectedRuns && { affectedRuns: preflight.affectedRuns }),
         };
       }
+      if (action === 'preflight') return { ready: true, targetRef: preflight.plan.targetRef,
+        files: preflight.paths.length, targetCommit: preflight.plan.targetCommit, candidateTree: preflight.candidateTree };
       const committed = await manualMerge(mHost, {
         action: 'commit',
         ...preflight.plan,
@@ -983,7 +1016,7 @@ export class LocalAgentWorktreeMaintenance {
     return result;
   }
 
-  async discardWorktreeForRun(runId: string) {
+  async discardWorktreeForRun(runId: string, turn?: number, token?: string) {
     const run = this.deps.tracker.get(runId, false);
     if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
     if (isLocalAgentRunLive(run.phase)) {
@@ -995,7 +1028,15 @@ export class LocalAgentWorktreeMaintenance {
       return { ok: false as const, status: 409, error: `Worktree is already ${run.worktree.status}` };
     }
     try {
-      await discardLocalAgentWorktree(run.worktree, this.deps.worktreeBaseDir);
+      const base = this.deps.worktreeBaseDir;
+      if (!base || turn !== run.turns || !turn) throw new Error('selection_stale');
+      const check = () => {
+        if (this.deps.pendingSteers.has(runId) || this.deps.steeringRuns.has(runId) ||
+            this.deps.tracker.hasOtherWorktreeOwner(runId, run.worktree!) ||
+            this.deps.tracker.hasWorktreeReader(runId, run.worktree!.path)) throw new Error('run_busy');
+      };
+      const pin = await discardSelection(run, base, () => this.deps.tracker.list(), token, check);
+      if (token === undefined) return { ok: true as const, pin: { turn, token: pin } };
       const now = Date.now();
       const updated = this.deps.tracker.updateWorktree(runId, {
         ...run.worktree,
@@ -1014,7 +1055,7 @@ export class LocalAgentWorktreeMaintenance {
       });
       return { ok: true as const, ...(updated ? { run: updated } : {}) };
     } catch (err) {
-      return { ok: false as const, status: 500, error: err instanceof Error ? err.message : String(err) };
+      return { ok: false as const, status: 409, error: err instanceof Error ? err.message : String(err) };
     }
   }
 }

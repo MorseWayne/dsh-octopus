@@ -51,7 +51,10 @@ test('inspection is independent of publication, session scoped and snapshot boun
 
   const toDiscard = await f.start('discard-run', 'discarded-by-coord.txt');
   f.finish(toDiscard.id);
-  const discardRes = await f.review('discard', { runId: toDiscard.id, turn: 1 });
+  const preview = await f.review('discard', { runId: toDiscard.id, turn: 1 });
+  assert.equal(preview.confirmationRequired, true);
+  assert.equal(f.tools.tracker.get(toDiscard.id)?.worktree?.status, 'active');
+  const discardRes = await f.review('discard', { runId: toDiscard.id, turn: 1, snapshot: preview.members[0].snapshot });
   assert.deepEqual(discardRes.discarded, [{ runId: toDiscard.id, branch: toDiscard.wt.branch, status: 'discarded' }]);
   assert.equal(f.tools.tracker.get(toDiscard.id)?.worktree?.status, 'discarded');
 });

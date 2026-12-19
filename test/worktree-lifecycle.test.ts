@@ -550,7 +550,10 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
   rmSync(join(expectedPath, 'answer.txt'));
   await tools.reconcileSingleRun(id, { autoClean: false });
   assert.equal(tracker.get(id)?.worktree?.reconcileState, 'empty');
-  assert.ok((await tools.routeActions().discard!(id)).ok);
+  const discard = tools.routeActions().discard!;
+  const preview = await discard(id, tracker.get(id)?.turns);
+  assert.ok(preview.ok && preview.pin, JSON.stringify(preview));
+  assert.ok((await discard(id, preview.pin.turn, preview.pin.token)).ok);
   const discarded = tracker.get(id)!;
   assert.equal(discarded.worktree?.status, 'discarded');
   assert.equal(discarded.worktree.reconcileState, undefined);

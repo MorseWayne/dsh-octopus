@@ -400,6 +400,12 @@ export async function createLocalAgentWorktree(
         : '源 Git 仓库根目录不可校验或位于受保护/系统目录，无法创建隔离 worktree。',
     );
   }
+  if (options.verificationBase) {
+    if (repoRoot !== options.verificationBase.repo || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(options.verificationBase.commit))
+      throw new PreparationRefused('Invalid verification checkout.');
+    baseCommit = options.verificationBase.commit;
+    baseBranch = options.verificationBase.name;
+  }
   options.authorizeRepo?.(repoRoot);
   const safeId = sanitizeWorktreeId(runId);
   const rootDir = resolve(options.worktreeBaseDir ?? join(tmpdir(), 'dsh-octopus-worktrees'));

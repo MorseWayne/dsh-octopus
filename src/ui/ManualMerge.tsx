@@ -1,10 +1,11 @@
+import { CleanupSummary } from './DeliveryHistory.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import * as React from 'react';
 import { createRoot } from 'react-dom/client';
 import type { LocalAgentRunSnapshot as Run } from '../core/local-agent-runs.ts';
 import { observeLocalAgentRunsList } from './local-agent-runs-client.ts';
 import { pendingFor, pendingMerges, subscribePending } from './pending-merge.ts';
-import { cleanupPreference, ManualFlow, mergeError } from './manual-merge-client.ts';
+import { cleanupPreference, ManualFlow, mergeError, type DeliveryReview } from './manual-merge-client.ts';
 import { getActiveWorktreeAction, manualMember, releaseWorktreeAction, revision, subscribeWorktreeAction, tryAcquireWorktreeAction } from './worktree-state.ts';
 import type { Translate } from './settings-copy.ts';
 
@@ -27,7 +28,7 @@ const manualStyles = `
   --mm-danger: var(--dsw-alias-state-error-primary, #d94848);
   --mm-mono: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
   --mm-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  width: min(540px, calc(100vw - 24px));
+  width: min(750px, calc(100vw - 24px));
   max-width: none;
   min-width: 0;
   max-height: min(760px, calc(100dvh - 32px));
@@ -742,7 +743,9 @@ export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate
       <div className="oct-merge-status" data-tone={statusTone} role="status" aria-live="polite">
         {loadingText && <div className="oct-merge-loading"><span className="oct-merge-spinner" aria-hidden="true" /><span>{loadingText}</span></div>}
         {phase === 'choose' && <span>{t(s.refs.length ? 'wtChooseBranch' : 'wtNoBranches')}</span>}
-        {phase === 'cleaned' && <div className="oct-merge-ready-head"><span className="oct-merge-status-icon"><CheckIcon /></span><span>{t('mmCleaned')}</span></div>}
+        {result?.checks?.length ? <CleanupSummary checks={result.checks} total={flow.members.length}
+          removed={flow.members.length - (remaining?.length ?? 0) - (s.partial?.length ?? 0)} t={t}/> : null}
+        {phase === 'cleaned' && !result?.checks?.length && <div className="oct-merge-ready-head"><span className="oct-merge-status-icon"><CheckIcon /></span><span>{t('mmCleaned')}</span></div>}
         {phase === 'ask' && <strong>{t('mmCleanAsk')}</strong>}
         {ready && <>
           <div className="oct-merge-ready-head">
@@ -753,6 +756,18 @@ export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate
             <summary><ChevronRightIcon /><span>{t('mmReady', { count: ready.paths.length })}</span></summary>
             <ul>{ready.paths.map(path => <li key={path}><code>{path}</code></li>)}</ul>
           </details>
+          {flow.delivery && <p role="status">{t(
+            flow.delivery.ref !== ready.plan.targetRef || flow.delivery.head !== ready.plan.targetCommit ||
+            flow.delivery.tree !== ready.candidateTree ? 'dlChanged' : flow.delivery.reported ? 'dlReported' : 'dlNoReport'
+          )}</p>}
+          {ready.diff && <details className="oct-merge-files" open>
+            <summary><ChevronRightIcon />{t('wtCombinedDiff')}</summary>
+            <pre style={{ margin: 0, maxHeight: '36dvh', overflow: 'auto', font: '13px/1.6 var(--mm-mono)' }}>
+              {ready.diff.split('\n').map((line, i) => <span key={i} style={{ display: 'block',
+                color: line.startsWith('+') ? 'var(--mm-success)' : line.startsWith('-') ? 'var(--mm-danger)' : undefined }}>{line || ' '}</span>)}
+            </pre>
+          </details>}
+          {ready.diffOmitted && <p role="status">{t('wtDiffOmitted')}</p>}
           {ready.autoCleanup && <small className="oct-merge-auto-note">{t('mmAuto')}</small>}
         </>}
       </div>
@@ -770,6 +785,7 @@ export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate
       </div>}
       {(phase === 'error' || unknown) && failure && <div className="oct-merge-alert" role="alert">
         <div className="oct-merge-alert-head"><span className="oct-merge-alert-icon"><AlertIcon /></span><span>{mergeError(failure.error, t)}</span></div>
+        {failure.affectedRuns?.map(id => <div key={id}>{flow.runs.find(r => r.runId === id)?.description ?? id}</div>)}
         {!!failure.paths?.length && <ul>{failure.paths.map(path => <li key={path}><code>{path}</code></li>)}</ul>}
       </div>}
     </main>
@@ -791,9 +807,9 @@ export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate
 let active: { flow: ManualFlow; close(): void } | undefined;
 export function closeManualMerge() { active?.close(); }
 export function openManualMerge(runs: Run[], t: Translate, targetRef = '', onChange?: () => void,
-    pending = runs.map(pendingFor).find(Boolean)) {
+    pending = runs.map(pendingFor).find(Boolean), delivery?: DeliveryReview) {
   if (active || (pending ? !pendingMerges().includes(pending) : !runs.length || runs.some(r => !manualMember(r)))) return;
-  const flow = new ManualFlow(runs, targetRef, pending);
+  const flow = new ManualFlow(runs, targetRef, pending, delivery);
   if (flow.members.some(m => getActiveWorktreeAction(m.runId))) return;
   const trigger = document.activeElement;
   const fallback = trigger?.closest('.oct-storage, .wt-tray, .wt-dock-shell, .wt-task-panel, .oct-session, .oct-dv, .oct-sessions, .dtr-tv')

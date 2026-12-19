@@ -401,7 +401,41 @@ function cleanupToken(item: WorktreeStorageItem, runs: readonly LocalAgentRunSna
   return createHash('sha256').update(JSON.stringify([digest, item.id, item.path, item.directoryIdentity, String(stat.birthtimeNs),
     item.repoRoot, item.branch, item.runId, item.sessionId, item.runTurn, item.runPhase, item.worktreeStatus,
     item.classification, item.safeToAutoClean, item.hasChanges, item.changedFilesCount, run?.worktree?.baseCommit,
-    run?.worktree?.baselineCommit, run?.worktree?.agentMerge?.batchId, run?.worktree?.mergeCommit])).digest('hex');
+    run?.worktree?.baselineCommit, run?.deliveryGroup, run?.returnedFromRunId, run?.worktree?.agentMerge?.batchId, run?.worktree?.mergeCommit])).digest('hex');
+}
+
+// A direct discard must cover the same bytes as a storage cleanup, including
+// ignored files. A review diff alone cannot authorize destructive removal.
+export async function discardSelection(run: LocalAgentRunSnapshot, baseDir: string, readRuns: () => readonly LocalAgentRunSnapshot[],
+    expected?: string, check: () => void = () => {}) {
+  const w = run.worktree;
+  if (!w?.directoryIdentity || w.status !== 'active' || !run.turns ||
+      !isStrictPhysicalChild(baseDir, w.path) || w.branch !== WORKTREE_BRANCH_PREFIX + basename(w.path))
+    throw new Error('selection_stale');
+  const id = basename(w.path);
+  const item: WorktreeStorageItem = {
+    id, dirName: id, path: w.path, branch: w.branch, repoRoot: w.repoRoot, directoryIdentity: w.directoryIdentity,
+    runId: run.runId, runPhase: run.phase, runTurn: run.turns, worktreeStatus: w.status,
+    ...(run.sessionId && { sessionId: run.sessionId }), classification: 'pending_changes',
+    hasChanges: true, safeToAutoClean: false, sizeBytes: 0, updatedAt: run.updatedAt,
+  };
+  check();
+  if (!currentStorageOwner(item, readRuns())) throw new Error('run_busy');
+  await verifyManagedWorktree(w);
+  assertCleanupAllowed(baseDir, w.path);
+  if (expected !== undefined) {
+    item.cleanupToken = expected;
+    await cleanupWorktreeEntry({ path: w.path, repoRoot: w.repoRoot, branch: w.branch }, baseDir, async () => {
+      await recheckStorageSelection(item, readRuns);
+      check();
+    });
+    return expected;
+  }
+  const { digest } = await storageInventory(w.path, await storageIndex(item));
+  check();
+  const token = digest && cleanupToken(item, readRuns(), digest);
+  if (!token) throw new Error('selection_stale');
+  return token;
 }
 
 async function recheckStorageSelection(item: WorktreeStorageItem, readRuns: () => readonly LocalAgentRunSnapshot[]) {
