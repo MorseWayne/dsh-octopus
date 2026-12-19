@@ -90,7 +90,7 @@
 ---
 
 <details>
-<summary><strong>源码链接安装（`link:$PWD`）、本地开发命令与常见快问快答</strong></summary>
+<summary><strong>源码链接安装（<code>link:$PWD</code>）、本地开发命令与常见快问快答</strong></summary>
 
 ### 从源码安装（贡献者 / 未发布标签）
 

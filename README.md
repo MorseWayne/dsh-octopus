@@ -90,7 +90,7 @@ Open **Dispatch Center → Workbench** to inspect the selected agent, tool calls
 ---
 
 <details>
-<summary><strong>Contributors, source install (`link:$PWD`), dev commands &amp; quick FAQ</strong></summary>
+<summary><strong>Contributors, source install (<code>link:$PWD</code>), dev commands &amp; quick FAQ</strong></summary>
 
 ### Install from source (unreleased tags or local development)
 
