@@ -1,6 +1,7 @@
 import { lstatSync, opendirSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { agyAccountFileOverrides } from '../agy-env.ts';
 
 export const SENSITIVE_PATH_SEGMENTS = new Set([
   '.git',
@@ -89,7 +90,6 @@ export function sessionContextRoots(stateDir?: string, hostHome = os.homedir()):
 /** Protected AGY account storage roots across default DSH home, custom DSH_HOME, stateDir, agyStorageDir, and env overrides. */
 export function agyAccountRoots(stateDir?: string, hostHome = os.homedir(), agyStorageDir?: string): string[] {
   const customDsh = process.env.DSH_HOME?.trim();
-  const customAccounts = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim();
   const roots = [
     path.join(hostHome, '.dsh', 'agy-acp'),
     path.join(hostHome, '.dsh', 'storages', 'octopus', 'agy-acp'),
@@ -103,10 +103,7 @@ export function agyAccountRoots(stateDir?: string, hostHome = os.homedir(), agyS
   if (agyStorageDir?.trim()) {
     roots.push(agyStorageDir.trim());
   }
-  if (customAccounts) {
-    const resolvedAccountsFile = path.resolve(customAccounts);
-    roots.push(path.dirname(resolvedAccountsFile));
-  }
+  for (const file of agyAccountFileOverrides()) roots.push(path.dirname(file));
   return [...new Set(roots.map(dir => path.resolve(dir)))];
 }
 
@@ -256,10 +253,8 @@ export function activeProtectedSubtreeRoots(
     const resolved = path.resolve(trimmed);
     if (entryExistsFailClosed(resolved)) active.push(resolved);
   }
-  const customAccountsFile = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim();
-  if (customAccountsFile) {
-    const resolvedFile = path.resolve(customAccountsFile);
-    if (entryExistsFailClosed(resolvedFile)) active.push(resolvedFile);
+  for (const file of agyAccountFileOverrides()) {
+    if (entryExistsFailClosed(file)) active.push(file);
   }
   return [...new Set(active.map(dir => path.resolve(dir)))];
 }

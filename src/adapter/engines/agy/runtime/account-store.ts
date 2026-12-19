@@ -34,6 +34,7 @@ import {
 } from './account-credentials.ts'
 import { replaceAuthLeaves, type AuthLeaf } from './account-auth-transaction.ts'
 import { fetchViaEnvProxy } from './env-http-fetch.ts'
+import { readAgyEnv } from '../../../agy-env.ts'
 
 const MAX_ACCOUNTS_FILE_BYTES = 128 * 1024
 const MAX_MANAGED_ACCOUNTS = 32
@@ -80,7 +81,7 @@ interface PersistedAccountsPayload {
 }
 
 export function resolveAccountStorePath(explicitPath?: string): string {
-  const candidate = explicitPath?.trim() || process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim() || ''
+  const candidate = explicitPath?.trim() || readAgyEnv('ACCOUNTS_PATH')
   if (candidate) {
     if (CONTROL_CHAR_RE.test(candidate)) throw new Error('Invalid accounts store path')
     return path.resolve(candidate)
@@ -326,7 +327,7 @@ export class AccountStore {
     try {
       resolvedFile = resolveAccountStorePath(opts.filePath)
     } catch {
-      this.log?.('invalid DSH_AGY_ACP_ACCOUNTS_PATH ignored; using default accounts path')
+      this.log?.('invalid accounts store path; using default path')
       resolvedFile = path.join(os.homedir(), '.dsh', 'agy-acp', 'accounts.json')
     }
     this.filePath = resolvedFile

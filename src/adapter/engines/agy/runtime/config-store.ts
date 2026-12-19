@@ -5,6 +5,7 @@ import path from 'node:path'
 import { sanitizePersistedConfigObject, validateConfigPatchInput } from '../../../../core/agy-config.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { PersistedConfigPatch } from '../../../../core/agy-types.ts'
+import { readAgyEnv } from '../../../agy-env.ts'
 
 const MAX_CONFIG_FILE_BYTES = 64 * 1024
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
@@ -15,7 +16,7 @@ export interface ConfigStoreOptions {
 }
 
 export function resolveConfigStorePath(explicitPath?: string): string {
-  const candidate = explicitPath?.trim() || process.env.DSH_AGY_ACP_CONFIG_PATH?.trim() || ''
+  const candidate = explicitPath?.trim() || readAgyEnv('CONFIG_PATH')
   if (candidate) {
     if (CONTROL_CHAR_RE.test(candidate)) {
       throw new Error('Invalid config store path')
@@ -41,7 +42,7 @@ export class ConfigStore {
     try {
       resolved = resolveConfigStorePath(opts.filePath)
     } catch {
-      this.log?.('invalid DSH_AGY_ACP_CONFIG_PATH ignored; using default config path')
+      this.log?.('invalid config store path; using default path')
       resolved = path.join(os.homedir(), '.dsh', 'agy-acp', 'config.json')
     }
     this.filePath = resolved

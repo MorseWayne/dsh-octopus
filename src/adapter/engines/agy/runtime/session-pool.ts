@@ -101,6 +101,7 @@ export {
   type SessionPoolDeps,
 } from './session-pool-helpers.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
+import { readAgyEnv } from '../../../agy-env.ts'
 import { inspectAccountAuthStatus } from './account-store.ts'
 import { UsageStore } from './usage-store.ts'
 import {
@@ -125,6 +126,8 @@ import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalo
 
 // Types and helper classes are re-exported from ./session-pool-helpers.ts above.
 
+const AGY_DISABLED_MESSAGE = 'Octopus 内置 AGY 未启用'
+
 // Never inject DSH's host system prompt via `_meta.antigravity.systemPrompt.append`:
 // upstream returns HTTP 429 RESOURCE_EXHAUSTED for third-party harness identity.
 // Host instructions are delivered via `<host_system_instructions>` prompt blocks instead.
@@ -148,7 +151,7 @@ export class AcpSessionPool extends EventEmitter {
   private readonly active = new Map<string, { controller: AbortController; launchPolicy: SessionPolicy; retire: boolean; permissions: TurnPermissions; done: Promise<void>; settle(): void }>()
   private readonly lifetime = new AbortController()
   private disposed = false
-  private traceSession = process.env.DSH_AGY_ACP_TRACE_SESSION
+  private traceSession = readAgyEnv('TRACE_SESSION')
   private readonly quotaSamples = new Map<string, AccountQuotaSample>()
   private readonly quotaReads = new Map<string, { done: Promise<void>; controller: AbortController; waiters: number }>()
   private configQueue: Promise<void> = Promise.resolve()
@@ -407,14 +410,14 @@ export class AcpSessionPool extends EventEmitter {
         ...account,
         ...(egress ? { egress } : {}),
         quota: this.quotaSamples.get(account.id),
-        quotaRefreshUnavailable: !this.deps.getConfig().enabled ? 'ACP 插件未启用' : account.quotaRefreshUnavailable,
+        quotaRefreshUnavailable: !this.deps.getConfig().enabled ? AGY_DISABLED_MESSAGE : account.quotaRefreshUnavailable,
       }
     })
   }
 
   /** Observation only: never acquire a scheduler-selected fallback or change local cooldowns. */
   async refreshAccountQuota(id: string, opts?: { maxAgeMs?: number; signal?: AbortSignal }): Promise<void> {
-    if (this.disposed || !this.deps.getConfig().enabled) throw new AccountQuotaError('ACP 插件未启用', 409)
+    if (this.disposed || !this.deps.getConfig().enabled) throw new AccountQuotaError(AGY_DISABLED_MESSAGE, 409)
     const account = this.getAccountHealthSnapshots().find(a => a.id === id)
     if (!account) throw new AccountQuotaError('未找到该账号', 404)
     if (account.quotaRefreshUnavailable || !account.enabled || !this.accountProvider.acquireQuotaLease) {
@@ -1057,12 +1060,12 @@ export class AcpSessionPool extends EventEmitter {
     let [exe, ...args] = argv
     if (!coordinator && process.platform === 'linux' && this.traceSession === policy.sessionId) {
       this.traceSession = undefined
-      const trace = join(mkdtempSync(join(tmpdir(), 'dsh-acp-signal-')), 'signals.log')
+      const trace = join(mkdtempSync(join(tmpdir(), 'dsh-octopus-agy-signal-')), 'signals.log')
       // Keep the sandbox runner as the direct child. Trace one launch, including its descendants.
       args = ['-DDD', '-f', '-qq', '-tt', '-Y', '--seccomp-bpf', '-e', 'trace=kill,pidfd_send_signal',
         '-e', 'signal=SIGTERM', '-o', trace, '--', ...argv]
       exe = '/usr/bin/strace'
-      this.deps.log?.(`ACP signal trace for "${policy.sessionId}": ${trace}`)
+      this.deps.log?.(`embedded AGY signal trace for "${policy.sessionId}": ${trace}`)
     }
     const method = typeof account !== 'string' ? 'oauth-business' : this.accountProvider.getProfile
       ? profile?.authMethod : this.accountProvider.getHealthSnapshots?.().find(a => a.id === account)?.authMethod
@@ -2333,9 +2336,9 @@ export class AcpSessionPool extends EventEmitter {
     const keys = new Set([...this.sessions.keys(), ...this.opening.keys(), ...this.clients.keys()])
     if (keys.size) {
       const busy = [...keys].filter(key => this.active.has(key) || this.opening.has(key)).length
-      this.deps.log?.(`plugin unloading/reloading: terminating ${keys.size} ACP session(s) (${busy} with an in-flight turn)`)
+      this.deps.log?.(`Octopus unloading/reloading: terminating ${keys.size} ACP session(s) (${busy} with an in-flight turn)`)
     }
-    const reason = new Error('dsh-agy-acp 插件已重载或卸载（例如 dist/ 被重新构建），当前 ACP 会话被终止，请重新发起请求。')
+    const reason = new Error('DSH Octopus 已重载或卸载，当前 AGY 会话已终止，请重新发起请求。')
     this.disposeWarmAuxiliary(undefined, reason)
     for (const key of keys) this.invalidate(key, reason)
     this.accountProvider.dispose?.()

@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { agyAccountFileOverrides } from '../agy-env.ts';
 import {
   activeProtectedSubtreeRoots,
   agyAccountRoots,
@@ -247,10 +248,9 @@ export function isInsideProtectedRoot(target: string, options?: ProtectedRootOpt
     if (isSubpathOf(realTarget, resolveForPolicyComparison(root))) return true;
   }
 
-  const customAccountsFile = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim();
-  if (customAccountsFile) {
+  for (const customAccountsFile of agyAccountFileOverrides()) {
     const resolvedFile = resolveForPolicyComparison(customAccountsFile);
-    const resolvedAccountsDir = resolveForPolicyComparison(path.join(path.dirname(path.resolve(customAccountsFile)), 'accounts'));
+    const resolvedAccountsDir = resolveForPolicyComparison(path.join(path.dirname(customAccountsFile), 'accounts'));
     if (isSubpathOf(realTarget, resolvedFile) || isSubpathOf(realTarget, resolvedAccountsDir)) return true;
   }
   return false;
@@ -396,8 +396,7 @@ export function isPluginInternalProtectedPath(
     }
   }
 
-  const customAccountsFile = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim();
-  if (customAccountsFile) {
+  for (const customAccountsFile of agyAccountFileOverrides()) {
     const resolvedFile = canonicalOrLexical(customAccountsFile);
     const resolvedAccountsDir = canonicalOrLexical(path.join(path.dirname(resolvedFile), 'accounts'));
     if (isSubpathOf(realPath, resolvedFile) || isSubpathOf(realPath, resolvedAccountsDir)) return true;

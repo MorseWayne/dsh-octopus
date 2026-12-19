@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { AccountSource } from '../../../../core/agy-types.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
+import { readAgyEnv } from '../../../agy-env.ts'
 
 const MAX_INDEX_FILE_BYTES = 256 * 1024
 const DEFAULT_MAX_ENTRIES = 200
@@ -42,7 +43,7 @@ export interface SessionIndexOptions {
 }
 
 export function resolveSessionIndexPath(explicitPath?: string): string {
-  const candidate = explicitPath?.trim() || process.env.DSH_AGY_ACP_SESSIONS_PATH?.trim() || ''
+  const candidate = explicitPath?.trim() || readAgyEnv('SESSIONS_PATH')
   if (candidate) {
     if (CONTROL_CHAR_RE.test(candidate)) {
       throw new Error('Invalid session index path')
@@ -139,7 +140,7 @@ export class SessionIndex {
     try {
       resolved = resolveSessionIndexPath(opts.filePath)
     } catch {
-      this.log?.('invalid DSH_AGY_ACP_SESSIONS_PATH ignored; using default sessions index path')
+      this.log?.('invalid session index path; using default path')
       resolved = path.join(os.homedir(), '.dsh', 'agy-acp', 'sessions.json')
     }
     this.filePath = resolved

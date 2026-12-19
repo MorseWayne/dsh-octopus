@@ -5,6 +5,7 @@ import path from 'node:path'
 import { classifyModelFamily, MODEL_FAMILY_ORDER } from '../../../../core/agy-account-routing.ts'
 import { addUsageCounters, emptyUsageCounter, localDateKey, USAGE_RETENTION_DAYS } from '../../../../core/agy-account-usage.ts'
 import type { AccountUsageEntry, AccountUsageSnapshot, AccountUsageWindowSnapshot, ModelFamily, UsageCounter } from '../../../../core/agy-types.ts'
+import { readAgyEnv } from '../../../agy-env.ts'
 
 const MAX_BYTES = 2 * 1024 * 1024
 const ZERO = emptyUsageCounter()
@@ -33,7 +34,7 @@ function blank(updatedAt = 0): UsageFile {
 }
 
 export function resolveUsageStorePath(explicitPath?: string): string {
-  const raw = explicitPath ?? process.env.DSH_AGY_ACP_USAGE_PATH
+  const raw = explicitPath ?? readAgyEnv('USAGE_PATH')
   if (raw === undefined) return path.join(os.homedir(), '.dsh', 'agy-acp', 'usage.json')
   if (!raw.trim() || /[\u0000-\u001f\u007f-\u009f]/.test(raw)) throw new Error('Invalid usage store path')
   return path.resolve(raw.trim())

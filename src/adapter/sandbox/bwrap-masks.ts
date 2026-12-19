@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, constants, lstatSync, openSync, readdirSync, realpathSync, statSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { agyAccountFileOverrides } from '../agy-env.ts';
 import {
   ISOLATED_HOMES_DIRNAME,
   resolveActiveIsolatedAgent,
@@ -347,6 +348,8 @@ export function buildCoordinatorBwrapMaskArgs(options: CoordinatorBwrapMaskOptio
   };
 
   collectExisting(criticalCandidates, true);
+  // An accounts file symlink can point outside its masked store directory.
+  collectExisting(agyAccountFileOverrides(), true, 'file');
   collectExisting(hostCredDirCandidates, true, 'dir');
   if (hostHome) {
     collectExisting(HOST_CREDENTIAL_FILE_RELS.map(rel => path.join(hostHome, rel)), false, 'file');
@@ -520,6 +523,13 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
   const agyRoots = new Set(agyAccountRoots(options.stateDir, hostHome ?? os.homedir(), options.agyStorageDir));
   for (const agyRoot of agyRoots) {
     maskAgyRoot(agyRoot);
+  }
+  for (const file of agyAccountFileOverrides()) {
+    const target = resolveExistingForMask(file, true);
+    if (!target.exists || target.stats.isDirectory()) continue;
+    if (![...maskedContainers].some(dir => isWithinDirectory(target.realPath, dir))) {
+      maskEntry(target.realPath, 'file', true);
+    }
   }
   // Mask all known independent account HOMEs other than the currently authorized active account.
   for (const rawAccountHome of options.accountHomes ?? []) {
