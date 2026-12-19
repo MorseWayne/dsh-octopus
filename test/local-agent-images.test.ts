@@ -319,6 +319,7 @@ test('confined read-only AGY session honors additionalReadRoots and reports clea
   let lastDecision: unknown;
   p.newClient = async (_acc: string, _pol: unknown, _env: unknown, _sig: unknown, onPermission: (req: any) => Promise<any>) => {
     let listener: ((update: unknown) => void) | undefined;
+    let readRequested = false;
     return {
       closed: Promise.resolve(),
       initResult: { agentCapabilities: {} },
@@ -330,6 +331,9 @@ test('confined read-only AGY session honors additionalReadRoots and reports clea
         }),
         onSessionUpdate: (_sid: string, fn: (update: unknown) => void) => { listener = fn; return () => { listener = undefined; }; },
         sessionPrompt: async () => {
+          // A recovery prompt asks for a summary, not another read. This peer has no answer after denial.
+          if (readRequested) return { stopReason: 'end_turn' };
+          readRequested = true;
           lastDecision = await onPermission({
             sessionId: 'sid-1',
             toolCall: { sessionUpdate: 'tool_call', toolCallId: 'tc-read', name: 'read_file', kind: 'read', rawInput: { Path: requestedPath } },
