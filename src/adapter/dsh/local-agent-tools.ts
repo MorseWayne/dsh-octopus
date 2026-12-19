@@ -638,10 +638,10 @@ export class LocalAgentTools {
         inWorktree: worktree?.status === 'active',
         onPromptSending,
         onAgyPhase: phase => {
-          if (!isCurrent()) return;
-          if (phase === 'execution') onPromptSending();
-          else if (phase === 'activity' || phase === 'recovery') onSubmission?.();
+          // Timing belongs to this attempt, including teardown after cancellation.
           timer?.mark(phase);
+          if (phase === 'execution') onPromptSending();
+          else if (isCurrent() && (phase === 'activity' || phase === 'recovery')) onSubmission?.();
         },
         onLiveControl: handle => {
           if (!isCurrent()) return;
