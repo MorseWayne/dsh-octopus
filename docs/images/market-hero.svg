@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="400" viewBox="0 0 720 400"
+     role="img" aria-labelledby="title" aria-describedby="description" xml:lang="zh-CN"
+     font-family="Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif"
+     fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <title id="title">DSH Octopus｜一个主会话，一支 AI 编程团队。</title>
+  <desc id="description">章鱼从主会话分派任务，三条触手分别连接本机的 Codex、Antigravity 和 OpenCode。</desc>
+  <defs>
+    <linearGradient id="sea" x2="1" y2="1">
+      <stop stop-color="#0B223E"/>
+      <stop offset=".58" stop-color="#091A34"/>
+      <stop offset="1" stop-color="#111C42"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#168DA5" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#168DA5" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mantle" x1=".2" y1="0" x2=".72" y2="1">
+      <stop stop-color="#C0FFEE"/>
+      <stop offset=".34" stop-color="#65EFDB"/>
+      <stop offset=".7" stop-color="#59C5F5"/>
+      <stop offset="1" stop-color="#8086FC"/>
+    </linearGradient>
+    <linearGradient id="arms" gradientUnits="userSpaceOnUse" x1="388" y1="136" x2="663" y2="222">
+      <stop stop-color="#64F6D7"/>
+      <stop offset=".48" stop-color="#4597DF"/>
+      <stop offset="1" stop-color="#9B97FF"/>
+    </linearGradient>
+    <linearGradient id="accent">
+      <stop stop-color="#72F7D9"/>
+      <stop offset="1" stop-color="#9BD6FF"/>
+    </linearGradient>
+    <path id="star" d="M0-10Q1-1 9 0Q1 1 0 10Q-1 1-9 0Q-1-1 0-10Z"/>
+    <g id="socket">
+      <circle r="20" fill="currentColor" opacity=".1"/>
+      <circle r="12" fill="#0C203D" stroke="currentColor" stroke-width="3"/>
+      <circle r="5" fill="currentColor"/>
+    </g>
+  </defs>
+
+  <rect width="720" height="400" rx="24" fill="url(#sea)"/>
+  <ellipse cx="520" cy="155" rx="291" ry="155" fill="url(#light)"/>
+  <g stroke="#70CCEE" stroke-width="1.3" opacity=".14">
+    <path d="M0 267C178 204 253 347 471 243S625 71 720 52"/>
+    <path d="M0 279C164 214 266 364 478 254S631 95 720 65"/>
+    <path d="M0 292C169 226 276 379 485 266S648 114 720 81"/>
+  </g>
+  <g fill="#90DDFD">
+    <use href="#star" x="389" y="68"/>
+    <use href="#star" x="651" y="207"/>
+    <circle cx="339" cy="97" r="2.5"/>
+    <circle cx="626" cy="72" r="2.5"/>
+    <circle cx="674" cy="170" r="2"/>
+    <circle cx="418" cy="38" r="2"/>
+  </g>
+  <g stroke="#87F6E2" stroke-width="2" opacity=".65">
+    <circle cx="421" cy="95" r="5"/>
+    <circle cx="637" cy="49" r="7"/>
+    <circle cx="620" cy="31" r="3"/>
+  </g>
+
+  <!-- The three-way connector echoes the app icon. -->
+  <g transform="translate(42 36)">
+    <path d="M8 16H19V5H30M19 16V27H30" stroke="#9AD7FF" stroke-width="3"/>
+    <rect y="10" width="12" height="12" rx="4" fill="#84C9FF"/>
+    <rect x="25" width="11" height="11" rx="3.5" fill="#68F4D7"/>
+    <rect x="25" y="21" width="11" height="11" rx="3.5" fill="#A9ACFF"/>
+    <text x="50" y="26" fill="#F1FBFF" font-size="28" font-weight="700">DSH Octopus</text>
+  </g>
+  <g font-weight="700">
+    <text x="40" y="146" font-size="46" fill="#F1FBFF">一个主会话，</text>
+    <text x="40" y="208" font-size="40" fill="url(#accent)">一支 AI 编程团队。</text>
+  </g>
+
+  <!-- The outer arms curl behind the head. -->
+  <path fill="url(#arms)" d="M487 149C475 208 396 192 397 148C397 126 417 120 425 134C428 139 434 137 432 130C425 102 377 110 377 150C377 223 485 238 504 176Z
+    M572 150C605 189 657 155 654 123C652 103 635 98 627 112C624 117 618 115 620 108C630 78 676 89 677 127C679 191 595 227 560 180Z"/>
+  <path fill="#477DD3" d="M471 183C485 224 456 256 433 240C425 234 434 223 441 231C445 235 450 232 447 226C437 209 410 221 418 241C435 277 509 253 506 188Z"/>
+  <path fill="url(#arms)" d="M566 173C568 243 629 269 642 231C649 209 621 197 612 215C610 221 616 224 619 219C627 209 636 223 626 230C605 244 593 197 600 170Z"/>
+
+  <!-- Three arms narrow into signal lines. -->
+  <g stroke-width="5">
+    <path d="M120 312V291Q120 260 151 260H232" stroke="#67F5D4"/>
+    <path d="M360 312V307Q360 282 385 282H435" stroke="#80CCFF"/>
+    <path d="M600 312V293Q600 271 577 264" stroke="#A8A5FF"/>
+  </g>
+  <path fill="#67F5D4" d="M461 145C444 198 398 151 385 226Q379 257.5 335 257.5H232V262.5H335Q383 262.5 398 231C417 189 470 232 488 172Z"/>
+  <path fill="#80CCFF" d="M480 185C479 219 526 279.5 452 279.5H435V284.5H452C515 284.5 502 236 519 185Z"/>
+  <path fill="#A8A5FF" d="M529 183C525 222 542 256 576.3 266.4L577.7 261.6C545 252 575 215 568 179Z"/>
+
+  <!-- Mantle and central arm -->
+  <path fill="url(#mantle)" d="M449 129C449 78 481 44 529 44C580 44 611 80 611 127C611 166 593 184 574 194C556 204 543 201 541 221C539 236 533 247 520 249C509 251 506 243 513 240C530 233 523 206 501 201C468 194 449 163 449 129Z"/>
+  <path d="M472 98Q481 76 504 69" stroke="#EDFFFA" stroke-width="7" opacity=".78"/>
+  <circle cx="518" cy="66" r="3.5" fill="#EDFFFA"/>
+  <g fill="#0A2646">
+    <rect x="483" y="119" width="15" height="26" rx="7.5"/>
+    <rect x="544" y="119" width="15" height="26" rx="7.5"/>
+  </g>
+  <path d="M510 147Q521 160 532 147" stroke="#0A2646" stroke-width="5"/>
+  <path d="M471 151H480M562 151H571" stroke="#CBFFF2" stroke-width="5" opacity=".8"/>
+
+  <g fill="#E9FFFC">
+    <circle cx="232" cy="260" r="5"/>
+    <circle cx="435" cy="282" r="5"/>
+    <circle cx="588" cy="269" r="5"/>
+  </g>
+  <use href="#socket" x="120" y="312" color="#67F5D4"/>
+  <use href="#socket" x="360" y="312" color="#80CCFF"/>
+  <use href="#socket" x="600" y="312" color="#A8A5FF"/>
+  <g text-anchor="middle" font-size="28" font-weight="700">
+    <text x="120" y="368" fill="#89F9DF">Codex</text>
+    <text x="360" y="368" fill="#A1DAFF">Antigravity</text>
+    <text x="600" y="368" fill="#C1C2FF">OpenCode</text>
+  </g>
+</svg>

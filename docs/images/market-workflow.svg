@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="420" viewBox="0 0 720 420"
+     role="img" aria-labelledby="title" aria-describedby="description" xml:lang="zh-CN"
+     font-family="Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif"
+     fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <title id="title">修复登录过期后的重复请求</title>
+  <desc id="description">两个 Agent 在各自的 Git 工作树中并行修复逻辑、编写回归测试。汇总差异后，由你审阅并决定是否合入。</desc>
+  <defs>
+    <linearGradient id="sea" x2="1" y2="1">
+      <stop stop-color="#0B223E"/>
+      <stop offset=".58" stop-color="#091A34"/>
+      <stop offset="1" stop-color="#111C42"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#168DA5" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#168DA5" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mantle" x1=".2" y1="0" x2=".72" y2="1">
+      <stop stop-color="#C0FFEE"/>
+      <stop offset=".34" stop-color="#65EFDB"/>
+      <stop offset=".7" stop-color="#59C5F5"/>
+      <stop offset="1" stop-color="#8086FC"/>
+    </linearGradient>
+    <linearGradient id="branch" gradientUnits="userSpaceOnUse" x1="108" y1="0" x2="432" y2="0">
+      <stop stop-color="#89D7FF"/>
+      <stop offset=".3" stop-color="#6DF4D4"/>
+      <stop offset=".7" stop-color="#6DF4D4"/>
+      <stop offset="1" stop-color="#89D7FF"/>
+    </linearGradient>
+    <linearGradient id="test" gradientUnits="userSpaceOnUse" x1="108" y1="0" x2="432" y2="0">
+      <stop stop-color="#89D7FF"/>
+      <stop offset=".3" stop-color="#A6A3FF"/>
+      <stop offset=".7" stop-color="#A6A3FF"/>
+      <stop offset="1" stop-color="#89D7FF"/>
+    </linearGradient>
+    <g id="node">
+      <circle r="37" fill="currentColor" opacity=".09"/>
+      <circle r="30" fill="#102743" stroke="currentColor" stroke-width="3"/>
+    </g>
+    <path id="tip" d="M-7-7L0 0L-7 7" stroke="#AEDEFF" stroke-width="4"/>
+  </defs>
+
+  <rect width="720" height="420" rx="24" fill="url(#sea)"/>
+  <ellipse cx="232" cy="255" rx="232" ry="165" fill="url(#light)" opacity=".56"/>
+  <g text-anchor="middle">
+    <text x="360" y="54" fill="#F1FBFF" font-size="34" font-weight="700">修复登录过期后的重复请求</text>
+    <text x="360" y="92" fill="#ACD6F6" font-size="24">在两个 Git 工作树中并行开发</text>
+  </g>
+
+  <g transform="translate(0 20)">
+    <!-- Both branches lead to review. Merging is a separate decision. -->
+    <g stroke-width="5">
+      <path d="M96 246H116C161 246 140 182 193 182H326C379 182 358 246 405 246H471" stroke="url(#branch)"/>
+      <path d="M116 246C161 246 140 310 193 310H326C379 310 358 246 405 246" stroke="url(#test)"/>
+      <path d="M503 246H590" stroke="#89D7FF" stroke-dasharray="3 12" stroke-width="4"/>
+    </g>
+    <use href="#tip" x="426" y="246"/>
+    <use href="#tip" x="585" y="246"/>
+    <g fill="#0D233E" stroke="#8CD8FF" stroke-width="4">
+      <circle cx="116" cy="246" r="7"/>
+      <circle cx="398" cy="246" r="7"/>
+    </g>
+
+    <!-- A single conversation -->
+    <g transform="translate(65 244)">
+      <path d="M-20 1Q-38 7-37-10M20 1Q38 7 37-10M-16 6Q-17 28-33 21M16 6Q17 28 33 21M-6 10Q-5 28-14 30M6 10Q5 28 14 30" stroke="url(#mantle)" stroke-width="8"/>
+      <path fill="url(#mantle)" d="M-27-8C-27-44 27-44 27-8C27 23-27 23-27-8Z"/>
+      <path d="M-11-10V-5M11-10V-5M-4-3Q0 2 4-3" stroke="#0A2646" stroke-width="4"/>
+      <path d="M-18-20L-13-24" stroke="#EEFFFB" stroke-width="3"/>
+      <circle cx="31" cy="-39" r="4" stroke="#80EBD7" stroke-width="2"/>
+      <circle cx="18" cy="-49" r="2.5" fill="#80EBD7"/>
+    </g>
+
+    <!-- Code and regression test in separate worktrees -->
+    <g transform="translate(258 182)" color="#6DF4D4">
+      <use href="#node"/>
+      <path d="M-10-9L-19 0L-10 9M10-9L19 0L10 9M4-15L-4 15" stroke="#75F8D9" stroke-width="4"/>
+    </g>
+    <g transform="translate(258 310)" color="#A6A3FF">
+      <use href="#node"/>
+      <path d="M-7-16H7M-5-16V-6L-15 10Q-17 15-11 15H11Q17 15 15 10L5-6V-16M-9 2H9" stroke="#C2C1FF" stroke-width="3.5"/>
+      <circle cy="8.5" r="2.5" fill="#C2C1FF"/>
+    </g>
+
+    <!-- Review and optional merge -->
+    <g transform="translate(472 246)" color="#89D7FF">
+      <use href="#node"/>
+      <path d="M-20 0Q0-26 20 0Q0 26-20 0Z" stroke="#9DDFFF" stroke-width="3.5"/>
+      <circle r="6" fill="#9DDFFF"/>
+    </g>
+    <g transform="translate(632 246)" color="#89D7FF">
+      <use href="#node"/>
+      <g transform="scale(1 -1)" stroke="#9DDFFF" stroke-width="3.5">
+        <path d="M-10-10V10M-10-7Q-10 0 0 0T10 10"/>
+        <circle cx="-10" cy="-14" r="4"/>
+        <circle cx="-10" cy="14" r="4"/>
+        <circle cx="10" cy="14" r="4"/>
+      </g>
+    </g>
+    <g text-anchor="middle" font-size="25" font-weight="700">
+      <text x="258" y="133" fill="#89F9DF">修复逻辑</text>
+      <text x="258" y="373" fill="#C1C2FF">编写回归测试</text>
+      <text x="472" y="314" fill="#F1FBFF">你审阅改动</text>
+      <text x="632" y="314" fill="#F1FBFF">是否合入？</text>
+    </g>
+  </g>
+</svg>

@@ -1,7 +1,7 @@
 {
   "name": "dsh-octopus",
   "version": "3.5.0",
-  "description": "Delegate to Codex CLI, embedded Antigravity (AGY), or OpenCode in DSH. Use Octopus Coordinator to split tasks across Git worktrees and review diffs before merging. Linux only (Windows and macOS are not supported).",
+  "description": "Run an AI coding team from one DSH chat. Split fixes and tests across Codex, Antigravity, and OpenCode in parallel, then review diffs before merging. Linux only.",
   "keywords": [
     "dsh-plugin",
     "dsh",

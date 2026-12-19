@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH Octopus",
-    "description": "在「调度中心 → 代理与账号」接入 Codex CLI、内置 AGY 或 OpenCode。标准模式按你的要求派单；在「工作方式」选择「Octopus 总控」，让新会话主动拆分任务并验收。\n\n先用 /octo preview scout 预演选路，再试一次只读排查。OpenCode 可按需列文件、搜代码，无需 Shell。需要改代码时，选择「安全隔离改代码」，在「任务工作台」审阅差异。自行选择工作树和本地目标分支进行合入，不会推送到远程。\n\n平台支持：DSH Octopus 当前仅支持 Linux 主机，暂不支持原生 Windows 或 macOS（Windows 用户请在 WSL2 中运行 DSH）。\n\n实际派单可能向所选供应商发送任务和代码并产生费用。停用插件前，请先处理待合入的工作树。",
-    "detail": "docs/DETAIL.zh.md"
+    "description": "让 AI 团队并行修代码、写测试，按需搭配 Codex、Antigravity 和 OpenCode。",
+    "detail": "docs/MARKET.zh.md"
   }
 }
