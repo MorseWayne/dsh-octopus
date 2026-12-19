@@ -395,7 +395,7 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
     return make('disabled', 'disabled-user', 'enable-agent');
   }
 
-  // 2. AGY ACP plugin disabled in its own config
+  // 2. Embedded AGY disabled in its engine settings
   if (isAgy && agySnapshot && !agySnapshot.enabled) {
     return make('disabled', 'disabled-agy-plugin', 'none');
   }

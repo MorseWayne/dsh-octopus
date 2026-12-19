@@ -19,9 +19,9 @@
 
   <!-- Header -->
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
-    <text x="36" y="40" fill="#0F172A" font-size="17.5" font-weight="700">How It Works: Deliverable-Based Guidance Without Hijacking the Lead</text>
+    <text x="36" y="40" fill="#0F172A" font-size="17.5" font-weight="700">How DSH Octopus handles tasks</text>
     <rect x="816" y="18" width="268" height="28" rx="14" fill="#E6F4F1" stroke="#A7D8CE"/>
-    <text x="950" y="36.5" text-anchor="middle" fill="#1F5E54" font-size="11.5" font-weight="600">Works out of the box with DSH Web</text>
+    <text x="950" y="36.5" text-anchor="middle" fill="#1F5E54" font-size="11.5" font-weight="600">Local agents · Codex / AGY / OpenCode</text>
   </g>
 
   <!-- Connectors -->
@@ -45,16 +45,16 @@
     <text x="16" y="100" fill="#64748B" font-size="11.5">a bug, or write docs</text>
   </g>
 
-  <!-- Column 2: Lead + Active Registry -->
+  <!-- Column 2: Lead + Task Requirements -->
   <g transform="translate(248, 148)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
     <rect x="0" y="0" width="206" height="168" rx="14" fill="#EEF4FB" stroke="#547DAE" stroke-width="1.8"/>
     <rect x="16" y="16" width="134" height="22" rx="6" fill="#547DAE"/>
-    <text x="83" y="31" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="600">Lead · Active Registry</text>
-    <text x="16" y="61" fill="#0F172A" font-size="14.5" font-weight="700">Weigh &amp; Classify</text>
-    <text x="16" y="86" fill="#334155" font-size="11.5">• Enabled &amp; granted only</text>
-    <text x="16" y="108" fill="#334155" font-size="11.5">• Same-model rows merged</text>
-    <text x="16" y="130" fill="#334155" font-size="11.5">• Compact first-step hint</text>
-    <text x="16" y="153" fill="#547DAE" font-size="11" font-weight="600">Direct user orders win</text>
+    <text x="83" y="31" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="600">Lead assistant</text>
+    <text x="16" y="61" fill="#0F172A" font-size="14.5" font-weight="700">Assess the task</text>
+    <text x="16" y="86" fill="#334155" font-size="11.5">• Define success criteria</text>
+    <text x="16" y="108" fill="#334155" font-size="11.5">• Check tools and write scope</text>
+    <text x="16" y="130" fill="#334155" font-size="11.5">• Check for a named agent</text>
+    <text x="16" y="153" fill="#547DAE" font-size="11" font-weight="600">Follow user instructions</text>
   </g>
 
   <!-- Branch 1: Direct -->
@@ -70,47 +70,47 @@
     <text x="16" y="55" fill="#64748B" font-size="11.5">Zero dispatch latency, no extra child</text>
   </g>
 
-  <!-- Branch 2: Native Subagent / Smart Selection -->
+  <!-- Branch 2: Automatic routing -->
   <g transform="translate(508, 178)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
     <rect x="0" y="0" width="268" height="108" rx="12" fill="#ECF7F4" stroke="#3B8276" stroke-width="1.8"/>
     <rect x="16" y="12" width="206" height="22" rx="6" fill="#3B8276"/>
-    <text x="119" y="27" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="600">Path 2 · Native / Smart Subagent</text>
-    <text x="16" y="56" fill="#0F172A" font-size="13.5" font-weight="700">Fixed rules or smart_subagent</text>
-    <text x="16" y="77" fill="#1F5E54" font-size="11.2" font-family="'SFMono-Regular', Consolas, monospace">provider / model / reasoning_effort</text>
-    <text x="16" y="96" fill="#475569" font-size="11.2">Cross-provider routing without Teams</text>
+    <text x="119" y="27" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="600">Path 2 · Automatic routing</text>
+    <text x="16" y="56" fill="#0F172A" font-size="13.5" font-weight="700">local_agent_delegate</text>
+    <text x="16" y="77" fill="#1F5E54" font-size="11.2" font-family="'SFMono-Regular', Consolas, monospace">prompt + optional constraints</text>
+    <text x="16" y="96" fill="#475569" font-size="11.2">Omit agent and model for auto-routing</text>
   </g>
   <g transform="translate(816, 178)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
     <rect x="0" y="0" width="268" height="108" rx="12" fill="#FFFFFF" stroke="#3B8276" stroke-width="1.8"/>
-    <text x="16" y="29" fill="#0F172A" font-size="13.5" font-weight="700">Specialist Run + Optional Gate</text>
-    <text x="16" y="52" fill="#334155" font-size="11.5">• Optional strict check or API reviewer</text>
-    <text x="16" y="73" fill="#334155" font-size="11.5">• Structured receipts prevent duplicates</text>
-    <text x="16" y="95" fill="#1F5E54" font-size="11.5" font-weight="600">✓ Lead verifies results &amp; summarizes</text>
+    <text x="16" y="29" fill="#0F172A" font-size="13.5" font-weight="700">Select an available local agent</text>
+    <text x="16" y="52" fill="#334155" font-size="11.5">• Check capabilities and permissions</text>
+    <text x="16" y="73" fill="#334155" font-size="11.5">• Weigh task type, model and quota</text>
+    <text x="16" y="95" fill="#1F5E54" font-size="11.5" font-weight="600">✓ Read receipts via local_agent_result</text>
   </g>
 
-  <!-- Branch 3: Local CLI Agents / Team Delegation -->
+  <!-- Branch 3: Explicit selection -->
   <g transform="translate(508, 306)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
     <rect x="0" y="0" width="268" height="80" rx="12" fill="#F4F5FA" stroke="#7889B6" stroke-width="1.4"/>
-    <text x="16" y="25" fill="#495A8A" font-size="11.5" font-weight="700">Path 3 · Local CLI Agents &amp; Teams</text>
-    <text x="16" y="47" fill="#0F172A" font-size="12.5" font-weight="600">local_agent_delegate / team_route</text>
-    <text x="16" y="67" fill="#64748B" font-size="11.5">Codex / AGY CLI or Team board taskId</text>
+    <text x="16" y="25" fill="#495A8A" font-size="11.5" font-weight="700">Path 3 · User picks an agent or model</text>
+    <text x="16" y="47" fill="#0F172A" font-size="12.5" font-weight="600">local_agent_delegate</text>
+    <text x="16" y="67" fill="#64748B" font-size="11.5">Send agent or model with the prompt</text>
   </g>
   <g transform="translate(816, 306)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
     <rect x="0" y="0" width="268" height="80" rx="12" fill="#FFFFFF" stroke="#7889B6" stroke-width="1.4"/>
-    <text x="16" y="27" fill="#0F172A" font-size="13.5" font-weight="700">SSE Live View, Resume &amp; Diff</text>
-    <text x="16" y="49" fill="#334155" font-size="11.5">Sidebar follow-ups &amp; restart persistence</text>
-    <text x="16" y="68" fill="#64748B" font-size="11.2">Optional Git worktree Diff/Merge loop</text>
+    <text x="16" y="27" fill="#0F172A" font-size="13.5" font-weight="700">Track the run and review changes</text>
+    <text x="16" y="49" fill="#334155" font-size="11.5">Read results via local_agent_result</text>
+    <text x="16" y="68" fill="#64748B" font-size="11.2">Review diffs via local_agent_worktree</text>
   </g>
 
   <!-- Footer Guarantee Bar -->
   <g transform="translate(36, 408)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12">
     <rect x="0" y="0" width="1048" height="42" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>
     <circle cx="22" cy="21" r="4.5" fill="#547DAE"/>
-    <text x="34" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">Save-to-Grant:</tspan> syncs DSH grants without revoking existing ones</text>
+    <text x="34" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">Check capacity</tspan> with local_agent_status</text>
 
     <circle cx="446" cy="21" r="4.5" fill="#3B8276"/>
-    <text x="458" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">Clean Off-Switch:</tspan> disabled categories drop out completely</text>
+    <text x="458" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">Resume a task</tspan> with resume_run_id</text>
 
     <circle cx="834" cy="21" r="4.5" fill="#7889B6"/>
-    <text x="846" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">Safe Defaults:</tspan> read-only CLI</text>
+    <text x="846" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">Review diffs</tspan> before merging</text>
   </g>
 </svg>

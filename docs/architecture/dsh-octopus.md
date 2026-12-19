@@ -56,18 +56,19 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 
 | 标识或资源 | 切换与兼容要求 |
 | --- | --- |
-| 产品与包 | 显示名 DSH Octopus。前三阶段沿用发布包 `dsh-team-router`，第四阶段切换为 `dsh-octopus`。 |
-| 命令 | 第四阶段提供 `/octo`；并入 AGY 后保留 `/agy-acp`、`/agy-acp status`、`/agy-acp doctor`。 |
+| 产品与包 | 显示名 DSH Octopus，发布包 `dsh-octopus`，宿主配置 ID 为 `octopus`。 |
+| 命令 | 主入口为 `/octo`，内置 AGY 保留 `/agy-acp`、`/agy-acp status`、`/agy-acp doctor`。 |
 | 主 LLM 提供方 | 保留 `antigravity-acp`。委派执行器仍叫 `agy`，可以与主提供方独立选择，共用引擎和账号库。 |
-| OAuth 账号 | 第二阶段直接复用 `~/.dsh/agy-acp/`，已有有效凭据应实现零重新登录。 |
-| 工作台存储 | 运行、轮次及工作树引用保存在 `~/.dsh/storages/octopus/`。旧目录中的记录不会自动迁移。 |
-| 共装保护 | 第二阶段注册 provider、命令或打开账号库写入前检测独立 AGY 插件；遇到重复所有者停止重复注册，报告冲突来源，保证单一写入者。 |
+| 工作台存储 | 运行、轮次及工作树引用默认保存在 `~/.dsh/storages/octopus/`，旧目录为 `~/.dsh/storages/team-router/`。 |
+| OAuth 账号 | 内置 AGY 默认使用 `~/.dsh/storages/octopus/agy-acp/`，旧目录为 `~/.dsh/agy-acp/`。 |
+| 目录迁移 | 使用默认工作台目录时，Octopus 在启动时尝试一次性迁移旧工作台数据。若内置 AGY 也使用默认目录，引擎启动前会尝试迁移旧账号库。仅在旧目录符合条件且对应目标不存在时迁移，不合并已有目录。设置了 `DSH_HOME` 时，以其代替 `~/.dsh`。 |
+| 共装保护 | 注册 provider、命令或打开账号库写入前检测独立 AGY 插件。若已有所有者，内置引擎停止接管并报告冲突来源。 |
 | 配置与扩展 | 内置 ID 顺序保持 `codex`、`agy`。仅配置内置项时保持解析结构与指纹；新增执行器键按稳定顺序纳入指纹。 |
 
 ## 阶段与验收门
 
 1. **可扩展 SPI 与四维路由**。内置执行器和第三方实现共用注册表。合同测试用无额度 Claude 适配器与分组额度双账号适配器覆盖工具 schema、状态、自动排名、硬约束排除、固定账号拒绝、前后台执行和续跑元数据。既有配置、指纹、分层、回归测试及构建仍须通过。
-2. **完整 AGY ACP 进程内合并**。迁入独立插件的 provider、命令、OAuth、账号与额度管理和会话执行。验证主提供方与委派入口选中同一账号，旧账号无需重新登录，独立插件共装可诊断，重复注册与并发写入受到保护。
+2. **内置 AGY 引擎**。迁入独立插件的 provider、命令、OAuth、账号与额度管理和会话执行。验证主提供方与委派入口选中同一账号，旧账号无需重新登录，独立插件共装可诊断，重复注册与并发写入受到保护。
 3. **多轮委派、工作树约束与真实账号验证**。以真实 AGY 账号核对模型组额度、固定账号和原生会话续跑；验证多轮期间工作树内可写、越界写入被拒绝、审批策略独立生效，并记录会话与变更证据。
    ACP checks explicit tool targets against the worktree alone. In `auto`, approved repository scripts such as `npm test` are trusted within the OS sandbox. Linux `bwrap` confines the AGY process tree, including subprocesses. The only writable host directories are the worktree and the isolated account’s pre-created runtime state directories (`brain`, `conversations`, `daemon`, `log`, `cache`, `mcp`, `implicit`, and `annotations` under `<accountHome>/.gemini/antigravity-cli/`, plus `<accountHome>/.gemini/config`). The parent checkout, OAuth token, `installation_id`, `updater/`, and all other host paths stay kernel-read-only. Each delegated AGY process gets a private `bin/` tmpfs for shell helpers such as `agentapi`. If the host has no `bin/`, Octopus creates the mountpoint inside a temporary view of the CLI store and remounts the parent read-only. Closing the sandbox discards the helper without creating or modifying the host’s `bin/`.
 4. **独立全宽工作台 UI 扩展与品牌切换**。基于 `sidebar.panellist` + `main` 全局主槽位交付独立 `Octopus Workbench`（多 Agent 会话与变更指挥舱、代理与多账号中心、智能路由控制台），并将原生设置页瘦身为跳转摘要卡、保留聊天流与可浮窗右栏轻触点；以“派发任务 → 理解路由 → 跟进执行 → 宽屏审阅并手动合入或丢弃变更”验收主路径，验证旧命令与存储兼容后切换 `dsh-octopus` 包名及 `/octo` 入口。

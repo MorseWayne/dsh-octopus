@@ -57,7 +57,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         return { ...status, available: false, signedIn: false, models: [], accounts: [], error: 'No AGY account is configured',
           ...(command ? { command } : { unavailableReason: 'missing-executable' as const }) };
       }
-      if (!engine.getConfig().enabled) return { ...status, available: false, models: [], error: 'AGY ACP disabled' };
+      if (!engine.getConfig().enabled) return { ...status, available: false, models: [], error: 'Embedded AGY is disabled' };
       if (entry.enabled && command) {
         const candidates = engine.pool.getAccountHealthSnapshots().filter(a => a.enabled && a.authStatus !== 'not_logged_in');
         options?.signal?.throwIfAborted();
@@ -107,9 +107,9 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
     },
     async executeTurn(request) {
       request.signal.throwIfAborted();
-      if (!engine.active) throw new Error('Embedded AGY ACP unavailable');
+      if (!engine.active) throw new Error('Embedded AGY is unavailable');
       if (!engine.accounts.getAccountStates().length) throw new Error('No AGY account is configured');
-      if (!engine.getConfig().enabled) throw new Error('Embedded AGY ACP unavailable');
+      if (!engine.getConfig().enabled) throw new Error('Embedded AGY is unavailable');
       const profiles = engine.pool.getAccountHealthSnapshots();
       const id = request.accountId ?? (profiles.length === 1 ? profiles[0]?.id : undefined);
       const checkInitial = () => {

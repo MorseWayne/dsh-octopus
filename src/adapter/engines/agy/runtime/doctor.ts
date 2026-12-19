@@ -84,7 +84,7 @@ export function formatAgyStatusReport(status: StatusSnapshot, now = Date.now()):
         : '待机中（首轮对话自动建连）'
 
   const lines: string[] = [
-    `Antigravity ACP 状态概览 (${status.providerId})`,
+    `Octopus 内置 AGY 状态概览 (${status.providerId})`,
     `• 连接状态：${connText} · 套餐：${sanitizeDiagnosticText(status.tierName ?? '未知', 60)}`,
     `• 会话连续性：活跃长连接 ${status.activeSessions} 个 · 可原生恢复索引 ${status.persistedSessions ?? 0} 个`,
     `• 策略与持久化：配额调度=${status.config.quotaAwareScheduling ? '开启' : '仅观测'} · 本机覆盖配置=${status.hasPersistedConfig ? '已启用' : '默认'}`,
@@ -134,7 +134,7 @@ export function formatAgyStatusReport(status: StatusSnapshot, now = Date.now()):
     lines.push(`• 最近诊断错误：${sanitizeDiagnosticText(status.lastError, 240)}`)
   }
 
-  lines.push('• 提示：输入 `/agy-acp doctor` 执行一键只读环境与出口合规自检。')
+  lines.push('• 提示：输入 `/agy-acp doctor` 对内置 AGY 的运行环境和网络出口进行只读自检。')
   return lines.join('\n')
 }
 
@@ -318,7 +318,7 @@ export async function runAgyDoctor(
   const failCount = checks.filter((c) => c.level === 'FAIL').length
 
   const lines = [
-    `Antigravity ACP 环境自检报告 (PASS=${passCount}, WARN=${warnCount}, FAIL=${failCount})`,
+    `Octopus 内置 AGY 环境自检报告 (PASS=${passCount}, WARN=${warnCount}, FAIL=${failCount})`,
     ...checks.map((c) => `[${c.level}] ${c.title}：${c.detail}`),
   ]
 

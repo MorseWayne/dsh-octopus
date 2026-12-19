@@ -165,18 +165,19 @@ test('deriveExecutorTabSummary and deriveSharedToolsTabSummary produce real conc
   });
   assert.equal(deriveExecutorTabSummary(tightSummary, tZh, { agyBridgeDirty: true }).dirty, true);
 
-  const agyPluginOff = deriveExecutorDiagnostics({
+  const agyEngineOff = deriveExecutorDiagnostics({
     id: 'agy',
     savedConfig: cfg,
     status: { ...agyTightStatus, available: false, unavailableReason: 'disabled-agy-plugin' },
     agySnapshot: { ...agyTightSnap, enabled: false },
     probeMeta: { checkedAt: 1000, fresh: true, busy: false },
   });
-  assert.deepEqual(deriveExecutorTabSummary(agyPluginOff, tZh), {
-    statusText: '插件已停用',
+  assert.deepEqual(deriveExecutorTabSummary(agyEngineOff, tZh), {
+    statusText: '引擎已停用',
     tone: 'muted',
     dirty: false,
   });
+  assert.equal(deriveExecutorTabSummary(agyEngineOff, tEn).statusText, 'Engine off');
 
   const ocDisabled = deriveExecutorDiagnostics({
     id: 'opencode',

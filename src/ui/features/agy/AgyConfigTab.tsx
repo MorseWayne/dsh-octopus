@@ -381,7 +381,7 @@ export function AgySessionsTab({
       {msg ? <NoticeBanner tone="ok">{msg}</NoticeBanner> : null}
       <SectionHeader
         title={t('活跃 ACP 会话', 'Active ACP Sessions')}
-        description={t('查看当前常驻进程池中的 AGY 会话上下文占用，按需重置释放。', 'Inspect persistent AGY ACP sessions and reset stale bindings when needed.')}
+        description={t('查看 Octopus 内置 AGY 的会话上下文用量，按需重置会话。', 'Check context usage for embedded AGY sessions and reset them as needed.')}
         actions={
           sessions.length > 0 ? (
             <ActionButton
@@ -431,7 +431,7 @@ export function AgySessionsTab({
 
       <Surface>
         {sessions.length === 0 ? (
-          <div className="oct-ds-hint">{t('当前没有活跃的 AGY ACP 会话。', 'No active AGY ACP sessions.')}</div>
+          <div className="oct-ds-hint">{t('当前没有活跃的 AGY 会话。', 'No active AGY sessions.')}</div>
         ) : (
           <table className="oct-ds-table">
             <thead>

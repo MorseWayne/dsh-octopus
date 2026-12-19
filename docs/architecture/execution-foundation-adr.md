@@ -1,7 +1,7 @@
 # ADR-0001：统一本地执行与 OS 沙箱安全底座
 
 > **状态**：已实施（主干提交 `c158d19` → `b0c6a9d` → `508271d` → `5057412`）  
-> **适用范围**：DSH Octopus（`dsh-team-router`）本地 CLI Agent（AGY / OpenCode / Codex）的进程隔离、ACP 传输与委托权限策略  
+> **适用范围**：DSH Octopus（`dsh-octopus`）本地 CLI Agent（AGY / OpenCode / Codex）的进程隔离、ACP 传输与委托权限策略\
 > **关联文档**：[SECURITY.md](../../SECURITY.md)、[ARCHITECTURE.md](../ARCHITECTURE.md)、[横向调研快照（2026-12）](../research/2026-12-agent-sandbox-landscape.zh.md)
 
 ---

@@ -223,6 +223,8 @@ AGY 在收到上游地区限制错误时，默认暂停受影响账号 **60 秒*
 - **从 2.x 升级**：核对暂停的旧 DSH 原生路由，并将旧 OpenCode 绑定替换为已登录的本地模型。旧 V3 委派偏好仍会保留，但不再决定主助手角色。
 - **包名与数据目录**：旧包名为 `dsh-team-router`，当前包名为 `dsh-octopus`。默认数据目录为 `~/.dsh/storages/octopus/`，内置 AGY 位于其下的 `agy-acp/`。目标目录尚不存在且满足条件时会尝试一次性迁移旧目录，绝不合并两份已有数据。
 - **独立 AGY 插件冲突**：启用内置 AGY 前请先停用独立的 `@morsewayne/dsh-agy-acp`，防止独立插件继续接管入口。
+- **AGY 信号跟踪**可在 Linux 上通过 `DSH_OCTOPUS_AGY_TRACE_SESSION=<会话 ID>` 启用。每个进程池只跟踪首次匹配的非总控会话启动。未设置新变量时仍可使用旧变量 `DSH_AGY_ACP_TRACE_SESSION`。
+- **AGY 工具记录**中的新镜像调用使用 `octopus_agy_tool` 和调用 ID 前缀 `octopus:agy:`。历史记录中的 `agy_acp_tool` 和 `agyacp:` 仍可读取。
 
 ### 开发与测试命令
 

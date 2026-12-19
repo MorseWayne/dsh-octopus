@@ -19,9 +19,9 @@
 
   <!-- Header -->
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
-    <text x="36" y="40" fill="#0F172A" font-size="18" font-weight="700">工作机制：按交付物提供路由指引，不替主助手越权调用</text>
+    <text x="36" y="40" fill="#0F172A" font-size="18" font-weight="700">DSH Octopus 如何处理任务</text>
     <rect x="832" y="18" width="252" height="28" rx="14" fill="#E6F4F1" stroke="#A7D8CE"/>
-    <text x="958" y="36.5" text-anchor="middle" fill="#1F5E54" font-size="12" font-weight="600">DSH Web 默认开箱支持原生 subagent</text>
+    <text x="958" y="36.5" text-anchor="middle" fill="#1F5E54" font-size="12" font-weight="600">本地代理 · Codex / AGY / OpenCode</text>
   </g>
 
   <!-- Connectors -->
@@ -50,16 +50,16 @@
     <text x="16" y="102" fill="#64748B" font-size="12">偶发 Bug 或写文档</text>
   </g>
 
-  <!-- Column 2: Lead + Active Registry -->
+  <!-- Column 2: Lead + Task Requirements -->
   <g transform="translate(248, 148)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <rect x="0" y="0" width="206" height="168" rx="14" fill="#EEF4FB" stroke="#547DAE" stroke-width="1.8"/>
     <rect x="16" y="16" width="96" height="22" rx="6" fill="#547DAE"/>
-    <text x="64" y="31" text-anchor="middle" fill="#FFFFFF" font-size="11.5" font-weight="600">主助手 · 活跃清单</text>
-    <text x="16" y="62" fill="#0F172A" font-size="15.5" font-weight="700">判断类别与分工</text>
-    <text x="16" y="88" fill="#334155" font-size="12">• 仅参考已启用且已授权类别</text>
-    <text x="16" y="110" fill="#334155" font-size="12">• 同模型配置自动合并瘦身</text>
-    <text x="16" y="132" fill="#334155" font-size="12">• 主动模式首步追加紧凑提醒</text>
-    <text x="16" y="154" fill="#547DAE" font-size="11.5" font-weight="600">始终服从用户直接执行要求</text>
+    <text x="64" y="31" text-anchor="middle" fill="#FFFFFF" font-size="11.5" font-weight="600">主助手</text>
+    <text x="16" y="62" fill="#0F172A" font-size="15.5" font-weight="700">判断任务需求</text>
+    <text x="16" y="88" fill="#334155" font-size="12">• 明确交付物和验收标准</text>
+    <text x="16" y="110" fill="#334155" font-size="12">• 确认读写范围和工具需求</text>
+    <text x="16" y="132" fill="#334155" font-size="12">• 检查用户是否指定代理</text>
+    <text x="16" y="154" fill="#547DAE" font-size="11.5" font-weight="600">遵守用户指定的执行方式</text>
   </g>
 
   <!-- Branch 1: Direct -->
@@ -75,47 +75,47 @@
     <text x="16" y="56" fill="#64748B" font-size="12">零派单延迟，不产生多余子会话</text>
   </g>
 
-  <!-- Branch 2: Native Subagent (Highlighted) -->
+  <!-- Branch 2: Automatic routing -->
   <g transform="translate(508, 178)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <rect x="0" y="0" width="268" height="108" rx="12" fill="#ECF7F4" stroke="#3B8276" stroke-width="1.8"/>
     <rect x="16" y="12" width="154" height="22" rx="6" fill="#3B8276"/>
-    <text x="93" y="27" text-anchor="middle" fill="#FFFFFF" font-size="11.5" font-weight="600">路径 2 · 原生 subagent（主推）</text>
-    <text x="16" y="57" fill="#0F172A" font-size="14" font-weight="700">按活跃路由表填入模型参数</text>
-    <text x="16" y="79" fill="#1F5E54" font-size="11.5" font-family="'SFMono-Regular', Consolas, monospace">provider / model / reasoning_effort</text>
-    <text x="16" y="97" fill="#475569" font-size="11.5">无需开启团队协作，开箱即可跨厂商分工</text>
+    <text x="93" y="27" text-anchor="middle" fill="#FFFFFF" font-size="11.5" font-weight="600">路径 2 · 自动选路</text>
+    <text x="16" y="57" fill="#0F172A" font-size="14" font-weight="700">local_agent_delegate</text>
+    <text x="16" y="79" fill="#1F5E54" font-size="11.5" font-family="'SFMono-Regular', Consolas, monospace">prompt（可选 constraints）</text>
+    <text x="16" y="97" fill="#475569" font-size="11.5">省略 agent 和 model，由 Octopus 选路</text>
   </g>
   <g transform="translate(816, 178)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <rect x="0" y="0" width="268" height="108" rx="12" fill="#FFFFFF" stroke="#3B8276" stroke-width="1.8"/>
-    <text x="16" y="30" fill="#0F172A" font-size="14" font-weight="700">专长执行 + 可选严格校验</text>
-    <text x="16" y="54" fill="#334155" font-size="12">• 开启 strict 时自动拦截跑偏模型并重试</text>
-    <text x="16" y="75" fill="#334155" font-size="12">• 全继承时防私传模型；全停用时不阻塞</text>
-    <text x="16" y="96" fill="#1F5E54" font-size="12" font-weight="600">✓ 专长子助手完成后由主助手验收汇总</text>
+    <text x="16" y="30" fill="#0F172A" font-size="14" font-weight="700">筛选可用的本地代理</text>
+    <text x="16" y="54" fill="#334155" font-size="12">• 先检查能力和权限是否满足要求</text>
+    <text x="16" y="75" fill="#334155" font-size="12">• 再按场景、模型和账号额度选路</text>
+    <text x="16" y="96" fill="#1F5E54" font-size="12" font-weight="600">✓ 用 local_agent_result 查看回执</text>
   </g>
 
-  <!-- Branch 3: Team Delegation -->
+  <!-- Branch 3: Explicit selection -->
   <g transform="translate(508, 306)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <rect x="0" y="0" width="268" height="80" rx="12" fill="#F4F5FA" stroke="#7889B6" stroke-width="1.4"/>
-    <text x="16" y="26" fill="#495A8A" font-size="12" font-weight="700">路径 3 · 团队分类委派（兜底 / 团队模式）</text>
-    <text x="16" y="49" fill="#0F172A" font-size="13.5" font-weight="600">Lead 调用 octopus_delegate</text>
-    <text x="16" y="69" fill="#64748B" font-size="12">传入活跃类别 ID，并附带清晰交卷标准</text>
+    <text x="16" y="26" fill="#495A8A" font-size="12" font-weight="700">路径 3 · 用户点名代理或模型</text>
+    <text x="16" y="49" fill="#0F172A" font-size="13.5" font-weight="600">local_agent_delegate</text>
+    <text x="16" y="69" fill="#64748B" font-size="12">提交 prompt 并指定 agent 或 model</text>
   </g>
   <g transform="translate(816, 306)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <rect x="0" y="0" width="268" height="80" rx="12" fill="#FFFFFF" stroke="#7889B6" stroke-width="1.4"/>
-    <text x="16" y="28" fill="#0F172A" font-size="14" font-weight="700">团队调度 &amp; 独立历史留档</text>
-    <text x="16" y="51" fill="#334155" font-size="12">octopus_status 实时查询状态</text>
-    <text x="16" y="70" fill="#64748B" font-size="11.5">删改自定义类别后历史记录仍清晰可读</text>
+    <text x="16" y="28" fill="#0F172A" font-size="14" font-weight="700">跟进任务与审阅变更</text>
+    <text x="16" y="51" fill="#334155" font-size="12">用 local_agent_result 查看结果</text>
+    <text x="16" y="70" fill="#64748B" font-size="11.5">用 local_agent_worktree 查看差异</text>
   </g>
 
   <!-- Footer Guarantee Bar -->
   <g transform="translate(36, 408)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5">
     <rect x="0" y="0" width="1048" height="42" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>
     <circle cx="24" cy="21" r="4.5" fill="#547DAE"/>
-    <text x="36" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">自动补齐授权：</tspan>保存时只授权生效的显式模型，绝不误删已有授权</text>
+    <text x="36" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">派单前</tspan>　用 local_agent_status 查看代理能力和并发占用</text>
 
     <circle cx="436" cy="21" r="4.5" fill="#3B8276"/>
-    <text x="448" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">停用即彻底退出：</tspan>保留原绑定，不占提示词与校验</text>
+    <text x="448" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">续聊时</tspan>　用 resume_run_id 指定原任务</text>
 
     <circle cx="784" cy="21" r="4.5" fill="#7889B6"/>
-    <text x="796" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">清晰边界：</tspan>不越权执行外部 CLI</text>
+    <text x="796" y="25.5" fill="#334155"><tspan font-weight="700" fill="#0F172A">合入前</tspan>　手动审阅工作树差异</text>
   </g>
 </svg>

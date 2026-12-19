@@ -195,7 +195,7 @@ test('Invariant 3: dual-channel DSH source/Web-GUI suppression, prefix-collision
 
   const dshCheckout = join(h.directory, 'dsh');
   const dshNested = join(dshCheckout, 'packages', 'dsh-system-prompt');
-  const siblingPrefixCollision = join(h.directory, 'dsh-team-router');
+  const siblingPrefixCollision = join(h.directory, 'dsh-octopus');
   mkdirSync(dshNested, { recursive: true });
   mkdirSync(siblingPrefixCollision, { recursive: true });
 
@@ -231,7 +231,7 @@ test('Invariant 3: dual-channel DSH source/Web-GUI suppression, prefix-collision
     return handle.agent;
   };
 
-  // Sibling prefix-collision directory (/dsh-team-router vs /dsh) must suppress both sections & optional contexts.
+  // Sibling prefix-collision directory (/dsh-octopus vs /dsh) must suppress both sections & optional contexts.
   const outside = await openCoord('inv-outside', siblingPrefixCollision);
   const outAsm = await ctx.systemPrompt.assemble({ scope: outside, agent: outside, session: outside.session });
   assert.equal(outAsm.sections.find(s => s.name === 'harness:source')?.text, '');

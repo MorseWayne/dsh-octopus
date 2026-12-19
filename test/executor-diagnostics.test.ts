@@ -429,6 +429,15 @@ test('AgyAcpSettingsSection, AgyAccountsTab, AgyConfigTab, and leaveAgy wire sec
     locale: 'zh',
   }));
   assert.match(sessionsHtml, /活跃 ACP 会话/);
+  assert.match(sessionsHtml, /Octopus 内置 AGY/);
+  assert.match(sessionsHtml, /当前没有活跃的 AGY 会话/);
+  const sessionsEn = agyMod.render(React.createElement(AgyAcpSettingsSection, {
+    statusOverride: snapshot,
+    initialPanel: 'sessions',
+    locale: 'en',
+  }));
+  assert.match(sessionsEn, /embedded AGY sessions/);
+  assert.match(sessionsEn, /No active AGY sessions/);
 
   // Config tab shows single effective agyBin path
   const configHtml = agyMod.render(React.createElement(AgyAcpSettingsSection, {

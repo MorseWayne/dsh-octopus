@@ -28,7 +28,7 @@ export function agyTranscript(request: Pick<LocalAgentExecutionRequest, 'turnInd
     ...(request.turnIndex !== undefined ? { turnIndex: request.turnIndex } : {}),
     ...(request.onEvent ? { onEvent: request.onEvent } : {}),
     maxResponseLength: 8 * 1024 * 1024,
-    maxResponseError: 'AGY ACP response exceeds size limit',
+    maxResponseError: 'Embedded AGY response exceeds size limit',
     maxTools: Number.MAX_SAFE_INTEGER,
     extraEventFields: (update, item) =>
       item.kind === 'tool' && isAgyTerminalCall(update) ? { agyTerminalRequested: true as const } : undefined,

@@ -68,7 +68,7 @@ function resolveCanonicalOrLexical(target: string): string | null {
 
 /**
  * Canonical/resolved path containment check (never naive string prefix matching,
- * so `/path/dsh-team-router` never falsely matches `/path/dsh`).
+ * so `/path/dsh-octopus` never falsely matches `/path/dsh`).
  */
 export function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
   if (!candidatePath || !rootPath || candidatePath.includes('\0') || rootPath.includes('\0')) return false;

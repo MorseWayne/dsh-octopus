@@ -312,7 +312,7 @@ export async function runAgyDelegatedPrompt(
     let usage = normalizeUsage(result.usage)
     if (usage) options.onUsage?.(usage)
     if ((result.stopReason === 'cancelled' || result.stopReason === 'aborted') && !pendingQuestion)
-      throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
+      throw new LocalTurnFailure('peer_cancel', 'Embedded AGY prompt cancelled', policyDenials)
     if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.kind === 'quota' ? `QUOTA_EXHAUSTED: ${failure.message}` : `${failure.code}: ${failure.message}`, policyDenials), { resetAt: failure.resetAt })
     if (!['end_turn', 'stop'].includes(result.stopReason) && !pendingQuestion)
       throw new LocalTurnFailure('upstream', 'Incomplete delegated turn', policyDenials)
@@ -346,7 +346,7 @@ export async function runAgyDelegatedPrompt(
           usage = mergeUsage(usage, normalizeUsage(recoveryResult.usage))
           if (usage) options.onUsage?.(usage)
           if (recoveryResult.stopReason === 'cancelled' || recoveryResult.stopReason === 'aborted') {
-            throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
+            throw new LocalTurnFailure('peer_cancel', 'Embedded AGY prompt cancelled', policyDenials)
           }
           if (!recoveryFailure && ['end_turn', 'stop'].includes(recoveryResult.stopReason)) {
             const recovered = text.slice(denialOffset)

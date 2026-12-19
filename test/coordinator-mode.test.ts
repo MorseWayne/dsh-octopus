@@ -434,7 +434,7 @@ test('coordinator system-prompt governance scopes identity, tool visibility, wit
   const { ctx } = h;
 
   const dshCheckout = join(h.directory, 'dsh');
-  const siblingProject = join(h.directory, 'dsh-team-router');
+  const siblingProject = join(h.directory, 'dsh-octopus');
   const dshSubdir = join(dshCheckout, 'packages', 'core');
   mkdirSync(dshSubdir, { recursive: true });
   mkdirSync(siblingProject, { recursive: true });
@@ -501,7 +501,7 @@ test('coordinator system-prompt governance scopes identity, tool visibility, wit
   const subagent = await makeAgent('coord-subagent', siblingProject, { preset: COORDINATOR_PRESET, recordedPreset: COORDINATOR_PRESET, origin: 'subagent', attachPresetScope: true });
   const mismatch = await makeAgent('coord-mismatch', siblingProject, { preset: COORDINATOR_PRESET, recordedPreset: 'standard', attachPresetScope: true });
 
-  // 1. Live root coordinator outside DSH checkout (sibling /dsh-team-router must NOT match /dsh).
+  // 1. Live root coordinator outside DSH checkout (sibling /dsh-octopus must NOT match /dsh).
   const outAsm = await ctx.systemPrompt.assemble({ scope: coordOutside, agent: coordOutside, session: coordOutside.session });
   const outIdentity = outAsm.sections.find(s => s.name === 'harness:identity');
   assert.equal(outIdentity?.text, COORDINATOR_IDENTITY_TEXT);

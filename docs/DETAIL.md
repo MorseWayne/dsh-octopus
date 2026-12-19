@@ -223,6 +223,8 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 - **From 2.x:** Check paused DSH-native routes and replace legacy OpenCode bindings with signed-in local models. Older V3 preferences are retained for compatibility but no longer select the assistant's role.
 - **Package & state directory:** The former package was `dsh-team-router`; the current package is `dsh-octopus`. State defaults to `~/.dsh/storages/octopus/` with embedded AGY under `agy-acp/`. Eligible legacy directories migrate once if the destination does not exist; Octopus never merges two existing stores.
 - **Standalone AGY conflict:** Before using embedded AGY, disable standalone `@morsewayne/dsh-agy-acp`; otherwise, the standalone plugin can retain control of the integration.
+- **AGY signal tracing** on Linux uses `DSH_OCTOPUS_AGY_TRACE_SESSION=<session-id>` to trace the first matching non-Coordinator launch per process pool. The legacy `DSH_AGY_ACP_TRACE_SESSION` remains a fallback.
+- **AGY tool history** uses `octopus_agy_tool` and the call ID prefix `octopus:agy:` for new mirrored calls. Octopus can still read older `agy_acp_tool` and `agyacp:` records.
 
 ### Development & Test Commands
 
