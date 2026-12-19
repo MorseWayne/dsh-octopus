@@ -10,17 +10,15 @@ import { dataUrlForImage, safeSlice, type LocalAgentImageAttachment, type LocalA
 import { buildIsolatedAgentEnv, envForLocalAgent } from '../agents/cli.ts';
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { resolveSafeWorktreeGitWritableDirs } from '../sandbox/worktree-git.ts';
-import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
-import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from './local-agent-executor.ts';
+import type {
+  LiveSteerResult, LocalAgentExecutionRequest, LocalAgentExecutionResult, LocalAgentLiveControl, LocalAgentStreamEvent,
+} from './local-agent-executor.ts';
 
 type Fields = Record<string, unknown>;
 export function codexUserInput(text: string, images: readonly LocalAgentImageAttachment[] = []) {
   return [...(text ? [{ type: 'text' as const, text, text_elements: [] }] : []), ...images.map(image => image.localPath ? ({ type: 'localImage' as const, path: image.localPath }) : ({ type: 'image' as const, url: dataUrlForImage(image) }))];
 }
-export interface CodexLiveTurnHandle {
-  steer(promptText: string, images?: LocalAgentImageAttachment[]): Promise<boolean>;
-  interrupt(): Promise<void>;
-}
+export type CodexLiveTurnHandle = Required<LocalAgentLiveControl>;
 
 export interface CodexRpcExecutionRequest extends Omit<LocalAgentExecutionRequest, 'agent'> {
   agent?: 'codex';
@@ -50,8 +48,12 @@ export interface CodexRpcExecutionResult extends Omit<LocalAgentExecutionResult,
   continuationMode: 'started' | 'resumed' | 'restarted_with_history';
 }
 
+function isFields(value: unknown): value is Fields {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function fields(value: unknown): Fields {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
+  return isFields(value) ? value : {};
 }
 
 function string(value: unknown): string {
@@ -175,7 +177,7 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
     env: envForLocalAgent('codex', req.command, plan.env), stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32', windowsHide: true,
   });
-  const pending = new Map<number, ReturnType<typeof deferred<Fields>>>();
+  const pending = new Map<number, ReturnType<typeof deferred<unknown>>>();
   const failure = deferred<never>();
   const closed = deferred<void>();
   let stopped: Error | undefined;
@@ -205,7 +207,7 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
       const call = pending.get(msg.id);
       pending.delete(msg.id);
       if (msg.error) call?.reject(new RpcError(string(fields(msg.error).message) || 'Codex RPC error', fields(msg.error).code));
-      else call?.resolve(fields(msg.result));
+      else call?.resolve(msg.result);
     }
   }
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -262,9 +264,12 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
       if (home && method === 'account/read') verifyingAccount = true;
       const id = ++nextId;
       send({ method, params, id });
-      const call = deferred<Fields>();
+      const call = deferred<unknown>();
       pending.set(id, call);
-      return call.promise;
+      const result = await call.promise;
+      // An empty object can acknowledge steer. A missing result must not become one.
+      if (method === 'turn/steer' && !isFields(result)) throw new Error('Invalid Codex steer acknowledgement');
+      return fields(result);
     },
     async close() {
       clearTimeout(timer);
@@ -532,16 +537,19 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       event({ kind: 'phase', summary: 'Codex token usage updated', threadId, usage, usageOnly: true });
     } else if (method.startsWith('item/')) transcript.update(method, p);
   }
+  const confinement = process.platform === 'linux' && req.confinement?.canConfine() === true ? req.confinement : undefined;
+  if (req.additionalReadRoots?.length && !confinement)
+    throw new Error('Codex requires full Linux sandbox enforcement for additional read roots');
   let launchPlan = buildCodexLaunchPlan(req, req.managed?.home);
   let externallyConfined = false;
-  if (req.confinement && process.platform === 'linux' && req.confinement.canConfine()) {
+  if (confinement) {
     const activeHome = launchPlan.activeHome;
     const writableRoots = activeHome && existsSync(activeHome) ? [activeHome] : [];
     const imageReadRoots = (req.images ?? [])
       .map(img => img.localPath)
       .filter((p): p is string => Boolean(p));
     const additionalReadRoots = [...(req.additionalReadRoots ?? []), ...imageReadRoots];
-    const confined = await req.confinement.prepare(
+    const confined = await confinement.prepare(
       [launchPlan.command, ...launchPlan.args],
       {
         sessionId: req.runId ?? 'codex-turn',
@@ -663,18 +671,21 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       if (state === 'failed' && req.requireBridgeConnected) throw new Error(title);
     }
 
-    startingTurn = true;
     const worktreeGitRoots = !externallyConfined && req.allowWrite ? resolveSafeWorktreeGitWritableDirs(req.cwd) : [];
     const sandboxPolicy = externallyConfined
       ? { type: 'externalSandbox' as const, networkAccess: 'enabled' as const }
       : req.allowWrite
         ? { type: 'workspaceWrite' as const, writableRoots: [req.cwd, ...worktreeGitRoots], ...(configuredNetworkAccess ? { networkAccess: true } : {}) }
         : { type: 'readOnly' as const };
-    const result = await rpc.call('turn/start', { threadId, input: input(prompt, req.images), model: req.cliModel,
+    const turnParams = { threadId, input: input(prompt, req.images), model: req.cliModel,
       ...(req.cliEffort ? { effort: req.cliEffort } : {}), ...approval,
       sandboxPolicy,
       ...priority, ...(req.fastMode === false ? { serviceTierForTurn: 'default' } : {}),
-    });
+    };
+    req.signal.throwIfAborted();
+    req.onPromptSending?.();
+    startingTurn = true;
+    const result = await rpc.call('turn/start', turnParams);
     turnId = requiredId(result.turn, 'turn');
     startingTurn = false;
     active = true;
@@ -683,12 +694,17 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     early.length = 0;
     if (active) {
       req.onHandleReady?.({
-        async steer(text, images) {
-          if (!active) return false;
+        async steer(text, images): Promise<LiveSteerResult> {
+          if (!active || req.signal.aborted) return { status: 'not_sent' };
+          const params = { threadId, expectedTurnId: turnId, input: input(text, images) };
           try {
-            await rpc.call('turn/steer', { threadId, expectedTurnId: turnId, input: input(text, images) });
-            return true;
-          } catch { return false; }
+            const ack = await rpc.call('turn/steer', params);
+            if (ack.turnId !== undefined && ack.turnId !== turnId) return { status: 'unknown' };
+            return { status: 'accepted' };
+          } catch {
+            // The peer may have consumed the input before the reply was lost.
+            return { status: 'unknown' };
+          }
         },
         async interrupt() {
           if (active) await rpc.call('turn/interrupt', { threadId, turnId });

@@ -493,10 +493,8 @@ export function createGenericAcpAdapter(
           ? { mcpServers: (supportsHttp: boolean) => (supportsHttp ? [bridge.toAcpMcpServer({ preferHttp: true })] : []) }
           : {}),
         ...(request.onEvent ? { onEvent: request.onEvent } : {}),
-        onLiveControl: control => {
-          if (!request.onLiveControl) return;
-          request.onLiveControl(control ? { steer: async () => false, interrupt: control.interrupt } : undefined);
-        },
+        onPromptSending: request.onPromptSending,
+        onLiveControl: request.onLiveControl,
       });
 
       return {

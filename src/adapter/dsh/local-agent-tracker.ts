@@ -1,3 +1,7 @@
+import {
+  acceptInput, addInput, encodeDelivery, endInput, MAX_QUEUE_CHARS, restoreDelivery, UNKNOWN_DELIVERY,
+  type DeliveryInput, type InputContent, type RunDelivery,
+} from './local-agent-delivery.ts';
 import { runTelemetry, turnTelemetry, type LocalAgentRunTelemetry } from '../../core/local-agent-telemetry.ts';
 import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
@@ -45,6 +49,8 @@ const PERSIST_DEBOUNCE_MS = 750;
 const STREAM_NOTIFY_THROTTLE_MS = 80;
 
 interface MutableRunRecord {
+  delivery: RunDelivery;
+  pendingContext?: DelegatedContextSummary;
   priorTelemetry?: LocalAgentRunTelemetry;
   snapshot: LocalAgentRunSnapshot;
   history: LocalAgentTurnHistory;
@@ -73,7 +79,7 @@ type ForgetCandidate = {
 // A null entry forgets the run. Absent keys keep their current snapshot.
 type SessionEdits = Map<string, StoredRun | null>;
 
-export interface StartTrackedRunInput {
+export interface StartTrackedRunInput extends InputContent {
   nativeStorage?: 'shared' | 'isolated';
   requireTaskReport?: boolean;
   sessionId?: string;
@@ -81,7 +87,6 @@ export interface StartTrackedRunInput {
   background: boolean;
   category: string;
   description: string;
-  prompt?: string;
   delegatedContext?: DelegatedContextSummary;
   images?: LocalAgentImageAttachment[];
   readOnly: boolean;
@@ -369,7 +374,7 @@ export class LocalAgentRunTracker {
       const { superseded } = await this.store.commitAsync(batch, id => {
         const rec = this.records.get(id);
         if (rec?.history.hasPendingWrites()) this.retryTurns.add(id);
-        return rec && { snapshot: cloneSnapshot(rec, true), turnIndex: rec.history.index() };
+        return rec && storedRun(rec);
       });
       if (superseded) {
         // A failed commit or eviction can supersede unrelated streaming writes.
@@ -443,7 +448,7 @@ export class LocalAgentRunTracker {
       if (!rec) return edit;
       if (rec.history.hasPendingWrites()) this.retryTurns.add(id);
       const staged = edit ? { ...rec, snapshot: edit.snapshot } : rec;
-      return { snapshot: cloneSnapshot(staged, true), turnIndex: rec.history.index() };
+      return storedRun(staged);
     }, 'preserve');
     let freedBytes = 0;
     for (const id of dirty) {
@@ -479,7 +484,7 @@ export class LocalAgentRunTracker {
     try {
       const parsed = this.store.load();
       const now = Date.now();
-      for (const { snapshot: item, turnIndex } of parsed.runs) {
+      for (const { snapshot: item, turnIndex, delivery } of parsed.runs) {
         if (!item || typeof item !== 'object' || typeof item.runId !== 'string' || !item.runId) continue;
         if (item.turns !== undefined && (!Number.isSafeInteger(item.turns) || item.turns < 1)) continue;
         const cleanRefs = (images: LocalAgentImageAttachment[] | undefined) => (Array.isArray(images) ? images.map(validateLocalAgentImageRef).filter((image): image is LocalAgentImageAttachment => !!image) : []);
@@ -554,6 +559,8 @@ export class LocalAgentRunTracker {
         if (committed?.telemetry) snapshot.telemetry = committed.telemetry;
         if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
         if (committed?.evidence) snapshot.evidence = committed.evidence;
+        if (committed?.status === 'completed' && committed.evidence?.threadId)
+          snapshot.threadId = committed.evidence.threadId;
         if (committed?.error) snapshot.error = truncateRunText(committed.error, MAX_EVENT_DETAIL_CHARS);
         let clippedCommittedResponse: string | undefined;
         if (committed?.response !== undefined) {
@@ -630,6 +637,7 @@ export class LocalAgentRunTracker {
         if (snapshot.worktree?.agentMerge) history.recordMerge(snapshot.worktree.agentMerge);
         if (wasLive || parsed.version !== 3) this.dirty.add(item.runId);
         this.records.set(item.runId, {
+          delivery: restoreDelivery(delivery, item, snapshot, committed?.status === 'completed'),
           snapshot,
           history,
           transcript,
@@ -753,7 +761,18 @@ export class LocalAgentRunTracker {
       previousOwner.snapshot = { ...previousSnapshot, updatedAt: now, canResume: false,
         worktree: { ...previousSnapshot.worktree, status: 'handed_off', handedOffToRunId: runId } };
     }
+    const delivery: RunDelivery = { inputs: [] };
+    if (input.handoffFromRunId) {
+      const source = this.records.get(input.handoffFromRunId)?.delivery;
+      if (source?.nativeOnly) delivery.nativeOnly = true;
+      for (const prior of source?.inputs ?? []) {
+        if (prior.kind === 'original' || prior.status === 'accepted')
+          delivery.inputs.push({ ...structuredClone(prior), sourceRunId: prior.sourceRunId ?? input.handoffFromRunId });
+      }
+    }
+    addInput(delivery, { id: 'user-turn-1', turn: 1, kind: delivery.inputs.length ? 'followup' : 'original' }, input);
     this.records.set(runId, {
+      delivery,
       snapshot,
       history: new LocalAgentTurnHistory(runId, this.storagePath, undefined, this.store?.storage(runId)),
       transcript,
@@ -783,16 +802,91 @@ export class LocalAgentRunTracker {
     return runId;
   }
 
-  // Admission and queueing happen before the executor accepts a follow-up.
-  // Record only confirmed input, and never overwrite a later in-turn steer.
-  confirmTurnPrompt(runId: string, turn: number): void {
-    if (turn < 2) return;
+  // Private recovery data is never part of cloneSnapshot or tracker change events.
+  deliveryState(runId: string) {
+    const state = this.records.get(runId)?.delivery;
+    return state && structuredClone(state);
+  }
+
+  requiresOriginalThread(runId: string) {
+    return this.records.get(runId)?.delivery.nativeOnly === true;
+  }
+
+  deliveryBlocker(runId: string): string | undefined {
     const rec = this.records.get(runId);
-    if (!rec || rec.snapshot.turns !== turn) return;
-    const last = rec.transcript.findLast(item => item.kind === 'user' && item.turn === turn);
-    if (last?.kind === 'user' && last.id === `user-turn-${turn}` && last.text.trim()) {
-      rec.latestDeliveredCorrection = last.text;
-      this.schedulePersist(runId);
+    if (rec?.delivery.inputs.some(item => item.status === 'unknown' ||
+        (item.status === 'sending' && (item.kind === 'steer' || !isLocalAgentRunLive(rec.snapshot.phase)))))
+      return UNKNOWN_DELIVERY;
+  }
+
+  stageTurnContext(runId: string, turn: number, summary: DelegatedContextSummary) {
+    const rec = this.records.get(runId);
+    if (rec && this.isLiveTurn(runId, turn)) rec.pendingContext = deepCloneJson(summary);
+  }
+
+  private checkpointSending(rec: MutableRunRecord, input: DeliveryInput) {
+    const { runId } = rec.snapshot;
+    input.status = 'sending';
+    this.schedulePersist(runId);
+    try { this.assertRunPersisted(runId); }
+    catch (error) {
+      input.status = 'prepared';
+      if (input.kind === 'steer') endInput(rec.delivery, input, rec.snapshot);
+      rec.snapshot.queuePaused = true;
+      throw error;
+    }
+  }
+
+  promptSending(runId: string, turn: number) {
+    const rec = this.records.get(runId);
+    const input = rec && turnInput(rec, turn);
+    if (!rec || !input || !this.isLiveTurn(runId, turn) || rec.cancelling) throw new Error('Stale turn');
+    if (input.status === 'prepared') this.checkpointSending(rec, input);
+  }
+
+  confirmTurnPrompt(runId: string, turn: number, threadId?: string): void {
+    const rec = this.records.get(runId);
+    if (!rec || rec.cancelling || !this.isLiveTurn(runId, turn)) return;
+    const input = turnInput(rec, turn);
+    if (!input || input.status === 'accepted') return;
+    acceptInput(rec.delivery, input, rec.snapshot);
+    if (threadId) rec.snapshot.threadId = threadId;
+    if (rec.pendingContext) rec.snapshot.delegatedContext = rec.pendingContext;
+    delete rec.pendingContext;
+    updateCorrection(rec);
+    this.schedulePersist(runId, true);
+  }
+
+  beginSteer(runId: string, turn: number, prompt: string, itemId?: string) {
+    const rec = this.records.get(runId);
+    if (!rec || !this.isLiveTurn(runId, turn) || rec.cancelling || this.deliveryBlocker(runId))
+      throw new Error('Cannot steer this turn');
+    if (itemId && turnInput(rec, turn)?.queuedItemId === itemId)
+      throw new Error('Queued prompt is already being sent');
+    const id = 'steer-' + randomUUID();
+    const input = addInput(rec.delivery, { id, turn, kind: 'steer' }, { prompt }, itemId);
+    this.checkpointSending(rec, input);
+    return id;
+  }
+
+  settleSteer(runId: string, turn: number, id: string, status: 'accepted' | 'unknown' | 'not_sent') {
+    const rec = this.records.get(runId);
+    const input = rec?.delivery.inputs.find(item => item.id === id && item.turn === turn && !item.sourceRunId);
+    if (!rec || rec.snapshot.turns !== turn || input?.status !== 'sending') throw new Error(UNKNOWN_DELIVERY);
+    if (status === 'accepted') {
+      acceptInput(rec.delivery, input, rec.snapshot);
+      updateCorrection(rec);
+    } else {
+      if (status === 'not_sent') input.status = 'prepared';
+      endInput(rec.delivery, input, rec.snapshot);
+    }
+    this.schedulePersist(runId);
+    try { this.assertRunPersisted(runId); }
+    catch (err) {
+      rec.snapshot.queuePaused = true;
+      if (status !== 'not_sent')
+        throw new Error(`Steer delivery ${status}. Queue paused. Do not resend. receipt_persistence_failed`, { cause: err });
+      throw err;
     }
   }
 
@@ -809,8 +903,8 @@ export class LocalAgentRunTracker {
   }
 
   prepareResume(runId: string, prompt: string, {
-    recreated, queuedItemId, images, callId, requireTaskReport, turnMeta,
-  }: {
+    recreated, queuedItemId, images, callId, requireTaskReport, turnMeta, context, constraints,
+  }: Omit<InputContent, 'prompt'> & {
     callId?: string | undefined;
     requireTaskReport?: boolean | undefined;
     recreated?: LocalAgentWorktreeInfo | undefined;
@@ -820,6 +914,7 @@ export class LocalAgentRunTracker {
   } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
+    if (this.deliveryBlocker(runId) || (rec.delivery.nativeOnly && !rec.snapshot.threadId)) return undefined;
     if (isLocalAgentRunLive(rec.snapshot.phase) || rec.snapshot.sessionArchived || this.sessionLocks.has(runId)) return undefined;
     const worktree = rec.snapshot.worktree;
     if (worktree && isWorktreeClosedForResume(worktree)) return undefined;
@@ -832,13 +927,10 @@ export class LocalAgentRunTracker {
     if (!Number.isSafeInteger(nextTurn)) return undefined;
     const clippedPrompt = clipBounded(prompt, MAX_PROMPT_CHARS);
     const storedImages = images?.length ? this.storeImages(runId, images) : [];
-    if (queuedItemId) {
-      rec.snapshot.queuedPrompts = rec.snapshot.queuedPrompts!.filter(item => item.id !== queuedItemId);
-      delete rec.snapshot.queuePaused;
-      if (!rec.snapshot.queuedPrompts.length) {
-        delete rec.snapshot.queuedPrompts;
-      }
-    }
+    addInput(rec.delivery, { id: `user-turn-${nextTurn}`, turn: nextTurn, kind: 'followup' },
+      { prompt, ...(context && { context }), ...(constraints && { constraints }) }, queuedItemId);
+    // Keep the queue entry until acknowledgement, including across a failed preflight.
+    if (queuedItemId) delete rec.snapshot.queuePaused;
     if (recreated) {
       rec.snapshot.worktree = { ...recreated };
       rec.snapshot.cwd = recreated.path;
@@ -1160,7 +1252,15 @@ export class LocalAgentRunTracker {
       outcome = { phase: 'killed', source: 'host_cancel', error: 'Cancelled by owner' };
     }
     delete rec.snapshot.cancelRequested;
-    if (outcome.phase === 'completed') this.confirmTurnPrompt(runId, turn);
+    if (outcome.phase === 'completed') this.confirmTurnPrompt(runId, turn, outcome.threadId);
+    else {
+      const input = turnInput(rec, turn);
+      if (input?.status === 'sending') {
+        outcome = { ...outcome, error: [UNKNOWN_DELIVERY, outcome.error].filter(Boolean).join(' ') };
+      }
+      if (input) endInput(rec.delivery, input, rec.snapshot);
+    }
+    delete rec.pendingContext;
     const required = rec.snapshot.requireTaskReport === true;
     const assessed = outcome.phase === 'completed'
       ? assessLocalDelivery(runId, turn, required && !outcome.pendingQuestion, outcome.response ?? '',
@@ -1197,7 +1297,6 @@ export class LocalAgentRunTracker {
     } else if (outcome.phaseDetail !== undefined) {
       rec.snapshot.phaseDetail = truncateRunText(outcome.phaseDetail, MAX_EVENT_SUMMARY_CHARS);
     }
-    if (outcome.threadId) rec.snapshot.threadId = outcome.threadId;
     if (outcome.usage) {
       rec.snapshot.usage = outcome.usage;
       recordUsage(rec, outcome.usage);
@@ -1434,99 +1533,68 @@ export class LocalAgentRunTracker {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
     const list = rec.snapshot.queuedPrompts ?? [];
-    if (list.length >= MAX_QUEUED_PROMPTS_PER_RUN) return undefined;
+    if (item.prompt.length > MAX_QUEUE_CHARS || list.length >= MAX_QUEUED_PROMPTS_PER_RUN) return undefined;
     const entry: LocalAgentQueuedPrompt = {
-      id: `q-${randomUUID().slice(0, 8)}`,
-      prompt: clipBounded(item.prompt, MAX_PROMPT_CHARS),
+      id: `q-${randomUUID()}`,
+      prompt: item.prompt,
       ...(item.images?.length ? { images: this.storeImages(runId, item.images) } : {}),
       createdAt: Date.now(),
       ...(item.model ? { model: item.model } : {}),
       ...(item.effort ? { effort: item.effort } : {}),
       ...(item.notify ? { notify: true } : {}),
     };
-    rec.snapshot.queuedPrompts = [...list, entry];
-    rec.snapshot.updatedAt = Date.now();
-    this.emitChange({
-      type: 'upsert',
-      runId,
-      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
-    }, true);
-    this.schedulePersist(runId);
+    this.replaceQueue(rec, [...list, entry], rec.snapshot.queuePaused);
     return { ...entry };
   }
 
   removeQueuedPrompt(runId: string, itemId: string): boolean {
     const rec = this.records.get(runId);
-    if (!rec || !rec.snapshot.queuedPrompts?.length) return false;
+    if (!rec?.snapshot.queuedPrompts?.length) return false;
     const next = rec.snapshot.queuedPrompts.filter(item => item.id !== itemId);
     if (next.length === rec.snapshot.queuedPrompts.length) return false;
-    if (next.length > 0) {
-      rec.snapshot.queuedPrompts = next;
-    } else {
-      delete rec.snapshot.queuedPrompts;
-      delete rec.snapshot.queuePaused;
-    }
-    rec.snapshot.updatedAt = Date.now();
-    if (this.store) this.pendingImagePrunes.add(runId);
-    this.emitChange({
-      type: 'upsert',
-      runId,
-      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
-    }, true);
-    this.schedulePersist(runId);
+    this.replaceQueue(rec, next, rec.snapshot.queuePaused);
     return true;
   }
 
   clearQueuedPrompts(runId: string): void {
     const rec = this.records.get(runId);
-    if (!rec) return;
-    delete rec.snapshot.queuedPrompts;
-    delete rec.snapshot.queuePaused;
-    if (this.store) this.pendingImagePrunes.add(runId);
-    rec.snapshot.updatedAt = Date.now();
-    this.emitChange({
-      type: 'upsert',
-      runId,
-      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
-    }, true);
-    this.schedulePersist(runId);
+    if (rec) this.replaceQueue(rec, []);
   }
 
   shiftQueuedPrompt(runId: string): LocalAgentQueuedPrompt | undefined {
     const rec = this.records.get(runId);
-    if (!rec || !rec.snapshot.queuedPrompts?.length) return undefined;
+    if (!rec?.snapshot.queuedPrompts?.length || this.deliveryBlocker(runId)) return undefined;
     const [head, ...rest] = rec.snapshot.queuedPrompts;
-    if (rest.length > 0) {
-      rec.snapshot.queuedPrompts = rest;
-    } else {
-      delete rec.snapshot.queuedPrompts;
-    }
-    delete rec.snapshot.queuePaused;
-    rec.snapshot.updatedAt = Date.now();
-    this.emitChange({
-      type: 'upsert',
-      runId,
-      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
-    }, true);
-    this.schedulePersist(runId);
+    this.replaceQueue(rec, rest);
     return head ? { ...head } : undefined;
   }
 
   setQueuePaused(runId: string, paused: boolean): void {
     const rec = this.records.get(runId);
-    if (!rec) return;
-    if (paused && rec.snapshot.queuedPrompts?.length) {
-      rec.snapshot.queuePaused = true;
-    } else {
-      delete rec.snapshot.queuePaused;
+    if (rec?.snapshot.queuedPrompts?.length) this.replaceQueue(rec, rec.snapshot.queuedPrompts, paused);
+  }
+
+  private replaceQueue(rec: MutableRunRecord, items: LocalAgentQueuedPrompt[], paused = false) {
+    const snapshot = rec.snapshot;
+    const { runId, queuedPrompts, queuePaused } = snapshot;
+    if (items.length) snapshot.queuedPrompts = items;
+    else delete snapshot.queuedPrompts;
+    if (this.deliveryBlocker(runId) || (paused && items.length)) snapshot.queuePaused = true;
+    else delete snapshot.queuePaused;
+    snapshot.updatedAt = Date.now();
+    if (this.store && items.length < (queuedPrompts?.length ?? 0)) this.pendingImagePrunes.add(runId);
+    this.schedulePersist(runId, true);
+    // A failed enqueue must never drain. Removals and pauses stay dirty for
+    // retry, so image pruning waits for a successful manifest commit.
+    const enablesDelivery = items.length > (queuedPrompts?.length ?? 0) || (items === queuedPrompts && !paused);
+    if (enablesDelivery && (this.loadFailed || this.dirty.has(runId))) {
+      if (queuedPrompts) snapshot.queuedPrompts = queuedPrompts;
+      else delete snapshot.queuedPrompts;
+      if (queuePaused) snapshot.queuePaused = true;
+      if (this.store) this.pendingImagePrunes.add(runId);
+      throw new Error('receipt_persistence_failed');
     }
-    rec.snapshot.updatedAt = Date.now();
-    this.emitChange({
-      type: 'upsert',
-      runId,
-      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
-    }, true);
-    this.schedulePersist(runId);
+    this.emitChange({ type: 'upsert', runId, ...(snapshot.sessionId && { sessionId: snapshot.sessionId }) }, true);
   }
 
   private withIndexWarning(stored: StoredTurn): LocalAgentTurnResult {
@@ -1623,6 +1691,7 @@ export class LocalAgentRunTracker {
     const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex, this.store.storage(runId));
     this.store.commit(new Set([runId]), () => stored);
     this.records.set(runId, {
+      delivery: restoreDelivery(stored.delivery, stored.snapshot, snapshot),
       snapshot, history, transcript, ...(prompt !== undefined && { prompt }),
       ...(response !== undefined && { response }), ...(latestDeliveredCorrection && { latestDeliveredCorrection }),
       nextSeq: snapshot.events.reduce((seq, item) => Math.max(seq, item.seq + 1), 1),
@@ -1803,13 +1872,14 @@ export class LocalAgentRunTracker {
   }
 
   private keepSession(run: LocalAgentRunSnapshot) {
-    return !!this.store && !!(run.deliveryGroup || run.verification || run.sessionArchived || run.sessionTitle || (run.agent && run.threadId) || run.worktree?.agentMerge?.manual);
+    return !!this.store && !!(run.deliveryGroup || run.verification || run.sessionArchived || run.sessionTitle ||
+      (run.agent && run.threadId) || run.queuedPrompts?.length || this.deliveryBlocker(run.runId) || run.worktree?.agentMerge?.manual);
   }
 
   private prune(protectId?: string): void {
     if (this.records.size <= MAX_RETAINED_RUNS) return;
     const settled = [...this.records.values()]
-      .filter(rec => rec.snapshot.runId !== protectId && !this.sessionLocks.has(rec.snapshot.runId) &&
+      .filter(rec => !rec.delivery.inputs.some(input => input.status === 'sending') && rec.snapshot.runId !== protectId && !this.sessionLocks.has(rec.snapshot.runId) &&
         !(this.keepSession(rec.snapshot) && (rec.snapshot.worktree?.status === 'active' || rec.snapshot.queuedPrompts?.length)) &&
         !isLocalAgentRunLive(rec.snapshot.phase) && !(rec.snapshot.worktree && (pendingPublication(rec.snapshot.worktree) || hasCheckoutBackups(rec.snapshot.worktree))) &&
         !(rec.snapshot.worktree?.agentMerge && rec.snapshot.worktree.status === 'active') && !this.imagePins.has(rec.snapshot.runId))
@@ -1830,7 +1900,7 @@ export class LocalAgentRunTracker {
       try {
         this.store.commit(new Set(keepBatch.keys()), id => {
           const rec = keepBatch.get(id);
-          return rec && { snapshot: cloneSnapshot(rec, true), turnIndex: rec.history.index() };
+          return rec && storedRun(rec);
         }, true);
         for (const [id, rec] of keepBatch) {
           rec.history.discardExpired();
@@ -1864,6 +1934,20 @@ export class LocalAgentRunTracker {
       }
     }
   }
+}
+
+function turnInput(rec: MutableRunRecord, turn: number) {
+  return rec.delivery.inputs.findLast(item => !item.sourceRunId && item.turn === turn && item.kind !== 'steer');
+}
+
+function updateCorrection(rec: MutableRunRecord) {
+  const latest = rec.delivery.inputs.findLast(item => item.kind !== 'original' && item.status === 'accepted' && item.prompt?.trim());
+  if (latest?.prompt) rec.latestDeliveredCorrection = clipBounded(latest.prompt, MAX_PROMPT_CHARS);
+}
+
+function storedRun(rec: MutableRunRecord): StoredRun {
+  const snapshot = cloneSnapshot(rec, true);
+  return { snapshot, turnIndex: rec.history.index(), delivery: encodeDelivery(rec.delivery, snapshot) };
 }
 
 function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgentRunSnapshot {

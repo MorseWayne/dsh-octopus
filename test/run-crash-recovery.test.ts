@@ -40,6 +40,7 @@ for (const entry of ['ui', 'host']) test(entry + ' recovers in place and checkpo
     localAgentDiscovery: discovery,
     localAgentRunner: async req => {
       req.onEvent?.({ kind: 'meta', summary: 'opened', threadId: 'fresh' });
+      req.onEvent?.({ kind: 'meta', summary: 'accepted', promptAccepted: true });
       ready.resolve(req);
       await release.promise;
       return { response: 'done', durationMs: 1, continuationMode: 'new_thread', threadId: 'fresh' };
@@ -139,4 +140,58 @@ test('embedded AGY forwards the delegated session identity while the prompt is p
   try { assert.equal(observed, 'child-id'); }
   finally { release.resolve(); }
   assert.equal((await turn).threadId, 'child-id');
+});
+
+test('ready-only crash leaves no native binding and an unsent correction stays out of recovery', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const cfg = createDefaultRoutingConfig();
+  const storagePath = join(h.directory, 'runs.json');
+  const tracker = new LocalAgentRunTracker({ storagePath });
+  const discovery = new LocalAgentDiscovery({ probeFn: async id => ({
+    id, label: id, enabled: true, available: true, command: id, probedAt: 1,
+    models: [{ id: 'fixture', label: 'fixture', efforts: [] }],
+  }) });
+  const gate = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  const tools = new LocalAgentTools(h.ctx, { config: () => cfg, root: () => true }, {
+    tracker, discovery, runner: async req => {
+      req.onEvent?.({ kind: 'meta', summary: 'ready', threadId: 'unbound' });
+      ready.resolve();
+      await gate.promise;
+      throw new Error('model selection failed');
+    },
+  });
+  t.after(() => tools.dispose());
+  const id = tracker.start({ background: true, readOnly: true, agent: 'codex', category: 'scout',
+    model: 'fixture', description: 'task', prompt: 'original instruction', cwd: h.directory });
+  tracker.finish(id, { phase: 'failed' });
+  assert.ok((await tools.resumeRunFromUi(id, 'rejected correction')).ok);
+  try {
+    await ready.promise;
+    tracker.flushToDisk();
+    const disk = JSON.parse(readFileSync(runDetailPath(storagePath, id), 'utf8'));
+    assert.equal(disk.snapshot.threadId, undefined);
+    assert.equal(disk.delivery.inputs.at(-1).status, 'prepared');
+    const fresh = new LocalAgentRunTracker({ storagePath });
+    assert.equal(fresh.get(id)?.threadId, undefined);
+    assert.equal(fresh.get(id)?.canResume, true);
+    assert.equal(fresh.handoffCorrection(id), undefined);
+    const seen: LocalAgentExecutionRequest[] = [];
+    const reopened = new LocalAgentTools(h.ctx, { config: () => cfg, root: () => true }, {
+      tracker: fresh, discovery, runner: async req => {
+        seen.push(req);
+        return { response: 'ok', durationMs: 1 };
+      },
+    });
+    try {
+      assert.ok((await reopened.resumeRunFromUi(id, 'continue')).ok);
+      await settled(fresh, id, 3);
+      assert.equal(seen[0]?.resumeThreadId, undefined);
+      assert.match(seen[0]!.prompt, /original instruction/);
+      assert.doesNotMatch(seen[0]!.prompt, /rejected correction/);
+    } finally { await reopened.dispose(); }
+  } finally { gate.resolve(); }
+  await settled(tracker, id, 2);
+  assert.equal(tracker.get(id)?.threadId, undefined);
 });

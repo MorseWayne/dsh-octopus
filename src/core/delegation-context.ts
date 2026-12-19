@@ -484,6 +484,19 @@ function historyLabel(message: ParentSessionMessageEntry): string {
   return message.sourceKind === 'compact-checkpoint' ? 'Compact checkpoint (summary)' : 'User (history)';
 }
 
+/** Reserve the first and latest real requests, then fill from newest to oldest. */
+function historyPriority(messages: readonly ParentSessionMessageEntry[]): number[] {
+  const isUser = (m: ParentSessionMessageEntry) => m.role === 'user' && m.sourceKind !== 'compact-checkpoint' && !!m.text.trim();
+  const order = new Set<number>();
+  const first = messages.findIndex(isUser);
+  if (first >= 0) {
+    order.add(first);
+    order.add(messages.findLastIndex(isUser));
+  }
+  for (let i = messages.length - 1; i >= 0; i--) order.add(i);
+  return [...order];
+}
+
 /** Render the owning main session's recent conversation and active sibling runs into a standalone Markdown projection. */
 export function formatParentSessionProjectionMarkdown(
   messages: readonly ParentSessionMessageEntry[],
@@ -496,9 +509,8 @@ export function formatParentSessionProjectionMarkdown(
   let remaining = MAX_SESSION_BRIEF_BYTES - Buffer.byteLength(title + omitted);
   let truncated = false;
   const recent: string[] = [];
-  // Take whole labelled messages, newest first. Cutting across messages can
-  // splice a checkpoint tail onto an unrelated user or coordinator heading.
-  for (let i = messages.length - 1; i >= 0; i--) {
+  // Budget whole labelled entries in priority order and render in source order.
+  for (const i of historyPriority(messages)) {
     const item = messages[i]!;
     const cleaned = redactDelegatedText(item.text).trim();
     if (!cleaned) continue;
@@ -508,7 +520,7 @@ export function formatParentSessionProjectionMarkdown(
       truncated = true;
       break;
     }
-    recent.push(entry);
+    recent[i] = entry;
     remaining -= bytes;
   }
   const active: string[] = [];
@@ -525,13 +537,13 @@ export function formatParentSessionProjectionMarkdown(
   }
   return title + (active.length ? siblings + active.join('') : '')
     + (truncated || activeSiblingRuns.length > 12 ? omitted : '')
-    + (recent.length ? conversation + recent.reverse().join('') : '');
+    + (recent.length ? conversation + recent.join('') : '');
 }
 
 /** Budget each entry with its source so a clipped digest cannot lose a role label. */
 export function formatParentSessionInlineDigest(messages: readonly ParentSessionMessageEntry[]): string {
   const history = messages.filter(m => m.role === 'user' && m.text.trim());
-  const selected = history.length <= 3 ? history : [history[0]!, ...history.slice(-2)];
+  const selected = historyPriority(history).slice(0, 3).sort((a, b) => a - b).map(i => history[i]!);
   let remaining = MAX_PARENT_SESSION_INLINE_BYTES;
   return selected.map((message, i) => {
     const prefix = `- ${historyLabel(message)}: `;
@@ -650,7 +662,7 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
     const excerpt = redactDelegatedText(parentSession.excerpt).trim();
     if (excerpt && Buffer.byteLength(excerpt) <= MAX_PARENT_SESSION_INLINE_BYTES) addParentLine(excerpt);
     if (parentSession.mountedPath) {
-      parentSessionMounted = addParentLine(`- Full main session snapshot (${parentSession.turnCount} message${parentSession.turnCount === 1 ? '' : 's'}): \`${parentSession.mountedPath}\``);
+      parentSessionMounted = addParentLine(`- Main session projection (from ${parentSession.turnCount} message${parentSession.turnCount === 1 ? '' : 's'}, may be truncated): \`${parentSession.mountedPath}\``);
     }
     for (const sib of (parentSession.activeSiblingRuns ?? []).slice(0, 6)) {
       const branchTag = sib.worktreeBranch ? `, branch \`${sib.worktreeBranch}\`` : '';

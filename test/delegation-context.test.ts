@@ -177,7 +177,7 @@ test('coordinator glob and grep delegate path validation to host DSH file search
   }
 });
 
-async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean; mountable?: boolean; inspect?: (req: LocalAgentExecutionRequest) => void } = {}) {
+async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean; mountable?: boolean | 'dsh'; inspect?: (req: LocalAgentExecutionRequest) => void } = {}) {
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   if (opts.gitRepo) initGitRepo(h.directory);
@@ -204,17 +204,9 @@ async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean; m
   cfg.localAgents.agents.opencode = { enabled: false };
   cfg.builtins.scout = { enabled: true };
 
-  const discovery = new LocalAgentDiscovery({
-    probeFn: async id => ({
-      id,
-      label: id === 'codex' ? 'Codex' : id,
-      enabled: id === 'codex',
-      available: id === 'codex',
-      ...(id === 'codex' ? { command: '/usr/bin/codex' } : {}),
-      models: id === 'codex' ? [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['medium', 'high'] }] : [],
-      probedAt: Date.now(),
-    }),
-  });
+  if (opts.mountable === 'dsh') {
+    h.ctx.provide('sandbox', { confine: async () => { throw new Error('Unexpected process launch'); } } as never);
+  }
 
   const captured: LocalAgentExecutionRequest[] = [];
   const stateDir = mkdtempSync(join(tmpdir(), 'octopus-ctx-state-'));
@@ -224,7 +216,6 @@ async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean; m
     h.ctx,
     { routing: createVolatile(cfg), stateDir, localAgentExecution: DEFAULT_LOCAL_EXECUTION } as never,
     {
-      localAgentDiscovery: discovery,
       localAgentRunner: async req => {
         captured.push(req);
         opts.inspect?.(req);
@@ -239,9 +230,13 @@ async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean; m
       },
     },
   );
-  if (opts.mountable) {
-    const adapter = router.localAgents.adapterRegistry.get('codex');
-    Object.defineProperty(adapter, 'manifest', { value: { ...adapter.manifest, supportsAdditionalReadRoots: true } });
+  const adapter = router.localAgents.adapterRegistry.get('codex');
+  t.mock.method(adapter, 'probe', async () => ({
+    id: 'codex', label: 'Codex', enabled: true, available: true, command: '/usr/bin/codex',
+    models: [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['medium', 'high'] }], probedAt: Date.now(),
+  }));
+  if (opts.mountable !== 'dsh') {
+    Object.defineProperty(adapter, 'canMountInternalReadRoots', { value: () => opts.mountable === true });
   }
   await router.start();
   t.after(() => router.stop());
@@ -657,6 +652,7 @@ test('Phase 3: main-session conversation auto-projection and bidirectional ask_c
       },
     },
   );
+  Object.defineProperty(router.localAgents.adapterRegistry.get('codex'), 'canMountInternalReadRoots', { value: () => false });
   await router.start();
   t.after(() => router.stop());
 
@@ -787,6 +783,29 @@ test('list and preflight leave projections intact and never substitute later evi
   }
 });
 
+test('DSH Codex with confinement mounts the internal view while rejecting user read_paths', { skip: process.platform !== 'linux' }, async t => {
+  const content = '# Requested\n' + '细节'.repeat(4000);
+  let view: string | undefined;
+  const { h, router, owner, stateDir, captured } = await createContextFixture(t, {
+    mountable: 'dsh', inspect(req) {
+      view = req.additionalReadRoots?.find(path => isSessionContextPath(path, stateDir));
+      assert.ok(view);
+      const file = join(view, 'briefs', 'requested.md');
+      assert.ok(req.prompt.includes(file));
+      assert.equal(readFileSync(file, 'utf8'), content);
+    },
+  });
+  assert.equal(router.localAgents.adapterRegistry.get('codex').manifest.supportsAdditionalReadRoots, false);
+  const task = { agent: 'codex', prompt: 'consume', worktree: false, run_in_background: false };
+  const explicit = join(stateDir, 'explicit');
+  mkdirSync(explicit);
+  await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, read_paths: [explicit] }), /additional read paths/);
+  assert.equal(captured.length, 0);
+  router.localAgents.sessionContext.writeBrief(String(owner.id), 'requested.md', content);
+  await h.tool(owner, 'local_agent_delegate', { ...task, briefs: ['requested.md'] });
+  assert.ok(view && !existsSync(view));
+});
+
 for (const mountable of [true, false]) {
   test(`first dispatch and explicit resume use one binding and final grants (mountable=${mountable})`, async t => {
     const seen: string[] = [];
@@ -826,6 +845,8 @@ for (const mountable of [true, false]) {
     const explicit = mountable ? makeDirs('explicit', 16) : [];
     const skills = mountable ? makeDirs('skill', 64) : [];
     if (mountable) {
+      const adapter = router.localAgents.adapterRegistry.get('codex');
+      Object.defineProperty(adapter, 'manifest', { value: { ...adapter.manifest, supportsAdditionalReadRoots: true } });
       h.ctx.provide('skills', { list: () => skills.map((path, i) => ({ name: 'skill' + i, description: 'test', path })) } as never);
       h.ctx.tools.register(defineTool({ name: 'skill', description: 'Load skill', parameters: {},
         output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'ok' }));

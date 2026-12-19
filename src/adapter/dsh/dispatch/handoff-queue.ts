@@ -35,9 +35,9 @@ import { captureRouteDecision, type RouteDecision } from '../../../core/route-de
 import { routingConfigFingerprint, type RoutingConfig } from '../../../core/routing-policy.ts';
 import { scenarioRule } from '../../../core/scenario-routing.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
-import type { CodexLiveTurnHandle } from '../local-agent-codex-rpc.ts';
+import { MAX_QUEUE_CHARS, UNKNOWN_DELIVERY } from '../local-agent-delivery.ts';
 import type { LocalAgentDiscovery } from '../local-agent-discovery.ts';
-import type { LocalAgentBridgeBinding, LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../local-agent-executor.ts';
+import type { LocalAgentLiveControl, LiveSteerResult, LocalAgentBridgeBinding, LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../local-agent-executor.ts';
 import {
   checkDirectWorkspace,
   directWorkspaceIdentity,
@@ -62,7 +62,7 @@ export interface PendingSteerEntry {
   model?: string;
   effort?: string;
   images?: LocalAgentImageAttachment[];
-  itemId?: string;
+  itemId: string;
   notify?: boolean;
   releaseImages?: () => void;
 }
@@ -76,7 +76,7 @@ export interface HandoffQueueHost {
   readonly maintenance: LocalAgentWorktreeMaintenance;
   readonly lifetimeSignal: AbortSignal;
   readonly stateDir: string | undefined;
-  readonly liveControls: Map<string, CodexLiveTurnHandle>;
+  readonly liveControls: Map<string, LocalAgentLiveControl>;
   readonly steeringRuns: Set<string>;
   readonly pendingSteers: Map<string, PendingSteerEntry>;
   config(): RoutingConfig;
@@ -143,16 +143,33 @@ export interface HandoffQueueHost {
   ): Promise<LocalAgentExecutionResult & { evidence: LocalAgentRunEvidence }>;
 }
 
+function normalizeLiveSteerResult(result: LiveSteerResult | boolean): LiveSteerResult {
+  if (typeof result === 'boolean') return { status: result ? 'accepted' : 'unknown' };
+  if (result.status === 'accepted' || result.status === 'not_sent') return result;
+  return { status: 'unknown' };
+}
+
 export async function runQueueActionFromUi(
   host: HandoffQueueHost,
   runId: string,
   req: LocalAgentQueueRequest,
   opts?: { notify?: boolean },
 ): Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }> {
-  const notify = opts?.notify === true;
+  try { return await applyQueueAction(host, runId, req, opts?.notify === true); }
+  catch (error) {
+    return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function applyQueueAction(host: HandoffQueueHost, runId: string, req: LocalAgentQueueRequest,
+  notify: boolean): ReturnType<typeof runQueueActionFromUi> {
   const existing = host.tracker.get(runId, false);
   if (!existing) return { ok: false, status: 404, error: 'Run not found' };
 
+  if (req.expectedTurn !== undefined && req.expectedTurn !== existing.turns)
+    return { ok: false, status: 409, error: 'selection_stale' };
+  const blocker = host.tracker.deliveryBlocker(runId);
+  if (blocker && req.action !== 'remove' && req.action !== 'clear') return { ok: false, status: 409, error: blocker };
   if (existing.worktree && (pendingPublication(existing.worktree) || host.maintenance.hasManualLock(existing.worktree.repoRoot)))
     return { ok: false, status: 409, error: 'worktree_busy' };
   if (existing.agent && req.images?.length) {
@@ -162,6 +179,7 @@ export async function runQueueActionFromUi(
   if (req.action === 'remove') {
     if (!req.itemId) return { ok: false, status: 400, error: 'Missing queued item ID' };
     const removed = host.tracker.removeQueuedPrompt(runId, req.itemId);
+    host.tracker.assertRunPersisted(runId);
     if (!removed) return { ok: false, status: 404, error: 'Queued prompt not found' };
     const latest = host.tracker.get(runId, false);
     return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
@@ -169,6 +187,7 @@ export async function runQueueActionFromUi(
 
   if (req.action === 'clear') {
     host.tracker.clearQueuedPrompts(runId);
+    host.tracker.assertRunPersisted(runId);
     return { ok: true, runId, queued: 0 };
   }
 
@@ -178,6 +197,7 @@ export async function runQueueActionFromUi(
   if (req.action === 'resume-queue') {
     if (isLocalAgentRunLive(existing.phase)) {
       host.tracker.setQueuePaused(runId, false);
+      host.tracker.assertRunPersisted(runId);
       return { ok: true, runId, queued: existing.queuedPrompts?.length ?? 0 };
     }
     const next = existing.queuedPrompts?.[0];
@@ -199,18 +219,20 @@ export async function runQueueActionFromUi(
   if (req.itemId && !queued) return { ok: false, status: 404, error: 'Queued prompt not found' };
   if (queued?.images?.length && req.images?.length)
     return { ok: false, status: 400, error: 'Cannot replace images on a queued prompt.' };
-  const promptText = req.prompt?.trim() ?? queued?.prompt ?? '';
+  const promptText = req.prompt ?? queued?.prompt ?? '';
   let images: LocalAgentImageAttachment[];
   try {
     images = queued?.images?.length ? host.tracker.resolveImages(runId, queued.images) : validateLocalAgentImages(req.images ?? []);
   } catch { return { ok: false, status: 400, error: 'Invalid images' }; }
-  if (!promptText && !images.length) return { ok: false, status: 400, error: 'Prompt is required' };
+  if (!promptText.trim() && !images.length) return { ok: false, status: 400, error: 'Prompt is required' };
   let imageOpt: { images?: LocalAgentImageAttachment[] } = images.length ? { images } : {};
   const model = req.model ?? queued?.model;
   const effort = req.effort ?? queued?.effort;
   const modelOpt = model ? { model } : {};
   const effortOpt = effort ? { effort } : {};
 
+  if (promptText.length > MAX_QUEUE_CHARS)
+    return { ok: false, status: 400, error: `Queued prompt exceeds ${MAX_QUEUE_CHARS} characters` };
   if (req.action === 'enqueue') {
     if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) {
       const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, undefined, notify);
@@ -235,9 +257,9 @@ export async function runQueueActionFromUi(
   if (images.some(image => image.id)) pins.push(host.tracker.pinImages(runId, images));
   let transferred = false;
   try {
-    const observedTurn = existing.turns;
+    const observedTurn = existing.turns ?? 1;
     const owner = existing.sessionId ? host.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
-    const reuseLiveCache = !model && !effort && host.liveControls.has(runId);
+    const reuseLiveCache = !model && !effort && !!host.liveControls.get(runId)?.steer;
     const plan = await host.prepareContinuation(existing, owner, { ...modelOpt, ...effortOpt, ...imageOpt }, host.lifetimeSignal, undefined, false, !reuseLiveCache);
     if (existing.worktree) await verifyManagedWorktree(existing.worktree);
     plan.recheck();
@@ -249,35 +271,49 @@ export async function runQueueActionFromUi(
       if (refs.length) pins.push(host.tracker.pinImages(runId, refs));
       if (refs.length) imageOpt = { images: refs };
       const executionImages = refs.length ? host.tracker.resolveImages(runId, refs, existing.agent !== 'codex') : [];
-      if (liveControl && await liveControl.steer(promptText, executionImages)) {
-        const now = Date.now();
-        host.tracker.upsertTranscript(runId, {
-          id: `steer-${now}`,
-          kind: 'user',
-          at: now,
-          text: promptText,
-          ...(refs.length ? { images: refs } : {}),
-          ...(observedTurn ? { turn: observedTurn } : {}),
-        });
-        if (req.itemId) host.tracker.removeQueuedPrompt(runId, req.itemId);
-        host.tracker.appendEvent(runId, 'phase', 'Steered active session in-place', truncateRunText(promptText, 140));
-        return { ok: true, runId, steered: true, ...(observedTurn ? { turn: observedTurn } : {}) };
+      if (liveControl?.steer) {
+        const id = host.tracker.beginSteer(runId, observedTurn, promptText, req.itemId);
+        let result: LiveSteerResult;
+        try { result = normalizeLiveSteerResult(await liveControl.steer(promptText, executionImages)); }
+        catch { result = { status: 'unknown' }; }
+        host.tracker.settleSteer(runId, observedTurn, id, result.status);
+        if (result.status === 'unknown') {
+          host.tracker.appendEvent(runId, 'error', UNKNOWN_DELIVERY);
+          return { ok: false, status: 409, error: UNKNOWN_DELIVERY };
+        }
+        if (result.status === 'accepted') {
+          host.tracker.upsertTranscript(runId, {
+            id, kind: 'user', at: Date.now(), text: promptText, turn: observedTurn,
+            ...(refs.length ? { images: refs } : {}),
+          });
+          host.tracker.appendEvent(runId, 'phase', 'Steered active session in-place', truncateRunText(promptText, 140));
+          return { ok: true, runId, steered: true, turn: observedTurn };
+        }
       }
       const afterSteer = host.tracker.get(runId, false);
       if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
+      if (afterSteer.turns !== observedTurn) return { ok: false, status: 409, error: 'selection_stale' };
       if (!isLocalAgentRunLive(afterSteer.phase)) {
         const started = await host.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId, notify || queued?.notify);
         if (!started.ok) return started;
         return { ok: true, runId, steered: true, turn: started.turn };
       }
     }
+    plan.recheck();
+    if (req.itemId && !host.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === req.itemId))
+      return { ok: false, status: 409, error: 'Queued prompt changed' };
+    // A fallback must survive a crash between cancellation and resume.
+    const itemId = req.itemId ?? host.tracker.enqueuePrompt(runId, {
+      prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(notify && { notify }),
+    })?.id;
+    if (!itemId) return { ok: false, status: 409, error: 'Follow-up queue is full' };
     const releaseImages = () => { for (const release of pins) release(); };
     host.pendingSteers.set(runId, {
       prompt: promptText,
       ...modelOpt,
       ...effortOpt,
       ...imageOpt,
-      ...(req.itemId ? { itemId: req.itemId } : {}),
+      itemId,
       ...(notify || queued?.notify ? { notify: true } : {}),
       releaseImages,
     });
@@ -285,11 +321,10 @@ export async function runQueueActionFromUi(
     if (host.tracker.cancel(runId, 'Steered by user', observedTurn) !== 'requested') {
       host.pendingSteers.delete(runId);
       transferred = false;
+      if (!req.itemId) host.tracker.removeQueuedPrompt(runId, itemId);
       return { ok: false, status: 409, error: 'Could not stop the active turn' };
     }
     return { ok: true, runId, steered: true };
-  } catch (error) {
-    return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
   } finally { if (!transferred) for (const release of pins) release(); host.steeringRuns.delete(runId); }
 }
 
@@ -301,6 +336,10 @@ export async function runHandoffFromUi(
 ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
   const source = host.tracker.get(sourceRunId, true);
   if (!source) return { ok: false, status: 404, error: 'Source run not found' };
+  const blocker = host.tracker.deliveryBlocker(sourceRunId);
+  if (blocker) return { ok: false, status: 409, error: blocker };
+  if (host.tracker.requiresOriginalThread(sourceRunId))
+    return { ok: false, status: 409, error: 'Recovery history incomplete. Requires the original thread.' };
   if (req.shareWorktree && source.verification) return { ok: false, status: 409, error: 'verification_checkout' };
   if (req.expectedTurn !== undefined && req.expectedTurn !== source.turns)
     return { ok: false, status: 409, error: 'selection_stale' };
@@ -440,7 +479,7 @@ function commitHandoff(
     background: true,
     category: source.category,
     description: `[Handoff] ${source.description}`,
-    prompt: handoffPrompt,
+    prompt: req.prompt ?? '',
     ...(source.delegatedContext ? { delegatedContext: source.delegatedContext } : {}),
     readOnly: !effectiveAllowWrite,
     cwd: effectiveCwd,

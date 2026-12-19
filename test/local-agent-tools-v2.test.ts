@@ -73,9 +73,10 @@ async function fixture(t: TestContext, opts: { coordinator?: boolean; isAgy?: bo
         req.onEvent?.({ kind: 'phase', summary: 'Starting ' + req.prompt.slice(0, 60) });
         if (req.prompt.includes('LIVE_STEER')) {
           req.onLiveControl?.({
+            interrupt: async () => {},
             steer: async msg => {
               steered.push(msg);
-              return true;
+              return !req.prompt.includes('LOST_ACK');
             },
           });
         }
@@ -514,4 +515,19 @@ test('3-tier delivery budgets (AGY 8 KiB / coordinator 28 KiB / direct 64 KiB), 
   const statusWithModelsBytes = Buffer.byteLength(JSON.stringify(statusWithModels), 'utf8');
   assert.ok(statusWithModelsBytes <= AGY_RESULT_PAGE_BYTES, `status with models (${statusWithModelsBytes} B) must stay <= ${AGY_RESULT_PAGE_BYTES} B`);
   assert.ok(Array.isArray(statusWithModels.items) && statusWithModels.items.length > 0);
+});
+
+test('tool surfaces uncertain delivery instead of acknowledging steer', async t => {
+  const { h, owner, gates, steered, waitTurn } = await fixture(t);
+  const { runId } = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', {
+    prompt: 'LIVE_STEER LOST_ACK HOLD:pending', worktree: false,
+  });
+  await t.waitFor(() => assert.ok(gates.has('pending')));
+  try {
+    await assert.rejects(h.tool(owner, 'local_agent_delegate', {
+      resume_run_id: runId, delivery: 'steer', prompt: 'send once',
+    }), /delivery unknown/i);
+    assert.deepEqual(steered, ['send once']);
+  } finally { gates.get('pending')!.resolve('done'); }
+  await waitTurn(runId, 1);
 });

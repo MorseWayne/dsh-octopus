@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { AcpClient } from '../src/adapter/acp/client.ts';
 import {
   buildGenericAcpEnv,
   createGenericAcpAdapter,
@@ -46,6 +47,7 @@ async function createFakeAcpCli(dir: string, options: {
   httpMcp?: boolean;
   image?: boolean;
   denyTestCmd?: boolean;
+  cancelAfterDenial?: boolean;
   legacyModels?: boolean;
   needsLogin?: boolean;
   noCatalog?: boolean;
@@ -65,6 +67,7 @@ const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let currentModel = 'alpha-pro';
 let currentEffort = 'medium';
 let nextReqId = 1000;
+let cancelAfterDenial = ${JSON.stringify(options.cancelAfterDenial === true)};
 const pending = new Map();
 
 function send(obj) {
@@ -202,6 +205,10 @@ rl.on('line', async (line) => {
           ],
         });
         deniedNote = ' perm=' + (perm?.outcome?.optionId ?? perm?.outcome?.outcome ?? 'unknown');
+        if (cancelAfterDenial) {
+          cancelAfterDenial = false;
+          return send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+        }
       }
       const promptText = params.prompt.filter(b => b.type === 'text').map(b => b.text).join(' ');
       const envTag = process.env.ALLOWED_ACP_KEY ?? 'none';
@@ -389,6 +396,55 @@ test('generic ACP rechecks required capabilities and effort before sending a pro
   await assert.rejects(adapter.executeTurn({ ...request, cliEffort: 'high' }), /did not confirm.*high/);
   await assert.rejects(adapter.executeTurn({ ...request, cliEffort: 'removed' }), /no longer advertises.*removed/);
   assert.match((await adapter.executeTurn({ ...request, capabilityBridge })).response, /echo=inspect/);
+});
+
+test('Generic ACP aborts before session/prompt on model or pending prompt failure', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'octo-acp-pending-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const command = await createFakeAcpCli(dir);
+  const adapter = createGenericAcpAdapter({ id: 'fake-acp', label: 'Fake ACP', command, args: [] },
+    { confinement: createPassthroughConfinement() });
+  const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt');
+  const failure = new Error('cannot persist prompt');
+  let sending = 0;
+  const request = {
+    agent: 'fake-acp', command, cwd: dir, prompt: 'inspect', allowWrite: false,
+    signal: AbortSignal.timeout(15000), timeoutMs: 10000,
+    onPromptSending() { sending++; throw failure; },
+  };
+  await assert.rejects(adapter.executeTurn({ ...request, cliModel: 'removed' }), /no longer advertises model/);
+  assert.equal(sending, 0);
+  await assert.rejects(adapter.executeTurn({ ...request, cliModel: 'alpha-fast' }), error => error === failure);
+  assert.equal(sending, 1);
+  assert.equal(prompts.mock.callCount(), 0);
+});
+
+test('Generic ACP offers only interrupt and signals sending once before the first prompt, including denial recovery', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'octo-acp-recovery-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const command = await createFakeAcpCli(dir, { denyTestCmd: true, cancelAfterDenial: true });
+  const adapter = createGenericAcpAdapter({ id: 'fake-acp', label: 'Fake ACP', command, args: [] },
+    { confinement: createPassthroughConfinement() });
+  const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt');
+  const phases: string[] = [];
+  const result = await adapter.executeTurn({
+    agent: 'fake-acp', command, cwd: dir, cliModel: 'alpha-fast', prompt: 'inspect', allowWrite: false,
+    signal: AbortSignal.timeout(15000), timeoutMs: 10000,
+    onLiveControl(control) {
+      if (control) {
+        assert.equal(typeof control.interrupt, 'function');
+        assert.equal('steer' in control, false);
+      }
+      phases.push(control ? 'ready' : 'closed');
+    },
+    onPromptSending() {
+      assert.equal(prompts.mock.callCount(), 0);
+      phases.push('sending');
+    },
+  });
+  assert.deepEqual(phases, ['ready', 'sending', 'closed']);
+  assert.equal(prompts.mock.callCount(), 2);
+  assert.match(result.response, /earlier tool denial/);
 });
 
 test('GenericAcpAdapter probes, executes turns with model/effort selection, enforces delegated redlines, and resumes sessions', async () => {

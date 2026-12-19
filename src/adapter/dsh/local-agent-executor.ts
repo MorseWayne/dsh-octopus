@@ -11,7 +11,6 @@ import type {
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId, NativeStorage } from '../../core/local-agents.ts';
 import type { AgyAcpMcpServerSpec } from './agy-transcript.ts';
-import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 
 export type LiveTerminalPolicy = () => { allowWrite: boolean; reviewEnabled: boolean; active: boolean };
 
@@ -31,6 +30,15 @@ export interface LocalAgentBridgeBinding {
 }
 
 export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
+
+/** Only not_sent proves that retrying cannot duplicate the input. */
+export type LiveSteerResult = { status: 'accepted' | 'not_sent' | 'unknown' };
+
+export interface LocalAgentLiveControl {
+  /** Legacy boolean handles may still return false when delivery is unknown. */
+  steer?(promptText: string, images?: LocalAgentImageAttachment[]): Promise<LiveSteerResult | boolean>;
+  interrupt(): Promise<void>;
+}
 
 export interface LocalAgentExecutionRequest {
   nativeStorage?: NativeStorage;
@@ -92,8 +100,9 @@ export interface LocalAgentExecutionRequest {
   modelSupportsFastTier?: boolean;
   /** Optional per-turn DSH loopback MCP capability bridge. */
   capabilityBridge?: LocalAgentBridgeBinding;
-  /** Optional live turn control handle (Codex `turn/steer` / `turn/interrupt`). */
-  onLiveControl?: (control: CodexLiveTurnHandle | undefined) => void;
+  /** Synchronous persistence gate immediately before the first prompt submission. Throw to prevent it. */
+  onPromptSending?: () => void;
+  onLiveControl?: (control: LocalAgentLiveControl | undefined) => void;
   onEvent?: (event: LocalAgentStreamEvent) => void;
 }
 

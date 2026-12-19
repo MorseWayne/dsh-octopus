@@ -20,7 +20,7 @@ import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { AccountModelUnsupportedError, BUILTIN_AGENT_MANIFESTS, createDefaultHostCapabilitiesConfig, createDefaultLocalAgentsConfig,
   createOpenCodeGenericAcpConfig, type AgentCapabilityManifest, type LocalAgentStatus } from '../src/core/local-agents.ts';
 
-function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard') {
+function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard', withState = false) {
   const dir = mkdtempSync(join(tmpdir(), 'turn-policy-'));
   const cwd = join(dir, 'project'), reference = join(dir, 'reference');
   mkdirSync(cwd);
@@ -82,7 +82,8 @@ function fixture(t: TestContext, mode: 'standard' | 'coordinator' = 'standard') 
     tools: { include: (reg: typeof registry) => { registry = reg; } },
     effect() {}, logger: { warn() {} },
   };
-  const tools = new LocalAgentTools(ctx as never, { config: () => routing, root: () => true, mode: () => state.mode }, { discovery, tracker });
+  const tools = new LocalAgentTools(ctx as never, { config: () => routing, root: () => true, mode: () => state.mode },
+    { discovery, tracker, ...(withState && { stateDir: join(dir, 'state') }) });
   tools.install();
   tools.stopMaintenanceTimers();
   tools.refresh(owner as never);
@@ -483,6 +484,7 @@ test('start, resume and handoff publish each tool event after its activity, meta
     tools.adapterRegistry.get(agent).executeTurn = async req => {
       const summary = agent + '-' + req.turnIndex;
       const threadId = agent + '-thread';
+      req.onPromptSending?.();
       req.onEvent?.({ kind: 'tool', summary, detail: 'reading', threadId, usage: { tokens: published.length + 1 },
         transcript: { id: summary, kind: 'tool', title: summary, toolName: 'read', startedAt: 1, updatedAt: 2, status: 'running' } });
       return { threadId, response: 'ok', durationMs: 1 };
@@ -520,6 +522,7 @@ test('late callbacks from account retry, prior turn and cancellation cannot repl
     return { threadId: 'thread', response: 'ok', durationMs: 1 };
   };
   const replay = (req: LocalAgentExecutionRequest) => {
+    req.onEvent?.({ kind: 'meta', summary: 'stale', promptAccepted: true, threadId: 'wrong' });
     req.onEvent?.({ kind: 'tool', summary: 'stale', threadId: 'wrong', agyTerminalRequested: true });
     req.onLiveControl?.(undefined);
     req.onLiveControl?.({ steer: stale, interrupt: async () => {} });
@@ -968,4 +971,240 @@ test('a delegated delivery recovers on its original checkout, notifies its owner
   assert.equal(tracker.get(next.runId)?.worktree?.path, failed.worktree.path);
   assert.equal(tracker.get(next.runId)?.deliveryGroup, 'Import rows');
   assert.equal(notices.length, 3);
+});
+
+test('ready, replay and usage before submission cannot replace a bound thread or confirm a correction', async t => {
+  const { delegate, tools, tracker, dir } = fixture(t);
+  const { runId } = await delegate({ agent: 'codex', prompt: 'original task' });
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    req.onEvent?.({ kind: 'meta', summary: 'ready', threadId: 'empty' });
+    req.onEvent?.({ kind: 'message', summary: 'replayed', usage: { tokens: 5 } });
+    throw new Error('bridge refused');
+  };
+  await assert.rejects(delegate({ resume_run_id: runId, prompt: 'never sent' }), /bridge refused/);
+  const restored = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  for (const state of [tracker, restored]) {
+    assert.equal(state.get(runId)?.threadId, 'thread');
+    assert.equal(state.handoffCorrection(runId), undefined);
+    assert.equal(state.get(runId)?.canResume, true);
+  }
+});
+
+for (const reply of [false, 'disconnect', 'unknown'] as const)
+test('uncertain live steer pauses delivery without cancellation or replay: ' + reply, async t => {
+  const { delegate, tools, tracker, wait, calls, dir } = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  const steer = t.mock.fn(async () => {
+    if (reply === 'disconnect') throw new Error('lost ack');
+    return reply === false ? false : { status: reply };
+  });
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    calls.push(req);
+    req.onEvent?.({ kind: 'meta', summary: 'accepted', promptAccepted: true, threadId: 'native' });
+    req.onLiveControl?.({ steer, interrupt: async () => {} });
+    await gate.promise;
+    return { threadId: 'native', response: 'done', durationMs: 1 };
+  };
+  const { runId } = await delegate({ agent: 'codex', run_in_background: true });
+  try {
+    await t.waitFor(() => assert.equal(calls.length, 1));
+    assert.ok((await tools.queueActionFromUi(runId, { action: 'enqueue', prompt: 'later' })).ok);
+    const result = await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'uncertain' });
+    assert.ok(!result.ok && /unknown/i.test(result.error));
+    assert.equal(calls[0]?.signal.aborted, false);
+    assert.equal(tracker.get(runId)?.queuePaused, true);
+    assert.equal(tracker.handoffCorrection(runId), undefined);
+  } finally { gate.resolve(); }
+  await wait(runId, 1);
+  assert.equal(steer.mock.callCount(), 1);
+  assert.equal(calls.length, 1);
+  assert.equal(tracker.get(runId)?.queuePaused, true);
+  assert.equal(new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') }).get(runId)?.queuePaused, true);
+});
+
+test('same-text steers have distinct identities and late confirmation preserves admission order', async t => {
+  const { tools, tracker, delegate, wait, dir } = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<LocalAgentExecutionRequest>();
+  const { runId } = await delegate({ agent: 'codex', prompt: 'A', context: 'retain this constraint' });
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    req.onLiveControl?.({ steer: async () => ({ status: 'accepted' }), interrupt: async () => {} });
+    ready.resolve(req);
+    await gate.promise;
+    return { response: 'ok', durationMs: 1 };
+  };
+  assert.ok((await tools.resumeRunFromUi(runId, 'B', { context: 'extra rule' })).ok);
+  const req = await ready.promise;
+  try {
+    for (let i = 0; i < 2; i++)
+      assert.ok((await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'same' })).ok);
+    for (let i = 0; i < 2; i++)
+      req.onEvent?.({ kind: 'meta', promptAccepted: true, summary: 'accepted' });
+    assert.equal(tracker.handoffCorrection(runId), 'same');
+  } finally { gate.resolve(); }
+  await wait(runId, 2);
+  const state = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') }).deliveryState(runId)!;
+  assert.deepEqual(state.inputs.map(i => i.prompt), ['A', 'B', 'same', 'same']);
+  assert.deepEqual(state.inputs.map(i => i.context), ['retain this constraint', 'extra rule', undefined, undefined]);
+  assert.equal(new Set(state.inputs.map(i => i.id)).size, 4);
+  assert.ok(state.inputs.every(i => i.status === 'accepted'));
+  assert.equal(tracker.get(runId)?.transcript?.filter(i => i.kind === 'user' && i.text === 'same').length, 2);
+});
+
+test('a queued turn disconnecting after submission stays paused with its original identity across restart', async t => {
+  const { tools, tracker, delegate, wait, dir, calls } = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    calls.push(req);
+    req.onPromptSending?.();
+    if (req.turnIndex === 2) throw new Error('transport closed');
+    await gate.promise;
+    return { threadId: 'native', response: 'done', durationMs: 1 };
+  };
+  const { runId } = await delegate({ agent: 'codex', run_in_background: true });
+  const first = tracker.enqueuePrompt(runId, { prompt: 'B' })!;
+  tracker.enqueuePrompt(runId, { prompt: 'C' });
+  gate.resolve();
+  await wait(runId, 2);
+  assert.match(tracker.turnResult(runId, 2)?.error ?? '', /unknown.*transport closed/i);
+  const restored = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  for (const state of [tracker, restored]) {
+    assert.equal(state.get(runId)?.queuePaused, true);
+    assert.equal(state.get(runId)?.queuedPrompts?.[0]?.id, first.id);
+    const last = state.deliveryState(runId)?.inputs.at(-1);
+    assert.equal(last?.status, 'unknown');
+    assert.equal(last?.queuedItemId, first.id);
+    assert.equal(state.handoffCorrection(runId), undefined);
+    assert.equal(state.get(runId)?.canResume, true);
+  }
+  assert.equal((await tools.queueActionFromUi(runId, { action: 'resume-queue' })).ok, false);
+  assert.equal(calls.length, 2);
+});
+
+test('a failed pre-send checkpoint prevents both live and normal RPCs', async t => {
+  const { tools, tracker, delegate, wait, dir } = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  const live = Promise.withResolvers<void>();
+  const steer = t.mock.fn(async () => true);
+  let sent = 0;
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    req.onPromptSending?.();
+    sent++;
+    req.onEvent?.({ kind: 'meta', summary: 'accepted', promptAccepted: true, threadId: 'native' });
+    req.onLiveControl?.({ steer, interrupt: async () => {} });
+    live.resolve();
+    await gate.promise;
+    return { response: 'ok', durationMs: 1 };
+  };
+  const { runId } = await delegate({ agent: 'codex', run_in_background: true });
+  await live.promise;
+  const path = join(dir, 'runs.json');
+  renameSync(path, path + '.old');
+  mkdirSync(path);
+  try {
+    for (const action of ['enqueue', 'steer'] as const) {
+      const result = await tools.queueActionFromUi(runId, { action, prompt: 'blocked' });
+      assert.ok(!result.ok && /persistence_failed/.test(result.error));
+    }
+    assert.equal(steer.mock.callCount(), 0);
+    assert.equal(tracker.get(runId)?.queuedPrompts, undefined);
+    gate.resolve();
+    await wait(runId, 1);
+    await assert.rejects(delegate({ resume_run_id: runId, prompt: 'blocked again' }), /persistence_failed/);
+    assert.equal(sent, 1);
+  } finally {
+    gate.resolve();
+    rmSync(path, { recursive: true });
+    renameSync(path + '.old', path);
+  }
+});
+
+test('only an explicit not_sent result allows cancellation and a single redirect', async t => {
+  const { tools, tracker, delegate, wait, calls } = fixture(t);
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    calls.push(req);
+    if (req.turnIndex === 1) {
+      req.onEvent?.({ kind: 'meta', summary: 'accepted', promptAccepted: true, threadId: 'bound' });
+      req.onLiveControl?.({ steer: async () => ({ status: 'not_sent' }), interrupt: async () => {} });
+      await new Promise<void>(resolve => req.signal.addEventListener('abort', () => resolve(), { once: true }));
+    }
+    return { response: 'ok', durationMs: 1 };
+  };
+  const { runId } = await delegate({ agent: 'codex', run_in_background: true });
+  await t.waitFor(() => assert.equal(calls.length, 1));
+  assert.ok((await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'redirect' })).ok);
+  await wait(runId, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]?.resumeThreadId, 'bound');
+  assert.equal(tracker.get(runId)?.queuedPrompts, undefined);
+  assert.deepEqual(tracker.deliveryState(runId)?.inputs.map(i => i.prompt), ['read', 'redirect']);
+});
+
+test('AGY execution without an account timer checkpoints sending, while usage alone cannot confirm', async t => {
+  const { tools, tracker, delegate, wait, dir } = fixture(t);
+  const adapter = tools.adapterRegistry.get('agy');
+  const probe = adapter.probe.bind(adapter);
+  adapter.probe = async (...args) => {
+    const { accounts, ...status } = await probe(...args);
+    return status;
+  };
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<LocalAgentExecutionRequest>();
+  adapter.executeTurn = async req => {
+    req.onEvent?.({ kind: 'meta', summary: 'ready', threadId: 'new' });
+    req.onAgyPhase?.('execution');
+    req.onEvent?.({ kind: 'meta', summary: 'usage', usageOnly: true, usage: { tokens: 1 } });
+    started.resolve(req);
+    await gate.promise;
+    throw new Error('lost connection');
+  };
+  const { runId } = await delegate({ agent: 'agy', run_in_background: true });
+  try {
+    const req = await started.promise;
+    assert.equal(req.accountId, undefined);
+    assert.equal(tracker.deliveryState(runId)?.inputs[0]?.status, 'sending');
+    const fresh = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+    assert.equal(fresh.get(runId)?.threadId, undefined);
+    assert.equal(fresh.deliveryState(runId)?.inputs[0]?.status, 'unknown');
+    assert.equal(fresh.get(runId)?.queuePaused, true);
+  } finally { gate.resolve(); }
+  await wait(runId, 1);
+  assert.equal(tracker.get(runId)?.threadId, undefined);
+  assert.match(tracker.deliveryBlocker(runId)!, /unknown/i);
+});
+
+test('internal task views obey the adapter override independently of user read paths', async t => {
+  const { tools, delegate, calls, reference } = fixture(t, 'standard', true);
+  const adapter = tools.adapterRegistry.get('codex');
+  const source = await delegate({ agent: 'codex' });
+  for (const enabled of [true, false]) {
+    adapter.canMountInternalReadRoots = () => enabled;
+    await delegate({ agent: 'codex', context_from_runs: [source.runId] });
+    const roots = calls.at(-1)?.additionalReadRoots;
+    assert.equal(roots?.length ?? 0, enabled ? 1 : 0);
+    if (enabled) assert.ok(calls.at(-1)?.prompt.includes(roots![0]!));
+    await assert.rejects(delegate({ agent: 'codex', read_paths: [reference] }), /additional read paths/);
+  }
+});
+
+test('incomplete recovery history requires the original thread and rejects a replacement before confirmation', async t => {
+  const { tools, tracker, delegate, wait } = fixture(t);
+  const { runId } = await delegate({ agent: 'codex', prompt: 'A' });
+  tracker.prepareResume(runId, 'x'.repeat(200_000));
+  tracker.finish(runId, { phase: 'completed' });
+  assert.equal(tracker.requiresOriginalThread(runId), true);
+  const calls: LocalAgentExecutionRequest[] = [];
+  tools.adapterRegistry.get('codex').executeTurn = async req => {
+    calls.push(req);
+    req.onEvent?.({ kind: 'meta', summary: 'replacement', threadId: 'other', promptAccepted: true });
+    return { threadId: 'other', response: 'invalid', durationMs: 1 };
+  };
+  assert.ok((await tools.resumeRunFromUi(runId, 'continue')).ok);
+  await wait(runId, 3);
+  assert.equal(calls[0]?.requireOriginalThread, true);
+  assert.equal(calls[0]?.fallbackHistoryContext, undefined);
+  assert.match(tracker.turnResult(runId, 3)?.error ?? '', /original thread/i);
+  assert.equal(tracker.get(runId)?.threadId, 'thread');
+  assert.equal((await tools.handoffRunFromUi(runId, { targetAgent: 'agy' })).ok, false);
+  assert.equal(calls.length, 1);
 });

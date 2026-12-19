@@ -314,8 +314,10 @@ export async function runAcpDelegatedTurn(
       },
     });
 
-    promptActive = true;
     const promptBlocks = acpPromptInput(input.prompt, input.images);
+    input.signal.throwIfAborted();
+    input.onPromptSending?.();
+    promptActive = true;
     let promptResult = await client.sessionPrompt(
       { sessionId: threadId, prompt: promptBlocks },
       input.timeoutMs,

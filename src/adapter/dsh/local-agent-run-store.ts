@@ -1,3 +1,4 @@
+import type { RunDelivery } from './local-agent-delivery.ts';
 import { sessionSummary, type SessionStorage, type SessionSummary } from '../../core/agent-sessions.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
@@ -7,6 +8,7 @@ import type { LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
 import { discardTurns, persistenceWarning, readTurnBytes, writePrivateJson, writePrivateJsonAsync, type TurnReference } from './local-agent-turn-history.ts';
 
 export interface StoredRun {
+  delivery?: RunDelivery;
   snapshot: LocalAgentRunSnapshot;
   turnIndex?: TurnReference[] | undefined;
 }

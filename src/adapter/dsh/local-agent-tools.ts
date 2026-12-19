@@ -80,9 +80,9 @@ import {
 import { scenarioSchema } from '../../core/reviewed-routing.ts';
 import { routingConfigFingerprint, type RoutingConfig } from '../../core/routing-policy.ts';
 import { installedHostToolsCatalog, listShareableHostToolsCatalog, previewBridgeTools, startLocalAgentCapabilityBridge } from './local-agent-bridge.ts';
-import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 import { LocalAgentDiscovery } from './local-agent-discovery.ts';
 import {
+  type LocalAgentLiveControl,
   type LocalAgentBridgeBinding,
   type LocalAgentExecutionRequest,
   type LocalAgentExecutionResult,
@@ -204,7 +204,7 @@ export class LocalAgentTools {
   private readonly pendingSteers = new Map<string, PendingSteerEntry>();
   private readonly steeringRuns = new Set<string>();
   private readonly uiRootHandles = new Set<{ dispose(): Promise<void> }>();
-  private readonly liveControls = new Map<string, CodexLiveTurnHandle>();
+  private readonly liveControls = new Map<string, LocalAgentLiveControl>();
   private readonly maintenance: LocalAgentWorktreeMaintenance;
 
   constructor(
@@ -549,19 +549,14 @@ export class LocalAgentTools {
   }
 
   private recordTurnEvent(runId: string, event: LocalAgentStreamEvent): void {
-    if (event.threadId || event.usage) {
-      this.tracker.updateMeta(runId, {
-        ...(event.threadId ? { threadId: event.threadId } : {}),
-        ...(event.usage ? { usage: event.usage } : {}),
-      });
-    }
+    if (event.usage) this.tracker.updateMeta(runId, { usage: event.usage });
     if (event.usageOnly) return;
     this.driver.noteActivity(runId, {
       kind: event.kind,
       summary: event.summary,
       ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
     });
-    if (event.transcript) {
+    if (event.transcript && event.transcript.kind !== 'user') {
       this.tracker.upsertTranscript(runId, event.transcript);
     }
     this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
@@ -589,7 +584,7 @@ export class LocalAgentTools {
     // A retry shares both runId and turn with the rejected account.
     let collecting = true;
     const isCurrent = () => collecting && !request.signal.aborted && this.tracker.isLiveTurn(runId, turn);
-    let control: CodexLiveTurnHandle | undefined;
+    let control: LocalAgentLiveControl | undefined;
     const clearControl = () => {
       if (control && this.liveControls.get(runId) === control) this.liveControls.delete(runId);
       control = undefined;
@@ -600,7 +595,22 @@ export class LocalAgentTools {
     };
     request.signal.throwIfAborted();
     request.signal.addEventListener('abort', cancel, { once: true });
-    let promptConfirmed = false;
+    // Candidates are local to this attempt, including account retries within a turn.
+    let candidate: string | undefined;
+    let sending = false;
+    let confirmed = false;
+    const onPromptSending = () => {
+      if (!isCurrent()) throw new PreparationRefused('Stale turn');
+      onSubmission?.();
+      this.tracker.promptSending(runId, turn);
+      sending = true;
+    };
+    const confirm = (threadId?: string) => {
+      onSubmission?.();
+      this.tracker.confirmTurnPrompt(runId, turn, threadId);
+      confirmed = true;
+      if (threadId) evidence.threadId = threadId;
+    };
     const timer = request.agent === 'agy' && request.accountId ? createAgyAttemptTimer() : undefined;
     try {
       const snapshot = this.tracker.get(runId, false);
@@ -611,6 +621,7 @@ export class LocalAgentTools {
       const archive = localAgentsCfg?.codexAutoArchive;
       const sessionTitle = request.agent === 'codex' && snapshot
         ? nativeTitle(snapshot.sessionTitle || snapshot.description, localAgentsCfg?.codexTitlePrefix) : '';
+      this.tracker.assertRunPersisted(runId);
       const execution = await this.runner({
         ...request,
         cwd: request.cwd,
@@ -624,10 +635,13 @@ export class LocalAgentTools {
         ...(sessionTitle && { sessionTitle }),
         approvalPolicy,
         inWorktree: worktree?.status === 'active',
-        ...(timer ? { onAgyPhase: phase => {
-          if (phase === 'execution' || phase === 'activity' || phase === 'recovery') onSubmission?.();
-          timer.mark(phase);
-        } } : {}),
+        onPromptSending,
+        onAgyPhase: phase => {
+          if (!isCurrent()) return;
+          if (phase === 'execution') onPromptSending();
+          else if (phase === 'activity' || phase === 'recovery') onSubmission?.();
+          timer?.mark(phase);
+        },
         onLiveControl: handle => {
           if (!isCurrent()) return;
           if (!handle) return clearControl();
@@ -637,22 +651,21 @@ export class LocalAgentTools {
         },
         onEvent: event => {
           if (!isCurrent()) return;
-          if (event.usage) onSubmission?.();
-          if (!promptConfirmed && (event.promptAccepted || event.kind === 'message' ||
-              event.kind === 'thinking' || event.kind === 'tool' || event.agyTerminalRequested)) {
-            promptConfirmed = true;
-            onSubmission?.();
-            if (turn > 1) this.tracker.confirmTurnPrompt(runId, turn);
-          }
+          if (request.requireOriginalThread && event.threadId && event.threadId !== request.resumeThreadId)
+            throw new PreparationRefused('Repair requires the original thread.');
+          if (!confirmed && event.threadId) candidate = event.threadId;
+          const activity = event.kind === 'message' || event.kind === 'thinking' ||
+            event.kind === 'tool' || event.agyTerminalRequested;
+          // Keep the conservative retry barrier even when activity could be replay.
+          if (event.usage || activity) onSubmission?.();
+          if (!confirmed && (event.promptAccepted || (sending && activity && !event.usageOnly && event.transcript?.kind !== 'user')))
+            confirm(candidate);
           if (event.adapterEvidence) evidence.adapterEvidence = { [request.agent]: event.adapterEvidence };
           if (request.agent === 'agy' && !request.allowWrite && !worktree && (event.threadId || event.agyTerminalRequested || event.agyCliVersion)) {
             const probe = evidence.agyReadOnlyProbe ??= { observedTerminalRequest: false };
             if (event.agyTerminalRequested) probe.observedTerminalRequest = true;
             if (typeof event.agyCliVersion === 'string' && event.agyCliVersion.length <= 48 &&
                 /^v?\d+(?:\.\d+){1,4}(?:-(?:alpha|beta|rc|dev)(?:[.-]?\d+)?)?$/.test(event.agyCliVersion)) probe.cliVersion = event.agyCliVersion;
-          }
-          if (request.requireOriginalThread && event.threadId && event.threadId !== request.resumeThreadId) {
-            throw new PreparationRefused('Repair requires the original thread.');
           }
           this.recordTurnEvent(runId, event);
         },
@@ -664,13 +677,19 @@ export class LocalAgentTools {
       if (request.requireOriginalThread && ((execution.threadId && execution.threadId !== request.resumeThreadId) ||
           (execution.continuationMode && execution.continuationMode !== 'resumed_thread')))
         throw new PreparationRefused('Repair requires the original thread.');
-      if (execution.threadId) evidence.threadId = execution.threadId;
+      if (!isCurrent()) throw new PreparationRefused('Stale turn');
+      if (!confirmed) confirm(execution.threadId ?? candidate);
+      else if (execution.threadId && !candidate) {
+        evidence.threadId = execution.threadId;
+        this.tracker.updateMeta(runId, { threadId: execution.threadId });
+      }
       evidence.continuationMode = coldRecovery ? 'restarted_with_history'
         : execution.continuationMode ?? (request.resumeThreadId ? 'resumed_thread' : 'new_thread');
       if (execution.resumedVia) evidence.resumedVia = execution.resumedVia;
       const pendingQuestion = request.capabilityBridge?.pendingQuestion?.() ?? execution.pendingQuestion;
       return {
         ...execution,
+        ...(evidence.threadId && { threadId: evidence.threadId }),
         ...(pendingQuestion ? { pendingQuestion } : {}),
         continuationMode: evidence.continuationMode,
         evidence,
@@ -724,7 +743,7 @@ export class LocalAgentTools {
 
   private recordTurnContext(runId: string, turn: number, { built }: ResolvedTurnDelegatedContext): void {
     if (!built) return;
-    this.tracker.updateMeta(runId, { delegatedContext: built.summary });
+    this.tracker.stageTurnContext(runId, turn, built.summary);
     this.tracker.upsertTranscript(runId, {
       id: `delegated-context-t${turn}`, kind: 'status', at: Date.now(), title: built.statusSummary, tone: 'info',
     });
@@ -759,21 +778,23 @@ export class LocalAgentTools {
     cwd: string, readOnlyRun: boolean, explicitReadPaths?: readonly string[], approvalPolicy?: DelegatedApprovalPolicy,
     constraints: BridgeConstraints = {}, originatingStep?: ToolStep, bound?: BoundTurnContext, parentWorkspace?: string) {
     const { requiresMcpBridge, requiresStrictReadOnly } = constraints;
-    const manifest = this.adapterRegistry.get(executor).manifest;
+    const adapter = this.adapterRegistry.get(executor);
+    const manifest = adapter.manifest;
+    const internalRoots = adapter.canMountInternalReadRoots?.() ?? manifest.supportsAdditionalReadRoots;
     this.checkWorkspace(cwd);
     const bridgeKind = hostMcpBridgeKind(executor, manifest);
     const refusal = executorInputRefusal(executor, manifest, turnInputRequirements(undefined, explicitReadPaths));
     if (refusal) throw new PreparationRefused(refusal);
     const readOnlyOps = availableOperations(executor, manifest.workspaceOperations, true, normalizeDelegatedApproval(approvalPolicy) === 'file-only');
     const shellAccess = readOnlyOps.includes('requiresShell');
-    const mountable = Boolean(owner && manifest.supportsAdditionalReadRoots && this.stateDir &&
+    const mountable = Boolean(owner && internalRoots && this.stateDir &&
       !isWithinDirectory(resolve(this.stateDir), resolve(parentWorkspace ?? cwd)) &&
       !isWithinDirectory(resolve(this.stateDir), resolve(cwd)));
     const run = (bridge?: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>>) => {
       if (requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
       const explicit = explicitReadPaths ?? [];
       const context = openTurnContext(this.sessionContext, bound, mountable, cwd, explicit,
-        manifest.supportsAdditionalReadRoots ? bridge?.skillReadRoots ?? [] : [], this.protectedRootOptions(owner));
+        internalRoots ? bridge?.skillReadRoots ?? [] : [], this.protectedRootOptions(owner));
       const release = () => {
         try { context.release?.(); } catch { this.ctx.logger?.warn?.('Could not remove delegated context view.'); }
       };
@@ -885,7 +906,8 @@ export class LocalAgentTools {
         } catch { /* Private cache only. Dispatch reads the saved result. */ }
       }
     }
-    if (this.lifetime.signal.aborted || (owner && !this.access.root(owner))) {
+    if (this.tracker.deliveryBlocker(runId) || this.lifetime.signal.aborted || (owner && !this.access.root(owner))) {
+      if (settledSnap.queuedPrompts?.length) this.tracker.setQueuePaused(runId, true);
       this.pendingSteers.get(runId)?.releaseImages?.();
       this.pendingSteers.delete(runId);
       return;
@@ -898,7 +920,7 @@ export class LocalAgentTools {
       const latest = this.tracker.get(runId, false);
       if (!latest || !canResumeLocalAgentRun(latest)) {
         try {
-          if (latest && !steer.itemId) { this.tracker.enqueuePrompt(runId, steer); this.tracker.setQueuePaused(runId, true); }
+          if (latest) this.tracker.setQueuePaused(runId, true);
           this.tracker.upsertTranscript(runId, {
             id: `steer-skipped-${Date.now()}`,
             kind: 'status',
@@ -914,10 +936,7 @@ export class LocalAgentTools {
         ...(steer.model ? { model: steer.model } : {}),
         ...(steer.effort ? { effort: steer.effort } : {}),
       }, steer.itemId, steer.notify).then(result => {
-        if (!result.ok) {
-          if (!steer.itemId) this.tracker.enqueuePrompt(runId, steer);
-          this.tracker.setQueuePaused(runId, true);
-        }
+        if (!result.ok) this.tracker.setQueuePaused(runId, true);
       }).finally(() => steer.releaseImages?.());
       return;
     }
@@ -1095,6 +1114,7 @@ export class LocalAgentTools {
     const effectiveCwd = existing.worktree?.path ?? plan.cwd;
     const effectiveAllowWrite = plan.boundary !== 'read-only';
     const cold = !existing.threadId;
+    const nativeOnly = this.tracker.requiresOriginalThread(runId);
     if (cold) {
       this.tracker.updateMeta(runId, { continuationMode: 'restarted_with_history' });
       this.tracker.upsertTranscript(runId, { kind: 'status', id: `cold-recovery-${turn}`, at: Date.now(),
@@ -1104,7 +1124,7 @@ export class LocalAgentTools {
       ? prompt
       : `${READ_ONLY_BOUNDARY}\n\n${prompt}`;
     const priorAnswer = !cold ? this.tracker.turnResult(runId, turn - 1)?.response : undefined;
-    const fallbackHistoryContext = priorAnswer
+    const fallbackHistoryContext = priorAnswer && !nativeOnly
       ? `[Previous Session Context]\nTask: ${existing.description}\nPrior assistant report:\n${truncateRunText(priorAnswer, 8_000)}`
       : undefined;
     const label = `${formatLocalAgentLabel(agent, existing.agentLabel)} · ${displayModel}${displayEffort ? ` (${displayEffort})` : ''} (turn ${turn}) running…`;
@@ -1153,6 +1173,7 @@ export class LocalAgentTools {
       timeoutMs: localCfg.timeoutSeconds * 1000,
       signal: runSignal,
       ...(existing.threadId ? { resumeThreadId: existing.threadId } : {}),
+      ...(nativeOnly && { requireOriginalThread: true }),
       turnIndex: turn,
       ...fastOpts,
       ...(bridge ? { capabilityBridge: bridge } : {}),
@@ -1160,7 +1181,6 @@ export class LocalAgentTools {
 
     this.tracker.updateMeta(runId, {
       appliedPolicy: currentPolicy,
-      ...(execution.threadId ? { threadId: execution.threadId } : {}),
       ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
       ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
     });
@@ -1220,7 +1240,9 @@ export class LocalAgentTools {
           return { ok: false as const, status: 409, error: 'run_busy' };
         if (options.expectedTurn && run.queuedPrompts?.length && !queuedItemId)
           return { ok: false as const, status: 409, error: 'run_busy' };
-        const blocker = resumeBlocker(run);
+        const blocker = this.tracker.deliveryBlocker(runId) ?? resumeBlocker(run);
+        if (!run.threadId && this.tracker.requiresOriginalThread(runId))
+          throw new PreparationRefused('Recovery history incomplete. Requires the original thread.');
         if (blocker) return { ok: false as const, status: 400, error: blocker };
         this.driver.checkAdmission(owner, runId);
         const signal = foreground ? AbortSignal.any([foreground, this.lifetime.signal]) : this.lifetime.signal;
@@ -1255,8 +1277,11 @@ export class LocalAgentTools {
           await verifyManagedWorktree(worktree);
         }
         const previous = this.tracker.turnResult(runId, run.turns ?? 1);
-        const baseExecutionPrompt = run.threadId ? prompt : await coldRecoveryPrompt({
-          ...this.tracker.get(runId, true)!, ...(worktree && { worktree }),
+        const recovery = run.threadId ? undefined : this.tracker.get(runId, true);
+        if (!run.threadId && !recovery) throw new PreparationRefused('Run no longer available.');
+        const baseExecutionPrompt = !recovery ? prompt : await coldRecoveryPrompt({
+          ...recovery, ...(worktree && { worktree }),
+          transcript: recovery.transcript?.filter(item => item.kind !== 'user') ?? [],
         }, (run.turns ?? 1) + 1, previous?.error ?? previous?.response, prompt);
         plan.recheck();
         const capabilities = opened = await this.openTurnBridge(plan.agent, owner, plan.localCfg, cwd,
@@ -1286,6 +1311,7 @@ export class LocalAgentTools {
           },
         };
         const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId, images: refs, callId: launch.callId,
+          ...(options.context && { context: options.context }), ...(options.constraints && { constraints: options.constraints }),
           turnMeta: { evidence: plan.evidence, readOnly: plan.boundary === 'read-only',
             background: notify,
             ...(readPaths.length && { readPaths }), ...(plan.route.routeSummary && { routeSummary: plan.route.routeSummary }),
@@ -1787,7 +1813,7 @@ export class LocalAgentTools {
         background: runInBackground,
         category: cat.id,
         description,
-        prompt,
+        prompt, constraints, ...(routeArgs.context && { context: routeArgs.context }),
         ...(images.length ? { images } : {}),
         readOnly: requestedWorktree || !initialAllowWrite,
         ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
@@ -1948,10 +1974,9 @@ export class LocalAgentTools {
       }, approvalPolicy, constraints, originatingStep, opened, bound,
         worktreeInfo?.repoRoot ?? inspectedTarget?.worktree.repoRoot ?? baseCwd);
 
-      if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
+      if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined) {
         this.tracker.updateMeta(runId, {
           ...(appliedPolicy ? { appliedPolicy } : {}),
-          ...(execution.threadId ? { threadId: execution.threadId } : {}),
           ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
           ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
         });

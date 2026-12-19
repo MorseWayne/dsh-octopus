@@ -272,6 +272,7 @@ export async function executeCodexTurn(
       ...(request.modelSupportsFastTier !== undefined ? { modelSupportsFastTier: request.modelSupportsFastTier } : {}),
       ...(bridge ? { bridgeServerName: bridge.serverName, bridgeServerConfig: bridge.toCodexServerConfig() } : {}),
       ...(request.requiresMcpBridge ? { requireBridgeConnected: true } : {}),
+      ...(request.onPromptSending ? { onPromptSending: request.onPromptSending } : {}),
       ...(request.onLiveControl ? { onHandleReady: handle => request.onLiveControl?.(handle) } : {}),
       ...(request.onEvent ? { onEvent: request.onEvent } : {}),
     });
@@ -360,6 +361,9 @@ export function createCodexAdapter(
   const manifest = BUILTIN_AGENT_MANIFESTS.codex;
   return {
     manifest, requiresExecutable: true,
+    canMountInternalReadRoots() {
+      return process.platform === 'linux' && confinement?.canConfine() === true;
+    },
     async manageSession(request) {
       if (request.nativeStorage === 'isolated') checkIsolated?.();
       const inherit = request.inheritHostConfig ?? inheritHostConfig?.() ?? true;

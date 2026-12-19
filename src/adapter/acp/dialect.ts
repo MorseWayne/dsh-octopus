@@ -28,6 +28,7 @@ export interface AcpDelegatedTurnInput {
   readonly bridgeTools?: readonly string[] | undefined;
   readonly mcpServers?: ((supportsHttp: boolean) => AcpMcpServerSpec[]) | undefined;
   readonly onSessionReady?: ((threadId: string, cliVersion?: string) => void) | undefined;
+  readonly onPromptSending?: (() => void) | undefined;
   readonly onEvent?: ((event: LocalAgentStreamEvent) => void) | undefined;
   readonly onPolicyDenial?: ((detail: { sequence: number; tool: string; reason: string }) => void) | undefined;
   readonly onLiveControl?: ((control: { interrupt(): Promise<void> } | undefined) => void) | undefined;

@@ -53,6 +53,21 @@ test('context preserves the middle constraint in 5427 bytes and accepts exactly 
   }
 });
 
+test('redacting complete markers again preserves both delimiters and fresh secret masking', () => {
+  const once = redactDelegatedText('token=fixture state=fixture');
+  assert.equal(once, 'token=[REDACTED] state=[REDACTED]');
+  assert.equal(redactDelegatedText(once), once);
+  assert.equal(redactDelegatedText(`[${once}] token=fresh state=fresh https://user:pass@host/?key=fresh`),
+    `[${once}] token=[REDACTED] state=[REDACTED] https://***@host/?key=[REDACTED]`);
+});
+
+test('a redacted context at 16 KiB survives another render unchanged', () => {
+  const redacted = 'token=[REDACTED] state=[REDACTED] '.padEnd(16_384, 'x');
+  const raw = redacted.replaceAll('[REDACTED]', 'fixture');
+  assert.equal(redactDelegatedText(raw), redacted);
+  assert.equal(build({ inlineContext: redacted }).text, build({ inlineContext: raw }).text);
+});
+
 test('both entry points refuse excess normalized or redacted UTF-8 bytes without echoing input', () => {
   const expanded = 'PRIVATE ' + 'a'.repeat(16_364) + ' token=x';
   const shrunk = 'PRIVATE token=' + 'a'.repeat(16_371);
@@ -205,6 +220,25 @@ test('history identifies compact checkpoints separately from user and coordinato
   }
 });
 
+test('consecutive checkpoints and long replies preserve the first and latest user in both histories', () => {
+  const messages: ParentSessionMessageEntry[] = [
+    { role: 'user', text: 'original' },
+    { role: 'user', sourceKind: 'user', text: 'latest' },
+    { role: 'user', sourceKind: 'compact-checkpoint', text: 'older recap' },
+    { role: 'user', sourceKind: 'compact-checkpoint', text: 'newest recap' },
+    ...Array.from({ length: 8 }, (_, i) => ({ role: 'assistant' as const, text: '答'.repeat(1600) + i })),
+  ];
+  const digest = formatParentSessionInlineDigest(messages);
+  assert.equal(digest, '- User (history): original\n- User (history): latest\n- Compact checkpoint (summary): newest recap');
+  const projection = formatParentSessionProjectionMarkdown(messages);
+  assert.ok(Buffer.byteLength(projection) <= 28_672);
+  assert.match(projection, /1\. User \(history\)\s+original\s+### 2\. User \(history\)\s+latest/);
+  assert.match(projection, /12\. Coordinator \(history\)[^#]+7\s*$/);
+  const result = build({ parentSession: { excerpt: digest, turnCount: messages.length, mountedPath: '/overview' } });
+  assert.doesNotMatch(result.text, /full main session snapshot/i);
+  assert.match(result.text, /projection.*12.*\/overview/i);
+});
+
 test('long projections retain source labels across omission boundaries', () => {
   const messages: ParentSessionMessageEntry[] = Array.from({ length: 12 }, (_, i) => ({
     role: 'user', sourceKind: 'compact-checkpoint', text: String(i).padEnd(3800, 'x') + 'END-' + i,
@@ -220,6 +254,7 @@ test('long projections retain source labels across omission boundaries', () => {
   const digest = formatParentSessionInlineDigest(messages);
   assert.ok(Buffer.byteLength(digest) <= 2400);
   assert.equal(digest.match(/compact checkpoint/gi)?.length, 3);
+  assert.deepEqual(digest.match(/END-\d+/g), ['END-9', 'END-10', 'END-11']);
 });
 
 test('recovery identifies historical excerpts and cannot present them as confirmed authorization', () => {

@@ -63,7 +63,7 @@ require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 
     case 'config/read': ok({config:{service_tier:'priority',mcp_servers:{dsh:{command:'mine'},dsh_2:{}}}}); break;
     case 'thread/resume':
       if (++resumes === 1 && mode === 'archived') return error('thread old is archived');
-      if (mode === 'missing') return error('no rollout found for thread id old');
+      if (mode === 'missing' || mode === 'missing-bridge-fail') return error('no rollout found for thread id old');
       if (mode === 'busy') return error('thread old already has an active writer');
     case 'thread/start':
       if (mode === 'unsupported-reviewer') return error('Unsupported approvalsReviewer: SECRET');
@@ -76,8 +76,9 @@ require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 
       if (mode === 'exit-archive') process.exit(1);
       error('unsupported'); break;
     case 'mcpServerStatus/list':
-      ok({data:[{name:'dsh_3',runtimeStatus:mode === 'bridge-fail' ? 'failed' : 'connected'}]}); break;
+      ok({data:[{name:'dsh_3',runtimeStatus:mode.endsWith('bridge-fail') ? 'failed' : 'connected'}]}); break;
     case 'turn/start':
+      if (mode === 'exit-start') process.exit(1);
       if (mode === 'reject-review-turn') return error('approvalsReviewer is unavailable');
       ok({turn:{id:'turn'}});
       if (mode === 'reviews' || mode === 'review-stop') {
@@ -101,7 +102,11 @@ require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 
         requests.forEach((method,id) => send({method,id,params:{}}));
       } else transcript();
       break;
-    case 'turn/steer': if (params.input[0].text === 'reject') error('already finishing'); else ok({}); break;
+    case 'turn/steer':
+      if (params.input[0].text === 'disconnect') process.exit(1);
+      if (params.input[0].text === 'missing-result') return send({id});
+      if (params.input[0].text === 'wrong-turn') return ok({turnId:'other'});
+      if (params.input[0].text === 'reject') error('already finishing'); else ok({}); break;
     case 'turn/interrupt': ok({}); finish('interrupted'); break;
     case undefined: if (++replies === requests.length) transcript(); break;
     default: error('unknown method');
@@ -211,11 +216,43 @@ for (const mode of ['archived','missing','busy']) test('resume recovery: ' + mod
   if (mode !== 'busy') assert.equal(calls.at(-1).params.input[0].text, mode === 'missing' ? 'history plus hello' : '[Execution Policy Update]\npolicy\n\nhello');
 });
 
-test('required bridge failure prevents turn/start', async t => {
-  const f = await fixture(t,'bridge-fail');
-  await assert.rejects(f.run({bridgeServerName:'dsh',bridgeServerConfig:{url:'http://bridge'},requireBridgeConnected:true}),/dsh_3: failed/);
+for (const mode of ['bridge-fail', 'missing-bridge-fail']) test('required bridge failure prevents turn/start: ' + mode, async t => {
+  const f = await fixture(t, mode);
+  let sending = 0;
+  await assert.rejects(f.run({
+    ...(mode === 'missing-bridge-fail' && { resumeThreadId: 'old', fallbackHistoryPrompt: 'history plus hello' }),
+    bridgeServerName:'dsh', bridgeServerConfig:{url:'http://bridge'}, requireBridgeConnected:true,
+    onPromptSending: () => { sending++; },
+  }), /dsh_3: failed/);
+  assert.ok(f.events.some(e => e.summary === 'Codex thread ready' && e.threadId === 'thread'));
+  assert.equal(sending, 0);
+  assert.ok(!f.events.some(e => e.promptAccepted));
   assert.ok(!(await f.frames()).some(m => m.method === 'turn/start'));
   await f.assertExited();
+});
+
+test('Codex adapter stops before turn/start if recording the pending prompt fails', async t => {
+  const f = await fixture(t, 'missing');
+  const failure = new Error('cannot persist prompt');
+  const phases: string[] = [];
+  await assert.rejects(createCodexAdapter().executeTurn({
+    agent: 'codex', command: f.command, cwd: f.cwd, cliModel: 'model', allowWrite: false,
+    prompt: 'hello', timeoutMs: 5000, signal: f.controller.signal,
+    resumeThreadId: 'old', fallbackHistoryPrompt: 'history plus hello',
+    onEvent: e => { if (e.kind === 'meta' || e.promptAccepted) phases.push(e.summary); },
+    onPromptSending() { phases.push('sending'); throw failure; },
+  }), error => error === failure);
+  assert.deepEqual(phases, ['Codex thread ready', 'sending']);
+  assert.deepEqual((await f.frames()).slice(3).map(m => m.method), ['thread/resume', 'thread/start']);
+});
+
+test('turn/start received before disconnect stays pending without acceptance or replay', async t => {
+  const f = await fixture(t, 'exit-start');
+  let sending = 0;
+  await assert.rejects(f.run({ onPromptSending: () => { sending++; } }), /app-server exited/);
+  assert.equal(sending, 1);
+  assert.ok(!f.events.some(e => e.promptAccepted));
+  assert.equal((await f.frames()).filter(m => m.method === 'turn/start').length, 1);
 });
 
 // Protocol fixtures only. The OS boundary itself is exercised by agent-confinement.test.ts.
@@ -226,6 +263,58 @@ const testConfinement: AgentConfinement = {
     return { argv: [...argv], cwd: spec.workspaceRoot, backend: 'bwrap', enforcement: 'full' };
   },
 };
+
+test('Codex reports live internal mount capability independently of user read_paths', () => {
+  assert.equal(createCodexAdapter().canMountInternalReadRoots?.(), false);
+  let available = true;
+  const adapter = createCodexAdapter(undefined, undefined, undefined, {
+    ...testConfinement, canConfine: () => available,
+  });
+  assert.equal(adapter.manifest.supportsAdditionalReadRoots, false);
+  assert.equal(adapter.canMountInternalReadRoots?.(), process.platform === 'linux');
+  available = false;
+  assert.equal(adapter.canMountInternalReadRoots?.(), false);
+});
+
+test('Codex passes internal view and skill roots only to the full outer sandbox', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t);
+  const roots = [join(tmpdir(), 'view'), join(tmpdir(), 'skills')];
+  let mounted: readonly string[] | undefined;
+  const adapter = createCodexAdapter(undefined, undefined, undefined, {
+    ...testConfinement,
+    async prepare(argv, spec, signal) {
+      mounted = spec.additionalReadRoots;
+      assert.equal(spec.mode, 'read-only');
+      return testConfinement.prepare(argv, spec, signal);
+    },
+  });
+  await adapter.executeTurn({
+    agent: 'codex', command: f.command, cwd: f.cwd, cliModel: 'model', allowWrite: false,
+    prompt: 'inspect', timeoutMs: 5000, signal: f.controller.signal, additionalReadRoots: roots,
+  });
+  assert.deepEqual(mounted, roots);
+  const turn = (await f.frames()).find(frame => frame.method === 'turn/start').params;
+  assert.deepEqual(turn.sandboxPolicy, { type: 'externalSandbox', networkAccess: 'enabled' });
+  assert.equal(turn.approvalPolicy, 'never');
+});
+
+for (const mode of ['absent', 'lost', 'partial']) test('Codex refuses additional roots before launch when confinement is ' + mode, async t => {
+  const f = await fixture(t);
+  let sending = 0;
+  const confinement: AgentConfinement = {
+    canConfine: () => mode !== 'lost',
+    async prepare(argv, spec) {
+      return { argv: [...argv], cwd: spec.workspaceRoot, backend: 'bwrap', enforcement: 'partial' };
+    },
+  };
+  await assert.rejects(f.run({
+    ...(mode !== 'absent' && { confinement }),
+    additionalReadRoots: [join(tmpdir(), 'view')],
+    onPromptSending: () => { sending++; },
+  }), /full Linux sandbox enforcement/);
+  assert.equal(sending, 0);
+  await assert.rejects(readFile(join(f.cwd, 'pid')), { code: 'ENOENT' });
+});
 
 for (const mode of ['normal', 'archived', 'missing']) test('native auto-review is pinned through thread and turn setup: ' + mode, async t => {
   const f = await fixture(t, mode);
@@ -303,19 +392,54 @@ for (const auto of [false, true]) test('server requests always receive a correla
 test('live steer and interrupt only target the active turn', async t => {
   const f = await fixture(t,'live');
   const handle = Promise.withResolvers<CodexLiveTurnHandle>();
-  const run = f.run({ onHandleReady:handle.resolve });
+  const phases: string[] = [];
+  const run = f.run({
+    onHandleReady: handle.resolve,
+    onPromptSending: () => phases.push('sending'),
+    onEvent: e => {
+      f.events.push(e);
+      if (e.promptAccepted) phases.push('accepted');
+    },
+  });
   const h = await handle.promise;
   assert.equal(f.events[0]?.kind, 'meta');
   assert.equal(f.events[0]?.threadId, 'thread');
-  assert.equal(await h.steer('more'),true);
-  assert.equal(await h.steer('reject'),false);
+  const accepted = await h.steer('more');
+  const rejected = await h.steer('reject');
   await h.interrupt();
   await assert.rejects(run,/interrupted/);
-  assert.equal(await h.steer('late'),false);
+  assert.deepEqual(accepted, { status: 'accepted' });
+  assert.deepEqual(rejected, { status: 'unknown' });
+  assert.deepEqual(await h.steer('late'), { status: 'not_sent' });
+  assert.deepEqual(phases, ['sending', 'accepted']);
   await h.interrupt();
   const live = (await f.frames()).slice(-3);
   assert.deepEqual(live[0].params,{threadId:'thread',expectedTurnId:'turn',input:[{type:'text',text:'more',text_elements:[]}]});
   assert.deepEqual(live[2].params,{threadId:'thread',turnId:'turn'});
+});
+
+test('turn/steer received before disconnect returns unknown and is never retried', async t => {
+  const f = await fixture(t, 'live');
+  const handle = Promise.withResolvers<CodexLiveTurnHandle>();
+  const failure = assert.rejects(f.run({ onHandleReady: handle.resolve }), /app-server exited/);
+  const h = await handle.promise;
+  const result = await h.steer('disconnect');
+  await failure;
+  assert.deepEqual(result, { status: 'unknown' });
+  assert.deepEqual(await h.steer('late'), { status: 'not_sent' });
+  assert.deepEqual((await f.frames()).slice(3).map(m => m.method), ['thread/start', 'turn/start', 'turn/steer']);
+});
+
+test('turn/steer cannot confirm delivery from a missing result or a different turn', async t => {
+  const f = await fixture(t, 'live');
+  const handle = Promise.withResolvers<CodexLiveTurnHandle>();
+  const run = f.run({ onHandleReady: handle.resolve });
+  const h = await handle.promise;
+  const missing = await h.steer('missing-result');
+  const foreign = await h.steer('wrong-turn');
+  await h.interrupt();
+  await assert.rejects(run, /interrupted/);
+  assert.deepEqual([missing, foreign], [{ status: 'unknown' }, { status: 'unknown' }]);
 });
 
 test('server failure propagates its message', async t => {
@@ -328,7 +452,7 @@ test('abort kills a TERM-resistant server and invalidates its handle', async t =
   const f = await fixture(t,'ignore-term');
   let handle: CodexLiveTurnHandle | undefined;
   await assert.rejects(f.run({killGraceMs: 150, onHandleReady:h => {handle = h; f.controller.abort();}}),/cancelled/);
-  assert.equal(await handle?.steer('late'),false);
+  assert.deepEqual(await handle?.steer('late'), { status: 'not_sent' });
   await f.assertExited();
 });
 
