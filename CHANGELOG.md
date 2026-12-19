@@ -4,6 +4,20 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.0] - 2026-12-19
+
+### Added
+- **Unified coordinator tool display across DSH and AGY**: Added `routing.toolExposure` (`mode: 'adaptive' | 'native'`, optional `scope: 'coordinators'`, and exact-name `direct` / `deferred` overrides outside the dispatch digest), `coordinator-exposure.ts` / `octopus_show_tools` with a 16 KiB soft budget for native coordinators, `tool-management.ts` for read-only unified inventory and same-origin `POST /api/octopus/host-tools?exposure=…` previews, and the `ToolExposure` / `ToolDisplaySummary` UI with sortable columns, DSH/AGY previews, conflict alerts, and pre-save budget checks.
+- **AGY MCP declaration preflight, publication tracking & connection reuse**: Added `display.ts` (`planCoordinatorBridge` / `previewCoordinatorBridge`), `SchemaBudgetExceeded`, and `onPublished` reporting after `tools/list` finishes; tracked `declarationSignature` in `AcpSessionPool` so direct-declaration changes replace only idle connections while lazy-index updates reuse the prompt update path.
+- **Tool usage statistics & declaration change history**: Added `tool-usage.ts` (core and DSH adapter) using `sessionData` / `sessionQuery` incremental aggregation and ignorable `plugin:octopus/worker-usage` events (metadata only, without arguments or results), alongside last declaration-change summaries and replay markers.
+
+### Changed
+- **Open coordinator plugin/MCP boundaries & plan-mode scoping**: Switched Coordinator from a fixed allowlist to a denylist in `src/core/coordinator.ts` (keeping native subagents, independent workflows, terminal control, and native worktree management restricted), narrowed active/pending plan mode to `isCoordinatorPlanningTool`, and verified `originatingStep` ownership on dispatch.
+- **Cross-root shared-tool catalog & live grant evidence**: Aggregated shareable host tools across root sessions (`installedHostToolsCatalog`), recorded `sharedHostTools` at turn start under route details, and added same-workspace session navigation (`canOpen` / `open`) and activity tracking in `preset-session.ts`.
+
+### Fixed
+- **Strict read-only isolation & step-identity revocation**: Restricted `constraints.requiresStrictReadOnly` to permitted built-in read-only helpers/skills and Mnemon read-only tools (blocking opted-in third-party tools from strict read-only turns), and bound AGY permission checks to the tool-definition identity captured in the current step so same-name replacements cannot inherit approvals.
+
 ## [3.4.0] - 2026-12-19
 
 ### Added
@@ -70,6 +84,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.5.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.2...v3.4.0
 [3.3.2]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.1...v3.3.2
 [3.3.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.0...v3.3.1
