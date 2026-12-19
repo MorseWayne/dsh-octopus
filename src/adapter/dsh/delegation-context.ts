@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { isSessionContextPath, isWithinAdditionalReadRoots, sanitizeAdditionalReadRoots } from '../sandbox/path-policy.ts';
@@ -9,6 +10,8 @@ import {
   formatParentSessionProjectionMarkdown,
   formatPriorRunProjectionMarkdown,
   SESSION_OVERVIEW_FILENAME,
+  parseFocusFiles,
+  validateBriefName,
   redactDelegatedText,
   type ActiveSiblingRunSummary,
   type BuildDelegatedContextInput,
@@ -23,7 +26,7 @@ import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { isLocalAgentRunLive, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import { getLocalAgentWorktreeDiff, verifyManagedWorktree } from './local-agent-worktree.ts';
-import { completedRunContext, type SessionContextStore, type TurnContextView } from './session-context-store.ts';
+import { completedRunContext, materialText, runFacts, type SessionContextStore, type TurnContextView } from './session-context-store.ts';
 
 export interface ParentSessionReaderLike {
   readonly session?: {
@@ -49,10 +52,7 @@ export interface DelegatedContextTurnInput {
 const MAX_EXTRACTED_SESSION_MESSAGES = 12;
 const MAX_TURN_READ_ROOTS = 80;
 
-type SessionMessage = ParentSessionMessageEntry & { sourceKind?: 'user' | 'compact-checkpoint' };
-type BoundRun = ResolvedRunContext & { changedFilesTruncated?: boolean };
-
-export function extractParentSessionMessages(owner: ParentSessionReaderLike | undefined): SessionMessage[] {
+export function extractParentSessionMessages(owner: ParentSessionReaderLike | undefined): ParentSessionMessageEntry[] {
   const derive = owner?.session?.deriveMessages;
   if (typeof derive !== 'function') return [];
   let rawMessages: readonly unknown[];
@@ -63,7 +63,7 @@ export function extractParentSessionMessages(owner: ParentSessionReaderLike | un
   }
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) return [];
 
-  const collected: SessionMessage[] = [];
+  const collected: ParentSessionMessageEntry[] = [];
   for (const item of rawMessages) {
     if (!item || typeof item !== 'object') continue;
     const msg = item as {
@@ -94,7 +94,7 @@ export function extractParentSessionMessages(owner: ParentSessionReaderLike | un
   if (collected.length <= MAX_EXTRACTED_SESSION_MESSAGES) return collected;
   const firstUser = collected.find(entry => entry.sourceKind === 'user');
   const latestUser = collected.findLast(entry => entry.sourceKind === 'user');
-  const keep = new Set([firstUser, latestUser].filter((entry): entry is SessionMessage => !!entry));
+  const keep = new Set([firstUser, latestUser].filter((entry): entry is ParentSessionMessageEntry => !!entry));
   for (let i = collected.length - 1; i >= 0 && keep.size < MAX_EXTRACTED_SESSION_MESSAGES; i--) keep.add(collected[i]!);
   return collected.filter(entry => keep.has(entry));
 }
@@ -157,10 +157,125 @@ export async function resolveInspectedWorktree(
 }
 
 export interface BoundTurnContext extends Omit<BuildDelegatedContextInput, 'parentSession'> {
-  readonly messages: readonly SessionMessage[];
+  readonly messages: readonly ParentSessionMessageEntry[];
   readonly activeSiblingRuns: readonly ActiveSiblingRunSummary[];
-  readonly briefs: readonly ResolvedBriefContext[];
-  readonly runs: readonly BoundRun[];
+  readonly sessionId?: string;
+  readonly briefs: readonly (ResolvedBriefContext & { readonly instanceId?: string })[];
+  readonly runs: readonly ResolvedRunContext[];
+}
+
+export interface PinnedMaterials {
+  readonly sessionId: string;
+  readonly briefs: readonly (ResolvedBriefContext & { readonly instanceId: string; readonly digest: string })[];
+  readonly runs: readonly (ResolvedRunContext & { readonly digest: string })[];
+  readonly focusFiles?: readonly string[];
+}
+
+function corrupt(): never {
+  throw new PreparationRefused('Missing or corrupt pinned material (invalid identity or digest).');
+}
+
+function fingerprint<T extends object>(sessionId: string, facts: T) {
+  const digest = createHash('sha256').update(JSON.stringify([sessionId, facts])).digest('hex');
+  return { ...facts, digest };
+}
+
+function briefFacts(brief: BoundTurnContext['briefs'][number]) {
+  const { name, title, version, content, instanceId } = brief;
+  if (validateBriefName(name) !== name || typeof instanceId !== 'string' || !instanceId ||
+      !Number.isSafeInteger(version) || version < 1 || !content) corrupt();
+  return { name, title: materialText(title), version, content: materialText(content), instanceId };
+}
+
+function liveRun(run: ResolvedRunContext): ResolvedRunContext {
+  return {
+    ...runFacts(run),
+    ...(run.worktreeBranch && { worktreeBranch: run.worktreeBranch }),
+    ...(run.worktreeIsolated && { worktreeIsolated: true }),
+  };
+}
+
+function checkSession(id: string, owner: string | undefined, attached: boolean) {
+  if ((attached && !id) || (owner !== undefined && owner !== id)) {
+    throw new PreparationRefused('Delegated materials require the same owning session.');
+  }
+}
+
+function safeFocus(files?: readonly string[]) {
+  // The parser limits a single input. Recovery can combine several inputs.
+  if (files === undefined) return [];
+  if (!Array.isArray(files)) corrupt();
+  return [...new Set(files.flatMap(file => parseFocusFiles([file])).map(materialText))];
+}
+
+/** Private consumer snapshot. Never serialize the bound context or a live mount. */
+export function pinTurnMaterials(
+  sessionId: string | undefined, bound: BoundTurnContext | undefined,
+): PinnedMaterials | undefined {
+  if (!bound || !(bound.briefs.length || bound.runs.length || bound.focusFiles?.length)) return;
+  const id = sessionId ?? '';
+  checkSession(id, bound.sessionId, !!(bound.briefs.length || bound.runs.length));
+  return {
+    sessionId: id,
+    briefs: bound.briefs.map(brief => fingerprint(id, briefFacts(brief))),
+    runs: bound.runs.map(run => fingerprint(id, runFacts(run))),
+    ...(bound.focusFiles?.length && { focusFiles: safeFocus(bound.focusFiles) }),
+  };
+}
+
+function authorizeBriefs(store: SessionContextStore, bound: BoundTurnContext) {
+  for (const brief of bound.briefs) {
+    if (!bound.sessionId || !brief.instanceId) corrupt();
+    const live = store.readBrief(bound.sessionId, brief.name);
+    if (!live || live.incomplete || live.instanceId !== brief.instanceId) {
+      throw new PreparationRefused(`Session brief "${brief.name}" is missing, incomplete or revoked. Attach it explicitly again.`);
+    }
+    if (live.version < brief.version || (live.version === brief.version &&
+        (materialText(live.content) !== brief.content || materialText(live.title) !== brief.title))) corrupt();
+  }
+}
+
+/** Later explicit selections replace earlier versions. Check revocation on the
+ * effective set so a deliberate reattachment can supersede a deleted instance. */
+export function restoreTurnMaterials(
+  sessionId: string | undefined, store: SessionContextStore, materials: readonly PinnedMaterials[], current?: BoundTurnContext,
+): BoundTurnContext | undefined {
+  const id = sessionId ?? '';
+  const briefs = new Map<string, BoundTurnContext['briefs'][number]>();
+  const runs = new Map<string, ResolvedRunContext>();
+  const focus = new Set<string>();
+  if (!Array.isArray(materials)) corrupt();
+  for (const item of materials) {
+    if (!item || typeof item.sessionId !== 'string' || !Array.isArray(item.briefs) || !Array.isArray(item.runs) ||
+        !(item.briefs.length || item.runs.length || item.focusFiles?.length)) corrupt();
+    checkSession(id, item.sessionId, !!(item.briefs.length || item.runs.length));
+    for (const brief of item.briefs) {
+      if (!brief) corrupt();
+      const facts = briefFacts(brief);
+      if (fingerprint(id, facts).digest !== brief.digest) corrupt();
+      briefs.set(facts.name, facts);
+    }
+    for (const run of item.runs) {
+      if (!run) corrupt();
+      const facts = runFacts(run);
+      if (fingerprint(id, facts).digest !== run.digest) corrupt();
+      runs.set(`${facts.runId}:${facts.turn}`, facts);
+    }
+    for (const file of safeFocus(item.focusFiles)) focus.add(file);
+  }
+  if (current) {
+    checkSession(id, current.sessionId, !!(current.briefs.length || current.runs.length));
+    for (const brief of current.briefs) briefs.set(brief.name, briefFacts(brief));
+    for (const run of current.runs) runs.set(`${run.runId}:${run.turn}`, liveRun(run));
+    for (const file of safeFocus(current.focusFiles)) focus.add(file);
+  }
+  if (!current && !briefs.size && !runs.size && !focus.size) return;
+  const bound = {
+    messages: [], activeSiblingRuns: [], ...current, sessionId: id,
+    briefs: [...briefs.values()], runs: [...runs.values()], ...(focus.size && { focusFiles: [...focus] }),
+  };
+  authorizeBriefs(store, bound);
+  return bound;
 }
 
 /** Resolve once before async preparation. Keep the directory read-only and skip already bound runs. */
@@ -173,8 +288,8 @@ export function bindTurnDelegatedContext(
   if (!sessionId && (input.briefs?.length || input.contextFromRuns?.length)) {
     throw new PreparationRefused('briefs and context_from_runs require an owning root session.');
   }
-  const briefs: ResolvedBriefContext[] = [];
-  const runs: BoundRun[] = [];
+  const briefs: BoundTurnContext['briefs'][number][] = [];
+  const runs: ResolvedRunContext[] = [];
   const attached = new Set<string>();
   if (sessionId) {
     for (const name of input.briefs ?? []) {
@@ -185,7 +300,7 @@ export function bindTurnDelegatedContext(
       if (record.incomplete) throw new PreparationRefused(
         `Approved plan "${name}" is incomplete (28 KiB limit). Split it into smaller briefs before delegation.`,
       );
-      briefs.push({ ...record });
+      briefs.push(briefFacts(record));
     }
 
     type Lookup = ReturnType<LocalAgentRunTracker['getForSession']>;
@@ -241,13 +356,21 @@ export function bindTurnDelegatedContext(
       runId: run.runId, category: run.category, description: run.description,
       ...(run.worktree?.branch && { worktreeBranch: run.worktree.branch }),
     })) : [];
-  const directory = sessionId && input.includeDirectory !== false
-    ? store.buildDirectory(sessionId, tracker, { sessionRuns, attached, ...(input.excludeRunId && { excludeRunId: input.excludeRunId }) })
-    : undefined;
+  let directory: BoundTurnContext['directory'];
+  if (sessionId && input.includeDirectory !== false) {
+    try {
+      directory = store.buildDirectory(sessionId, tracker, {
+        sessionRuns, attached, ...(input.excludeRunId && { excludeRunId: input.excludeRunId }),
+      });
+    } catch (error) {
+      // Corrupt discovery metadata is optional only for a turn without references.
+      if (briefs.length || runs.length || !(error instanceof PreparationRefused)) throw error;
+    }
+  }
   return {
-    messages, activeSiblingRuns, briefs, runs,
+    sessionId: sessionId ?? '', messages, activeSiblingRuns, briefs, runs,
     ...(input.context && { inlineContext: input.context }),
-    ...(input.focusFiles?.length && { focusFiles: [...input.focusFiles] }),
+    ...(input.focusFiles?.length && { focusFiles: safeFocus(input.focusFiles) }),
     ...(input.inspectedWorktree && { inspectedWorktree: input.inspectedWorktree }),
     ...(directory && { directory }),
   };
@@ -265,12 +388,12 @@ function projectTurn(store: SessionContextStore, bound: BoundTurnContext): TurnC
 }
 
 function renderTurn(bound: BoundTurnContext, root?: string): ResolvedTurnDelegatedContext {
-  const { messages, activeSiblingRuns, briefs, runs, ...input } = bound;
+  const { messages, activeSiblingRuns, briefs, runs, sessionId: _sessionId, ...input } = bound;
   const mounted = (file: string) => root ? { mountedPath: join(root, file) } : {};
   const built = buildDelegatedContextBlock({
     ...input,
-    briefs: briefs.map(brief => ({ ...brief, ...mounted(join('briefs', brief.name)) })),
-    runs: runs.map(run => ({ ...run, ...mounted(join('runs', `${run.runId}-t${run.turn}.md`)) })),
+    briefs: briefs.map(({ mountedPath: _path, ...brief }) => ({ ...brief, ...mounted(join('briefs', brief.name)) })),
+    runs: runs.map(({ mountedPath: _path, ...run }) => ({ ...run, ...mounted(join('runs', `${run.runId}-t${run.turn}.md`)) })),
     ...(messages.length || activeSiblingRuns.length ? {
       parentSession: {
         excerpt: formatParentSessionInlineDigest(messages),
@@ -288,11 +411,21 @@ function renderTurn(bound: BoundTurnContext, root?: string): ResolvedTurnDelegat
   return { built, ...(contextGuidance && { contextGuidance }) };
 }
 
+/** Call only when the executor is known to have no mount capability. */
+export function preflightTurnContext(bound: BoundTurnContext): void {
+  renderTurn(bound);
+}
+
 /** Explicit grants are mandatory. Task material takes priority over optional skill directories. */
 export function openTurnContext(
   store: SessionContextStore, bound: BoundTurnContext | undefined, mountable: boolean,
   cwd: string, explicit: readonly string[], skills: readonly string[], policy: ProtectedRootOptions,
 ) {
+  if (bound) {
+    // Rebuild only safe attachment fields before constructing any projection paths.
+    bound = { ...bound, briefs: bound.briefs.map(briefFacts), runs: bound.runs.map(liveRun) };
+    authorizeBriefs(store, bound);
+  }
   let view: TurnContextView | undefined;
   if (bound && mountable) {
     try { view = projectTurn(store, bound); } catch { /* Core must inline or refuse. */ }
@@ -300,7 +433,8 @@ export function openTurnContext(
   try {
     const containers = sessionContextRoots(policy.stateDir, policy.hostHome);
     const outsideContext = (path: string) => !isSessionContextPath(path, policy.stateDir) &&
-      !containers.some(container => isWithinDirectory(container, path));
+      !store.overlapsContext(path) &&
+      !containers.some(container => isWithinDirectory(container, path) || isWithinDirectory(path, container));
     const reserved = sanitizeAdditionalReadRoots([...explicit, ...(view ? [view.root] : [])], cwd, MAX_TURN_READ_ROOTS, policy);
     if (explicit.some((path, i) => path !== reserved[i] || !outsideContext(path))) {
       throw new PreparationRefused('Additional read paths changed during preflight.');
