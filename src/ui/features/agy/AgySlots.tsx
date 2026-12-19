@@ -2,7 +2,7 @@ import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import ReactDOM from 'react-dom';
 import { isAgyAccountAuthenticated } from '../../../core/agy-account-routing.ts';
-import { MIRROR_TOOL_NAME } from '../../../core/agy-types.ts';
+import { MIRROR_TOOL_NAMES } from '../../../core/agy-types.ts';
 import { effortLabel } from '../../../core/agy-effort.ts';
 import { DisclosureRow, StateDot, TerminalBlock } from '../../dsh-primitives.tsx';
 import {
@@ -18,6 +18,8 @@ import { deriveAgyMirrorRowModel, type AgyToolBlockLike } from '../../store/agy/
 import { accountAttention } from '../../store/agy/runtime-display.ts';
 import { getSharedStatusStore } from '../../store/agy/status-store.ts';
 import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './AgyConsoleSection.tsx';
+
+const AGY_PANEL_TITLE = 'Octopus 内置 AGY';
 
 interface SlotOwnerProps {
   sessionId?: string | undefined;
@@ -91,10 +93,10 @@ function AgyHeaderWidget({ sessionId }: SlotOwnerProps) {
             if (e.target === e.currentTarget) closeModal();
           }}
         >
-          <div className="oct-ds-modal-dialog" role="dialog" aria-modal="true" aria-label="Antigravity ACP Console">
+          <div className="oct-ds-modal-dialog" role="dialog" aria-modal="true" aria-label={AGY_PANEL_TITLE}>
             <div className="oct-ds-modal-head">
               <div>
-                <h2 className="oct-ds-section-title" style={{ margin: 0 }}>Antigravity ACP</h2>
+                <h2 className="oct-ds-section-title" style={{ margin: 0 }}>{AGY_PANEL_TITLE}</h2>
                 {status ? <div className="oct-ds-hint">Updated {formatShortTime(status.updatedAt)}</div> : null}
               </div>
               <ActionButton size="sm" onClick={closeModal} aria-label="Close">×</ActionButton>
@@ -133,7 +135,7 @@ function AgyHeaderWidget({ sessionId }: SlotOwnerProps) {
         title={
           current
             ? `${current.currentModel} · ${sessionAccountLabel(current.accountId, status?.accounts ?? [])}`
-            : status?.lastError || attentionText || 'Antigravity ACP'
+            : status?.lastError || attentionText || AGY_PANEL_TITLE
         }
       >
         <StatusDot tone={tone} />
@@ -214,22 +216,19 @@ export function registerAgyConsole(ctx: ClientContext): void {
           id: 'agy-acp-status',
           inject: sessionId => ({ sessionId }),
           order: 12,
-          label: 'Antigravity ACP',
+          label: AGY_PANEL_TITLE,
         },
         AgyHeaderWidget as React.ComponentType<never>,
       ),
     ),
   );
 
-  ctx.effect(() =>
-    ctx.slots.inject('tool.call.toolview', () =>
-      register(
-        {
-          name: 'tool.call.toolview',
-          key: MIRROR_TOOL_NAME,
-        },
-        AgyMirrorToolView as React.ComponentType<never>,
+  // Historical calls need a view only. Respect an existing standalone renderer.
+  for (const key of MIRROR_TOOL_NAMES) {
+    ctx.effect(() =>
+      ctx.slots.inject('tool.call.toolview', () =>
+        register({ name: 'tool.call.toolview', key }, AgyMirrorToolView as React.ComponentType<never>),
       ),
-    ),
-  );
+    );
+  }
 }

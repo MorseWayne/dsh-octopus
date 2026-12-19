@@ -6,7 +6,8 @@ import { systemPromptBlockHash, systemPromptBlocks } from '../runtime/prompt-has
 import { SUBAGENT_REPLACEMENT_GUIDANCE } from '../../../../core/agy-mcp-tool-policy.ts'
 import { sanitizeHostSpill } from '../../../../core/agy-mcp-result.ts'
 import { redactCredentials } from '../../../../core/agy-sanitize.ts'
-import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
+import { decodeMirrorCallId } from './run-store.ts'
+import { MIRROR_TOOL_NAMES, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
 export interface PromptMessage {
@@ -65,7 +66,7 @@ const MAX_RECENT_DIGEST_TEXT_CHARS = 8_000
 const MAX_OLDER_DIGEST_TEXT_CHARS = 3_500
 const MAX_DIGEST_TOOL_RESULT_CHARS = 1_000
 const MAX_DIGEST_TOOL_ARGS_CHARS = 400
-const LEGACY_MIRROR_TOOL_NAMES = new Set<string>([MIRROR_TOOL_NAME, 'agy_tool'])
+const HISTORY_MIRROR_TOOL_NAMES = new Set<string>([...MIRROR_TOOL_NAMES, 'agy_tool'])
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 
 function isCompactCheckpointMessage(msg: PromptMessage | undefined): boolean {
@@ -111,7 +112,7 @@ export interface PrepareSystemPromptOptions {
 const SYSTEM_BRIDGE_GUIDANCE = [
   '[Host Bridge Guidance]',
   'Follow the host system instructions, user rules, and language/style preferences above.',
-  `When executing actions, use only the tools actually available in this environment; do not invent unavailable tool names or mention internal mirror tools such as ${MIRROR_TOOL_NAME}.`,
+  'Use only tools available in this environment. Do not invent tool names or mention internal mirror tools.',
 ].join('\n')
 
 const SUBAGENT_BRIDGE_GUIDANCE = SUBAGENT_REPLACEMENT_GUIDANCE
@@ -812,7 +813,7 @@ function formatMessageForDigest(msg: PromptMessage, maxTextChars = MAX_OLDER_DIG
   if (msg.role === 'tool') {
     const body = extractBlocksPlainText(msg.content).trim()
     if (!body) return ''
-    if (lastReceipt && !msg.isError && typeof msg.toolCallId === 'string' && msg.toolCallId.startsWith('agyacp:')) {
+    if (lastReceipt && !msg.isError && typeof msg.toolCallId === 'string' && decodeMirrorCallId(msg.toolCallId)) {
       return '[tool_result, already executed in DSH, do not repeat] ' + clipHeadTail(redactCredentials(sanitizeHostSpill(body)), 4000)
     }
     return `[${msg.isError ? 'tool_error' : 'tool_result'}]: ${clipHeadTail(body, MAX_DIGEST_TOOL_RESULT_CHARS)}`
@@ -852,12 +853,12 @@ function formatToolCallForDigest(name: string, rawArgs: string): string {
 
 function unwrapMirrorCall(name: string, rawArgs: string): { tool: string; summary?: string } | null {
   let payload: Record<string, unknown> | null = null
-  if (LEGACY_MIRROR_TOOL_NAMES.has(name)) {
+  if (HISTORY_MIRROR_TOOL_NAMES.has(name)) {
     payload = safeParseRecord(rawArgs)
   } else if (name === WRAPPER_TOOL_NAME) {
     const outer = safeParseRecord(rawArgs)
     const code = typeof outer?.code === 'string' ? outer.code : ''
-    for (const mirrorName of LEGACY_MIRROR_TOOL_NAMES) {
+    for (const mirrorName of HISTORY_MIRROR_TOOL_NAMES) {
       const prefix = `await tools[${JSON.stringify(mirrorName)}](`
       if (code.startsWith(prefix) && code.endsWith(')')) {
         payload = safeParseRecord(code.slice(prefix.length, -1))

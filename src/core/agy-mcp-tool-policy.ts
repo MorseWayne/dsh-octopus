@@ -1,5 +1,5 @@
 import { isNativeControlTool } from './host-tool-policy.ts'
-import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from './agy-types.ts'
+import { isMirrorToolName, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from './agy-types.ts'
 export const DSH_DISCOVER_TOOLS_NAME = 'dsh_discover_tools'
 export const DSH_CALL_TOOL_NAME = 'dsh_call_tool'
 
@@ -361,11 +361,11 @@ export function resolveToolExposure(
   effective: EffectiveMcpToolPolicy,
 ): { mode: ToolExposureMode; group: SupplementGroupMeta | ReplaceGroupMeta; replacedNative: boolean; overridden: boolean } {
   const group = classifyDshTool(toolName)
-  if (isNativeControlTool(toolName))
+  if (isMirrorToolName(toolName) || isNativeControlTool(toolName))
     return {mode:'off', group, replacedNative:false, overridden:false}
   if (effective.coordinatorTool) {
     const allowed = toolName === READ_HISTORY_TOOL_NAME || (
-      toolName !== MIRROR_TOOL_NAME && toolName !== WRAPPER_TOOL_NAME &&
+      toolName !== WRAPPER_TOOL_NAME &&
       toolName !== DSH_CALL_TOOL_NAME && toolName !== DSH_DISCOVER_TOOLS_NAME &&
       effective.coordinatorTool(toolName)
     )

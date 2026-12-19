@@ -1,3 +1,5 @@
+import { MIRROR_TOOL_NAMES, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from './agy-types.ts';
+
 export const LOCAL_AGENT_HOST_TOOLS_PATH = 'api/octopus/host-tools';
 export const MNEMON_READ_ONLY_TOOLS = Object.freeze([
   'mnemon_recall', 'mnemon_related', 'mnemon_document_search', 'mnemon_memory_bodies', 'mnemon_status',
@@ -84,8 +86,8 @@ export const SHOW_TOOLS_NAME = 'octopus_show_tools';
 const blockedTools = new Set<string>([
   SHOW_TOOLS_NAME,
   'local_agent_delegate',
-  'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief', 'workflow', 'ask_user_question', 'agy_acp_tool',
-  'agy_read_history', 'run_code', 'create_skill', 'timeline_tree', 'timeline_tasks', 'timeline_reply', 'timeline_pull',
+  'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief', 'workflow', 'ask_user_question',
+  ...MIRROR_TOOL_NAMES, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME, 'create_skill', 'timeline_tree', 'timeline_tasks', 'timeline_reply', 'timeline_pull',
   'exit_plan_mode',
   'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'bash', 'pwsh', 'job_list', 'job_output', 'job_kill',
   'enter_worktree', 'exit_worktree', 'create_worktree', 'working_directory', 'todo_write', 'ops_inspect_local_file',

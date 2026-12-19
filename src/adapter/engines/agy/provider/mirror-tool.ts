@@ -32,6 +32,7 @@ import {
   editSegmentCount,
   editSegments,
   isMirrorEdit,
+  isPlaceholderToolName,
   inputEditPreview,
   unknownEditReceipt,
   proposedEditLabel,
@@ -58,7 +59,7 @@ import {
   WEB_FETCH_TOOL_NAMES,
   WEB_SEARCH_TOOL_NAMES,
 } from '../../../../core/agy-mirror-presentation.ts'
-import { MIRROR_TOOL_NAME } from '../../../../core/agy-types.ts'
+import { isMirrorToolName, MIRROR_TOOL_NAME } from '../../../../core/agy-types.ts'
 import {
   normalizeLocations,
   type AcpRunStore,
@@ -420,7 +421,7 @@ function buildGenericCallView(args: MirrorToolInput): GenericCallView {
   const query = firstString(input, ['Query', 'query', 'Pattern', 'pattern'])
   const url = firstString(input, ['Url', 'url'])
 
-  let title = args.title
+  let title = isMirrorToolName(args.title) ? undefined : args.title
   if (isMirrorEdit(args.tool, args.kind) && input?.bodyOmitted === true) {
     title = proposedEditLabel(filePath ?? firstString(input, ['pathLabel']), line, input.editCount, false)
   }
@@ -435,10 +436,9 @@ function buildGenericCallView(args: MirrorToolInput): GenericCallView {
       title = `List ${filePath}`
     } else if (kind === 'fetch' && (url || query)) {
       title = url ? `Fetch ${url}` : `Search web "${query}"`
-    } else if (filePath) {
-      title = `${args.tool ?? 'tool'} ${filePath}`
     } else {
-      title = args.tool ?? MIRROR_TOOL_NAME
+      const label = isPlaceholderToolName(args.tool) ? 'Octopus embedded AGY' : args.tool!
+      title = filePath ? `${label} ${filePath}` : label
     }
   }
 
@@ -601,8 +601,8 @@ export function presentMirrorResult(args: MirrorToolInput, result: ToolResult): 
   const edit = isMirrorEdit(meta?.tool ?? args.tool, meta?.kind ?? args.kind)
   const effectiveArgs: MirrorToolInput = {
     ...args,
-    ...(meta?.tool && (edit || !args.tool || args.tool === 'tool') ? { tool: meta.tool } : {}),
-    ...(meta?.title && (edit || !args.title) ? { title: meta.title } : {}),
+    ...(meta?.tool && (edit || isPlaceholderToolName(args.tool)) ? { tool: meta.tool } : {}),
+    ...(meta?.title && (edit || !args.title || isMirrorToolName(args.title)) ? { title: meta.title } : {}),
     ...(meta?.kind && (edit || !args.kind) ? { kind: meta.kind } : {}),
     ...(meta?.input !== undefined && (edit || !hasEffectiveInput(args.input)) ? { input: meta.input } : {}),
     ...(meta?.locations?.length && (edit || !args.locations?.length) ? { locations: meta.locations } : {}),
@@ -758,14 +758,14 @@ const WEB_SOURCES_SCHEMA = {
 }
 
 /**
- * Defines the synthetic DSH mirror tool (`agy_acp_tool`).
+ * Defines the synthetic DSH mirror tool for embedded AGY.
  * Awaits live completion of the underlying ACP tool call and projects native DSH cards
  * (`terminal`, `diff`, `read`, `search`, `web`, `generic`).
  */
 export function defineAgyAcpMirrorTool(runs: AcpRunStore): ToolDefinition {
   return defineTool({
     name: MIRROR_TOOL_NAME,
-    description: 'Internal mirror that replays Antigravity ACP tool steps into DSH native tool cards.',
+    description: 'Internal mirror that replays embedded AGY tool steps into DSH native tool cards.',
     parameters: {
       run: { type: 'string', required: true },
       step: { type: 'integer', required: true },

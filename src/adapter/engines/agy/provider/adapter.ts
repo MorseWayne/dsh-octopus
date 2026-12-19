@@ -41,6 +41,7 @@ import {
   type EffectiveMcpToolPolicy,
 } from '../../../../core/agy-mcp-tool-policy.ts'
 import {
+  isMirrorToolName,
   MIRROR_TOOL_NAME,
   PROVIDER_ID,
   WRAPPER_TOOL_NAME,
@@ -149,7 +150,7 @@ export class AcpAdapter extends LlmAdapter {
   }
 
   override providerInfo(_provider: string): LlmProviderInfo {
-    return { id: PROVIDER_ID, name: 'Antigravity (ACP)' }
+    return { id: PROVIDER_ID, name: 'Octopus embedded AGY (Antigravity ACP)' }
   }
 
   override async listModels(_provider: string): Promise<LlmModelInfo[]> {
@@ -239,7 +240,7 @@ export class AcpAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions<string>, verifySelection = false): AsyncIterable<StreamChunk> {
     const cfg = this.deps.getConfig()
     if (!cfg.enabled) {
-      throw acpError('dsh-agy-acp is disabled by config', 'PROVIDER_DISABLED')
+      throw acpError('Octopus embedded AGY is disabled by config', 'PROVIDER_DISABLED')
     }
 
     if (options.purpose) {
@@ -334,8 +335,7 @@ export class AcpAdapter extends LlmAdapter {
     if (rec && continuation) {
       rec.listMcpTools = listMcpTools
       rec.delegatesMcp = canDelegateMcpTools && Boolean(this.recordingSessions.get(rec)?.session.hasMcpServers)
-      const lastItemIndex = Math.max(...continuation.toolResults.map(entry => entry.itemIndex))
-      const callId = encodeMirrorCallId(rec.id, lastItemIndex)
+      const { itemIndex: lastItemIndex, callId } = continuation.toolResults.reduce((a, b) => a.itemIndex > b.itemIndex ? a : b)
       const callIndex = options.messages.findLastIndex(m => m.role === 'assistant' &&
         m.content.some(b => b.type === 'tool-call' && b.id === callId))
       if (callIndex >= 0 && !continuation.midTurnMessages.length && !options.signal?.aborted && !cfg.mcpBridge) {
@@ -491,7 +491,7 @@ export class AcpAdapter extends LlmAdapter {
         replacementGuidance = buildActiveReplacementGuidance(mcpPolicy, scopedAvailableNames)
         const lazyTools = sessionHostTools.filter(
           (t) =>
-            t.name !== MIRROR_TOOL_NAME &&
+            !isMirrorToolName(t.name) &&
             t.name !== WRAPPER_TOOL_NAME &&
             resolveToolExposure(t.name, mcpPolicy).mode === 'lazy',
         )
@@ -1271,7 +1271,7 @@ export class AcpAdapter extends LlmAdapter {
         for (const c of emitMcpToolChunks(call)) yield c
 
         // Standard mode: coalesce sibling concurrent delegated MCP calls arriving in the same model turn,
-        // without mixing in unsettled mirror (`agy_acp_tool`) calls that could deadlock waiting on agy.
+        // without mixing in unsettled AGY mirror calls that could deadlock waiting on agy.
         let sawPostToolContent = false
         if (!isCodeMode) {
           const batchDeadline = Date.now() + TOOL_BATCH_MAX_WAIT_MS

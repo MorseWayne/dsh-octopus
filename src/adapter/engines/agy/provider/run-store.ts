@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { LEGACY_MIRROR_TOOL_NAME, MIRROR_TOOL_NAME } from '../../../../core/agy-types.ts'
 import { TOOL_NAME_RE } from '../../../../core/agy-mcp-tool-policy.ts'
 import type { McpToolView } from '../../../../core/agy-mcp-step.ts'
 import type { FinishReason } from '@deepseek-ai/dsh-llm'
@@ -132,7 +133,7 @@ function toToolCallUpdate(tc: MergedToolCall): AcpToolCallUpdate {
  * In-memory live recording of one `session/prompt` turn.
  *
  * Aggregates incremental `tool_call` / `tool_call_update` frames by `toolCallId`,
- * lets `AcpAdapter` cut a DSH span as soon as a tool starts, and lets `agy_acp_tool`
+ * lets `AcpAdapter` cut a DSH span as soon as a tool starts, and lets the AGY mirror
  * await real completion (propagating cancellation to `session/cancel`).
  */
 export class AcpRunRecording {
@@ -930,19 +931,26 @@ export class AcpRunStore {
   }
 }
 
-const CALL_ID_PREFIX = 'agyacp:'
+const CALL_ID_PREFIX = 'octopus:agy:'
+const LEGACY_CALL_ID_PREFIX = 'agyacp:'
 
 export function encodeMirrorCallId(runId: string, itemIndex: number): string {
   return `${CALL_ID_PREFIX}${runId}:${itemIndex}`
 }
 
-export function decodeMirrorCallId(callId: string): { runId: string; itemIndex: number } | null {
-  if (!callId.startsWith(CALL_ID_PREFIX)) return null
-  const rest = callId.slice(CALL_ID_PREFIX.length)
-  const sep = rest.lastIndexOf(':')
+// Receipts and MCP calls carry only the ID. A recorded mirror declaration must
+// also match the tool name that was emitted with that generation of IDs.
+export function decodeMirrorCallId(callId: string, mirrorName?: string): { runId: string; itemIndex: number } | null {
+  const legacy = callId.startsWith(LEGACY_CALL_ID_PREFIX)
+  const prefix = legacy ? LEGACY_CALL_ID_PREFIX : CALL_ID_PREFIX
+  if (!callId.startsWith(prefix) || (mirrorName !== undefined &&
+      mirrorName !== (legacy ? LEGACY_MIRROR_TOOL_NAME : MIRROR_TOOL_NAME))) return null
+  const rest = callId.slice(prefix.length)
+  const sep = rest.indexOf(':')
   if (sep <= 0) return null
   const runId = rest.slice(0, sep)
-  const itemIndex = Number(rest.slice(sep + 1))
-  if (!Number.isInteger(itemIndex) || itemIndex < 0) return null
+  const rawIndex = rest.slice(sep + 1)
+  const itemIndex = Number(rawIndex)
+  if (/\s/u.test(runId) || !Number.isSafeInteger(itemIndex) || itemIndex < 0 || String(itemIndex) !== rawIndex) return null
   return { runId, itemIndex }
 }

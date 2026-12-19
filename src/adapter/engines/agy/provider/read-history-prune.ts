@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { unknownEditReceipt } from '../../../../core/agy-mirror-presentation.ts'
-import { MIRROR_TOOL_NAME, PROVIDER_ID } from '../../../../core/agy-types.ts'
-import { decodeMirrorCallId, encodeMirrorCallId } from './run-store.ts'
+import { isMirrorToolName, PROVIDER_ID } from '../../../../core/agy-types.ts'
+import { decodeMirrorCallId } from './run-store.ts'
 
 const LIMIT = 2048
 // Cold history is indexed on demand, never at load or from a publishing observer.
@@ -99,13 +99,14 @@ function matchResult(e: Event, expected?: CallKind): { msg: Obj; origin: OriginK
 }
 function classifyCall(id: unknown, name: unknown, args: unknown): CallKind | undefined {
   if (typeof id !== 'string') return
-  if (name === MIRROR_TOOL_NAME) {
-    if (typeof args !== 'string') return
+  if (isMirrorToolName(name)) {
+    const parsed = decodeMirrorCallId(id, name)
+    if (!parsed || typeof args !== 'string') return
     try {
       const a = obj(JSON.parse(args))
       // A pending ACP frame can have the placeholder name 'tool'. Only the final
       // receipt can authenticate read_file or run_command. Never classify actual MCP by its ID.
-      if (!a || typeof a.run !== 'string' || !a.run || !seq(a.step) || id !== encodeMirrorCallId(a.run, a.step)) return
+      if (!a || a.run !== parsed.runId || !seq(a.step) || a.step !== parsed.itemIndex) return
       if (a.tool === 'read_file') return 'mirror-read'
       if (a.tool === 'run_command') return 'mirror-command'
       if (a.tool === undefined || a.tool === 'tool') return 'mirror-pending'

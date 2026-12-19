@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Session, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { PROVIDER_ID } from '../../../../core/agy-types.ts'
-import { decodeMirrorCallId, encodeMirrorCallId, type AcpRunRecording, type MidTurnMessage } from './run-store.ts'
+import { decodeMirrorCallId, type AcpRunRecording, type MidTurnMessage } from './run-store.ts'
 import { projectToolReceipt, type HostToolReceipt } from './tool-receipt.ts'
 
 // Older DSH represented tool results as blocks in a user message. The current host uses
@@ -72,8 +72,7 @@ export function createShellReceiptRecovery() {
       const last = messages.findLast(m => m.role !== 'system' && m.role !== 'developer' && !isStepSnapshot(m))
       if (last?.role !== 'tool' || last.isError || !last.id || typeof last.toolCallId !== 'string') return
       const parsed = decodeMirrorCallId(last.toolCallId)
-      if (!parsed || !/^[a-f0-9]{8}-[a-f0-9]{3}$/.test(parsed.runId) ||
-          last.toolCallId !== encodeMirrorCallId(parsed.runId, parsed.itemIndex)) return
+      if (!parsed || !/^[a-f0-9]{8}-[a-f0-9]{3}$/.test(parsed.runId)) return
       const end = session.seq
       const start = Math.max(session.firstLiveSeq, end - 64)
       if (!Number.isSafeInteger(start) || start >= end) return
@@ -117,6 +116,7 @@ export function createShellReceiptRecovery() {
 }
 
 interface ToolReceipt {
+  readonly callId: string
   readonly itemIndex: number
   readonly result: HostToolReceipt
 }
@@ -138,12 +138,13 @@ export function detectContinuation(
   const seenToolResults = new Set<number>()
   let firstResult = messages.length
   const collectResult = (id: unknown, content: unknown, isError: unknown, index: number): boolean => {
-    const parsed = typeof id === 'string' ? decodeMirrorCallId(id) : null
+    if (typeof id !== 'string') return false
+    const parsed = decodeMirrorCallId(id)
     if (!parsed || parsed.runId !== rec.id || !rec.expectsToolResult(parsed.itemIndex)) return false
     firstResult = index
     if (!seenToolResults.has(parsed.itemIndex)) {
       seenToolResults.add(parsed.itemIndex)
-      toolResults.push({ itemIndex: parsed.itemIndex, result: projectToolReceipt(content, isError) })
+      toolResults.push({ callId: id, itemIndex: parsed.itemIndex, result: projectToolReceipt(content, isError) })
     }
     return true
   }

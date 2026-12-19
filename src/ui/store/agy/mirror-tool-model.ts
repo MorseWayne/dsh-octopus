@@ -1,4 +1,4 @@
-// Pure view-model derivation for rendering `agy_acp_tool` calls inside DSH's
+// Pure view-model derivation for rendering AGY mirror calls inside DSH's
 // conversation panel (`tool.call.toolview` slot) with native DSH aesthetics.
 
 import {
@@ -12,6 +12,7 @@ import {
   editSegmentCount,
   editSegments,
   isMirrorEdit,
+  isPlaceholderToolName,
   inputEditPreview,
   unknownEditReceipt,
   proposedEditLabel,
@@ -50,7 +51,7 @@ import {
   type MirrorToolKind,
   type MirrorWebSource,
 } from '../../../core/agy-mirror-presentation.ts'
-import { MIRROR_TOOL_NAME } from '../../../core/agy-types.ts'
+import { isMirrorToolName } from '../../../core/agy-types.ts'
 
 export type AgyToolRowState = 'preparing' | 'running' | 'ok' | 'error' | 'stopped'
 
@@ -301,11 +302,6 @@ function flattenResultContent(block: AgyToolBlockLike): string {
   return parts.join('\n')
 }
 
-function isPlaceholderToolName(name?: string): boolean {
-  const n = normalizeMirrorToolName(name)
-  return !n || n === 'tool' || n === MIRROR_TOOL_NAME
-}
-
 function hasEffectiveInput(v: unknown): boolean {
   if (v === undefined || v === null) return false
   if (typeof v === 'object' && !Array.isArray(v)) return Object.keys(v as Record<string, unknown>).length > 0
@@ -358,7 +354,7 @@ function safeHttpUrl(raw?: string): string | undefined {
 
 function humanizeToolName(name: string, zh: boolean): string {
   const n = normalizeMirrorToolName(name)
-  if (!n || n === 'tool' || n === MIRROR_TOOL_NAME) return zh ? '工具调用' : 'Tool call'
+  if (isPlaceholderToolName(n)) return zh ? '工具调用' : 'Tool call'
   if (n === 'invoke_subagent') return zh ? '子代理' : 'Subagent'
   if (n === 'define_subagent') return zh ? '定义子代理' : 'Define subagent'
   if (n === 'manage_subagents') return zh ? '管理子代理' : 'Manage subagents'
@@ -457,7 +453,7 @@ export function deriveAgyMirrorRowModel(
       category,
       state: 'preparing',
       title,
-      summary: streamTitle ? relativizeDisplayPath(firstLine(streamTitle), cwd, home) : '',
+      summary: streamTitle && !isMirrorToolName(streamTitle) ? relativizeDisplayPath(firstLine(streamTitle), cwd, home) : '',
       expandable: false,
     }
   }
@@ -470,7 +466,8 @@ export function deriveAgyMirrorRowModel(
   const primary = finalEdit ? meta : payload
   const fallback = finalEdit ? payload : meta
   let tool = !isPlaceholderToolName(primary?.tool) ? primary?.tool : fallback?.tool ?? primary?.tool
-  const rawTitle = primary?.title ?? fallback?.title
+  const titleText = primary?.title ?? fallback?.title
+  const rawTitle = isMirrorToolName(titleText) ? undefined : titleText
   const rawKind = primary?.kind ?? fallback?.kind
   const rawInput = hasEffectiveInput(primary?.input) ? primary?.input : fallback?.input
   const inputRec = asRecord(rawInput)

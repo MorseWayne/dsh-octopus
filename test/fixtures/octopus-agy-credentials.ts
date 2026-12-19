@@ -26,7 +26,6 @@ interface Receipt {
 
 const peer = fileURLToPath(new URL('./octopus-agy-peer.mjs', import.meta.url));
 const provider = 'antigravity-acp';
-const files = ['accounts.json', 'config.json', 'sessions.json', 'usage.json'];
 const routing = createDefaultRoutingConfig();
 routing.localAgents = createDefaultLocalAgentsConfig();
 routing.localAgents.agents.codex.enabled = false;
@@ -35,26 +34,25 @@ export async function verifyNativeCredentialRouting(t: TestContext, source: 'hos
   const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
   h.fibers.push(await h.ctx.plugin(Commands));
+  const isolated = Object.keys(process.env).filter(key =>
+    key.startsWith('DSH_OCTOPUS_AGY_') || key.startsWith('DSH_AGY_ACP_'));
+  if (source === 'managed') isolated.push('HOME', 'USERPROFILE', 'DSH_HOME');
+  const original = new Map(isolated.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  for (const key of isolated) delete process.env[key];
   // The delegated workspace must be disjoint from either layout's account homes.
   const home = mkdtempSync(join(process.cwd(), '.agy-credentials-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const stateDir = source === 'host' ? join(home, 'state') : undefined;
   const storage = join(stateDir ?? join(home, '.dsh'), 'agy-acp');
   if (!stateDir) {
-    const original = new Map<string, string | undefined>();
-    for (const key of ['HOME', 'USERPROFILE', 'DSH_HOME', ...files.map(file =>
-      'DSH_AGY_ACP_' + file.replace('.json', '').toUpperCase() + '_PATH')]) {
-      original.set(key, process.env[key]);
-      delete process.env[key];
-    }
     process.env.HOME = process.env.USERPROFILE = home;
     process.env.DSH_HOME = join(home, '.dsh');
-    t.after(() => {
-      for (const [key, value] of original) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    });
   }
   for (const id of ['acct-a', 'acct-b']) {
     const dir = join(storage, 'accounts', id, '.gemini', 'antigravity-cli');
@@ -125,7 +123,8 @@ exec "$@"
   } });
   const root = await h.lead();
   assert.ok(h.ctx.llm.listProviders().some(p => p.id === provider));
-  assert.ok(h.ctx.tools.get('agy_acp_tool', root));
+  assert.ok(h.ctx.tools.get('octopus_agy_tool', root));
+  assert.equal(h.ctx.tools.get('agy_acp_tool', root), undefined);
   assert.ok(h.ctx.tools.get('agy_read_history', root));
   assert.ok(web.has('/api/agy-acp/events'));
   const statusRoute = web.get('/api/agy-acp/status');

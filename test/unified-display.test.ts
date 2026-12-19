@@ -20,7 +20,7 @@ const impact = 'mcp__docs__impact';
 const tool = (name: string) => ({ name, description: name, parameters: { type: 'object' } });
 const base = ['read', 'grep', 'glob', 'local_agent_delegate', 'local_agent_result', 'local_agent_status',
   'local_agent_cancel', 'local_agent_brief', 'local_agent_worktree', 'bash', MIRROR_TOOL_NAME].map(tool);
-const tools = [...base, tool(query), tool(impact)];
+const tools = [...base, tool('agy_acp_tool'), tool(query), tool(impact)];
 const overrides = { [query]: 'direct', [impact]: 'deferred', local_agent_worktree: 'deferred' } as const;
 const draft = { mode: 'adaptive', scope: 'coordinators', overrides } as const;
 
@@ -30,7 +30,10 @@ test('AGY list, discovery, budget and bridge acknowledgment share the same proje
   assert.ok(plan.display.direct.includes(query));
   assert.ok(!plan.display.direct.includes('local_agent_worktree'));
   assert.deepEqual(plan.display.gateways, ['dsh_discover_tools', 'dsh_call_tool']);
-  assert.equal(resolveToolExposure(MIRROR_TOOL_NAME, plan.policy).mode, 'off');
+  for (const name of ['octopus_agy_tool', 'agy_acp_tool']) {
+    assert.equal(resolveToolExposure(name, plan.policy).mode, 'off');
+    assert.ok(!plan.display.direct.includes(name) && !plan.display.deferred.includes(name));
+  }
   const lazy = tools.filter(row => resolveToolExposure(row.name, plan.policy).mode === 'lazy');
   const catalog = buildLazyToolCatalogGuidance(lazy, undefined, plan.policy)!;
   assert.ok(catalog.includes(impact) && !catalog.includes(query));
@@ -125,6 +128,17 @@ test('native-only legacy settings require opt-in. AGY preview never activates, g
   h.updatePolicy({ routing: { ...routing, toolExposure: draft } });
   assert.ok(ctx.tools.get(query, owner));
   assert.equal(ctx.tools.get(impact, owner), undefined);
+});
+
+test('mirror calls in either generation never contribute to tool usage', () => {
+  const fold = registerUsage({ get: () => ({ register: (value: unknown) => value }) } as never) as any;
+  const initial = fold.init({ agentPreset: COORDINATOR_PRESET }, 0);
+  for (const name of ['octopus_agy_tool', 'agy_acp_tool']) {
+    const call = { name, turn: 1, step: 1, callId: 'fixture' };
+    assert.equal(fold.apply(initial, { seq: 1, type: 'tool/call', data: call }), initial);
+    assert.equal(fold.apply(initial, { seq: 1, type: 'plugin:octopus/worker-usage', ignorable: true,
+      data: { source: 'agy', turn: '1', call: { name, time: 100, failed: false } } }), initial);
+  }
 });
 
 test('the 31 to 52 AGY history change is a replay, not 21 direct declarations', async () => {

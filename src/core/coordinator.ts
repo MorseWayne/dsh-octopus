@@ -1,4 +1,4 @@
-import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from './agy-types.ts';
+import { MIRROR_TOOL_NAME, MIRROR_TOOL_NAMES, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from './agy-types.ts';
 import { HOST_TOOL_NAME_RE, SHOW_TOOLS_NAME, isMnemonReadOnlyTool, isNativeControlTool, isPresetHostTool } from './host-tool-policy.ts';
 
 /** Public capabilities and canonical prompt constants of an Octopus Coordinator. */
@@ -40,7 +40,7 @@ export const COORDINATOR_DENIED_INHERITED_TOOLS = [
 // DSH restrict() masks inherited registrations only. Apply the same role boundary
 // to agent-owned entries, future members of control families and direct dispatch.
 const denied = new Set<string>([...COORDINATOR_DENIED_INHERITED_TOOLS,
-  MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME, SHOW_TOOLS_NAME, 'ask_coordinator']);
+  ...MIRROR_TOOL_NAMES, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME, SHOW_TOOLS_NAME, 'ask_coordinator']);
 const controlPrefixes = ['terminal_', 'user_terminal_', 'job_', 'schedule_', 'session_', 'cua_', 'ops_'];
 
 export function isCoordinatorTool(name: string): boolean {

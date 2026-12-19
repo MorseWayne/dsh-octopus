@@ -3,11 +3,15 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { NativeHarness, OfflineAdapter } from './helpers.ts'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { shellArgs, shellFixture, shells } from './coordinator-shell.ts'
 import { createShellReceiptRecovery, detectContinuation } from '../src/adapter/engines/agy/provider/continuation.ts'
+import { compileDirectLazyPolicy, resolveDirectToolExposure } from '../src/core/lazy-tool-policy.ts'
+import { isUnshareableHostTool } from '../src/core/host-tool-policy.ts'
+import { coordinatorEntry } from '../src/adapter/dsh/coordinator-preset.ts'
 import { resolveConfig } from '../src/core/agy-config.ts'
 import {
   buildActiveReplacementGuidance, buildLazyToolCatalogGuidance, resolveEffectiveMcpToolPolicy, resolveToolExposure,
@@ -19,7 +23,7 @@ import { planCoordinatorBridge } from '../src/adapter/engines/agy/mcp/display.ts
 import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts'
 import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
 import { buildMidTurnPromptBlock, buildPromptBlocks } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
-import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
+import { AcpRunStore, decodeMirrorCallId } from '../src/adapter/engines/agy/provider/run-store.ts'
 
 import {
   AGY_MCP_READ_HISTORY_INLINE_BYTES,
@@ -35,7 +39,7 @@ const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_cancel
 const coordinatorEager = [...local, 'read', 'glob', 'grep']
 const coordinatorEdits = ['write', 'edit', 'apply_patch']
 const coordinatorLazy = [...shells, ...coordinatorEdits]
-const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command',
+const blocked = [MIRROR_TOOL_NAME, 'agy_acp_tool', WRAPPER_TOOL_NAME, 'run_command',
   'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'terminal_run', 'octopus_show_tools']
 const standard = resolveEffectiveMcpToolPolicy({
   replace: { subagents: 'native', shell_jobs: 'replace' },
@@ -55,6 +59,19 @@ function text(result: BridgeToolResult) {
   return block.text
 }
 
+test('internal mirrors cannot be shared or exposed through overrides and unconfigured bridges', () => {
+  const names = ['octopus_agy_tool', 'agy_acp_tool']
+  assert.deepEqual(prepareMcpDeclarations(names.map(schema), null).budgeted.tools, [])
+  for (const name of names) {
+    assert.ok(isUnshareableHostTool(name))
+    assert.equal(coordinatorEntry(name), name === 'octopus_agy_tool')
+    for (const mode of ['eager', 'lazy'] as const) {
+      assert.equal(resolveDirectToolExposure(name, compileDirectLazyPolicy({ [mode]: [name] })), 'off')
+      assert.equal(resolveToolExposure(name, resolveEffectiveMcpToolPolicy({ overrides: { [name]: mode } })).mode, 'off')
+    }
+  }
+})
+
 test('coordinator exposure overrides standard routing only for its own step', () => {
   for (const name of coordinatorEager) assert.equal(resolveToolExposure(name, coordinator).mode, 'eager')
   for (const name of coordinatorLazy) assert.equal(resolveToolExposure(name, coordinator).mode, 'lazy')
@@ -65,7 +82,7 @@ test('coordinator exposure overrides standard routing only for its own step', ()
   assert.match(catalog, /any bridged tool .*direct or on-demand.*before guessing parameters/)
   assert.match(catalog, /bash, pwsh, write, edit, apply_patch, agy_read_history/)
   assert.deepEqual(catalog.split('\n').slice(1), [[...coordinatorLazy, READ_HISTORY_TOOL_NAME].join(', ')])
-  assert.doesNotMatch(catalog, /job_|run_code|call_mcp_tool|unknown_plugin|agy_acp_tool|\bread\b/)
+  assert.doesNotMatch(catalog, /job_|run_code|call_mcp_tool|unknown_plugin|octopus_agy_tool|agy_acp_tool|\bread\b/)
   assert.equal(sessionMcpPolicy(standard, false), standard)
   assert.equal(sessionMcpPolicy(standard), standard)
   assert.equal(resolveToolExposure('local_agent_delegate', standard).mode, 'off')
@@ -282,6 +299,7 @@ test('AGY gateway calls become DSH tool steps and return plan mode denials to th
         if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') calls.push(chunk.block)
       }
       assert.deepEqual(calls.map(c => c.name), [name])
+      assert.match(calls[0]!.id, /^octopus:agy:[a-f0-9]{8}-[a-f0-9]{3}:\d+$/)
       const batch = await ctx.tools.execute({ agent: owner, signal, toolStep, calls })
       const result = batch.results[0]!.result
       const receipt = detectContinuation([{ role: 'tool', toolCallId: calls[0]!.id,
@@ -416,6 +434,50 @@ function fixture({ root = true, enabled = true, connected = true, live = true, r
   return { trace, run, stop, adapter }
 }
 
+test('native and code-mode traces emit only the current mirror and resume canonical receipts', async t => {
+  const { adapter } = fixture()
+  for (const isCodeMode of [false, true]) {
+    const rec = new AcpRunStore().create('fixture')
+    t.after(() => rec.releaseRecording())
+    rec.pushUpdate({ sessionUpdate: 'tool_call', toolCallId: 'native', name: 'read_file', status: 'completed' })
+    rec.finish('end_turn')
+    const chunks = await Array.fromAsync(adapter['driveRecording'](rec, 0, {
+      canMirrorNativeTools: true, canDelegateMcpTools: false, isCodeMode, listMcpTools: () => [],
+    }))
+    const calls = chunks.flatMap(c => c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block] : [])
+    assert.equal(calls.length, 1)
+    const call = calls[0]!
+    assert.equal(call.name, isCodeMode ? 'run_code' : 'octopus_agy_tool')
+    assert.equal(call.id, `octopus:agy:${rec.id}:0`)
+    if (isCodeMode) assert.match(JSON.parse(call.arguments).code, /^await tools\["octopus_agy_tool"\]\(/)
+    const resume = (toolCallId: string) => detectContinuation([{ role: 'tool', toolCallId, content: [] }], rec)
+    for (const prefix of ['octopus:agy:', 'agyacp:']) {
+      const id = prefix + rec.id + ':0'
+      assert.equal(resume(id)?.toolResults[0]?.callId, id)
+      assert.equal(resume(prefix + rec.id + ':1'), null)
+      assert.equal(resume(prefix + 'other:0'), null)
+      for (const invalid of ['', '00', '-0', '+0', ' 0', '0.0', '1e2', '9007199254740992', '0:0']) {
+        assert.equal(decodeMirrorCallId(prefix + rec.id + ':' + invalid), null)
+      }
+    }
+  }
+})
+
+test('direct and wrapped mirror history preserves tool details without exposing mirror bindings', () => {
+  for (const name of ['octopus_agy_tool', 'agy_acp_tool', 'agy_tool']) {
+    const payload = JSON.stringify({ tool: 'read_file', title: 'Read sample.txt', run: 'private-run', step: 0 })
+    for (const wrapped of [true, false]) {
+      const args = wrapped ? JSON.stringify({ code: `await tools["${name}"](${payload})` }) : payload
+      const blocks = buildPromptBlocks([
+        { role: 'assistant', content: [{ type: 'tool-call', id: ToolCallId('call'), name: wrapped ? 'run_code' : name, arguments: args }] },
+        { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+      ], true)
+      assert.match(JSON.stringify(blocks), /tool_call: read_file.*Read sample.txt/)
+      assert.doesNotMatch(JSON.stringify(blocks), /octopus_agy_tool|agy_acp_tool|agy_tool|run_code|private-run/)
+    }
+  }
+})
+
 test('same-turn shell result survives an adapter replacement during a DSH effort change without replay', async t => {
   const h = await NativeHarness.create({}, { mountRouter: false })
   t.after(() => h.close())
@@ -488,8 +550,8 @@ test('same-turn shell result survives an adapter replacement during a DSH effort
   assert.ok(next.trace.prompt.length < 12_000)
 })
 
-test('cold continuation preserves the summary of a completed shell call without host spill links', () => {
-  const callId = 'agyacp:1234abcd-abc:31'
+const shellReceiptIds = ['octopus:agy:1234abcd-abc:31', 'agyacp:1234abcd-abc:31'].map(id => ToolCallId(id))
+for (const callId of shellReceiptIds) test(`cold continuation preserves a completed shell summary without host spill links (${callId})`, () => {
   const blocks = buildPromptBlocks([
     { role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"command":"npm run check"}' }] },
     { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'x'.repeat(49_000) +
@@ -503,8 +565,7 @@ test('cold continuation preserves the summary of a completed shell call without 
   assert.ok(body.length < 5000)
 })
 
-test('shell recovery rejects stale, interrupted, misattributed and altered receipts', async () => {
-  const callId = 'agyacp:1234abcd-abc:31'
+for (const callId of shellReceiptIds) test(`shell recovery rejects stale, interrupted, misattributed and altered receipts (${callId})`, async () => {
   const args = JSON.stringify({ command: 'npm run check' })
   const model = 'fixture'
   const assistant = { role: 'assistant', id: 'reply', source: { kind: 'model', provider: PROVIDER_ID, model },
@@ -550,7 +611,7 @@ test('coordinator uses default and direct DSH tools, worker retains native auto 
   assert.deepEqual(root.trace.tools, [...coordinatorEager, ...coordinatorLazy, READ_HISTORY_TOOL_NAME])
   assert.match(root.trace.prompt, /Octopus coordinator · AGY bridge.*directly as mcp_dsh-tools_<tool>.*call_mcp_tool on dsh-tools only if the host proxies these tools.*nextOffset/)
   assert.doesNotMatch(root.trace.prompt, /Only the user can merge or discard|Do independent work first|Never modify code or bypass delegation via shell|Shell commands are disabled in plan mode/)
-  assert.doesNotMatch(root.trace.prompt, /ToolName=|run_command|run_code|unknown_plugin|agy_acp_tool|read_file/)
+  assert.doesNotMatch(root.trace.prompt, /ToolName=|run_command|run_code|unknown_plugin|octopus_agy_tool|agy_acp_tool|read_file/)
   assert.match(root.trace.prompt, /AGY native file tools, commands, direct edits, other MCP servers or native subagents/)
   assert.match(root.trace.prompt, /call mcp_dsh-tools_read with the exact path supplied by the user or confirmed by evidence/)
   assert.match(root.trace.prompt, /For targeted workspace path or content lookup, call mcp_dsh-tools_glob or mcp_dsh-tools_grep/)
@@ -593,7 +654,7 @@ test('coordinator uses default and direct DSH tools, worker retains native auto 
   await assert.rejects(worker.run(all, [{ role: 'system', content: [{ type: 'text', text: 'Host' }] }]), worker.stop)
   assert.equal(worker.trace.mode, 'auto')
   assert.match(worker.trace.prompt, /mcp_dsh-tools_bash/)
-  assert.doesNotMatch(worker.trace.prompt, /Octopus coordinator/)
+  assert.doesNotMatch(worker.trace.prompt, /Octopus coordinator|agy_acp_tool|octopus_agy_tool/)
   const unbridged = fixture({ root: false, enabled: false, connected: false })
   await assert.rejects(unbridged.run([]), unbridged.stop)
   assert.equal(unbridged.trace.mode, 'auto')
@@ -603,7 +664,7 @@ test('PTC preserves declared bindings and internal Mirror without forwarding pro
   const { run, trace, stop } = fixture()
   const sdk = ['Use run_code', 'interface ToolArgsMap {', '  bash: { command: string };', '  pwsh: { command: string };',
     '  local_agent_delegate: {', '    category: string;', '  };', '  "local_agent_result": { turn: number };',
-    '  agy_acp_tool: {};', '}', 'interface ToolOutputMap {', '  unknown_plugin: {};', '}'].join('\n')
+    '  octopus_agy_tool: {};', '  agy_acp_tool: {};', '}', 'interface ToolOutputMap {', '  unknown_plugin: {};', '}'].join('\n')
   const head = {
     role: 'system', content: ['Host rule', 'Use run_code only', sdk].map(text => ({ type: 'text', text })),
     source: { kind: 'system-prompt', sections: [
@@ -615,8 +676,12 @@ test('PTC preserves declared bindings and internal Mirror without forwarding pro
   assert.deepEqual(trace.tools, [...shells, ...local.slice(0, 2)])
   assert.ok(trace.ptc && trace.mirror)
   assert.match(trace.prompt, /Host rule.*bash: .*command: string.*pwsh: .*command: string.*category: string.*turn: number/)
-  assert.doesNotMatch(trace.prompt, /run_code|unknown_plugin|agy_acp_tool|local_agent_worktree|local_agent_wait/)
+  assert.doesNotMatch(trace.prompt, /run_code|unknown_plugin|octopus_agy_tool|agy_acp_tool|local_agent_worktree|local_agent_wait/)
   assert.equal(head.content[2]!.text, sdk)
+  const legacy = { ...head, content: head.content.map(b => ({ ...b, text: b.text.replace('  octopus_agy_tool: {};\n', '') })) }
+  await assert.rejects(run([schema(WRAPPER_TOOL_NAME)], [legacy]), stop)
+  assert.ok(trace.ptc && !trace.mirror)
+  assert.doesNotMatch(trace.prompt, /agy_acp_tool|octopus_agy_tool/)
   await assert.rejects(run([schema(WRAPPER_TOOL_NAME)], [{ ...head, source: undefined }]), /local_agent_delegate/)
 })
 

@@ -17,7 +17,10 @@ import {
   resolveToolExposure,
 } from '../../../core/agy-mcp-tool-policy.ts'
 import {
+  isAgyInternalTool,
+  isMirrorToolName,
   MIRROR_TOOL_NAME,
+  MIRROR_TOOL_NAMES,
   READ_HISTORY_TOOL_NAME,
   PROVIDER_ID,
   WRAPPER_TOOL_NAME,
@@ -81,7 +84,7 @@ function existingOwner(ctx: Context): AgyOwnershipConflict | undefined {
   const commands = ctx.get('commands') as { find?(scope: undefined, name: string): unknown } | undefined
   if (commands?.find?.(undefined, 'agy-acp')) return conflict('/agy-acp')
   const tools = ctx.get('tools')
-  for (const name of [MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME]) {
+  for (const name of [...MIRROR_TOOL_NAMES, READ_HISTORY_TOOL_NAME]) {
     if (tools?.get?.(name)) return conflict(name)
   }
 }
@@ -304,7 +307,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     for (const t of rawSchemas) {
       if (
         !t?.name ||
-        t.name === MIRROR_TOOL_NAME ||
+        isMirrorToolName(t.name) ||
         t.name === WRAPPER_TOOL_NAME ||
         t.name === DSH_DISCOVER_TOOLS_NAME ||
         t.name === DSH_CALL_TOOL_NAME
@@ -703,13 +706,11 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
             if (
               !isAgyTarget &&
               Array.isArray(options.tools) &&
-              options.tools.some((t) => t.name === MIRROR_TOOL_NAME || t.name === READ_HISTORY_TOOL_NAME)
+              options.tools.some((t) => isAgyInternalTool(t.name))
             ) {
               return llm.stream!({
                 ...options,
-                tools: options.tools.filter(
-                  (t) => t.name !== MIRROR_TOOL_NAME && t.name !== READ_HISTORY_TOOL_NAME,
-                ),
+                tools: options.tools.filter((t) => !isAgyInternalTool(t.name)),
               })
             }
             return next()
@@ -757,7 +758,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     const unlisten = sub.on(
       'tools/pre-execute' as never,
       (async (exec: ToolExecution, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> => {
-        if (exec.name === MIRROR_TOOL_NAME) return { kind: 'allow' }
+        if (cfg.enabled && exec.name === MIRROR_TOOL_NAME && exec.definition === mirror) return { kind: 'allow' }
         return next()
       }) as never,
       { prepend: true, global: true },
@@ -793,7 +794,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     const commands = sub.get('commands') as { register(def: unknown): unknown } | undefined
     commands?.register({
       name: 'agy-acp',
-      description: '查看 Antigravity ACP 状态概览，或输入 `/agy-acp doctor` 执行环境与出口自检',
+      description: '查看 Octopus 内置 AGY 状态概览，或输入 `/agy-acp doctor` 执行环境与出口自检',
       input: { hint: '[status | doctor]' },
       async handler(invocation?: { rawInput?: string; signal?: AbortSignal | undefined }) {
         const arg = (invocation?.rawInput ?? '').trim().toLowerCase()

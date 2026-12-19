@@ -6,6 +6,7 @@ import {
   firstLineSummary,
   type ToolExposureMode,
 } from './agy-mcp-tool-policy.ts'
+import { isAgyInternalTool } from './agy-types.ts'
 import { isNativeControlTool } from './host-tool-policy.ts'
 
 export { DSH_CALL_TOOL_NAME, DSH_DISCOVER_TOOLS_NAME }
@@ -68,17 +69,15 @@ export function compileDirectLazyPolicy(config?: DirectLazyToolsConfig | null): 
  * Precedence: explicit `off` > explicit `eager` > explicit `lazy` > `DIRECT_MODEL_CORE_EAGER_TOOLS` > `'lazy'`.
  * Note: `mnemon_runtime_memory` and `timeline_*` default to `'lazy'` to keep turn-1 schema overhead minimal.
  */
-const AGY_INTERNAL_TOOLS = new Set(['agy_acp_tool', 'agy_read_history'])
-
 export function resolveDirectToolExposure(
   toolName: string,
   compiled?: CompiledDirectLazyPolicy | null,
 ): ToolExposureMode {
-  if (toolName === DSH_DISCOVER_TOOLS_NAME || toolName === DSH_CALL_TOOL_NAME) return 'off'
+  if (isAgyInternalTool(toolName) || toolName === DSH_DISCOVER_TOOLS_NAME || toolName === DSH_CALL_TOOL_NAME) return 'off'
   if (compiled?.off.has(toolName)) return 'off'
   if (compiled?.eager.has(toolName)) return 'eager'
   if (compiled?.lazy.has(toolName)) return 'lazy'
-  if (AGY_INTERNAL_TOOLS.has(toolName) || isNativeControlTool(toolName)) return 'off'
+  if (isNativeControlTool(toolName)) return 'off'
   return DIRECT_MODEL_CORE_EAGER_TOOLS.has(toolName) ? 'eager' : 'lazy'
 }
 

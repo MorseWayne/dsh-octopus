@@ -19,7 +19,7 @@ import {
 } from '../../../../core/agy-mcp-tool-policy.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import { sanitizeHostSpill, type BridgeToolResult, type McpToolResult } from '../../../../core/agy-mcp-result.ts'
-import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
+import { MIRROR_TOOL_NAMES, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 import {
   AGY_MCP_DEFAULT_INLINE_BYTES,
   AGY_MCP_READ_HISTORY_INLINE_BYTES,
@@ -85,7 +85,7 @@ export interface ReverseMcpBridgeOptions {
 }
 
 const DEFAULT_BLOCKED_TOOLS = new Set<string>([
-  MIRROR_TOOL_NAME,
+  ...MIRROR_TOOL_NAMES,
   WRAPPER_TOOL_NAME,
   DSH_DISCOVER_TOOLS_NAME,
   DSH_CALL_TOOL_NAME,

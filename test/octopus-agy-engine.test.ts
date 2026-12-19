@@ -14,6 +14,8 @@ import type { AgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, test, type TestContext } from 'node:test';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import Commands from '@deepseek-ai/dsh-commands';
 import * as router from '../src/index.ts';
@@ -72,12 +74,12 @@ test('AGY catalog accepts effort suffixes only for advertised config selectors',
 // Each case owns its Cordis context and state directory. Keep the tests that
 // change process.env outside this concurrent group.
 describe('AGY co-install conflicts', { concurrency: 2 }, () => {
-  for (const owner of ['provider', 'tool', 'command', 'delegation']) test(`existing ${owner} protects all AGY registrations and stores`, async t => {
+  for (const owner of ['provider', 'octopus_agy_tool', 'agy_acp_tool', 'command', 'delegation']) test(`existing ${owner} protects all AGY registrations and stores`, async t => {
     const h = await NativeHarness.create({ routing }, { mountRouter: false });
     t.after(() => h.close());
     h.fibers.push(await h.ctx.plugin(Commands));
     if (owner === 'provider') h.ctx.llm.registerAdapter([provider], new OfflineAdapter());
-    if (owner === 'tool') h.ctx.tools.register(defineTool({ name: 'agy_acp_tool', description: 'Existing owner',
+    if (owner.endsWith('_tool')) h.ctx.tools.register(defineTool({ name: owner, description: 'Existing owner',
       parameters: {}, execute: async () => 'owner', output: { schema: {type: 'string'}, render: () => [] } }));
     if (owner === 'command') h.ctx.commands.register({ name: 'agy-acp', description: 'Existing owner',
       handler: async () => ({kind: 'success', text: 'owner'}) });
@@ -85,6 +87,7 @@ describe('AGY co-install conflicts', { concurrency: 2 }, () => {
     const routes: string[] = [];
     h.ctx.provide('webServer', { register: (route: ExactRouteSpec) => { routes.push(route.path); } });
     const originalTool = h.ctx.tools.get('agy_acp_tool');
+    const currentTool = h.ctx.tools.get('octopus_agy_tool');
     const originalService = h.ctx.get('agyAcpDelegation');
     const stateDir = join(h.directory, 'state'), dir = join(stateDir, 'agy-acp');
     mkdirSync(dir, { recursive: true });
@@ -98,6 +101,7 @@ describe('AGY co-install conflicts', { concurrency: 2 }, () => {
     assert.equal(runtime.agyEngine.getCoInstallConflict()?.detected, true);
     const root = await h.lead();
     assert.equal(h.ctx.tools.get('agy_acp_tool', root), originalTool);
+    assert.equal(h.ctx.tools.get('octopus_agy_tool', root), currentTool);
     assert.equal(h.ctx.get('agyAcpDelegation'), originalService);
     assert.equal(h.ctx.tools.get('agy_read_history', root), undefined);
     assert.equal(!!h.ctx.commands.find(root, 'agy-acp'), owner === 'command');
@@ -109,6 +113,33 @@ describe('AGY co-install conflicts', { concurrency: 2 }, () => {
     assert.deepEqual(files.map(file => statSync(join(dir, file), { bigint: true }).mtimeNs), before);
     assert.ok(files.every(file => readFileSync(join(dir, file), 'utf8') === 'standalone fixture'));
   });
+});
+
+test('embedded AGY registers and exempts only its own mirror from host approval', async t => {
+  const h = await NativeHarness.create({ routing }, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+  const reviewed: string[] = [];
+  ctx.on('tools/pre-execute', async exec => {
+    reviewed.push(exec.name);
+    return { kind: 'deny' as const, reason: 'host review' };
+  });
+  await h.reloadRouter();
+  const owner = await h.lead();
+  const current = 'octopus_agy_tool', legacy = 'agy_acp_tool';
+  assert.ok(ctx.tools.get(current, owner));
+  assert.equal(ctx.tools.get(legacy, owner), undefined);
+  const execute = (name: string) => ctx.tools.execute({ agent: owner, signal: h.signals.signal,
+    toolStep: ToolStep.capture(ctx.tools, owner), calls: [{ type: 'tool-call', id: ToolCallId('octopus:agy:1234abcd-abc:0'),
+      name, arguments: JSON.stringify({ run: '1234abcd-abc', step: 0 }) }] });
+  await execute(current);
+  assert.deepEqual(reviewed, []);
+  ctx.tools.register(defineTool({ name: legacy, description: 'Standalone plugin', parameters: {},
+    execute: async () => assert.fail(), output: { schema: { type: 'string' }, render: () => [] } }));
+  await execute(legacy);
+  assert.deepEqual(reviewed, [legacy]);
+  await h.drive(owner, 'ordinary request');
+  assert.ok(!h.requests(owner)[0]!.tools?.some(tool => [current, legacy, 'agy_read_history'].includes(tool.name)));
 });
 
 test('read-only decideDelegatedPermission permits workspace inspection, rejects out-of-scope reads and honors file-only approval', async t => {

@@ -1,6 +1,8 @@
 /// <reference lib="es2024.string" />
 // Pure, platform-neutral (Node + Browser) helpers for classifying and projecting
-// Antigravity ACP mirrored tool calls (`agy_acp_tool`) into structured UI cards.
+// Antigravity ACP mirrored tool calls into structured UI cards.
+
+import { isMirrorToolName } from './agy-types.ts'
 
 export type MirrorToolKind = 'read' | 'edit' | 'delete' | 'move' | 'search' | 'execute' | 'fetch' | 'other'
 
@@ -174,6 +176,11 @@ export function firstNumber(obj: Record<string, unknown> | null, keys: readonly 
 
 export function normalizeMirrorToolName(tool?: string): string {
   return (tool ?? '').trim().toLowerCase()
+}
+
+export function isPlaceholderToolName(tool?: string): boolean {
+  const name = normalizeMirrorToolName(tool)
+  return !name || name === 'tool' || isMirrorToolName(name)
 }
 
 export function inferLangFromPath(filePath: string): string | undefined {

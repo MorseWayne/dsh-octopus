@@ -1,8 +1,19 @@
 import type { McpToolPolicyConfig, ToolExposureMode, ToolGroupId } from './agy-mcp-tool-policy.ts'
 
 export const PROVIDER_ID = 'antigravity-acp'
-export const MIRROR_TOOL_NAME = 'agy_acp_tool'
+export const MIRROR_TOOL_NAME = 'octopus_agy_tool'
+export const LEGACY_MIRROR_TOOL_NAME = 'agy_acp_tool'
+// Use both names for history and isolation. Only MIRROR_TOOL_NAME is executable.
+export const MIRROR_TOOL_NAMES = Object.freeze([MIRROR_TOOL_NAME, LEGACY_MIRROR_TOOL_NAME] as const)
+export function isMirrorToolName(name: unknown): name is typeof MIRROR_TOOL_NAMES[number] {
+  return name === MIRROR_TOOL_NAME || name === LEGACY_MIRROR_TOOL_NAME
+}
+
 export const READ_HISTORY_TOOL_NAME = 'agy_read_history'
+export function isAgyInternalTool(name: string): boolean {
+  return isMirrorToolName(name) || name === READ_HISTORY_TOOL_NAME
+}
+
 export const WRAPPER_TOOL_NAME = 'run_code'
 export const LOW_QUOTA_THRESHOLD = 0.15
 

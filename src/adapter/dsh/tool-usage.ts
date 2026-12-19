@@ -4,7 +4,7 @@ import { SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepse
 import type { SessionStateHandle } from '@deepseek-ai/dsh-session-data';
 import type {} from '@deepseek-ai/dsh-session-query';
 import { randomUUID } from 'node:crypto';
-import { PROVIDER_ID, MIRROR_TOOL_NAME } from '../../core/agy-types.ts';
+import { PROVIDER_ID, isMirrorToolName } from '../../core/agy-types.ts';
 import { SHOW_TOOLS_NAME } from '../../core/host-tool-policy.ts';
 import type { BridgeDisplay, DisplayCounts, ExposureHistory } from '../../core/lazy-tool-policy.ts';
 import type { ToolSchema } from '@deepseek-ai/dsh-llm';
@@ -52,6 +52,7 @@ export function workerUsage(ctx: Context, agent: Agent, executor: string) {
       if (!started) { append(event); started = true; }
     };
     return { start, result(name: string, time: number, failed: boolean) {
+      if (isMirrorToolName(name)) return;
       start();
       append({ ...event, call: { name, time, failed } });
     } };
@@ -120,7 +121,7 @@ function fold(state: UsageState, event: SessionEvent): UsageState {
         || data.turn.length > 64) return state;
     const { source, turn, call } = data;
     if (call === undefined) return withFact(state, { source, turn, time });
-    if (!call || typeof call.name !== 'string' || !HOST_TOOL_NAME_RE.test(call.name)
+    if (!call || typeof call.name !== 'string' || !HOST_TOOL_NAME_RE.test(call.name) || isMirrorToolName(call.name)
       || !Number.isSafeInteger(call.time) || call.time < 0 || typeof call.failed !== 'boolean') return state;
     return withFact(state, { source, turn, time: call.time, name: call.name,
       outcome: call.failed ? 'failed' : 'success' });
@@ -143,7 +144,7 @@ function fold(state: UsageState, event: SessionEvent): UsageState {
         ...(state.current && { engine: state.current.engine }), turn: String(event.data.turn) });
     case 'tool/call': {
       const { name, turn, step, callId } = event.data;
-      if (!HOST_TOOL_NAME_RE.test(name) || name === MIRROR_TOOL_NAME) return state;
+      if (!HOST_TOOL_NAME_RE.test(name) || isMirrorToolName(name)) return state;
       const pending = new Map(state.pending);
       pending.set([turn, step, callId].join('/'), { time, source: 'main', turn: String(turn), name, ...(state.current && { engine: state.current.engine }) });
       return { ...state, pending };
