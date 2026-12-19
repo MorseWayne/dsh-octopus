@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -16,6 +17,16 @@ async function tempDirectory(t: TestContext) {
 function call(bridge: ReverseMcpBridge, name: string, args = {}) {
   return bridge['dispatchRpc']('tools/call', { name, arguments: args }, new AbortController().signal) as Promise<BridgeToolResult>;
 }
+
+test('reverse MCP initialize preserves the configured server name and reports the package version', async () => {
+  for (const options of [{}, { serverName: 'custom-tools' }]) {
+    const bridge = new ReverseMcpBridge({
+      ...options, listTools: () => [], callTool: async () => ({ content: [] }),
+    });
+    const result = await bridge['dispatchRpc']('initialize', {}, new AbortController().signal);
+    assert.partialDeepStrictEqual(result, { serverInfo: { name: options.serverName ?? 'dsh-tools', version: pkg.version } });
+  }
+});
 
 test('host calls and gateway calls share a byte-bounded UTF-8 preview and private full output', async t => {
   const directory = join(await tempDirectory(t), 'spill');
@@ -42,7 +53,7 @@ test('host calls and gateway calls share a byte-bounded UTF-8 preview and privat
     assert.equal(Number(omitted), Number(total) - Buffer.byteLength(head!) - Buffer.byteLength(tail!));
     assert.ok(Buffer.byteLength(head!) / Buffer.byteLength(head! + tail!) > 0.55);
     assert.ok(Buffer.byteLength(head!) / Buffer.byteLength(head! + tail!) < 0.60);
-    assert.ok(path!.startsWith(join(directory, 'dsh-fixture_tool-')));
+    assert.ok(path!.startsWith(join(directory, 'dsh-octopus-agy-fixture_tool-')));
     files.add(path!);
   }
   await bridge.dispose();
@@ -126,14 +137,15 @@ test('inline budget boundaries, disabled limits and expiry cleanup', async t => 
   for (const limit of [0, Infinity, NaN, 400]) assert.deepEqual(await invoke(limit), result);
   await mkdir(directory, { mode: 0o700 });
   await writeFile(join(directory, 'dsh-lookup-1-123456abcdef.txt'), 'expired');
-  await writeFile(join(directory, 'other.txt'), 'keep');
+  await writeFile(join(directory, 'dsh-octopus-agy-lookup-1-123456abcdef.txt'), 'expired');
+  await writeFile(join(directory, 'other-lookup-1-123456abcdef.txt'), 'keep');
   const [tiny] = (await invoke(1)).content;
   assert.ok(tiny?.type === 'text' && Buffer.byteLength(tiny.text) <= 1);
   const files = await readdir(directory);
-  assert.ok(files.includes('other.txt'));
+  assert.ok(files.includes('other-lookup-1-123456abcdef.txt'));
   assert.equal(files.length, 2);
-  const spill = files.find(file => file !== 'other.txt')!;
-  assert.match(spill, /^dsh-lookup-\d{10,}-/);
+  const spill = files.find(file => file.startsWith('dsh-'))!;
+  assert.match(spill, /^dsh-octopus-agy-lookup-\d{10,}-/);
   assert.equal(await readFile(join(directory, spill), 'utf8'), '😀'.repeat(100));
 });
 

@@ -266,7 +266,6 @@ export function createGenericAcpAdapter(
           label: spec.id,
           env: buildGenericAcpEnv(spec, command, baseEnv, runtimeStateEnv(spec, command, probeState)),
           defaultTimeoutMs: probeTimeoutMs,
-          clientInfo: { name: 'octopus', version: '3' },
         });
         client.start();
 
@@ -358,7 +357,6 @@ export function createGenericAcpAdapter(
       const dialect: AcpDialect = {
         id: spec.id,
         ...(spec.minimumVersion ? { minimumVersion: spec.minimumVersion } : {}),
-        clientInfo: { name: 'octopus', version: '3' },
 
         verifyHandshake(init) {
           if (request.requiresMcpBridge && (!request.capabilityBridge || spec.mcpBridge === 'none' || !supportsMcpHttp(init)))

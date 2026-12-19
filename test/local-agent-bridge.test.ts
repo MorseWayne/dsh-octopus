@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -63,7 +64,7 @@ test('loopback requires its bearer and validates MCP envelopes and size', async 
   assert.equal((await h.post('{}', { Authorization: 'Bearer ' + 'z'.repeat(64) })).status, 401);
   const initialized = (await h.rpc('initialize', { protocolVersion: '2025-03-26' })).result;
   assert.equal(initialized.protocolVersion, '2025-03-26');
-  assert.equal(initialized.serverInfo.name, 'dsh_octopus');
+  assert.deepEqual(initialized.serverInfo, { name: 'dsh_octopus', version: pkg.version });
   assert.deepEqual(initialized.capabilities.tools, {});
   const notification = await h.post(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
   assert.equal(notification.status, 202);
@@ -434,7 +435,7 @@ test('concurrency is bounded and disposing aborts an in-flight host call', { tim
 });
 
 test('source stdio child forwards MCP calls with hostile proxy settings and suppresses notification replies', { timeout: 10000 }, async t => {
-  const h = await fixture(t);
+  const h = await fixture(t, { serverName: 'custom_bridge' });
   const spec = h.bridge.toAcpMcpServer();
   assert.ok('command' in spec);
   assert.ok(
@@ -462,7 +463,7 @@ test('source stdio child forwards MCP calls with hostile proxy settings and supp
   assert.equal((await closed)[0], 0, errors);
   const replies = output.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(replies.length, 2);
-  assert.equal(replies.find(r => r.id === 'init').result.serverInfo.name, h.bridge.serverName);
+  assert.deepEqual(replies.find(r => r.id === 'init').result.serverInfo, { name: 'custom_bridge', version: pkg.version });
   assert.deepEqual(replies.find(r => r.id === 2).result, ok('web_fetch'));
   assert.deepEqual(h.calls, [{ name: 'web_fetch', args: {} }]);
 });

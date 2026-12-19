@@ -35,7 +35,7 @@ function delegatedLeaf() {
       try { return readFileSync(join(p, 'cgroup.procs'), 'utf8').split('\n').includes(String(process.pid)) } catch { return false }
     })
     if (!parent) return
-    leaf = mkdtempSync(join(parent, 'dsh-acp-'))
+    leaf = mkdtempSync(join(parent, 'dsh-octopus-acp-'))
     const identity = lstatSync(leaf, { bigint: true })
     kill = openSync(join(leaf, 'cgroup.kill'), constants.O_WRONLY | constants.O_NOFOLLOW)
     procs = openSync(join(leaf, 'cgroup.procs'), constants.O_WRONLY | constants.O_NOFOLLOW)

@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -57,6 +58,7 @@ async function createFakeAcpCli(dir: string, options: {
   const denyTestCmd = options.denyTestCmd ?? false;
 
   const source = `#!/usr/bin/env node
+import assert from 'node:assert/strict';
 import { createInterface } from 'node:readline';
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -92,6 +94,7 @@ rl.on('line', async (line) => {
   const { id, method, params } = msg;
   try {
     if (method === 'initialize') {
+      assert.deepEqual(params.clientInfo, ${JSON.stringify({ name: pkg.name, version: pkg.version })});
       send({
         jsonrpc: '2.0',
         id,

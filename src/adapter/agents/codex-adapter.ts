@@ -1,4 +1,5 @@
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
+import { CODEX_CLIENT_INFO } from '../product.ts';
 import { CODEX_PROBE_TIMEOUT_MS } from '../../core/local-agent-accounts.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { spawn } from 'node:child_process';
@@ -219,7 +220,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal, launch
       child.stdin.write(`${JSON.stringify({
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'dsh_octopus', title: 'DSH Octopus', version: '2.4.0' } },
+        params: { clientInfo: CODEX_CLIENT_INFO },
       })}\n`);
     } catch (err) {
       fail(err instanceof Error ? err : new Error(String(err)));

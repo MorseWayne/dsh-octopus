@@ -213,7 +213,7 @@ async function defaultInstallRunner(ctx: InstallRunContext, platform: NodeJS.Pla
   }
 
   // Unix (macOS / Linux): download official script first, validate basic shell header, then execute via bash.
-  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-install-'))
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-octopus-agy-install-'))
   try {
     ctx.appendLog('第 1/2 步：正在从 Google 官方源下载安装脚本…')
     const capture = { chunks: [] as Buffer[], maxBytes: MAX_SCRIPT_BYTES }

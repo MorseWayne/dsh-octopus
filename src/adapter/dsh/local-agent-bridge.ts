@@ -1,3 +1,4 @@
+import { OCTOPUS_VERSION } from '../product.ts';
 import { workerUsage } from './tool-usage.ts';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -246,7 +247,7 @@ function resolveFunctionOriginsBatch(fns: readonly Function[]): void {
   }
   if (uncached.length === 0) return;
 
-  const token = `dtr_attr_${randomBytes(8).toString('hex')}`;
+  const token = `octopus_attr_${randomBytes(8).toString('hex')}`;
   const sym = Symbol(token);
   const objectGroup = token;
   const g = globalThis as Record<PropertyKey, unknown>;
@@ -924,7 +925,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
         const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
         const version = params.protocolVersion;
         result = { protocolVersion: typeof version === 'string' && versions.includes(version) ? version : versions[0],
-          capabilities: { tools: {} }, serverInfo: { name: serverName, version: '1' } };
+          capabilities: { tools: {} }, serverInfo: { name: serverName, version: OCTOPUS_VERSION } };
         break;
       }
       case 'ping': result = {}; break;

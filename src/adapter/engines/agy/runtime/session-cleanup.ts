@@ -133,7 +133,7 @@ export function withDelegatedShellBin(
   return [trustedBwrap(), ...argv.slice(1, separator), ...mounts, ...argv.slice(separator)]
 }
 
-const PRIVATE_PREFIX = 'dsh-agy-'
+const PRIVATE_PREFIX = 'dsh-octopus-agy-'
 
 /** Each process gets an exclusive temp root.
  * When `bwrap --tmpfs /tmp` already isolates `/tmp`, keep `/tmp` inside the mount namespace instead

@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { watch } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -13,6 +14,8 @@ import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { extractCodexDefaultServiceTier, runCodexRpcTask, type CodexLiveTurnHandle, type CodexRpcExecutionRequest } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
 import type { LocalAgentStreamEvent } from '../src/adapter/dsh/local-agent-executor.ts';
+
+const expectedClientInfo = { name: pkg.name, title: 'DSH Octopus', version: pkg.version };
 
 const server = String.raw`
 const fs = require('node:fs');
@@ -152,7 +155,7 @@ test('start handshakes, merges the bridge without owner collisions, and streams 
   assert.deepEqual(r.usage, {input_tokens:11,cached_input_tokens:5,output_tokens:3});
   const frames = await f.frames();
   assert.deepEqual(frames.map(m => m.method), ['initialize','initialized','config/read','thread/start','mcpServerStatus/list','turn/start']);
-  assert.deepEqual(frames[0].params, { clientInfo: {name:'dsh-octopus',version:'3.0.2'}, capabilities:{} });
+  assert.deepEqual(frames[0].params, { clientInfo: expectedClientInfo, capabilities:{} });
   assert.deepEqual(frames[3].params, { cwd:f.cwd,model:'model',sandbox:'read-only',approvalPolicy:'never',
     developerInstructions:'DSH capabilities on dsh_3: lookup.', config:{'mcp_servers.dsh_3.command':'bridge','mcp_servers.dsh_3.args':['run']} });
   assert.deepEqual(frames[5].params, { threadId:'thread',input:[{type:'text',text:'hello',text_elements:[]}],
@@ -421,7 +424,10 @@ const replyOptional = (id, behavior, result, secretTag) => {
 rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
-  if (msg.method === 'initialize') return reply(msg.id, { result: {} });
+  if (msg.method === 'initialize') {
+    writeFileSync(process.argv[1] + '.client', JSON.stringify(msg.params.clientInfo));
+    return reply(msg.id, { result: {} });
+  }
   if (msg.method === 'thread/delete') {
     writeFileSync(process.argv[1] + '.deleted', process.env.CODEX_HOME + '/' + msg.params.threadId);
     return reply(msg.id, { error: { code: -32601, message: 'unavailable' } });
@@ -465,6 +471,7 @@ test('Codex probe preserves usable local logins and custom providers while refus
 
   const localBin = await codexProbeScript(t, 'local-login');
   const local = await adapter.probe({ enabled: true, command: localBin });
+  assert.deepEqual(JSON.parse(await readFile(localBin + '.client', 'utf8')), expectedClientInfo);
   assert.equal(local.available, true);
   assert.equal(local.signedIn, true);
   assert.equal(local.models.length, 1);

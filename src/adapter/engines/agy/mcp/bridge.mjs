@@ -17,7 +17,7 @@ const BRIDGE_TOKEN = process.env.DSH_MCP_BRIDGE_TOKEN
 const BRIDGE_TIMEOUT_MS = Math.max(1_000, Number(process.env.DSH_MCP_BRIDGE_TIMEOUT_MS) || 125_000)
 
 if (!BRIDGE_URL || !BRIDGE_TOKEN) {
-  process.stderr.write('[dsh-mcp-bridge] Missing DSH_MCP_BRIDGE_URL or DSH_MCP_BRIDGE_TOKEN\n')
+  process.stderr.write('[dsh-octopus/agy] Missing DSH_MCP_BRIDGE_URL or DSH_MCP_BRIDGE_TOKEN\n')
   process.exit(1)
 }
 
@@ -25,7 +25,7 @@ let parsedUrl
 try {
   parsedUrl = new URL(BRIDGE_URL)
 } catch {
-  process.stderr.write('[dsh-mcp-bridge] Invalid DSH_MCP_BRIDGE_URL\n')
+  process.stderr.write('[dsh-octopus/agy] Invalid DSH_MCP_BRIDGE_URL\n')
   process.exit(1)
 }
 

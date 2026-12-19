@@ -1,6 +1,7 @@
 import { tokenCount } from '../../core/local-agent-telemetry.ts';
 import { LocalTurnFailure } from '../../core/local-turn-failure.ts';
 import { existsSync } from 'node:fs';
+import { CODEX_CLIENT_INFO } from '../product.ts';
 import { isolatedHome } from '../sandbox/isolated-home.ts';
 import { resolveHostCodexHome, syncCodexHostConfig } from './codex-host-config.ts';
 import { spawn } from 'node:child_process';
@@ -250,7 +251,7 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
   return {
     failure: failure.promise, send,
     async initialize() {
-      await this.call('initialize', { clientInfo: { name: 'dsh-octopus', version: '3.0.2' }, capabilities: {} });
+      await this.call('initialize', { clientInfo: CODEX_CLIENT_INFO, capabilities: {} });
       send({ method: 'initialized', params: {} });
       const settings = await this.call('config/read', {});
       const config = fields(settings.config);

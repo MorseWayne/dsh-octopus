@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { OCTOPUS_VERSION } from '../../../product.ts'
 import type { AcpHttpMcpServerSpec, AcpMcpServerSpec, AcpStdioMcpServerSpec } from '../../../acp/protocol.ts'
 import {
   classifyDshTool,
@@ -93,6 +94,7 @@ const SPILL_TTL_MS = 2 * 60 * 60 * 1000
 
 async function pruneExpiredSpills(directory: string, now: number): Promise<void> {
   for (const entry of await readdir(directory, { withFileTypes: true })) {
+    // Both legacy and Octopus filenames match this format in shared spill directories.
     const match = /^dsh-[\w-]+-(\d+)-[a-f0-9]{12}\.txt$/.exec(entry.name)
     if (entry.isFile() && match && Number(match[1]) < now - SPILL_TTL_MS) {
       await unlink(join(directory, entry.name)).catch(() => {})
@@ -543,7 +545,7 @@ export class ReverseMcpBridge {
         protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(String(params.protocolVersion))
           ? params.protocolVersion : '2025-06-18',
         capabilities: { tools: {} },
-        serverInfo: { name: this.serverName, version: '0.6.0' },
+        serverInfo: { name: this.serverName, version: OCTOPUS_VERSION },
       }
     }
 
@@ -713,10 +715,10 @@ export class ReverseMcpBridge {
       content[first] = { type: 'text', text: previewText(Buffer.from(texts.join('')), undefined, limit) }
       return { ...result, content }
     }
-    const directory = resolve(this.opts.spilloverDir ?? join(tmpdir(), 'dsh-agy-mcp-output'))
+    const directory = resolve(this.opts.spilloverDir ?? join(tmpdir(), 'dsh-octopus-agy-mcp-output'))
     const safeName = name.replace(/[^\w-]/g, '_').slice(0, 64)
     const now = Date.now()
-    const path = join(directory, `dsh-${safeName}-${now}-${randomBytes(6).toString('hex')}.txt`)
+    const path = join(directory, `dsh-octopus-agy-${safeName}-${now}-${randomBytes(6).toString('hex')}.txt`)
     const full = Buffer.from(texts.join(''))
     let spilled = false
     try {

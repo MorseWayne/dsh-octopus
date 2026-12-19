@@ -1,4 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import { OCTOPUS_CLIENT_INFO } from '../product.ts'
 import { spawnOwnedProcess } from './process-tree.ts'
 import { logDiagnostic, normalizeStopReason, PROMPT_ACTIVITY_UPDATES, type PromptDiagnostics } from './prompt-diagnostics.ts'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
@@ -435,7 +436,7 @@ export class AcpClient {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-      clientInfo: this.opts.clientInfo ?? { name: 'dsh-agy-acp', version: '0.6.0' },
+      clientInfo: this.opts.clientInfo ?? OCTOPUS_CLIENT_INFO,
       ...params,
     }, 15_000)
   }

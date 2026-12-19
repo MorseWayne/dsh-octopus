@@ -137,7 +137,7 @@ export async function runAcpDelegatedTurn(
       env: launch.env,
       label: dialect.id,
       defaultTimeoutMs: input.timeoutMs,
-      clientInfo: dialect.clientInfo ?? { name: 'octopus', version: '3' },
+      ...(dialect.clientInfo ? { clientInfo: dialect.clientInfo } : {}),
       onPermission: req => {
         const decision = decideDelegatedPermission(req, {
           mode: input.mode,
