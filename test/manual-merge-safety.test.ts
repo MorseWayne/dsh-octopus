@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { ChildProcess, execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { closeSync, openSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { Writable } from 'node:stream';
 import test, { type TestContext } from 'node:test';
 import { fixture } from './fixtures/agent-merge.ts';
 import { scanWorktreeStorage } from '../src/adapter/dsh/local-agent-worktree.ts';
@@ -111,6 +112,41 @@ test('revoke one cold member after journal persistence and again at cleanup', as
   state.mode = 'workspace-write';
   assert.equal((await f.clean(result)).items[0].status, 'removed');
   assert.equal(f.calls(), 0);
+});
+
+for (const exit of [0, 17]) test('unpack-objects finishes before pack-objects exits with ' + exit, async t => {
+  const f = await task(t);
+  // The shell holds stdout open after Git writes the complete pack. Only unpack's close releases fd 3.
+  type Options = { file: string; args: string[]; stdio: unknown[] };
+  const proto = ChildProcess.prototype as ChildProcess & { spawn(options: Options): number };
+  const spawn = proto.spawn;
+  let pack: ChildProcess | undefined;
+  let released = false;
+  t.mock.method(proto, 'spawn', function (this: ChildProcess, options: Options) {
+    const command = options.file === 'git' && options.args[1];
+    if (command === 'pack-objects') {
+      pack = this;
+      const script = `git "$@" 3<&- && read -r done <&3 && exit ${exit}`;
+      return spawn.call(this, { ...options, file: '/bin/sh', stdio: [...options.stdio, 'pipe'],
+        args: ['sh', '-c', script, ...options.args] });
+    }
+    if (command === 'unpack-objects') this.once('close', code => {
+      const gate = pack?.stdio[3];
+      if (code !== 0 || !(gate instanceof Writable) || gate.destroyed) return gate?.destroy();
+      released = true;
+      gate.end('done\n');
+    });
+    return spawn.call(this, options);
+  });
+  const result = await f.publish(f.members);
+  assert.ok(released, 'successful unpack must release pack-objects: ' + JSON.stringify(result));
+  assert.equal(result.status, exit === 0 ? 200 : 409, JSON.stringify(result));
+  assert.equal(f.git(f.repo, 'rev-parse', 'main'), exit === 0 ? result.commit : f.base);
+  if (exit === 0) {
+    assert.ok(result.ok);
+    assert.notEqual(result.commit, f.base);
+  } else assert.equal(result.error, 'candidate_import_failed');
+  assert.equal(pack?.exitCode, exit);
 });
 
 test('a real late ref lock refuses prepare, clears only this plan and permits a fresh manual request', async t => {

@@ -2,9 +2,8 @@ import { reviewTarget, targetHead, targetRef } from "../smart-merge-target.ts";
 import { CheckoutConflict, checkTargetAvailable, targetCheckout, assertResolverGitConfig, checkoutDelta, checkoutFields } from "../checkout-sync.ts";
 import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { pipeline } from "node:stream/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { finished } from "node:stream/promises";
 import { mkdtempSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
@@ -495,20 +494,45 @@ export function assertCleanupAllowed(baseDir: string, path: string, manual = fal
 // rejected files and per-worker snapshot commits stay in the private store.
 async function importCandidate(repo: string, env: NodeJS.ProcessEnv, main: string, commit: string, signal: AbortSignal) {
   signal.throwIfAborted();
-  const options = { cwd: repo, timeout: GIT_TIMEOUT_MS, windowsHide: true, signal };
-  const pack = spawn('git', ['pack-objects', '--revs', '--stdout', '--quiet'],
-    { ...options, env, stdio: ['pipe', 'pipe', 'ignore'] });
-  const unpack = execFileAsync('git', ['unpack-objects', '-q'], options);
-  pack.stdin.on('error', () => {}); // The exit status and pipe report an early exit.
-  try {
-    const done = once(pack, 'close');
-    pack.stdin.end(commit + '\n^' + main + '\n');
-    const [[code]] = await Promise.all([done, pipeline(pack.stdout, unpack.child.stdin!, { signal }), unpack]);
-    if (code !== 0) throw new Error('candidate_import_failed');
-  } finally {
-    if (pack.exitCode === null) pack.kill();
-    if (unpack.child.exitCode === null) unpack.child.kill();
+  const options = { cwd: repo, timeout: GIT_TIMEOUT_MS, windowsHide: true, signal, killSignal: 'SIGKILL' as const };
+  const children: ChildProcess[] = [];
+  const pending: Promise<void>[] = [];
+  let failed = false;
+  function fail() {
+    if (failed) return;
+    failed = true;
+    for (const child of children) {
+      if (child.pid && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
   }
+  function watch(child: ChildProcess) {
+    children.push(child);
+    child.on('error', fail);
+    pending.push(new Promise<void>(resolve => child.once('close', (code, exitSignal) => {
+      if (code !== 0 || exitSignal) fail();
+      resolve();
+    })));
+    if (!child.pid) throw new Error('candidate_import_failed');
+  }
+
+  try {
+    const pack = spawn('git', ['pack-objects', '--revs', '--stdout', '--quiet'],
+      { ...options, env, stdio: ['pipe', 'pipe', 'ignore'] });
+    watch(pack);
+    try {
+      watch(spawn('git', ['unpack-objects', '-q'], { ...options, stdio: [pack.stdout, 'ignore', 'ignore'] }));
+    } finally {
+      // Unpack owns the read end. Keeping a copy would hide an early reader exit from pack.
+      pack.stdout.destroy();
+    }
+    pending.push(finished(pack.stdin, { readable: false }).catch(fail));
+    pack.stdin.end(commit + '\n^' + main + '\n');
+  } catch {
+    fail();
+  }
+  await Promise.all(pending);
+  signal.throwIfAborted();
+  if (failed) throw new Error('candidate_import_failed');
 }
 
 export async function withManualCandidate<T>(
