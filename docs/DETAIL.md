@@ -10,6 +10,7 @@
 
 ## Table of Contents
 
+- [Release Highlights (v3.7.0)](#release-highlights-v370)
 - [Release Highlights (v3.5.0)](#release-highlights-v350)
 - [Quick Start & First-Run Verification](#quick-start--first-run-verification)
 - [Session Modes & Sandbox Boundaries](#session-modes--sandbox-boundaries)
@@ -20,6 +21,16 @@
 - [Tool Reference & Async Coordinator Semantics](#tool-reference--async-coordinator-semantics)
 - [Troubleshooting](#troubleshooting)
 - [Installation, Upgrades & Development](#installation-upgrades--development)
+
+---
+
+## Release Highlights (v3.7.0)
+
+Browser tabs can share an event stream to reduce stalls caused by HTTP/1.1 connection limits.
+
+- **Delegation.** Put any mandatory instructions explicitly in `context` (up to **16 KiB** in UTF-8). The appended context block is limited to **20 KiB**. Split plans larger than **28 KiB** into smaller briefs.
+- **References.** Use `briefs` and `context_from_runs` to select materials for controlled, read-only access. References stay pinned to the selected brief version or run turn. Directory listings alone do not grant access.
+- **Recovery and handoff.** Octopus carries forward only confirmed follow-ups and excludes revoked materials. An `unknown` delivery status pauses further delivery. Check the original task before resending. Older records may require the original thread or fresh instructions.
 
 ---
 
@@ -228,7 +239,7 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 2. **npm CLI / Web UI:** Run `dsh plugin --profile web add dsh-octopus` (or enter `dsh-octopus` in **Plugins → Add plugin**). Check available versions on [npm](https://www.npmjs.com/package/dsh-octopus).
 3. **Git Source (`link:$PWD`):** Useful for unreleased tags or local development:
    ```bash
-   git clone --depth 1 --branch v3.6.0 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.7.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

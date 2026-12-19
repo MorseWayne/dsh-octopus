@@ -4,6 +4,16 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.0] - 2026-12-20
+
+### Changed
+- **Delegated context** keeps essential instructions together and gives workers controlled, read-only access to explicitly attached briefs and prior results. References point to the selected versions even if newer ones become available.
+- **Recovery and handoff** carry forward confirmed follow-ups and respect revoked access to materials. Older tasks may need the original thread or fresh instructions.
+
+### Fixed
+- **Multiple browser tabs** can now share an event stream, reducing stalls when browsers reach their HTTP/1.1 connection limit.
+- **Queued follow-ups** now pause when delivery status is `unknown`, reducing the risk of duplicate instructions.
+
 ## [3.6.0] - 2026-12-19
 
 ### Breaking / Tool Contract Changes
@@ -115,6 +125,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.7.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.6.0...v3.7.0
 [3.6.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.5.1...v3.6.0
 [3.5.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.5.0...v3.5.1
 [3.5.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.4.0...v3.5.0
