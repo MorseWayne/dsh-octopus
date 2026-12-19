@@ -4,6 +4,19 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.1] - 2026-12-19
+
+### Changed
+- **AGY tool history** now records new calls as `octopus_agy_tool` with the `octopus:agy:` ID prefix. Older `agy_acp_tool` and `agyacp:` records remain readable.
+- **Plugin Market listings** now have dedicated English and Chinese descriptions and illustrations. Both READMEs focus on getting started and link to separate in-depth guides.
+
+### Fixed
+- **Worktree merges** now pipe Git pack output directly to unpack and check both exit statuses to avoid a race during object transfer.
+- **Storage cleanup** now finishes removing superseded shards before an asynchronous save completes.
+- **DSH profile switching** now targets the `octopus` settings ID and preserves custom settings. The switcher’s YAML parser is now a declared development dependency.
+- **AGY account protection** now covers both current and legacy account paths. Octopus prefers the new AGY environment variables and still accepts the legacy names.
+- **Client handshakes and diagnostics** now use the package identity. The AGY provider and console show the same display name.
+
 ## [3.5.0] - 2026-12-19
 
 ### Added
@@ -84,6 +97,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.5.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.5.0...v3.5.1
 [3.5.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.2...v3.4.0
 [3.3.2]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.1...v3.3.2

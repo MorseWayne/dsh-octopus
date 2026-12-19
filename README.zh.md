@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/npm/v/dsh-octopus?style=flat-square&color=547DAE&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.5.0"><img src="https://img.shields.io/badge/release-v3.5.0-3B8276?style=flat-square" alt="Release v3.5.0" /></a>
+  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.5.1"><img src="https://img.shields.io/badge/release-v3.5.1-3B8276?style=flat-square" alt="Release v3.5.1" /></a>
   <img src="https://img.shields.io/badge/DSH-0.3.0--rc.4-6E9B90?style=flat-square" alt="DSH 0.3.0-rc.4" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6374A8?style=flat-square" alt="Node.js 24+" />
   <img src="https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square" alt="Linux only" />
@@ -85,7 +85,7 @@
 | [架构与发布检查](docs/ARCHITECTURE.md) | 模块边界、内部架构与发布前检查清单 |
 | [安全边界说明](SECURITY.md) | 沙箱隔离边界、凭据保护与 MCP 桥接信任模型 |
 | [OpenCode 接入指南](docs/opencode.zh.md) | OpenCode ACP 接入配置、认证与迁移细节 |
-| [更新日志](CHANGELOG.md) | 版本演进与 v3.5.0 变更记录 |
+| [更新日志](CHANGELOG.md) | 版本演进与 v3.5.1 变更记录 |
 
 ---
 
@@ -95,7 +95,7 @@
 ### 从源码安装（贡献者 / 未发布标签）
 
 ```bash
-git clone --depth 1 --branch v3.5.0 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.5.1 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus && npm ci && npm run build
 dsh plugin --profile web add "link:$PWD"
 ```
