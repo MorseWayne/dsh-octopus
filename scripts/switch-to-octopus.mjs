@@ -3,7 +3,7 @@
  * One-click external migration script: switches a local DSH profile from
  * `dsh-team-router` + `@morsewayne/dsh-agy-acp` to unified `dsh-octopus`.
  *
- * - Preserves `- id: team-router` and every line/comment of `cordis.patch.yml`
+ * - Migrates the plugin ID to `octopus` without reformatting `cordis.patch.yml`
  * - Preserves `~/.dsh/agy-acp/` OAuth accounts & `~/.dsh/storages/team-router/` runs
  * - Creates a timestamped backup and supports `--dry-run` and `--rollback <dir>`
  */
@@ -26,6 +26,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isAlias, isMap, isScalar, isSeq, parseDocument } from 'yaml';
 
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DSH_HOME = process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh');
@@ -94,106 +95,139 @@ function writeAtomicPreservingMode(targetPath, content, fallbackMode = 0o600) {
 }
 
 function patchCordisYaml(yamlText) {
-  const lines = yamlText.split('\n');
-  let currentId = null;
+  // Use the host's YAML parser. Read expression tags as text, never evaluate them.
+  const doc = parseDocument(yamlText, {
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }],
+    keepSourceTokens: true,
+    prettyErrors: false,
+  });
+  const issue = doc.errors[0] ?? doc.warnings[0];
+  if (issue) throw new Error(`Invalid cordis.patch.yml: ${issue.message}`);
+  const edits = [];
   let routerPatched = 0;
   let agyDisabled = 0;
+  let hasLegacyId = false;
+  let hasOctopusId = false;
+  let inserted = false;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const topItemMatch = /^- id:\s*['"]?([A-Za-z0-9_.:/-]+)['"]?\s*(?:#.*)?$/.exec(line);
-    if (topItemMatch) {
-      currentId = topItemMatch[1];
-      continue;
+  // Edit only the scalar spans. Re-serializing a document can change comments,
+  // block literals and formatting even on unrelated plugins.
+  function replace(node, value) {
+    if (!isScalar(node) || node.anchor || node.tag || node.type.startsWith('BLOCK')) {
+      throw new Error('Cannot safely rewrite a non-literal plugin field in cordis.patch.yml');
     }
-    if (/^\S/.test(line) && !line.startsWith('#')) {
-      currentId = null;
-    }
+    const [start, end] = node.range;
+    const quote = typeof value === 'string' && node.type.startsWith('QUOTE') ? yamlText[start] : '';
+    const text = start === end ? ` ${value}${yamlText[end] === '#' ? ' ' : ''}` : `${quote}${value}${quote}`;
+    edits.push({ start, end, text });
+  }
 
-    if (currentId === 'team-router') {
-      const nameMatch = /^(\s+name:\s*)(['"]?)dsh-team-router\2(\s*(?:#.*)?)$/.exec(line);
-      if (nameMatch) {
-        const [, prefix, quote, suffix] = nameMatch;
-        lines[i] = `${prefix}${quote}${NEW_PKG}${quote}${suffix}`;
-        routerPatched++;
+  function visitRows(rows, isInsert) {
+    if (!isSeq(rows)) throw new Error('Expected a plugin list in cordis.patch.yml');
+    for (const row of rows.items) {
+      if (!isMap(row)) throw new Error('Expected a plugin mapping in cordis.patch.yml');
+      if (!isInsert && row.has('insert')) {
+        visitRows(row.get('insert', true), true);
+        continue;
       }
-    } else if (currentId === 'agy-acp') {
-      const agyNameMatch = /^\s+name:\s*['"]?@morsewayne\/dsh-agy-acp['"]?\s*(?:#.*)?$/.exec(line);
-      if (agyNameMatch) {
-        // Ensure disabled: true exists in this top-level block so Cordis ignores the retired standalone row.
-        let hasDisabled = false;
-        let blockEnd = i + 1;
-        for (let j = i - 1; j >= 0 && !lines[j].startsWith('- '); j--) {
-          if (/^\s+disabled:\s*true\b/.test(lines[j])) hasDisabled = true;
+
+      const id = row.get('id');
+      const name = row.get('name');
+      if (isAlias(id) || isAlias(name)) {
+        throw new Error('Cannot safely migrate aliased plugin IDs or names in cordis.patch.yml');
+      }
+      // Only top-level overrides may omit the name assertion.
+      const override = !isInsert && !row.has('name');
+      const router = name === OLD_ROUTER_PKG || name === NEW_PKG;
+      if (isInsert && id === 'octopus' && !router) {
+        throw new Error('Conflicting plugin already uses id: octopus in cordis.patch.yml');
+      }
+      if (id === 'octopus') hasOctopusId = true;
+      const before = edits.length;
+      if ((id === 'team-router' || id === 'octopus') && (override || router)) {
+        if (isInsert && inserted) throw new Error('Conflicting team-router/octopus inserts in cordis.patch.yml');
+        if (isInsert) inserted = true;
+        if (id === 'team-router') {
+          hasLegacyId = true;
+          replace(row.get('id', true), 'octopus');
         }
-        for (let j = i + 1; j < lines.length && !lines[j].startsWith('- '); j++) {
-          blockEnd = j + 1;
-          if (/^\s+disabled:\s*true\b/.test(lines[j])) hasDisabled = true;
+        if (name === OLD_ROUTER_PKG) replace(row.get('name', true), NEW_PKG);
+        if (id === 'team-router' || name === OLD_ROUTER_PKG) routerPatched++;
+      } else if (id === 'agy-acp' && (override || name === OLD_AGY_PKG) && row.get('disabled') !== true) {
+        if (row.has('disabled')) {
+          replace(row.get('disabled', true), true);
+        } else {
+          const start = row.range[0] + (row.flow ? 1 : 0);
+          const newline = yamlText.includes('\r\n') ? '\r\n' : '\n';
+          const separator = row.flow ? ', ' : newline + ' '.repeat(row.srcToken.indent);
+          edits.push({ start, end: start, text: 'disabled: true' + separator });
         }
-        if (!hasDisabled) {
-          lines.splice(i + 1, 0, '  disabled: true # retired: absorbed into dsh-octopus');
-          agyDisabled++;
-          i = blockEnd;
-        }
+        agyDisabled++;
+      }
+      if (before !== edits.length && (rows.anchor || row.anchor)) {
+        throw new Error('Cannot safely edit shared plugin rows in cordis.patch.yml');
       }
     }
   }
 
-  return { text: lines.join('\n'), routerPatched, agyDisabled };
+  if (doc.contents) visitRows(doc.contents, false);
+  if (hasLegacyId && hasOctopusId) {
+    throw new Error('Conflicting team-router and octopus IDs in cordis.patch.yml. Resolve them before switching.');
+  }
+  let text = yamlText;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
+  }
+  return { text, routerPatched, agyDisabled, inserted };
 }
 
-function patchProfilePackageJson(rawJson) {
+function patchProfilePackageJson(rawJson, inserted) {
   const pkg = JSON.parse(rawJson);
   const changes = [];
 
-  if (pkg.dependencies && typeof pkg.dependencies === 'object') {
-    const hadOldRouter = Object.hasOwn(pkg.dependencies, OLD_ROUTER_PKG);
-    const hadOldAgy = Object.hasOwn(pkg.dependencies, OLD_AGY_PKG);
-    if (hadOldRouter) {
-      delete pkg.dependencies[OLD_ROUTER_PKG];
-      changes.push(`dependencies: removed "${OLD_ROUTER_PKG}"`);
+  pkg.dependencies ??= {};
+  if (typeof pkg.dependencies !== 'object' || Array.isArray(pkg.dependencies)) {
+    throw new Error('Expected a dependencies object in profile package.json');
+  }
+  for (const name of [OLD_ROUTER_PKG, OLD_AGY_PKG]) {
+    if (Object.hasOwn(pkg.dependencies, name)) {
+      delete pkg.dependencies[name];
+      changes.push(`dependencies: removed "${name}"`);
     }
-    if (hadOldAgy) {
-      delete pkg.dependencies[OLD_AGY_PKG];
-      changes.push(`dependencies: removed "${OLD_AGY_PKG}"`);
-    }
-    const targetLink = `link:${REPO_DIR}`;
-    if (pkg.dependencies[NEW_PKG] !== targetLink) {
-      pkg.dependencies[NEW_PKG] = targetLink;
-      changes.push(`dependencies: set "${NEW_PKG}": "${targetLink}"`);
-    }
-    pkg.dependencies = Object.fromEntries(
-      Object.entries(pkg.dependencies).sort(([a], [b]) => a.localeCompare(b, 'en')),
-    );
+  }
+  const targetLink = `link:${REPO_DIR}`;
+  if (pkg.dependencies[NEW_PKG] !== targetLink) {
+    pkg.dependencies[NEW_PKG] = targetLink;
+    changes.push(`dependencies: set "${NEW_PKG}": "${targetLink}"`);
   }
 
   const bundles = pkg?.dsh?.profile?.bundles;
   if (Array.isArray(bundles)) {
+    // A manual insert already registers the plugin. Loading its bundle as
+    // well would mount a second entry with the same settings namespace.
+    const registrations = bundles.filter(item => item === NEW_PKG || item === OLD_ROUTER_PKG);
+    if (registrations.length > 1 || (inserted && registrations.includes(NEW_PKG))) {
+      throw new Error('Conflicting dsh-team-router/dsh-octopus registrations. Check dsh.profile.bundles and cordis.patch.yml.');
+    }
     const nextBundles = [];
     for (const item of bundles) {
-      if (item === OLD_AGY_PKG) {
-        changes.push(`dsh.profile.bundles: removed "${OLD_AGY_PKG}"`);
-        continue;
-      }
-      if (item === OLD_ROUTER_PKG) {
-        if (!nextBundles.includes(NEW_PKG)) {
-          nextBundles.push(NEW_PKG);
-          changes.push(`dsh.profile.bundles: replaced "${OLD_ROUTER_PKG}" -> "${NEW_PKG}"`);
-        }
-        continue;
-      }
-      if (!nextBundles.includes(item)) {
+      if (item === OLD_AGY_PKG || (inserted && item === OLD_ROUTER_PKG)) {
+        changes.push(`dsh.profile.bundles: removed "${item}"`);
+      } else if (item === OLD_ROUTER_PKG) {
+        nextBundles.push(NEW_PKG);
+        changes.push(`dsh.profile.bundles: replaced "${OLD_ROUTER_PKG}" -> "${NEW_PKG}"`);
+      } else {
         nextBundles.push(item);
       }
     }
-    if (!nextBundles.includes(NEW_PKG)) {
+    if (!inserted && !nextBundles.includes(NEW_PKG)) {
       nextBundles.push(NEW_PKG);
       changes.push(`dsh.profile.bundles: added "${NEW_PKG}"`);
     }
     pkg.dsh.profile.bundles = nextBundles;
   }
 
-  return { text: `${JSON.stringify(pkg, null, 2)}\n`, changes };
+  return { text: changes.length ? `${JSON.stringify(pkg, null, 2)}\n` : rawJson, changes };
 }
 
 function buildChildEnv() {
@@ -292,7 +326,10 @@ function runRollback(profileDir, rollbackArg, opts) {
   if (!syncedViaPnpm) {
     syncManagedNodeModulesLinks(profileDir);
   } else {
-    removeLinkOrDirIfPresent(path.join(profileDir, 'node_modules', NEW_PKG));
+    const restored = JSON.parse(readFileSync(path.join(profileDir, 'package.json'), 'utf8'));
+    if (!restored.dependencies?.[NEW_PKG]) {
+      removeLinkOrDirIfPresent(path.join(profileDir, 'node_modules', NEW_PKG));
+    }
   }
   console.log('\nRollback complete. Restart DSH to load the restored configuration.');
 }
@@ -316,6 +353,18 @@ function main() {
     throw new Error(`Expected repository package name "${NEW_PKG}", found "${repoPkg.name}"`);
   }
 
+  const pkgPath = path.join(profileDir, 'package.json');
+  const patchPath = path.join(profileDir, 'cordis.patch.yml');
+  if (!existsSync(pkgPath)) {
+    throw new Error(`Profile package.json not found: ${pkgPath}`);
+  }
+
+  const rawPkg = readFileSync(pkgPath, 'utf8');
+  const hasPatchFile = existsSync(patchPath);
+  const rawPatch = hasPatchFile ? readFileSync(patchPath, 'utf8') : '';
+  const patchResult = hasPatchFile ? patchCordisYaml(rawPatch) : { text: '', routerPatched: 0, agyDisabled: 0 };
+  const pkgResult = patchProfilePackageJson(rawPkg, patchResult.inserted);
+
   const requiredArtifacts = [
     path.join(REPO_DIR, 'lib', 'index.js'),
     path.join(REPO_DIR, 'lib', 'client.js'),
@@ -337,18 +386,6 @@ function main() {
     console.log(`[1/5] Build artifacts verified (${NEW_PKG}@${repoPkg.version}).`);
   }
 
-  const pkgPath = path.join(profileDir, 'package.json');
-  const patchPath = path.join(profileDir, 'cordis.patch.yml');
-  if (!existsSync(pkgPath)) {
-    throw new Error(`Profile package.json not found: ${pkgPath}`);
-  }
-
-  const rawPkg = readFileSync(pkgPath, 'utf8');
-  const pkgResult = patchProfilePackageJson(rawPkg);
-  const hasPatchFile = existsSync(patchPath);
-  const rawPatch = hasPatchFile ? readFileSync(patchPath, 'utf8') : '';
-  const patchResult = hasPatchFile ? patchCordisYaml(rawPatch) : { text: '', routerPatched: 0, agyDisabled: 0 };
-
   console.log(`[2/5] Planned profile updates:`);
   if (pkgResult.changes.length === 0) {
     console.log(`  - package.json: already up to date`);
@@ -359,8 +396,8 @@ function main() {
     console.log(
       `  - cordis.patch.yml: ${
         patchResult.routerPatched > 0
-          ? `updated ${patchResult.routerPatched} team-router row(s) -> name: ${NEW_PKG}`
-          : 'no dsh-team-router row needed renaming'
+          ? `updated ${patchResult.routerPatched} plugin row(s) for id: octopus (${NEW_PKG})`
+          : 'no plugin ID or package changes needed'
       }${patchResult.agyDisabled > 0 ? `, disabled ${patchResult.agyDisabled} standalone agy-acp row(s)` : ''}`,
     );
   }
@@ -436,10 +473,13 @@ function main() {
   if (linkedPkg.name !== NEW_PKG || realpathSync(path.join(profileDir, 'node_modules', NEW_PKG)) !== realpathSync(REPO_DIR)) {
     throw new Error(`Verification failed: ${linkedPkgPath} does not resolve to ${REPO_DIR}`);
   }
-  const accountsFile = path.join(DSH_HOME, 'agy-acp', 'accounts.json');
-  const accountsNote = existsSync(accountsFile)
-    ? `verified (${accountsFile} preserved, zero re-login)`
-    : 'not created yet (can log in via Octopus -> Agents & Accounts)';
+  const accountsFile = [
+    path.join(DSH_HOME, 'storages', 'octopus', 'agy-acp', 'accounts.json'),
+    path.join(DSH_HOME, 'agy-acp', 'accounts.json'),
+  ].find(existsSync);
+  const accountsNote = accountsFile
+    ? `found ${accountsFile} (unchanged)`
+    : 'no file found at default locations (login status not checked)';
 
   console.log(`[5/5] Verification passed!`);
   console.log(`  - Linked bundle : ${NEW_PKG}@${linkedPkg.version} -> ${REPO_DIR}`);
