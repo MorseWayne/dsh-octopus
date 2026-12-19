@@ -228,3 +228,29 @@ test('direct foreground cap measures serialized JSON payload including metadata 
   assert.deepEqual(out2.readWith, { tool: 'local_agent_result', run_id: runId2, turn: 1 });
   await driver.dispose();
 });
+
+for (const outcome of ['success', 'throw', 'pre-abort'] as const)
+test('pre-opened resources are released before publishing ' + outcome, async () => {
+  const tracker = new LocalAgentRunTracker();
+  const driver = new LocalAgentTurnDriver(tracker, () => true, {}, assert.fail);
+  const runId = tracker.start({ category: 'scout', description: 'turn', background: false, readOnly: true });
+  const steps: string[] = [];
+  const released = Promise.withResolvers<void>();
+  const done = driver.launch(undefined, runId, 1, false, async () => {
+    steps.push('work');
+    if (outcome === 'throw') throw new Error('worker failure');
+    return { status: 'completed', runId, turn: 1, durationMs: 1, response: 'ok' };
+  }, outcome === 'pre-abort' ? AbortSignal.abort() : undefined, async () => {
+    steps.push('dispose');
+    await released.promise;
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const during = tracker.turnResult(runId, 1);
+  released.resolve();
+  if (outcome === 'success') await done;
+  else await assert.rejects(done);
+  assert.equal(during, undefined);
+  assert.deepEqual(steps, outcome === 'pre-abort' ? ['dispose'] : ['work', 'dispose']);
+  assert.equal(tracker.turnResult(runId, 1)?.status, outcome === 'success' ? 'completed' : outcome === 'throw' ? 'failed' : 'killed');
+  await driver.dispose();
+});

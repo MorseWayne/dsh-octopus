@@ -4,8 +4,9 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { resolveActiveRegistry } from '../../../core/active-registry.ts';
 import type { DelegatedApprovalPolicy, LocalAgentRunEvidence } from '../../../core/agent-adapter.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
-import { formatDelegatedContextForRecovery } from '../../../core/delegation-context.ts';
-import { buildHandoffPrompt } from '../../../core/diff-annotations.ts';
+import type { BoundTurnContext, ResolvedTurnDelegatedContext } from '../delegation-context.ts';
+import type { SessionContextStore } from '../session-context-store.ts';
+import { recoveryBinding, recoveryEvidence, recoveryPrompts } from '../local-agent-recovery.ts';
 import {
   canResumeLocalAgentRun,
   createLocalAgentPolicySnapshot,
@@ -15,7 +16,6 @@ import {
   truncateRunText,
   validateLocalAgentImages,
   type LocalAgentImageAttachment,
-  type LocalAgentPolicySnapshot,
   type LocalAgentRunSnapshot,
   type LocalAgentWorktreeInfo,
 } from '../../../core/local-agent-runs.ts';
@@ -29,17 +29,19 @@ import {
   type LocalAgentsConfig,
   type LocalAgentStatus,
   type LocalAgentWritePolicy,
+  type TaskConstraints,
 } from '../../../core/local-agents.ts';
 import { turnInputRequirements } from '../../../core/local-task-capabilities.ts';
 import { captureRouteDecision, type RouteDecision } from '../../../core/route-decision.ts';
 import { routingConfigFingerprint, type RoutingConfig } from '../../../core/routing-policy.ts';
 import { scenarioRule } from '../../../core/scenario-routing.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
-import { MAX_QUEUE_CHARS, UNKNOWN_DELIVERY } from '../local-agent-delivery.ts';
+import { deliveryRequirements, MAX_QUEUE_CHARS, UNKNOWN_DELIVERY } from '../local-agent-delivery.ts';
 import type { LocalAgentDiscovery } from '../local-agent-discovery.ts';
 import type { LocalAgentLiveControl, LiveSteerResult, LocalAgentBridgeBinding, LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../local-agent-executor.ts';
 import {
   checkDirectWorkspace,
+  checkWriteBoundary,
   directWorkspaceIdentity,
   markRequested,
   READ_ONLY_BOUNDARY,
@@ -70,6 +72,7 @@ export interface PendingSteerEntry {
 export interface HandoffQueueHost {
   readonly ctx: Context;
   readonly tracker: LocalAgentRunTracker;
+  readonly sessionContext: SessionContextStore;
   readonly adapterRegistry: AgentAdapterRegistry;
   readonly discovery: LocalAgentDiscovery;
   readonly driver: LocalAgentTurnDriver;
@@ -99,7 +102,8 @@ export interface HandoffQueueHost {
     forceProbe?: boolean,
   ): Promise<{ recheck(): void }>;
   checkParent(owner: Agent | undefined, boundary: LocalAgentWritePolicy, workspace: string): void;
-  checkExecutor(agent: string, cfg: LocalAgentsConfig, status: LocalAgentStatus | undefined, boundary: LocalAgentWritePolicy): void;
+  checkExecutor(agent: string, cfg: LocalAgentsConfig, status: LocalAgentStatus | undefined, boundary: LocalAgentWritePolicy,
+    constraints: TaskConstraints, approval: DelegatedApprovalPolicy): void;
   resolveCodexFastOptions(
     agent: LocalAgentId,
     localCfg: LocalAgentsConfig,
@@ -120,18 +124,18 @@ export interface HandoffQueueHost {
     turn: number,
     notify: boolean,
     execute: (signal: AbortSignal) => Promise<CompletedLocalTurn>,
+    dispose: () => Promise<void>,
   ): Promise<CompletedLocalTurn>;
-  withTurnCapabilityBridge<T>(
-    executor: LocalAgentId,
-    owner: Agent | undefined,
-    localCfg: LocalAgentsConfig,
-    cwd: string,
-    readOnly: boolean,
-    originatingStep: undefined,
-    task: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
-    approvalPolicy?: DelegatedApprovalPolicy,
-    parentWorkspace?: string,
-  ): Promise<T>;
+  openTurnBridge(executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
+    cwd: string, readOnly: boolean, explicit: undefined, approval: DelegatedApprovalPolicy, constraints: TaskConstraints,
+    step: undefined, bound: BoundTurnContext | undefined, parentWorkspace: string | undefined): Promise<{
+      bridge: LocalAgentBridgeBinding | undefined;
+      supplement: string | undefined;
+      additionalReadRoots: readonly string[];
+      context: ResolvedTurnDelegatedContext;
+      dispose(): Promise<void>;
+    }>;
+  recordTurnContext(runId: string, turn: number, context: ResolvedTurnDelegatedContext): void;
   runFreshTurn(
     runId: string,
     worktree: LocalAgentWorktreeInfo | undefined,
@@ -384,35 +388,41 @@ export async function runHandoffFromUi(
   }
 }
 
-function commitHandoff(
+async function commitHandoff(
   host: HandoffQueueHost,
   observed: LocalAgentRunSnapshot,
   owner: Agent | undefined,
   req: LocalAgentHandoffRequest,
   statuses: LocalAgentStatus[],
   fingerprint: string,
-): { ok: true; runId: string; turn: number } | { ok: false; status: number; error: string } {
+): ReturnType<typeof runHandoffFromUi> {
   const sourceRunId = observed.runId;
-  const source = host.tracker.get(sourceRunId, true);
-  if (!source) return { ok: false, status: 404, error: 'Source run not found' };
-  if (source.sessionId !== observed.sessionId || (owner && !host.root(owner)))
-    return { ok: false, status: 409, error: 'The owning session changed' };
-  if (isLocalAgentRunLive(source.phase) || !sameRunBinding(source, observed))
-    return { ok: false, status: 409, error: 'Source turn changed during handoff' };
-  checkDirectWorkspace(source);
+  const validateSource = () => {
+    const source = host.tracker.get(sourceRunId, true);
+    if (!source || source.sessionArchived || host.tracker.deliveryBlocker(sourceRunId) || host.tracker.requiresOriginalThread(sourceRunId))
+      throw new PreparationRefused('Source run is unavailable for handoff.');
+    if (source.sessionId !== observed.sessionId || (owner && !host.root(owner)))
+      throw new PreparationRefused('The owning session changed');
+    if (isLocalAgentRunLive(source.phase) || !sameRunBinding(source, observed))
+      throw new PreparationRefused('Source turn changed during handoff');
+    checkDirectWorkspace(source);
+    const worktree = source.worktree;
+    // A separate request is not evidence that its instructions reached the successor.
+    if (worktree && pendingPublication(worktree)) throw new PreparationRefused('publication_pending');
+    if (req.shareWorktree && worktree?.status === 'handed_off')
+      throw new PreparationRefused('The worktree has already been handed off. This request was not sent.');
+    if (req.shareWorktree && ((worktree && host.tracker.hasWorktreeReader(sourceRunId, worktree.path)) ||
+        worktree?.status !== 'active' || observed.worktree?.status !== 'active' ||
+        observed.worktree.path !== worktree.path || observed.worktree.branch !== worktree.branch ||
+        observed.worktree.directoryIdentity !== worktree.directoryIdentity ||
+        host.tracker.list().some(run => run.runId !== sourceRunId && run.worktree?.status === 'active' &&
+          (run.worktree.path === worktree.path || (worktree.directoryIdentity && run.worktree.directoryIdentity === worktree.directoryIdentity) ||
+            (run.worktree.repoRoot === worktree.repoRoot && run.worktree.branch === worktree.branch)))))
+      throw new PreparationRefused('Source no longer owns the requested active worktree');
+    return source;
+  };
+  const source = validateSource();
   const worktree = source.worktree;
-  // A separate request is not evidence that its instructions reached the successor.
-  if (worktree && pendingPublication(worktree)) return { ok: false, status: 409, error: 'publication_pending' };
-  if (req.shareWorktree && worktree?.status === 'handed_off')
-    return { ok: false, status: 409, error: 'The worktree has already been handed off. This request was not sent.' };
-  if (req.shareWorktree && ((worktree && host.tracker.hasWorktreeReader(sourceRunId, worktree.path)) ||
-      worktree?.status !== 'active' || observed.worktree?.status !== 'active' ||
-      observed.worktree.path !== worktree.path || observed.worktree.branch !== worktree.branch ||
-      observed.worktree.directoryIdentity !== worktree.directoryIdentity ||
-      host.tracker.list().some(run => run.runId !== sourceRunId && run.worktree?.status === 'active' &&
-        (run.worktree.path === worktree.path || (worktree.directoryIdentity && run.worktree.directoryIdentity === worktree.directoryIdentity) ||
-          (run.worktree.repoRoot === worktree.repoRoot && run.worktree.branch === worktree.branch)))))
-    return { ok: false, status: 409, error: 'Source no longer owns the requested active worktree' };
   const routing = host.config();
   if (routingConfigFingerprint(routing) !== fingerprint)
     return { ok: false, status: 409, error: 'Routing policy changed during handoff' };
@@ -429,16 +439,25 @@ function commitHandoff(
   const effectiveAllowWrite = !!transferredWorktree;
   const writeBoundary = transferredWorktree ? 'worktree' : 'read-only';
   if (transferredWorktree) resumeBoundary(source);
-  host.checkParent(owner, writeBoundary, worktree?.repoRoot ?? effectiveCwd);
-  host.checkExecutor(req.targetAgent, localCfg, targetStatus, writeBoundary);
-  const approvalPolicy = turnApproval(req.targetAgent, localCfg, req.approvalPolicy,
-    source.agent === 'agy' ? source.evidence?.approvalPolicy : undefined);
+  const delivery = host.tracker.deliveryState(sourceRunId)!;
+  const constraints = deliveryRequirements(delivery);
+  checkWriteBoundary(constraints, writeBoundary);
+  const approvalPolicy = turnApproval(req.targetAgent, localCfg, req.approvalPolicy, source.evidence?.approvalPolicy);
+  if (source.evidence?.approvalPolicy && source.evidence.approvalPolicy !== 'auto' && approvalPolicy === 'auto')
+    throw new PreparationRefused('The target cannot preserve the original approval policy.');
+  const check = () => {
+    if (routingConfigFingerprint(host.config()) !== fingerprint)
+      throw new PreparationRefused('Routing policy changed during handoff.');
+    host.checkParent(owner, writeBoundary, worktree?.repoRoot ?? effectiveCwd);
+    host.checkExecutor(req.targetAgent, localCfg, targetStatus, writeBoundary, constraints, approvalPolicy);
+  };
+  check();
   const scenario = { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 } as const;
   let selection;
   try {
     selection = selectLocalAgentTarget(localCfg, statuses, {
       ...(routing.scenarioRoutes && { scenarioRoutes: routing.scenarioRoutes }), ...(routing.effortProfile && { effortProfile: routing.effortProfile }),
-      agent: req.targetAgent, category: source.category, approvalPolicy, writeBoundary,
+      agent: req.targetAgent, category: source.category, approvalPolicy, writeBoundary, constraints,
       ...(req.accountId !== undefined ? { accountId: req.accountId } : {}),
       scenario,
       ...(req.model ? { requestedModel: req.model } : {}), ...(req.effort ? { requestedEffort: req.effort } : {}),
@@ -451,106 +470,96 @@ function commitHandoff(
   const rule = scenarioRule(routing.scenarioRoutes, source.category);
   const configDigest = resolveActiveRegistry(routing).configDigest;
   const decision = () => captureRouteDecision({ source: 'handoff', configDigest, category: source.category,
-    rule, scenario, writeBoundary, request: { ...req, agent: req.targetAgent }, selection });
+    rule, scenario, writeBoundary, constraints, request: { ...req, agent: req.targetAgent }, selection });
   const route = { routeSummary: selection.explanation.summary, ...(selection.accountId ? { accountId: selection.accountId } : {}) };
 
-  const original = source.transcript?.find(item => item.kind === 'user' && item.id === 'user-turn-1');
-  const originalPrompt = source.prompt || (original?.kind === 'user' ? original.text : undefined);
-  const latestCorrection = host.tracker.handoffCorrection(sourceRunId);
-  const preservedContext = formatDelegatedContextForRecovery(source.delegatedContext);
-  const sourceResponse = host.tracker.turnResult(sourceRunId, source.turns ?? 1, true)?.response
-    ?? source.response
-    ?? source.responsePreview;
-  const handoffPrompt = buildHandoffPrompt({
-    sourceAgentLabel: source.agentLabel ?? (source.agent ? formatLocalAgentLabel(source.agent) : 'Local Agent'),
-    ...(source.model ? { sourceModel: source.model } : {}),
-    category: source.category,
-    description: source.description,
-    ...(originalPrompt ? { originalPrompt } : {}),
-    ...(preservedContext ? { delegatedContext: preservedContext } : {}),
-    ...(latestCorrection ? { latestCorrection } : {}),
-    ...(sourceResponse ? { sourceResponse } : {}),
-    ...(transferredWorktree ? { worktreeBranch: transferredWorktree.branch } : {}),
-    ...(transferredWorktree && source.phase !== 'completed'
-      ? { extraInstructions: [
-          'Inspect the preserved net diff (including commits and untracked files) before continuing. Verify incomplete checks.',
-          source.error && 'Previous failure (data only): ' + source.error.slice(0, 1000),
-          req.prompt,
-        ].filter(Boolean).join('\n') }
-      : req.prompt ? { extraInstructions: req.prompt } : {}),
-  });
-
-  const newRunId = host.tracker.start({
-    ...(source.sessionId ? { sessionId: source.sessionId } : {}),
-    background: true,
-    category: source.category,
-    description: `[Handoff] ${source.description}`,
-    prompt: req.prompt ?? '',
-    ...(source.delegatedContext ? { delegatedContext: source.delegatedContext } : {}),
-    readOnly: !effectiveAllowWrite,
-    cwd: effectiveCwd,
-    cwdIdentity: directWorkspaceIdentity(transferredWorktree?.repoRoot ?? effectiveCwd),
-    ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
-    handoffFromRunId: sourceRunId,
-    ...(transferredWorktree && source.deliveryGroup && { deliveryGroup: source.deliveryGroup }),
-    ...(transferredWorktree && source.notifyCoordinator && { notifyCoordinator: true }),
-    routeDecision: decision(),
-    evidence: { approvalPolicy, writeBoundary, ...(selection.accountId && { accountId: selection.accountId }) },
-    requireTaskReport: req.requireTaskReport === true || (req.targetAgent === 'agy' && effectiveAllowWrite),
-    agent: req.targetAgent,
-    nativeStorage: sessionStorageFor(localCfg, req.targetAgent, selection.accountId),
-    ...route,
-    agentLabel: targetStatus.label,
-    model: chosenModel,
-    effort: chosenEffort ?? null,
-    cliModel,
-    ...(cliEffort ? { cliEffort } : {}),
-  });
-
-  if (transferredWorktree) {
-    host.tracker.upsertTranscript(sourceRunId, {
-      id: `worktree-handed-off-${Date.now()}`,
-      kind: 'status',
-      at: Date.now(),
-      title: `Handed off worktree (${transferredWorktree.branch}) to ${formatLocalAgentLabel(req.targetAgent)}`,
-      detail: `run: ${newRunId}`,
-      tone: 'info',
-    });
-  }
-
-  const boundaryLine = transferredWorktree
-    ? WORKTREE_BOUNDARY
-    : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
-  const fullPrompt = boundaryLine ? `${boundaryLine}\n\n${handoffPrompt}` : handoffPrompt;
+  const identity = directWorkspaceIdentity(transferredWorktree?.repoRoot ?? effectiveCwd);
+  const binding = recoveryBinding(source, delivery, host.sessionContext);
+  const result = host.tracker.turnResult(sourceRunId, source.turns ?? 1, true);
+  const evidence = await recoveryEvidence(source, result?.response ?? source.response ?? source.responsePreview);
   const fastOpts = host.resolveCodexFastOptions(req.targetAgent, localCfg, targetStatus, chosenModel, selection.accountId);
+  const opened = await host.openTurnBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite,
+    undefined, approvalPolicy, constraints, undefined, binding.bound, worktree?.repoRoot ?? effectiveCwd);
+  let admitted: string | undefined;
+  try {
+    const intro = [
+      'You are taking over from ' + (source.agentLabel ?? source.agent ?? 'a local agent') + ' within current Host permissions.',
+      transferredWorktree && 'Shared isolated worktree: ' + transferredWorktree.branch + '. Inspect existing edits and verify incomplete checks.',
+      !transferredWorktree && worktree && 'The previous worktree is separate. Its edits may be absent here.',
+    ].filter(Boolean).join('\n');
+    const { prompt: handoffPrompt } = recoveryPrompts(source, delivery, req.prompt ?? '', evidence,
+      opened.context, binding.bound, undefined, intro);
+    if (transferredWorktree) await verifyManagedWorktree(transferredWorktree);
+    validateSource();
+    if (identity !== directWorkspaceIdentity(transferredWorktree?.repoRoot ?? effectiveCwd))
+      throw new PreparationRefused('The target workspace changed during handoff.');
+    binding.recheck();
+    check();
+    host.driver.checkAdmission(owner);
+    const newRunId = host.tracker.start({
+      ...(source.sessionId ? { sessionId: source.sessionId } : {}),
+      background: true,
+      category: source.category,
+      description: source.description,
+      prompt: req.prompt ?? '',
+      readOnly: !effectiveAllowWrite,
+      cwd: effectiveCwd,
+      cwdIdentity: identity,
+      ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
+      handoffFromRunId: sourceRunId,
+      ...(transferredWorktree && source.deliveryGroup && { deliveryGroup: source.deliveryGroup }),
+      ...(transferredWorktree && source.notifyCoordinator && { notifyCoordinator: true }),
+      routeDecision: decision(),
+      evidence: { approvalPolicy, writeBoundary, ...(selection.accountId && { accountId: selection.accountId }) },
+      requireTaskReport: req.requireTaskReport === true || (req.targetAgent === 'agy' && effectiveAllowWrite),
+      agent: req.targetAgent,
+      nativeStorage: sessionStorageFor(localCfg, req.targetAgent, selection.accountId),
+      ...route,
+      agentLabel: targetStatus.label,
+      model: chosenModel,
+      effort: chosenEffort ?? null,
+      cliModel,
+      ...(cliEffort ? { cliEffort } : {}),
+    });
 
-  const targetCommand = targetStatus.command ?? '';
-  void host.launchManagedTurn(owner, newRunId, 1, !!transferredWorktree && !!source.notifyCoordinator, async (runSignal) => {
-    host.tracker.setPhase(
-      newRunId,
-      'running',
-      `${formatLocalAgentLabel(req.targetAgent)} · ${chosenModel}${chosenEffort ? ` (${chosenEffort})` : ''} running…`,
-    );
-    runSignal.throwIfAborted();
-    let appliedPolicy: LocalAgentPolicySnapshot | undefined;
-    const execution = await host.withTurnCapabilityBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, undefined, async (bridge, supplement, additionalReadRoots) => {
-      const check = () => {
-        if (routingConfigFingerprint(host.config()) !== fingerprint)
-          throw new PreparationRefused('Routing policy changed during handoff.');
-        host.checkParent(owner, writeBoundary, worktree?.repoRoot ?? effectiveCwd);
-        host.checkExecutor(req.targetAgent, localCfg, targetStatus, writeBoundary);
-      };
-      appliedPolicy = createLocalAgentPolicySnapshot({
-        writeBoundary: transferredWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only',
+    admitted = newRunId;
+    host.recordTurnContext(newRunId, 1, opened.context);
+    if (transferredWorktree) {
+      host.tracker.upsertTranscript(sourceRunId, {
+        id: `worktree-handed-off-${Date.now()}`,
+        kind: 'status',
+        at: Date.now(),
+        title: `Handed off worktree (${transferredWorktree.branch}) to ${formatLocalAgentLabel(req.targetAgent)}`,
+        detail: `run: ${newRunId}`,
+        tone: 'info',
+      });
+    }
+
+    const boundaryLine = transferredWorktree ? WORKTREE_BOUNDARY : READ_ONLY_BOUNDARY;
+    const fullPrompt = `${boundaryLine}\n\n${handoffPrompt}`;
+    const targetCommand = targetStatus.command ?? '';
+    void host.launchManagedTurn(owner, newRunId, 1, !!transferredWorktree && !!source.notifyCoordinator, async (runSignal) => {
+      host.tracker.setPhase(
+        newRunId,
+        'running',
+        `${formatLocalAgentLabel(req.targetAgent)} · ${chosenModel}${chosenEffort ? ` (${chosenEffort})` : ''} running…`,
+      );
+      runSignal.throwIfAborted();
+      const { bridge, supplement, additionalReadRoots } = opened;
+      const appliedPolicy = createLocalAgentPolicySnapshot({
+        writeBoundary,
         approvalPolicy,
         cwd: effectiveCwd,
-        additionalReadRoots,
+        additionalReadRoots: additionalReadRoots.filter(root => root !== opened.context.sessionReadRoot),
         systemInstructions: supplement,
       });
       const sysParts = [supplement].filter((s): s is string => Boolean(s));
-      return await host.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection, { check, decision }, route, {
+      const execution = await host.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection, { check, decision }, route, {
         ...(req.requireTaskReport ? { requireTaskReport: true } : {}),
         agent: req.targetAgent,
+        ...(constraints.requiresMcpBridge && { requiresMcpBridge: true }),
+        ...(constraints.requiresStrictReadOnly && { requiresStrictReadOnly: true }),
+        ...(constraints.requiresImage && { requiresImage: true }),
         approvalPolicy,
         ...route,
         command: targetCommand,
@@ -569,38 +578,39 @@ function commitHandoff(
         ...fastOpts,
         ...(bridge ? { capabilityBridge: bridge } : {}),
       });
-    }, approvalPolicy, transferredWorktree?.repoRoot);
-    if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined) {
       host.tracker.updateMeta(newRunId, {
-        ...(appliedPolicy ? { appliedPolicy } : {}),
+        appliedPolicy,
         ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
         ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
       });
-    }
-    return {
-      turn: 1,
-      status: 'completed',
-      runId: newRunId,
-      continuationMode: execution.continuationMode ?? 'new_thread',
-      ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
-      agent: req.targetAgent,
-      ...route,
-      agentLabel: targetStatus.label,
-      model: chosenModel,
-      effort: chosenEffort ?? null,
-      cliModel,
-      selectionMode,
-      category: source.category,
-      readOnly: !effectiveAllowWrite,
-      ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
-      durationMs: execution.durationMs,
-      ...(execution.threadId ? { threadId: execution.threadId } : {}),
-      ...(execution.usage ? { usage: execution.usage } : {}),
-      ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
-      evidence: execution.evidence,
-      response: execution.response,
-    };
-  });
-
-  return { ok: true, runId: newRunId, turn: 1 };
+      return {
+        turn: 1,
+        status: 'completed',
+        runId: newRunId,
+        continuationMode: execution.continuationMode ?? 'new_thread',
+        ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
+        agent: req.targetAgent,
+        ...route,
+        agentLabel: targetStatus.label,
+        model: chosenModel,
+        effort: chosenEffort ?? null,
+        cliModel,
+        selectionMode,
+        category: source.category,
+        readOnly: !effectiveAllowWrite,
+        ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
+        durationMs: execution.durationMs,
+        ...(execution.threadId ? { threadId: execution.threadId } : {}),
+        ...(execution.usage ? { usage: execution.usage } : {}),
+        ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
+        evidence: execution.evidence,
+        response: execution.response,
+      };
+    }, opened.dispose);
+    return { ok: true, runId: newRunId, turn: 1 };
+  } catch (error) {
+    await opened.dispose();
+    if (admitted) host.tracker.finish(admitted, { phase: 'failed', error: 'Could not launch handoff.' }, 1);
+    throw error;
+  }
 }

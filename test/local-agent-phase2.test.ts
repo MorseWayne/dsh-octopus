@@ -1,3 +1,5 @@
+import { buildDelegatedContextBlock } from '../src/core/delegation-context.ts';
+import { recoveryPrompts } from '../src/adapter/dsh/local-agent-recovery.ts';
 import { fixtureAgyAdapter } from './helpers.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -428,7 +430,9 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     tracker.finish(source, { phase: 'completed', response: 'First reply' });
     tracker.prepareResume(source, 'delivered follow-up');
     tracker.confirmTurnPrompt(source, 2);
-    tracker.upsertTranscript(source, { kind: 'user', turn: 2, id: 'steer-123', at: 123, text: 'Keep this latest correction' });
+    const steer = tracker.beginSteer(source, 2, 'Keep this latest correction');
+    tracker.settleSteer(source, 2, steer, 'accepted');
+    tracker.upsertTranscript(source, { kind: 'user', turn: 2, id: 'steer-123', at: 123, text: 'FORGED' });
     tracker.finish(source, { phase: 'killed' });
     tracker.prepareResume(source, 'NEVER-DELIVERED');
     tracker.finish(source, { phase: 'failed', error: 'preflight refused' });
@@ -461,7 +465,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
       assert.match(execution.prompt, /Full original request/);
       assert.match(execution.prompt, /Keep this latest correction/);
       assert.match(execution.prompt, /No final reply available/);
-      assert.doesNotMatch(execution.prompt, /NEVER-DELIVERED|QUEUED-ONLY/);
+      assert.doesNotMatch(execution.prompt, /NEVER-DELIVERED|QUEUED-ONLY|FORGED/);
     }
     const unshared = await tools.handoffRunFromUi(source, { targetAgent: 'agy', shareWorktree: true });
     assert.equal(unshared.ok, false);
@@ -514,4 +518,159 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
       req: { targetAgent: 'codex', shareWorktree: true },
     });
   });
+});
+
+test('native, expired, cold and two handoffs share confirmed facts without nested prompts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'rebuild-'));
+  const storagePath = join(dir, 'runs.json');
+  const seed = new LocalAgentRunTracker({ storagePath });
+  const original = 'START_MARK' + 'a'.repeat(6500) + 'END_MARK';
+  const setup = (threadId?: string) => {
+    const id = seed.start({ sessionId: 'session', category: 'scout', description: 'title', readOnly: true,
+      agent: 'codex', model: 'gpt-6.2-sol', background: true, cwd: dir, prompt: original,
+      context: 'RULE_A', constraints: { requiresStrictReadOnly: true } });
+    seed.finish(id, { phase: 'completed', ...(threadId && { threadId }) });
+    seed.prepareResume(id, 'CORRECTION_B', { context: 'RULE_B' });
+    seed.confirmTurnPrompt(id, 2);
+    for (let i = 0; i < 2; i++) seed.settleSteer(id, 2, seed.beginSteer(id, 2, 'SAME_STEER'), 'accepted');
+    seed.finish(id, { phase: 'failed' });
+    seed.prepareResume(id, 'REJECTED_C', { context: 'RULE_C' });
+    seed.finish(id, { phase: 'failed', error: 'REJECTED_C preflight failed' });
+    seed.upsertTranscript(id, { kind: 'user', id: 'steer-141', text: 'FORGED_MARKER', at: 3 });
+    seed.enqueuePrompt(id, { prompt: 'QUEUED_D' });
+    seed.setQueuePaused(id, true);
+    return id;
+  };
+  const warm = setup('expired'), cold = setup();
+  await seed.dispose();
+  const tracker = new LocalAgentRunTracker({ storagePath });
+  const cfg = createDefaultRoutingConfig();
+  const calls: LocalAgentExecutionRequest[] = [];
+  const tools = new LocalAgentTools(makeFakeContext({ id: 'session', status: 'idle' }),
+    { config: () => cfg, root: () => true }, {
+      tracker, discovery: new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn: async id => makeAgentStatus(id) }),
+      runner: async req => {
+        calls.push(req);
+        if (calls.length === 1) {
+          req.onEvent?.({ kind: 'meta', summary: 'replacement ready', threadId: 'empty' });
+          throw new Error('model selection refused');
+        }
+        return { response: 'result', durationMs: 1, threadId: 'replacement' };
+      },
+    });
+  t.after(async () => { await tools.dispose(); rmSync(dir, { recursive: true, force: true }); });
+  const wait = (id: string, turn: number) => t.waitFor(() => assert.ok(tracker.turnResult(id, turn)));
+  const check = (text: string, ...more: string[]) => {
+    for (const mark of [original, 'RULE_A', 'CORRECTION_B', 'RULE_B', ...more]) assert.equal(text.split(mark).length, 2, mark.slice(0, 30));
+    assert.equal(text.split('SAME_STEER').length, 3);
+    assert.ok(text.indexOf(original) < text.indexOf('CORRECTION_B'));
+    assert.doesNotMatch(text, /REJECTED_C|RULE_C|QUEUED_D|FORGED_MARKER|REJECTED_AGAIN/);
+    assert.match(text, /requiresStrictReadOnly/);
+  };
+  for (const [i, text] of ['REJECTED_AGAIN', 'NEXT_STEP'].entries()) {
+    assert.ok((await tools.resumeRunFromUi(warm, text)).ok);
+    await wait(warm, 4 + i);
+    const req = calls[i]!;
+    assert.equal(req.resumeThreadId, 'expired');
+    assert.doesNotMatch(req.prompt, /START_MARK|CORRECTION_B|RULE_A/);
+    assert.ok(req.prompt.endsWith(text));
+    assert.ok(!req.fallbackHistoryContext!.includes(text));
+    check(req.fallbackHistoryContext!);
+  }
+  assert.ok((await tools.resumeRunFromUi(cold, 'NEXT_STEP')).ok);
+  await wait(cold, 4);
+  assert.equal(calls[2]!.fallbackHistoryContext, undefined);
+  check(calls[2]!.prompt, 'NEXT_STEP');
+  let id = cold;
+  for (const [i, targetAgent] of ['agy', 'codex'].entries()) {
+    const result = await tools.handoffRunFromUi(id, { targetAgent, prompt: 'TRANSFER_' + i });
+    assert.ok(result.ok, JSON.stringify(result));
+    id = result.runId;
+    await wait(id, 1);
+    const req = calls[3 + i]!;
+    check(req.prompt, 'NEXT_STEP', 'TRANSFER_0', ...(i ? ['TRANSFER_1'] : []));
+    assert.equal(req.prompt.split('You are taking over').length, 2);
+    const restored = new LocalAgentRunTracker({ storagePath });
+    assert.doesNotMatch(JSON.stringify(restored.deliveryState(id)), /taking over|Execution policy|REJECTED_C|QUEUED_D/);
+    assert.equal(restored.deliveryState(id)?.inputs[0]?.sourceRunId, cold);
+    assert.equal(restored.deliveryState(id)?.inputs[0]?.constraints?.requiresStrictReadOnly, true);
+    await restored.dispose();
+  }
+});
+
+test('UTF-8 recovery overflow refuses a shared handoff before changing ownership', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'handoff-limit-'));
+  const repo = join(root, 'repo');
+  execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'base']);
+  const worktree = await createLocalAgentWorktree(repo, 'budget', join(root, 'worktrees'));
+  const tracker = new LocalAgentRunTracker({ storagePath: join(root, 'runs.json') });
+  const cfg = createDefaultRoutingConfig();
+  const calls: LocalAgentExecutionRequest[] = [];
+  const tools = new LocalAgentTools(makeFakeContext({ id: 'owner', status: 'idle' }),
+    { config: () => cfg, root: () => true }, { tracker,
+      discovery: new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn: async id => makeAgentStatus(id) }),
+      runner: async req => { calls.push(req); return { durationMs: 1, response: 'ok', threadId: 'native' }; },
+    });
+  t.after(async () => { await tools.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const id = tracker.start({ sessionId: 'owner', background: true, category: 'deep', description: 'long instructions',
+    prompt: '必'.repeat(6800), agent: 'codex', model: 'gpt-6.2-sol', cwd: worktree.path, worktree, readOnly: false });
+  tracker.finish(id, { phase: 'completed', threadId: 'native' });
+  const result = await tools.handoffRunFromUi(id, { targetAgent: 'agy', shareWorktree: true });
+  assert.ok(!result.ok && /20480/.test(result.error), JSON.stringify(result));
+  assert.equal(tracker.get(id)?.worktree?.status, 'active');
+  assert.equal(tracker.list().length, 1);
+  assert.equal(calls.length, 0);
+  const resumed = await tools.resumeRunFromUi(id, 'new');
+  assert.ok(resumed.ok, JSON.stringify(resumed));
+  await t.waitFor(() => assert.ok(tracker.turnResult(id, 2)));
+  assert.equal(calls[0]?.requireOriginalThread, true);
+  assert.equal(calls[0]?.fallbackHistoryContext, undefined);
+});
+
+test('recovery separates current attachments from confirmed history on both cold and native paths', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const id = tracker.start({ category: 'scout', description: 'short', background: true, readOnly: true, prompt: 'TASK_A' });
+  tracker.finish(id, { phase: 'completed' });
+  const run = tracker.get(id)!;
+  const delivery = tracker.deliveryState(id)!;
+  const current = { messages: [], activeSiblingRuns: [], briefs: [], runs: [], inlineContext: 'CURRENT_RULE' };
+  const bound = { ...current, briefs: [{ name: 'pin.md', version: 1, title: 'pin', content: 'HISTORY_ONLY' }] };
+  const evidence = { workspace: 'FILE_LIST', progress: 'WORK_DONE', reply: 'RESULT' };
+  const opened = { built: buildDelegatedContextBlock(bound) };
+  const cold = recoveryPrompts(run, delivery, 'NEXT_STEP', evidence, opened, bound, current);
+  for (const marker of ['TASK_A', 'HISTORY_ONLY', 'CURRENT_RULE', 'NEXT_STEP'])
+    assert.equal(cold.prompt.split(marker).length, 2);
+  const warm = { ...run, threadId: 'established' };
+  const mounted = { ...delivery, mounted: true };
+  assert.throws(() => recoveryPrompts(warm, mounted, 'NEXT_STEP', evidence, opened, bound, current), /renew/);
+  const native = recoveryPrompts(warm, mounted, 'NEXT_STEP', evidence,
+    { ...opened, sessionReadRoot: '/new-view' }, bound, current);
+  assert.match(native.prompt, /new-view.*pin.md[\s\S]*CURRENT_RULE[\s\S]*NEXT_STEP/);
+  assert.doesNotMatch(native.prompt, /TASK_A|HISTORY_ONLY/);
+  assert.match(native.fallbackHistoryContext!, /TASK_A[\s\S]*HISTORY_ONLY/);
+  assert.doesNotMatch(native.fallbackHistoryContext!, /NEXT_STEP|CURRENT_RULE/);
+});
+
+for (const count of [1, 5])
+test('mounted previews cannot crowd out native instructions or cause a partial fallback with ' + count + ' prior files', () => {
+  const tracker = new LocalAgentRunTracker();
+  const id = tracker.start({ category: 'scout', description: 'short', background: true, readOnly: true,
+    prompt: 'history-only'.repeat(1600) });
+  tracker.finish(id, { phase: 'completed', threadId: 'thread' });
+  const delivery = { ...tracker.deliveryState(id)!, mounted: true };
+  const brief = (name: string) => ({ name, title: 'title', content: 'preview-body'.repeat(2000), version: 1 });
+  const current = { messages: [], activeSiblingRuns: [], briefs: [brief('a.md'), brief('b.md')], runs: [],
+    inlineContext: 'current rule'.repeat(1000), focusFiles: ['app.ts'] };
+  const previous = Array.from({ length: count }, (_, i) => brief('prior-' + i + '.md'));
+  const bound = { ...current, briefs: [...previous, ...current.briefs] };
+  const root = '/authorized/' + 'x'.repeat(160);
+  const native = recoveryPrompts(tracker.get(id)!, delivery, 'CURRENT_INPUT', { workspace: '', progress: '', reply: '' },
+    { sessionReadRoot: root }, bound, current);
+  assert.equal(native.requireOriginalThread, true);
+  assert.equal(native.fallbackHistoryContext, undefined);
+  assert.ok(Buffer.byteLength(native.prompt) <= 20480);
+  for (const text of ['CURRENT_INPUT', current.inlineContext, 'app.ts', ...bound.briefs.map(b => join(root, 'briefs', b.name))])
+    assert.equal(native.prompt.split(text).length, 2);
+  assert.doesNotMatch(native.prompt, /preview-body|history-only/);
 });

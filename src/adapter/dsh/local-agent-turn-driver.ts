@@ -95,7 +95,8 @@ export class LocalAgentTurnDriver {
     }
   }
 
-  launch(owner: Agent | undefined, runId: string, turn: number, notify: boolean, work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal) {
+  launch(owner: Agent | undefined, runId: string, turn: number, notify: boolean,
+    work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal, dispose?: () => Promise<void>) {
     if (!this.tracker.isLiveTurn(runId, turn) || this.active.has(runId))
       throw new PreparationRefused('Local turn is stale or already launched');
     const abort = new AbortController();
@@ -130,8 +131,13 @@ export class LocalAgentTurnDriver {
     const done = Promise.resolve().then(async () => {
       let payload: CompletedLocalTurn;
       try {
-        abort.signal.throwIfAborted();
-        payload = await work(abort.signal);
+        // A pre-opened view belongs to the turn, including cancellation before work starts.
+        try {
+          abort.signal.throwIfAborted();
+          payload = await work(abort.signal);
+        } finally {
+          if (dispose) await dispose();
+        }
         abort.signal.throwIfAborted();
       } catch (err) {
         entry.settled = true;

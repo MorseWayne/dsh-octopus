@@ -536,9 +536,9 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
       approvalPolicy: undefined,
       constraints: { requiresMcpBridge: boolean },
       originatingStep: undefined,
-      sessionContextDir: undefined,
+      bound: undefined,
       parentWorkspace: string,
-    ): Promise<{ bridge?: { listedToolsCount: number; dispose(): Promise<void> } }>;
+    ): Promise<{ bridge?: { listedToolsCount: number }; dispose(): Promise<void> }>;
   }).openTurnBridge.bind(tools);
 
   const opened = await openTurnBridge(
@@ -554,47 +554,32 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
     undefined,
     project,
   );
-  assert.ok(opened.bridge && opened.bridge.listedToolsCount > 0, 'worktree MCP bridge must stay authorized via repoRoot');
-  await opened.bridge.dispose();
+  try {
+    assert.ok(opened.bridge && opened.bridge.listedToolsCount > 0, 'worktree MCP bridge must stay authorized via repoRoot');
+  } finally {
+    const disposal = opened.dispose();
+    assert.equal(opened.dispose(), disposal, 'repeated cleanup shares the same disposal');
+    await disposal;
+  }
 
   // Handoff worktree bridge also forwards transferredWorktree.repoRoot for parent revalidation;
   // omitting repoRoot (falling back to `.dsh/.../worktrees/...`) or passing an external path revokes access.
   const handoffHost = (tools as unknown as { handoffQueueHost(): HandoffQueueHost }).handoffQueueHost();
-  const handoffValid = await handoffHost.withTurnCapabilityBridge(
-    'codex',
-    owner,
-    localCfg,
-    worktreeDir,
-    false,
-    undefined,
-    async bridge => bridge?.toolNames?.length ?? 0,
-    undefined,
-    project,
-  );
+  const handoffToolCount = async (repoRoot?: string) => {
+    const turn = await handoffHost.openTurnBridge(
+      'codex', owner, localCfg, worktreeDir, false, undefined, 'auto', {}, undefined, undefined, repoRoot,
+    );
+    try {
+      return turn.bridge?.toolNames?.length ?? 0;
+    } finally {
+      await turn.dispose();
+    }
+  };
+  const handoffValid = await handoffToolCount(project);
   assert.ok(handoffValid > 0, 'handoff worktree MCP bridge must stay authorized when repoRoot is forwarded');
-  const handoffMissingRepo = await handoffHost.withTurnCapabilityBridge(
-    'codex',
-    owner,
-    localCfg,
-    worktreeDir,
-    false,
-    undefined,
-    async bridge => bridge?.toolNames?.length ?? 0,
-    undefined,
-    undefined,
-  );
+  const handoffMissingRepo = await handoffToolCount();
   assert.equal(handoffMissingRepo, 0);
-  const handoffExternalRepo = await handoffHost.withTurnCapabilityBridge(
-    'codex',
-    owner,
-    localCfg,
-    worktreeDir,
-    false,
-    undefined,
-    async bridge => bridge?.toolNames?.length ?? 0,
-    undefined,
-    outside,
-  );
+  const handoffExternalRepo = await handoffToolCount(outside);
   assert.equal(handoffExternalRepo, 0);
 
   // Standard / normal project retains relative `src/../app` resolution via checkParent.

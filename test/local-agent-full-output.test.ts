@@ -12,6 +12,7 @@ import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { localAgentRunsRoute, localAgentStreamRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
+import { SessionContextStore } from '../src/adapter/dsh/session-context-store.ts';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
 import { presentLocalAgentDelegateResult } from '../src/adapter/dsh/local-agent-presenters.ts';
 import { runHandoffFromUi, type HandoffQueueHost } from '../src/adapter/dsh/dispatch/handoff-queue.ts';
@@ -219,7 +220,9 @@ test('commitHandoff and runCleanupReviewTurn read full untruncated turn-history 
 
   // 1. commitHandoff reads authoritative turn-history response (tail beyond 16 KiB survives into handoff prompt)
   const handoffTail = 'HANDOFF_FULL_TAIL_MARKER_98765';
-  const longSourceResponse = 'HEAD_PART\n' + 'B'.repeat(22_000) + '\n' + handoffTail;
+  // Place a surrogate pair across each preview boundary.
+  const longSourceResponse = 'HEAD_PART\n'.padEnd(2967, 'B') + '🚀' + 'B'.repeat(22_000) +
+    '🚀' + ('\n' + handoffTail).padStart(2967, 'B');
   const sourceRunId = tracker.start({
     background: true,
     category: 'deep',
@@ -247,6 +250,7 @@ test('commitHandoff and runCleanupReviewTurn read full untruncated turn-history 
   const host: HandoffQueueHost = {
     ctx,
     tracker,
+    sessionContext: new SessionContextStore(dir),
     adapterRegistry: registry,
     discovery: {
       probeAll: async () => [fakeStatus],
@@ -268,14 +272,18 @@ test('commitHandoff and runCleanupReviewTurn read full untruncated turn-history 
     resumeRunFromUi: async () => ({ ok: false, status: 500, error: 'unused' }),
     prepareContinuation: async () => ({ recheck() {} }),
     checkParent() {},
-    checkNativeParent() {},
     checkExecutor() {},
-    prepareLogin: async () => ({}),
     resolveCodexFastOptions: () => ({}),
     agyTerminalOptions: () => ({}),
     delegatedAccess: () => ({}),
-    launchManagedTurn: async (_owner, _runId, _turn, _notify, execute) => execute(new AbortController().signal),
-    withTurnCapabilityBridge: async (_exec, _owner, _cfg, _cwd, _ro, _step, fn) => fn(undefined, undefined, []),
+    launchManagedTurn: async (_owner, _runId, _turn, _notify, execute, dispose) => {
+      try { return await execute(new AbortController().signal); }
+      finally { await dispose(); }
+    },
+    openTurnBridge: async () => ({
+      bridge: undefined, supplement: undefined, additionalReadRoots: [], context: {}, async dispose() {},
+    }),
+    recordTurnContext() {},
     runFreshTurn: async (_runId, _wt, _st, _sel, _guard, _route, req) => {
       capturedHandoffPrompt = req.prompt;
       return {
@@ -293,6 +301,8 @@ test('commitHandoff and runCleanupReviewTurn read full untruncated turn-history 
   });
   assert.equal(handoffRes.ok, true);
   await tick();
+  assert.ok(capturedHandoffPrompt.isWellFormed());
+  assert.match(capturedHandoffPrompt, /HEAD_PART[\s\S]*chars omitted/);
   assert.ok(capturedHandoffPrompt.includes(handoffTail), 'handoff prompt should contain tail from authoritative turn-history');
 
   // 2. runCleanupReviewTurn reads full untruncated turn-history (> 16 KiB JSON payload)

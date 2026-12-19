@@ -1,5 +1,5 @@
 import {
-  acceptInput, addInput, encodeDelivery, endInput, MAX_QUEUE_CHARS, restoreDelivery, UNKNOWN_DELIVERY,
+  acceptInput, addInput, encodeDelivery, endInput, MAX_QUEUE_CHARS, recoveryInputs, restoreDelivery, UNKNOWN_DELIVERY,
   type DeliveryInput, type InputContent, type RunDelivery,
 } from './local-agent-delivery.ts';
 import { runTelemetry, turnTelemetry, type LocalAgentRunTelemetry } from '../../core/local-agent-telemetry.ts';
@@ -50,7 +50,7 @@ const STREAM_NOTIFY_THROTTLE_MS = 80;
 
 interface MutableRunRecord {
   delivery: RunDelivery;
-  pendingContext?: DelegatedContextSummary;
+  pendingContext?: { summary: DelegatedContextSummary; title: string };
   priorTelemetry?: LocalAgentRunTelemetry;
   snapshot: LocalAgentRunSnapshot;
   history: LocalAgentTurnHistory;
@@ -445,7 +445,11 @@ export class LocalAgentRunTracker {
       const edit = edits?.get(id);
       if (edit === null) return undefined;
       const rec = this.records.get(id);
-      if (!rec) return edit;
+      if (!rec) {
+        if (!edit) return;
+        const delivery = restoreDelivery(edit.delivery, edit.snapshot, edit.snapshot);
+        return { ...edit, delivery: encodeDelivery(delivery, edit.snapshot) };
+      }
       if (rec.history.hasPendingWrites()) this.retryTurns.add(id);
       const staged = edit ? { ...rec, snapshot: edit.snapshot } : rec;
       return storedRun(staged);
@@ -635,7 +639,7 @@ export class LocalAgentRunTracker {
         }
         if (snapshot.worktree) snapshot.worktree = finalWorktreeReceipt(snapshot.worktree);
         if (snapshot.worktree?.agentMerge) history.recordMerge(snapshot.worktree.agentMerge);
-        if (wasLive || parsed.version !== 3) this.dirty.add(item.runId);
+        if (wasLive || parsed.version !== 3 || delivery?.version === undefined) this.dirty.add(item.runId);
         this.records.set(item.runId, {
           delivery: restoreDelivery(delivery, item, snapshot, committed?.status === 'completed'),
           snapshot,
@@ -749,6 +753,16 @@ export class LocalAgentRunTracker {
         tone: 'info',
       },
     ];
+    const delivery: RunDelivery = { inputs: [] };
+    if (input.handoffFromRunId) {
+      const source = this.records.get(input.handoffFromRunId);
+      if (!source || source.snapshot.sessionId !== input.sessionId || source.delivery.nativeOnly ||
+          this.deliveryBlocker(input.handoffFromRunId)) throw new Error('Cannot recover the source delivery.');
+      delivery.inputs = recoveryInputs(source.delivery).map(prior => ({
+        ...structuredClone(prior), sourceRunId: prior.sourceRunId ?? source.snapshot.runId,
+      }));
+    }
+    addInput(delivery, { id: 'user-turn-1', turn: 1, kind: delivery.inputs.length ? 'followup' : 'original' }, input);
     const previousOwner = input.handoffFromRunId && input.worktree ? this.records.get(input.handoffFromRunId) : undefined;
     const previousSnapshot = previousOwner?.snapshot;
     if (input.handoffFromRunId && input.worktree) {
@@ -761,16 +775,6 @@ export class LocalAgentRunTracker {
       previousOwner.snapshot = { ...previousSnapshot, updatedAt: now, canResume: false,
         worktree: { ...previousSnapshot.worktree, status: 'handed_off', handedOffToRunId: runId } };
     }
-    const delivery: RunDelivery = { inputs: [] };
-    if (input.handoffFromRunId) {
-      const source = this.records.get(input.handoffFromRunId)?.delivery;
-      if (source?.nativeOnly) delivery.nativeOnly = true;
-      for (const prior of source?.inputs ?? []) {
-        if (prior.kind === 'original' || prior.status === 'accepted')
-          delivery.inputs.push({ ...structuredClone(prior), sourceRunId: prior.sourceRunId ?? input.handoffFromRunId });
-      }
-    }
-    addInput(delivery, { id: 'user-turn-1', turn: 1, kind: delivery.inputs.length ? 'followup' : 'original' }, input);
     this.records.set(runId, {
       delivery,
       snapshot,
@@ -814,14 +818,18 @@ export class LocalAgentRunTracker {
 
   deliveryBlocker(runId: string): string | undefined {
     const rec = this.records.get(runId);
+    if (rec?.delivery.blocked) return 'Delivery unknown or recovery record incomplete. Automatic replay is disabled.';
     if (rec?.delivery.inputs.some(item => item.status === 'unknown' ||
         (item.status === 'sending' && (item.kind === 'steer' || !isLocalAgentRunLive(rec.snapshot.phase)))))
       return UNKNOWN_DELIVERY;
   }
 
-  stageTurnContext(runId: string, turn: number, summary: DelegatedContextSummary) {
+  stageTurnContext(runId: string, turn: number, summary: DelegatedContextSummary, title: string, mounted: boolean) {
     const rec = this.records.get(runId);
-    if (rec && this.isLiveTurn(runId, turn)) rec.pendingContext = deepCloneJson(summary);
+    if (!rec || !this.isLiveTurn(runId, turn)) return;
+    rec.pendingContext = { summary: deepCloneJson(summary), title };
+    const input = turnInput(rec, turn);
+    if (input && rec.delivery.inputs.some(item => item.materials)) input.mounted = mounted;
   }
 
   private checkpointSending(rec: MutableRunRecord, input: DeliveryInput) {
@@ -853,10 +861,14 @@ export class LocalAgentRunTracker {
     if (!input || input.status === 'accepted') return;
     acceptInput(rec.delivery, input, rec.snapshot);
     if (threadId) rec.snapshot.threadId = threadId;
-    if (rec.pendingContext) rec.snapshot.delegatedContext = rec.pendingContext;
+    const pending = rec.pendingContext;
+    if (pending) rec.snapshot.delegatedContext = pending.summary;
     delete rec.pendingContext;
     updateCorrection(rec);
     this.schedulePersist(runId, true);
+    if (pending) this.upsertTranscript(runId, {
+      id: `delegated-context-t${turn}`, kind: 'status', at: Date.now(), title: pending.title, tone: 'info',
+    });
   }
 
   assertSteerTarget(runId: string, turn: number, itemId?: string) {
@@ -902,17 +914,11 @@ export class LocalAgentRunTracker {
   handoffCorrection(runId: string): string | undefined {
     const rec = this.records.get(runId);
     if (!rec) return;
-    if (rec.latestDeliveredCorrection) return rec.latestDeliveredCorrection;
-    // Recover confirmed input from older indexes that predate the retained field.
-    const completed = new Set(rec.history.index().filter(ref => ref.status === 'completed').map(ref => ref.turn));
-    if (rec.snapshot.phase === 'completed') completed.add(rec.snapshot.turns ?? 1);
-    const last = rec.transcript.findLast(item => item.kind === 'user' && item.text.trim() &&
-      (/^steer-\d+$/.test(item.id) || (item.turn && item.turn > 1 && item.id === `user-turn-${item.turn}` && completed.has(item.turn))));
-    return last?.kind === 'user' ? last.text : undefined;
+    return latestCorrection(rec.delivery);
   }
 
   prepareResume(runId: string, prompt: string, {
-    recreated, queuedItemId, images, callId, requireTaskReport, turnMeta, context, constraints,
+    recreated, queuedItemId, images, callId, requireTaskReport, turnMeta, context, constraints, materials,
   }: Omit<InputContent, 'prompt'> & {
     callId?: string | undefined;
     requireTaskReport?: boolean | undefined;
@@ -937,7 +943,7 @@ export class LocalAgentRunTracker {
     const clippedPrompt = clipBounded(prompt, MAX_PROMPT_CHARS);
     const storedImages = images?.length ? this.storeImages(runId, images) : [];
     addInput(rec.delivery, { id: `user-turn-${nextTurn}`, turn: nextTurn, kind: 'followup' },
-      { prompt, ...(context && { context }), ...(constraints && { constraints }) }, queuedItemId);
+      { prompt, ...(materials && { materials }), ...(context && { context }), ...(constraints && { constraints }) }, queuedItemId);
     // Keep the queue entry until acknowledgement, including across a failed preflight.
     if (queuedItemId) delete rec.snapshot.queuePaused;
     if (recreated) {
@@ -1135,8 +1141,6 @@ export class LocalAgentRunTracker {
       normalizedItem = { ...item };
     }
 
-    if (item.kind === 'user' && /^steer-\d+$/.test(item.id) && item.text.trim())
-      rec.latestDeliveredCorrection = clipBounded(item.text, MAX_PROMPT_CHARS);
     if (!rec.transcriptIndexById) {
       rec.transcriptIndexById = new Map();
       for (let i = 0; i < rec.transcript.length; i++) rec.transcriptIndexById.set(rec.transcript[i]!.id, i);
@@ -1737,11 +1741,12 @@ export class LocalAgentRunTracker {
     if (this.loadFailed || !this.store) return;
     const stored = this.store.readSession(runId);
     if (!stored || isLocalAgentRunLive(stored.snapshot.phase)) return;
+    const delivery = restoreDelivery(stored.delivery, stored.snapshot, stored.snapshot);
     const { transcript = [], prompt, response, latestDeliveredCorrection, ...snapshot } = stored.snapshot;
     const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex, this.store.storage(runId));
-    this.store.commit(new Set([runId]), () => stored);
+    this.store.commit(new Set([runId]), () => ({ ...stored, delivery: encodeDelivery(delivery, snapshot) }));
     this.records.set(runId, {
-      delivery: restoreDelivery(stored.delivery, stored.snapshot, snapshot),
+      delivery,
       snapshot, history, transcript, ...(prompt !== undefined && { prompt }),
       ...(response !== undefined && { response }), ...(latestDeliveredCorrection && { latestDeliveredCorrection }),
       nextSeq: snapshot.events.reduce((seq, item) => Math.max(seq, item.seq + 1), 1),
@@ -1995,9 +2000,13 @@ function turnInput(rec: MutableRunRecord, turn: number) {
   return rec.delivery.inputs.findLast(item => !item.sourceRunId && item.turn === turn && item.kind !== 'steer');
 }
 
+function latestCorrection(delivery: RunDelivery) {
+  return delivery.inputs.findLast(item => item.kind !== 'original' && item.status === 'accepted' && item.prompt?.trim())?.prompt;
+}
+
 function updateCorrection(rec: MutableRunRecord) {
-  const latest = rec.delivery.inputs.findLast(item => item.kind !== 'original' && item.status === 'accepted' && item.prompt?.trim());
-  if (latest?.prompt) rec.latestDeliveredCorrection = clipBounded(latest.prompt, MAX_PROMPT_CHARS);
+  const latest = latestCorrection(rec.delivery);
+  if (latest) rec.latestDeliveredCorrection = clipBounded(latest, MAX_PROMPT_CHARS);
 }
 
 function storedRun(rec: MutableRunRecord): StoredRun {

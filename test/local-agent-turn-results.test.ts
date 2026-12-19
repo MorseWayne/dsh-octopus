@@ -141,7 +141,8 @@ test('v1 UI data stays browsable, but is never presented as an exact result', t 
   const id = tracker.start(task);
   const base = { ...tracker.get(id), turns: 3, response: 'unattributed slot', responsePreview: 'unattributed slot' };
   writeFileSync(storagePath, JSON.stringify({ version: 1, runs: [
-    { ...base, runId: 'legacy-done', phase: 'completed' },
+    { ...base, runId: 'legacy-done', phase: 'completed', threadId: 'original' },
+    { ...base, runId: 'legacy-unbound', phase: 'completed' },
     { ...base, runId: 'legacy-active', phase: 'running' },
   ] }));
   const fresh = new LocalAgentRunTracker({ storagePath });
@@ -150,6 +151,9 @@ test('v1 UI data stays browsable, but is never presented as an exact result', t 
   assert.equal(fresh.turnResult('legacy-active', 2), undefined);
   assert.deepEqual(fresh.turnResult('legacy-active', 3),
     { runId: 'legacy-active', turn: 3, status: 'killed', receipt: interrupted, error: 'Interrupted by DSH restart' });
+  assert.equal(fresh.prepareResume('legacy-unbound', 'new'), undefined);
+  assert.equal(fresh.prepareResume('legacy-active', 'new'), undefined);
+  assert.ok(fresh.requiresOriginalThread('legacy-done'));
   assert.equal(fresh.prepareResume('legacy-done', 'new')?.turn, 4);
   assert.equal(fresh.finish('legacy-done', { phase: 'completed', response: 'new exact answer' }, 4)?.response, 'new exact answer');
 });

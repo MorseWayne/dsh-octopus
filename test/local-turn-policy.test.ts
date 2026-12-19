@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -1402,4 +1402,60 @@ test('incomplete recovery history requires the original thread and rejects a rep
   assert.equal(tracker.get(runId)?.threadId, 'thread');
   assert.equal((await tools.handoffRunFromUi(runId, { targetAgent: 'agy' })).ok, false);
   assert.equal(calls.length, 1);
+});
+
+test('renewed views keep the accepted brief through two handoffs and reject a recreated instance', async t => {
+  const { tools, delegate, tracker, calls, wait } = fixture(t, 'standard', true);
+  const store = tools.sessionContext;
+  const views: string[] = [];
+  const contents: string[] = [];
+  for (const name of ['codex', 'agy']) {
+    const adapter = tools.adapterRegistry.get(name);
+    adapter.canMountInternalReadRoots = () => true;
+    const execute = adapter.executeTurn.bind(adapter);
+    adapter.executeTurn = async req => {
+      const root = req.additionalReadRoots![0]!;
+      views.push(root);
+      contents.push(readFileSync(join(root, 'briefs', 'fixed.md'), 'utf8').trim());
+      return execute(req);
+    };
+  }
+  store.writeBrief('owner', 'fixed.md', 'VERSION_ONE');
+  const { runId } = await delegate({ agent: 'codex', prompt: 'task A', briefs: ['fixed.md'] });
+  store.writeBrief('owner', 'fixed.md', 'VERSION_TWO');
+  await delegate({ resume_run_id: runId, prompt: 'follow B' });
+  assert.match(calls[1]!.prompt, /follow B/);
+  assert.doesNotMatch(calls[1]!.prompt, /VERSION_ONE|VERSION_TWO|task A/);
+  assert.match(calls[1]!.fallbackHistoryContext!, /task A/);
+  assert.doesNotMatch(calls[1]!.fallbackHistoryContext!, /follow B|VERSION_TWO/);
+  let id = runId;
+  for (const targetAgent of ['agy', 'codex']) {
+    const next = await tools.handoffRunFromUi(id, { targetAgent, prompt: 'next ' + targetAgent });
+    assert.ok(next.ok, JSON.stringify(next));
+    id = next.runId;
+    await wait(id, 1);
+    assert.equal(tracker.turnResult(id, 1)?.status, 'completed');
+    assert.match(calls.at(-1)!.prompt, /task A[\s\S]*follow B/);
+    assert.doesNotMatch(JSON.stringify(tracker.get(id)), /VERSION_ONE|VERSION_TWO/);
+  }
+  assert.equal(new Set(views).size, 4);
+  assert.deepEqual(contents, Array(4).fill('VERSION_ONE'));
+  for (const [i, path] of views.entries()) {
+    assert.ok(calls[i]!.prompt.includes(path));
+    assert.ok(!existsSync(path));
+  }
+  assert.ok(store.deleteBrief('owner', 'fixed.md'));
+  store.writeBrief('owner', 'fixed.md', 'VERSION_ONE');
+  assert.equal((await tools.resumeRunFromUi(id, 'must refuse')).ok, false);
+  assert.equal((await tools.handoffRunFromUi(id, { targetAgent: 'agy' })).ok, false);
+  assert.equal(calls.length, 4);
+});
+
+test('unmountable oversized explicit references fail before a run is registered', async t => {
+  const { tools, delegate, tracker, calls } = fixture(t, 'standard', true);
+  tools.adapterRegistry.get('codex').canMountInternalReadRoots = () => false;
+  tools.sessionContext.writeBrief('owner', 'large.md', 'x'.repeat(21_000));
+  await assert.rejects(delegate({ agent: 'codex', briefs: ['large.md'] }), /budget|20480/);
+  assert.equal(tracker.list().length, 0);
+  assert.equal(calls.length, 0);
 });

@@ -24,6 +24,9 @@ import {
   bindTurnDelegatedContext, openTurnContext, resolveInspectedWorktree,
   type BoundTurnContext, type ResolvedTurnDelegatedContext,
 } from './delegation-context.ts';
+import * as delegation from './delegation-context.ts';
+import { deliveryRequirements } from './local-agent-delivery.ts';
+import { pinExplicit, recoveryBinding, recoveryEvidence, recoveryPrompts } from './local-agent-recovery.ts';
 import { SessionContextStore } from './session-context-store.ts';
 import { IncompatibleEffortProfile, scenarioRule } from '../../core/scenario-routing.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
@@ -34,7 +37,6 @@ import {
   isEmptyCleanedWorktree,
   isWorktreeClosedForResume,
   isLocalAgentRunLive,
-  truncateRunText,
   type LocalAgentPolicySnapshot,
   type LocalAgentRunEvidence,
   type LocalAgentPreviewRequest, type LocalAgentStartRequest, type LocalAgentPreviewSelection, type LocalAgentRunSnapshot,
@@ -107,7 +109,6 @@ import {
   checkDirectWorkspace,
   checkRequiredBridgePolicy,
   checkWriteBoundary,
-  coldRecoveryPrompt,
   directWorkspaceIdentity,
   loadImagePathsAsAttachments,
   markRequested,
@@ -741,12 +742,9 @@ export class LocalAgentTools {
     };
   }
 
-  private recordTurnContext(runId: string, turn: number, { built }: ResolvedTurnDelegatedContext): void {
+  private recordTurnContext(runId: string, turn: number, { built, sessionReadRoot }: ResolvedTurnDelegatedContext): void {
     if (!built) return;
-    this.tracker.stageTurnContext(runId, turn, built.summary);
-    this.tracker.upsertTranscript(runId, {
-      id: `delegated-context-t${turn}`, kind: 'status', at: Date.now(), title: built.statusSummary, tone: 'info',
-    });
+    this.tracker.stageTurnContext(runId, turn, built.summary, built.statusSummary, !!sessionReadRoot);
   }
 
   private async withTurnCapabilityBridge<T>(
@@ -809,10 +807,11 @@ export class LocalAgentTools {
             : undefined,
           bridge?.buildCapabilityPromptSupplement(),
         ].filter(Boolean).join('\n');
-        const dispose = async () => {
+        let disposal: Promise<void> | undefined;
+        const dispose = () => disposal ??= Promise.resolve().then(async () => {
           release();
           await bridge?.dispose().catch(() => {});
-        };
+        });
         return { bridge, supplement: supplement || undefined, additionalReadRoots: context.additionalReadRoots, context, dispose };
       } catch (error) {
         release();
@@ -881,8 +880,9 @@ export class LocalAgentTools {
     notify: boolean,
     work: (signal: AbortSignal) => Promise<CompletedLocalTurn>,
     foreground?: AbortSignal,
+    dispose?: () => Promise<void>,
   ): Promise<CompletedLocalTurn> {
-    const done = this.driver.launch(owner, runId, turn, notify, work, foreground);
+    const done = this.driver.launch(owner, runId, turn, notify, work, foreground, dispose);
     void done.then(
       payload => this.afterTurnSettled(owner, runId, turn,
         payload.receipt?.acceptance !== 'incomplete' && payload.receipt?.delivery !== 'missing'),
@@ -1025,8 +1025,9 @@ export class LocalAgentTools {
     if (!workspace && boundary !== 'read-only')
       throw new PreparationRefused('The original writable workspace is unavailable.');
     const cwd = run.worktree?.path ?? workspace ?? resolveWorkingDirectory(this.ctx, owner);
-    const constraints = { ...options.constraints, ...turnInputRequirements(options.images, options.readPaths),
-      requiresResume: !!run.threadId || !!options.constraints?.requiresResume,
+    const inherited = deliveryRequirements(this.tracker.deliveryState(run.runId)!, options.constraints);
+    const constraints = { ...inherited, ...turnInputRequirements(options.images, options.readPaths),
+      requiresResume: !!run.threadId || !!inherited.requiresResume,
       ...(options.images?.length && { requiresImage: true }) };
     let status: LocalAgentStatus | undefined;
     const checkPolicy = () => {
@@ -1092,13 +1093,13 @@ export class LocalAgentTools {
     const evidence: LocalAgentRunEvidence = { approvalPolicy: approval, writeBoundary: boundary,
       ...(run.accountId && { accountId: run.accountId }), ...(run.threadId && { threadId: run.threadId }) };
     const checkExecutor = () => this.checkExecutor(agent, localCfg, status, boundary, constraints);
-    return { agent, owner, cwd, localCfg, status, boundary, approval, evidence, route, displayModel, displayEffort,
+    return { agent, owner, cwd, localCfg, status, boundary, approval, evidence, constraints, route, displayModel, displayEffort,
       cliModel: selection?.cliModel ?? '', cliEffort: selection?.cliEffort, fastOpts, checkPolicy,
       recheck: () => { recheck(); checkExecutor(); } };
   }
 
   private async executeResumedTurn(
-    existing: LocalAgentRunSnapshot, prompt: string, turn: number, runSignal: AbortSignal,
+    existing: LocalAgentRunSnapshot, prompts: ReturnType<typeof recoveryPrompts>, turn: number, runSignal: AbortSignal,
     options: LocalAgentResumeOptions, plan: Awaited<ReturnType<LocalAgentTools['prepareContinuation']>>,
     capabilities: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>,
     resumeBaseline: {
@@ -1114,7 +1115,7 @@ export class LocalAgentTools {
     const effectiveCwd = existing.worktree?.path ?? plan.cwd;
     const effectiveAllowWrite = plan.boundary !== 'read-only';
     const cold = !existing.threadId;
-    const nativeOnly = this.tracker.requiresOriginalThread(runId);
+    const { prompt, fallbackHistoryContext, requireOriginalThread } = prompts;
     if (cold) {
       this.tracker.updateMeta(runId, { continuationMode: 'restarted_with_history' });
       this.tracker.upsertTranscript(runId, { kind: 'status', id: `cold-recovery-${turn}`, at: Date.now(),
@@ -1123,10 +1124,6 @@ export class LocalAgentTools {
     const wrappedPrompt = effectiveAllowWrite
       ? prompt
       : `${READ_ONLY_BOUNDARY}\n\n${prompt}`;
-    const priorAnswer = !cold ? this.tracker.turnResult(runId, turn - 1)?.response : undefined;
-    const fallbackHistoryContext = priorAnswer && !nativeOnly
-      ? `[Previous Session Context]\nTask: ${existing.description}\nPrior assistant report:\n${truncateRunText(priorAnswer, 8_000)}`
-      : undefined;
     const label = `${formatLocalAgentLabel(agent, existing.agentLabel)} · ${displayModel}${displayEffort ? ` (${displayEffort})` : ''} (turn ${turn}) running…`;
     this.tracker.setPhase(runId, 'running', label, false);
     this.driver.noteActivity(runId, { kind: 'phase', summary: label });
@@ -1153,9 +1150,9 @@ export class LocalAgentTools {
       approvalPolicy: resumeApprovalPolicy,
       ...(options?.requireTaskReport ? { requireTaskReport: true } : {}),
       agent,
-      ...(options?.constraints?.requiresMcpBridge && { requiresMcpBridge: true }),
-      ...(options?.constraints?.requiresImage && { requiresImage: true }),
-      ...(options?.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
+      ...(plan.constraints.requiresMcpBridge && { requiresMcpBridge: true }),
+      ...(plan.constraints.requiresImage && { requiresImage: true }),
+      ...(plan.constraints.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
       ...route,
       ...this.agyTerminalOptions(agent, owner, localCfg, existing.worktree?.status === 'active'),
       command: chosenStatus.command ?? '',
@@ -1173,14 +1170,14 @@ export class LocalAgentTools {
       timeoutMs: localCfg.timeoutSeconds * 1000,
       signal: runSignal,
       ...(existing.threadId ? { resumeThreadId: existing.threadId } : {}),
-      ...(nativeOnly && { requireOriginalThread: true }),
+      ...(requireOriginalThread && { requireOriginalThread: true }),
       turnIndex: turn,
       ...fastOpts,
       ...(bridge ? { capabilityBridge: bridge } : {}),
     }, cold);
 
     this.tracker.updateMeta(runId, {
-      appliedPolicy: currentPolicy,
+      appliedPolicy: { ...currentPolicy, additionalReadRoots: additionalReadRoots.filter(root => root !== capabilities.context.sessionReadRoot) },
       ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
       ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
     });
@@ -1241,9 +1238,9 @@ export class LocalAgentTools {
         if (options.expectedTurn && run.queuedPrompts?.length && !queuedItemId)
           return { ok: false as const, status: 409, error: 'run_busy' };
         const blocker = this.tracker.deliveryBlocker(runId) ?? resumeBlocker(run);
+        if (blocker) return { ok: false as const, status: 400, error: blocker };
         if (!run.threadId && this.tracker.requiresOriginalThread(runId))
           throw new PreparationRefused('Recovery history incomplete. Requires the original thread.');
-        if (blocker) return { ok: false as const, status: 400, error: blocker };
         this.driver.checkAdmission(owner, runId);
         const signal = foreground ? AbortSignal.any([foreground, this.lifetime.signal]) : this.lifetime.signal;
         const checkQueue = () => {
@@ -1251,11 +1248,14 @@ export class LocalAgentTools {
             throw new PreparationRefused('Queued prompt is no longer available.');
         };
         checkQueue();
-        const bound = options.context || options.focusFiles?.length || options.briefs?.length || options.contextFromRuns?.length
+        const current = options.context || options.focusFiles?.length || options.briefs?.length || options.contextFromRuns?.length
           ? bindTurnDelegatedContext(owner ? String(owner.id) : undefined, this.tracker, this.sessionContext, {
               ...options, excludeRunId: runId, includeParentSession: false,
             })
           : undefined;
+        const delivery = this.tracker.deliveryState(runId)!;
+        const materials = pinExplicit(run.sessionId, current);
+        const binding = recoveryBinding(run, delivery, this.sessionContext, current);
         const plan = await this.prepareContinuation(run, owner, options, signal, toolCoordinator);
         if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
           try {
@@ -1277,20 +1277,17 @@ export class LocalAgentTools {
           await verifyManagedWorktree(worktree);
         }
         const previous = this.tracker.turnResult(runId, run.turns ?? 1);
-        const recovery = run.threadId ? undefined : this.tracker.get(runId, true);
-        if (!run.threadId && !recovery) throw new PreparationRefused('Run no longer available.');
-        const baseExecutionPrompt = !recovery ? prompt : await coldRecoveryPrompt({
-          ...recovery, ...(worktree && { worktree }),
-          transcript: recovery.transcript?.filter(item => item.kind !== 'user') ?? [],
-        }, (run.turns ?? 1) + 1, previous?.error ?? previous?.response, prompt);
+        const recovery = this.tracker.get(runId, true);
+        if (!recovery) throw new PreparationRefused('Run no longer available.');
+        const evidence = await recoveryEvidence({ ...recovery, ...(worktree && { worktree }) },
+          previous?.response ?? (run.turns === 1 ? previous?.error : undefined));
         plan.recheck();
         const capabilities = opened = await this.openTurnBridge(plan.agent, owner, plan.localCfg, cwd,
-          plan.boundary === 'read-only', readPaths, plan.approval, options.constraints, launch.originatingStep,
-          bound, worktree?.repoRoot ?? plan.cwd);
+          plan.boundary === 'read-only', readPaths, plan.approval, plan.constraints, launch.originatingStep,
+          run.threadId ? binding.nativeView : binding.bound, worktree?.repoRoot ?? plan.cwd);
         const resolvedResumeContext = capabilities.context;
-        const executionPrompt = resolvedResumeContext.built
-          ? [baseExecutionPrompt, resolvedResumeContext.contextGuidance, resolvedResumeContext.built.text].filter(Boolean).join('\n\n')
-          : baseExecutionPrompt;
+        if (run.threadId && !delivery.mounted) binding.recheck();
+        const prompts = recoveryPrompts(run, delivery, prompt, evidence, resolvedResumeContext, binding.bound, current);
         // Recheck after all asynchronous preparation, before consuming any queued input.
         plan.recheck();
         this.driver.checkAdmission(owner, runId);
@@ -1311,7 +1308,7 @@ export class LocalAgentTools {
           },
         };
         const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId, images: refs, callId: launch.callId,
-          ...(options.context && { context: options.context }), ...(options.constraints && { constraints: options.constraints }),
+          ...(materials && { materials }), ...(options.context && { context: options.context }), ...(options.constraints && { constraints: options.constraints }),
           turnMeta: { evidence: plan.evidence, readOnly: plan.boundary === 'read-only',
             background: notify,
             ...(readPaths.length && { readPaths }), ...(plan.route.routeSummary && { routeSummary: plan.route.routeSummary }),
@@ -1323,9 +1320,8 @@ export class LocalAgentTools {
         const executionOptions = executionImages ? { ...options, images: executionImages } : options;
         recreated = undefined; // The tracker now owns the new checkout.
         const done = this.launchManagedTurn(owner, runId, prepared.turn, notify,
-          signal => this.executeResumedTurn(prepared.snapshot, executionPrompt, prepared.turn, signal,
-            executionOptions, plan, capabilities, resumeBaseline), foreground);
-        void done.then(capabilities.dispose, capabilities.dispose);
+          signal => this.executeResumedTurn(prepared.snapshot, prompts, prepared.turn, signal,
+            executionOptions, plan, capabilities, resumeBaseline), foreground, capabilities.dispose);
         return { ok: true as const, ...prepared, done, evidence: plan.evidence };
       } catch (err) {
         await opened?.dispose();
@@ -1360,6 +1356,7 @@ export class LocalAgentTools {
     return {
       ctx: this.ctx,
       tracker: this.tracker,
+      sessionContext: this.sessionContext,
       adapterRegistry: this.adapterRegistry,
       discovery: this.discovery,
       driver: this.driver,
@@ -1385,28 +1382,21 @@ export class LocalAgentTools {
       ) => this.prepareContinuation(run, owner, options, signal, delivery, requirePrompt, forceProbe),
       checkParent: (owner: Agent | undefined, boundary: LocalAgentWritePolicy, workspace: string) =>
         this.checkParent(owner, boundary, workspace),
-      checkExecutor: (agent: string, cfg: LocalAgentsConfig, status: LocalAgentStatus | undefined, boundary: LocalAgentWritePolicy) =>
-        this.checkExecutor(agent, cfg, status, boundary),
+      checkExecutor: (agent: string, cfg: LocalAgentsConfig, status: LocalAgentStatus | undefined, boundary: LocalAgentWritePolicy,
+        constraints: TaskConstraints, approval: DelegatedApprovalPolicy) => {
+        this.checkExecutor(agent, cfg, status, boundary, constraints);
+        this.checkRequiredOperations(agent, boundary, approval, constraints, status);
+      },
       resolveCodexFastOptions: (agent: LocalAgentId, localCfg: LocalAgentsConfig, status: LocalAgentStatus, model: string, accountId?: string) =>
         this.resolveCodexFastOptions(agent, localCfg, status, model, accountId),
       agyTerminalOptions: (agent: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig, inWorktree: boolean) =>
         this.agyTerminalOptions(agent, owner, localCfg, inWorktree),
       delegatedAccess: (owner: Agent | undefined, agent: LocalAgentId) => this.delegatedAccess(owner, agent),
-      launchManagedTurn: (owner: Agent | undefined, runId: string, turn: number, notify: boolean, execute: (signal: AbortSignal) => Promise<CompletedLocalTurn>) =>
-        this.launchManagedTurn(owner, runId, turn, notify, execute),
-      withTurnCapabilityBridge: <T>(
-        executor: LocalAgentId,
-        owner: Agent | undefined,
-        localCfg: LocalAgentsConfig,
-        cwd: string,
-        readOnly: boolean,
-        originatingStep: undefined,
-        task: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
-        approvalPolicy?: DelegatedApprovalPolicy,
-        parentWorkspace?: string,
-      ) => this.withTurnCapabilityBridge(
-        executor, owner, localCfg, cwd, readOnly, originatingStep, task, approvalPolicy, {}, undefined, undefined, undefined, parentWorkspace,
-      ),
+      launchManagedTurn: (owner: Agent | undefined, runId: string, turn: number, notify: boolean,
+        execute: (signal: AbortSignal) => Promise<CompletedLocalTurn>, dispose: () => Promise<void>) =>
+        this.launchManagedTurn(owner, runId, turn, notify, execute, undefined, dispose),
+      openTurnBridge: this.openTurnBridge.bind(this),
+      recordTurnContext: this.recordTurnContext.bind(this),
       runFreshTurn: (
         runId: string,
         worktree: LocalAgentWorktreeInfo | undefined,
@@ -1766,6 +1756,11 @@ export class LocalAgentTools {
     };
     let opened: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>> | undefined;
     try {
+      const adapter = this.adapterRegistry.get(finalAgent);
+      if ((bound.inlineContext || bound.focusFiles?.length || bound.briefs.length || bound.runs.length || bound.inspectedWorktree) &&
+          (!caller || !this.stateDir || !(adapter.canMountInternalReadRoots?.() ?? adapter.manifest.supportsAdditionalReadRoots) ||
+            isWithinDirectory(resolve(this.stateDir), resolve(inspectedTarget?.worktree.repoRoot ?? baseCwd))))
+        delegation.preflightTurnContext(bound);
       // A required direct bridge must be usable before reserving a turn or saving images.
       opened = constraints.requiresMcpBridge && !requestedWorktree
         ? await this.openTurnBridge(finalAgent, caller, localCfg, baseCwd, !initialAllowWrite,
@@ -1802,6 +1797,15 @@ export class LocalAgentTools {
             current.worktree.path !== baseCwd || !this.maintenance.acceptingReaders(current.worktree.repoRoot))
           throw new PreparationRefused('Inspected worktree changed or is in use.');
       }
+      const materials = pinExplicit(caller ? String(caller.id) : undefined, bound);
+      // Per-turn image and path grants are reissued only by the caller.
+      const explicit = { ...constraints };
+      if (routeArgs.readPaths?.length && !routeArgs.requiresAdditionalReadRoots && !routeArgs.constraints?.requiresAdditionalReadRoots)
+        delete explicit.requiresAdditionalReadRoots;
+      if (routeArgs.images?.length && !routeArgs.requiresImageAttachment && !routeArgs.constraints?.requiresImageAttachment) {
+        delete explicit.requiresImageAttachment;
+        if (!routeArgs.requiresImage && !routeArgs.constraints?.requiresImage) delete explicit.requiresImage;
+      }
       runId = this.tracker.start({
         ...(caller ? { sessionId: String(caller.id) } : {}),
         ...(callId ? { callId } : {}),
@@ -1813,7 +1817,7 @@ export class LocalAgentTools {
         background: runInBackground,
         category: cat.id,
         description,
-        prompt, constraints, ...(routeArgs.context && { context: routeArgs.context }),
+        prompt, constraints: explicit, ...(materials && { materials }), ...(routeArgs.context && { context: routeArgs.context }),
         ...(images.length ? { images } : {}),
         readOnly: requestedWorktree || !initialAllowWrite,
         ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
@@ -1942,7 +1946,7 @@ export class LocalAgentTools {
           writeBoundary: useWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only',
           approvalPolicy: effectiveApprovalPolicy,
           cwd: effectiveCwd,
-          additionalReadRoots,
+          additionalReadRoots: additionalReadRoots.filter(root => root !== context.sessionReadRoot),
           systemInstructions: supplement,
         });
         const sysParts = [supplement].filter((s): s is string => Boolean(s));
@@ -2010,13 +2014,13 @@ export class LocalAgentTools {
 
     let done: Promise<CompletedLocalTurn>;
     try {
-      done = this.launchManagedTurn(caller, runId, 1, runInBackground && !!callId, executePipeline, runInBackground ? undefined : signal);
+      done = this.launchManagedTurn(caller, runId, 1, runInBackground && !!callId, executePipeline,
+        runInBackground ? undefined : signal, opened?.dispose);
     } catch (error) {
       await dispose();
       disposeUiHandle();
       throw error;
     }
-    if (opened) void done.then(dispose, dispose);
     if (createdUiHandle) {
       const releaseUiHandle = () => {
         const snap = this.tracker.get(runId, false);

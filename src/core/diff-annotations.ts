@@ -285,6 +285,7 @@ export interface HandoffPromptInput {
   extraInstructions?: string;
 }
 
+/** Bounded display preview only. Executor handoffs need the complete confirmed delivery record. */
 export function buildHandoffPrompt(input: HandoffPromptInput): string {
   const clip = (value: string, limit: number) => {
     const text = value.trim();
