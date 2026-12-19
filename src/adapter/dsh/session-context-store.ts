@@ -2,6 +2,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -9,8 +10,9 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import {
+  APPROVED_PLAN_BRIEF_NAME,
   extractFirstHeadingOrSummary,
   formatPriorRunProjectionMarkdown,
   MAX_BRIEF_TITLE_CHARS,
@@ -19,7 +21,6 @@ import {
   MAX_SESSION_BRIEF_BYTES,
   MAX_SESSION_BRIEFS,
   redactDelegatedText,
-  SESSION_OVERVIEW_FILENAME,
   validateBriefName,
   type DirectoryBriefEntry,
   type DirectoryRunEntry,
@@ -42,15 +43,13 @@ interface PersistedBriefIndex {
 
 export interface SessionRunSource {
   list(sessionId?: string): LocalAgentRunSnapshot[];
-  get(runId: string, includeTranscript?: boolean): LocalAgentRunSnapshot | undefined;
   turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined;
 }
 
 interface SessionState {
   loaded: boolean;
-  briefs: Map<string, SessionBriefRecord>;
+  briefs: Map<string, StoredBrief>;
   projectedStamps: Map<string, string>;
-  overviewStamp?: string;
 }
 
 function sessionHash(sessionId: string): string {
@@ -90,19 +89,50 @@ function latestCompletedTurnForRun(
   const maxTurn = Math.max(1, run.turns ?? 1);
   for (let t = maxTurn; t >= 1; t--) {
     const res = tracker.turnResult(run.runId, t);
-    if (res && res.status === 'completed') {
+    if (res?.status === 'completed' && res.turn === t && res.runId === run.runId) {
       return { turn: t, result: res };
     }
   }
   return undefined;
 }
 
-/**
- * Host-managed, zero-Git-pollution knowledge plane per owning root session:
- * - Persists named session briefs (`<stateDir>/session-context/<sessionHash>/briefs/<name>`)
- * - Projects completed session runs (`<stateDir>/session-context/<sessionHash>/runs/<runId>-t<turn>.md`)
- * - Exposes a compact progressive-disclosure directory + read-only mount root for delegated turns.
- */
+const INCOMPLETE_PLAN = 'Incomplete approved plan exceeds 28 KiB. Split the plan into smaller briefs and attach them explicitly.';
+
+type StoredBrief = SessionBriefRecord & { readonly incomplete?: true };
+
+function markIncompletePlan(record: SessionBriefRecord): StoredBrief {
+  if ((record.source === 'plan-mode' || record.name === APPROVED_PLAN_BRIEF_NAME) &&
+      (record.content === INCOMPLETE_PLAN || record.content.endsWith('[truncated to 28 KiB session brief limit]'))) {
+    return { ...record, title: INCOMPLETE_PLAN, incomplete: true };
+  }
+  return record;
+}
+
+/** Immutable evidence comes from the requested completed turn, including an explicit empty file list. */
+export function completedRunContext(run: LocalAgentRunSnapshot, result: LocalAgentTurnResult) {
+  if (run.runId !== result.runId || result.status !== 'completed') {
+    throw new PreparationRefused('Expected a matching completed run result.');
+  }
+  const { changedFiles, changedFilesTruncated } = result.evidence ?? {};
+  return {
+    runId: run.runId,
+    turn: result.turn,
+    category: run.category,
+    description: run.description,
+    response: result.response ?? '',
+    ...(result.taskReport && { taskReport: structuredClone(result.taskReport) }),
+    ...(changedFiles && { changedFiles: [...changedFiles] }),
+    ...(changedFilesTruncated !== undefined && { changedFilesTruncated }),
+  } satisfies ResolvedRunContext & { changedFilesTruncated?: boolean };
+}
+
+export interface TurnContextView {
+  readonly root: string;
+  readonly files: readonly string[];
+  release(): void;
+}
+
+/** Persistent session records are private. Only a disposable per-turn copy can be granted. */
 export class SessionContextStore {
   private readonly rootDir: string | undefined;
   private readonly sessions = new Map<string, SessionState>();
@@ -172,11 +202,11 @@ export class SessionContextStore {
         try {
           const st = lstatSync(filePath);
           if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SESSION_BRIEF_BYTES * 2) continue;
-          const content = readFileSync(filePath, 'utf8');
+          const content = readFileSync(filePath, 'utf8').replace(/\n$/, '');
           const bytes = Buffer.byteLength(content, 'utf8');
           if (bytes > MAX_SESSION_BRIEF_BYTES) continue;
           const saved = metaByName.get(validName);
-          state.briefs.set(validName, {
+          state.briefs.set(validName, markIncompletePlan({
             name: validName,
             title: saved?.title ?? extractFirstHeadingOrSummary(content),
             version: saved?.version ?? 1,
@@ -184,7 +214,7 @@ export class SessionContextStore {
             updatedAt: saved?.updatedAt ?? Math.floor(st.mtimeMs),
             source: saved?.source ?? 'brief',
             content,
-          });
+          }));
         } catch { /* skip unreadable brief */ }
       }
     } catch { /* ignore unreadable directory */ }
@@ -205,8 +235,8 @@ export class SessionContextStore {
     sessionId: string,
     rawName: string,
     rawContent: string,
-    options?: { title?: string; source?: 'brief' | 'plan-mode'; truncateOnOversize?: boolean },
-  ): SessionBriefRecord {
+    options?: { title?: string; source?: 'brief' | 'plan-mode' },
+  ): StoredBrief {
     const name = validateBriefName(rawName);
     if (typeof rawContent !== 'string' || !rawContent.trim()) {
       throw new PreparationRefused('Brief content must be a non-empty string.');
@@ -214,22 +244,12 @@ export class SessionContextStore {
     let content = redactDelegatedText(rawContent).trim();
     let bytes = Buffer.byteLength(content, 'utf8');
     if (bytes === 0) throw new PreparationRefused('Brief content must be non-empty.');
-    if (bytes > MAX_SESSION_BRIEF_BYTES) {
-      if (options?.truncateOnOversize) {
-        const suffix = '\n… [truncated to 28 KiB session brief limit]';
-        const budget = MAX_SESSION_BRIEF_BYTES - Buffer.byteLength(suffix, 'utf8');
-        let lo = 0;
-        let hi = content.length;
-        while (lo < hi) {
-          const mid = (lo + hi + 1) >> 1;
-          if (Buffer.byteLength(content.slice(0, mid), 'utf8') <= budget) lo = mid;
-          else hi = mid - 1;
-        }
-        if (lo > 0 && lo < content.length && /[\uD800-\uDBFF]/.test(content[lo - 1]!) && /[\uDC00-\uDFFF]/.test(content[lo]!)) {
-          lo--;
-        }
-        content = `${content.slice(0, lo).trimEnd()}${suffix}`;
-        bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes > MAX_SESSION_BRIEF_BYTES ||
+        (options?.source === 'plan-mode' && Buffer.byteLength(rawContent, 'utf8') > MAX_SESSION_BRIEF_BYTES)) {
+      if (options?.source === 'plan-mode') {
+        // Replace any previous approval with a durable refusal, never a partial specification.
+        content = INCOMPLETE_PLAN;
+        bytes = Buffer.byteLength(content);
       } else {
         throw new PreparationRefused(
           `Brief "${name}" exceeds the ${Math.floor(MAX_SESSION_BRIEF_BYTES / 1024)} KiB limit (${bytes} bytes). Split into smaller focused briefs.`,
@@ -249,7 +269,7 @@ export class SessionContextStore {
       ? redactDelegatedText(options.title).replace(/\s+/g, ' ').trim().slice(0, MAX_BRIEF_TITLE_CHARS)
       : extractFirstHeadingOrSummary(content);
 
-    const record: SessionBriefRecord = {
+    const record = markIncompletePlan({
       name,
       title: rawTitle || name,
       version: (prev?.version ?? 0) + 1,
@@ -257,11 +277,13 @@ export class SessionContextStore {
       updatedAt: Date.now(),
       source: options?.source ?? 'brief',
       content,
-    };
+    });
 
+    // If storage fails, an older plan must still be inaccessible in the live session.
+    if (record.incomplete) state.briefs.set(name, record);
     const base = this.sessionRootPath(sessionId);
     if (base) {
-      const briefsDir = ensurePrivateDir(join(base, 'briefs'));
+      const briefsDir = ensurePrivateDir(join(ensurePrivateDir(base), 'briefs'));
       atomicWritePrivate(join(briefsDir, name), `${content}\n`);
     }
     state.briefs.set(name, record);
@@ -269,7 +291,7 @@ export class SessionContextStore {
     return record;
   }
 
-  readBrief(sessionId: string, rawName: string): SessionBriefRecord | undefined {
+  readBrief(sessionId: string, rawName: string): StoredBrief | undefined {
     const name = validateBriefName(rawName);
     return this.getState(sessionId).briefs.get(name);
   }
@@ -306,21 +328,21 @@ export class SessionContextStore {
     return undefined;
   }
 
-  /** Persist or refresh the owning main session's redacted conversation overview file and return its canonical path. */
-  ensureSessionOverview(sessionId: string, markdown: string): { path?: string; bytes: number } {
-    const bytes = Buffer.byteLength(markdown, 'utf8');
-    const base = this.sessionRootPath(sessionId);
-    if (!base) return { bytes };
-
-    const state = this.getState(sessionId);
-    const dir = ensurePrivateDir(base);
-    const filePath = join(dir, SESSION_OVERVIEW_FILENAME);
-    const stamp = sha256(markdown);
-    if (state.overviewStamp !== stamp || !existsSync(filePath)) {
-      atomicWritePrivate(filePath, markdown);
-      state.overviewStamp = stamp;
+  createTurnView(files: ReadonlyMap<string, string>): TurnContextView | undefined {
+    if (!this.rootDir || files.size === 0) return;
+    const root = mkdtempSync(join(ensurePrivateDir(this.rootDir), 'turn-'));
+    const release = () => rmSync(root, { recursive: true, force: true, maxRetries: 2 });
+    try {
+      for (const [name, content] of files) {
+        const path = resolve(root, name);
+        if (!path.startsWith(root + sep)) throw new PreparationRefused('Invalid context projection path.');
+        atomicWritePrivate(path, content);
+      }
+      return { root, files: [...files.keys()].map(name => join(root, name)), release };
+    } catch (error) {
+      release();
+      throw error;
     }
-    return { path: realpathSync.native(filePath), bytes };
   }
 
   /** Ensure a specific completed run turn is projected to disk and return its canonical path (if stateDir exists). */
@@ -330,22 +352,10 @@ export class SessionContextStore {
     turn: number,
     result: LocalAgentTurnResult,
   ): { path?: string; bytes: number } {
-    const resolved: ResolvedRunContext = {
-      runId: run.runId,
-      turn,
-      category: run.category,
-      description: run.description,
-      response: result.response ?? '',
-      ...(result.taskReport ? { taskReport: result.taskReport } : {}),
-      ...(result.evidence?.changedFiles?.length
-        ? { changedFiles: result.evidence.changedFiles }
-        : run.evidence?.changedFiles?.length
-          ? { changedFiles: run.evidence.changedFiles }
-          : {}),
-      ...(run.worktree?.branch ? { worktreeBranch: run.worktree.branch } : {}),
-      ...(run.worktree?.status === 'active' ? { worktreeIsolated: true } : {}),
-    };
-    const markdown = formatPriorRunProjectionMarkdown(resolved);
+    if (run.sessionId !== sessionId || result.turn !== turn || basename(run.runId) !== run.runId) {
+      throw new PreparationRefused('Run projection does not match this session and turn.');
+    }
+    const markdown = formatPriorRunProjectionMarkdown(completedRunContext(run, result));
     const bytes = Buffer.byteLength(markdown, 'utf8');
     const base = this.sessionRootPath(sessionId);
     if (!base) return { bytes };
@@ -353,107 +363,50 @@ export class SessionContextStore {
     const state = this.getState(sessionId);
     const filename = `${run.runId}-t${turn}.md`;
     const stamp = sha256(markdown);
-    const runsDir = ensurePrivateDir(join(base, 'runs'));
+    const runsDir = ensurePrivateDir(join(ensurePrivateDir(base), 'runs'));
     const filePath = join(runsDir, filename);
     if (state.projectedStamps.get(filename) !== stamp || !existsSync(filePath)) {
       atomicWritePrivate(filePath, markdown);
       state.projectedStamps.set(filename, stamp);
+      // Keep the private convenience cache bounded only on writes, never on list or preflight.
+      const cached = readdirSync(runsDir).filter(name => /^lar-[a-f0-9]{12}-t\d+\.md$/.test(name));
+      if (cached.length > MAX_PROJECTED_RUNS_PER_SESSION) {
+        const oldest = cached.map(name => ({ name, time: lstatSync(join(runsDir, name)).mtimeMs }))
+          .sort((a, b) => a.time - b.time);
+        for (const { name } of oldest.filter(item => item.name !== filename).slice(0, cached.length - MAX_PROJECTED_RUNS_PER_SESSION)) {
+          rmSync(join(runsDir, name), { force: true });
+          state.projectedStamps.delete(name);
+        }
+      }
     }
     return { path: realpathSync.native(filePath), bytes };
   }
 
-  /** Project recent completed runs for this session and build the progressive-disclosure directory. */
+  /** Discovery metadata only. Looking up a directory never writes, grants, or prunes files. */
   buildDirectory(
     sessionId: string,
     tracker: SessionRunSource,
-    options?: { mountable?: boolean; excludeRunId?: string },
-  ): {
-    briefs: DirectoryBriefEntry[];
-    runs: DirectoryRunEntry[];
-    mountedRoot?: string;
-  } | undefined {
-    const mountable = options?.mountable === true && Boolean(this.rootDir);
-    const state = this.getState(sessionId);
-    const allBriefs = this.listBriefs(sessionId);
-
-    const sessionRuns = tracker
-      .list(sessionId)
-      .filter(run => run.runId !== options?.excludeRunId)
+    options?: { excludeRunId?: string; attached?: ReadonlySet<string>; sessionRuns?: readonly LocalAgentRunSnapshot[] },
+  ): { briefs: DirectoryBriefEntry[]; runs: DirectoryRunEntry[] } | undefined {
+    const briefs = this.listBriefs(sessionId).slice(0, MAX_DIRECTORY_BRIEFS)
+      .map(({ name, title, version, bytes }) => ({ name, title, version, bytes }));
+    const runs: DirectoryRunEntry[] = [];
+    const candidates = (options?.sessionRuns ?? tracker.list(sessionId))
+      .filter(run => run.sessionId === sessionId && run.runId !== options?.excludeRunId && !options?.attached?.has(run.runId))
       .sort((a, b) => (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt));
-
-    const completedPairs: Array<{ run: LocalAgentRunSnapshot; turn: number; result: LocalAgentTurnResult }> = [];
-    for (const run of sessionRuns) {
-      if (completedPairs.length >= MAX_PROJECTED_RUNS_PER_SESSION) break;
+    for (const run of candidates) {
       const latest = latestCompletedTurnForRun(run, tracker);
-      if (latest) completedPairs.push({ run, ...latest });
+      if (!latest) continue;
+      runs.push({
+        runId: run.runId,
+        turn: latest.turn,
+        category: run.category,
+        title: extractFirstHeadingOrSummary(latest.result.taskReport?.summary?.trim() || run.description, 100),
+        ...(run.worktree?.branch && { worktreeBranch: run.worktree.branch }),
+        ...(run.worktree?.status === 'active' && { unmerged: true }),
+      });
+      if (runs.length >= MAX_DIRECTORY_RUNS) break;
     }
-
-    const keepFilenames = new Set<string>();
-    const dirRuns: DirectoryRunEntry[] = [];
-    let hasFilesOnDisk = false;
-
-    for (const item of completedPairs) {
-      const projected = mountable
-        ? this.ensureRunProjection(sessionId, item.run, item.turn, item.result)
-        : { bytes: 0 };
-      if (projected.path) {
-        keepFilenames.add(`${item.run.runId}-t${item.turn}.md`);
-        hasFilesOnDisk = true;
-      }
-      if (dirRuns.length < MAX_DIRECTORY_RUNS) {
-        const titleSource = item.result.taskReport?.summary?.trim() || item.run.description;
-        dirRuns.push({
-          runId: item.run.runId,
-          turn: item.turn,
-          category: item.run.category,
-          title: extractFirstHeadingOrSummary(titleSource, 100),
-          bytes: projected.bytes,
-          ...(item.run.worktree?.branch ? { worktreeBranch: item.run.worktree.branch } : {}),
-          ...(item.run.worktree?.status === 'active' ? { unmerged: true } : {}),
-          ...(mountable && projected.path ? { mountedPath: projected.path } : {}),
-        });
-      }
-    }
-
-    // Best-effort prune of run projections whose runs were evicted or deleted from tracker.
-    const base = this.sessionRootPath(sessionId);
-    if (base) {
-      const runsDir = join(base, 'runs');
-      if (existsSync(runsDir)) {
-        try {
-          for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
-            if (entry.isFile() && entry.name.endsWith('.md') && !keepFilenames.has(entry.name)) {
-              try { rmSync(join(runsDir, entry.name), { force: true }); } catch { /* ignore */ }
-              state.projectedStamps.delete(entry.name);
-            }
-          }
-        } catch { /* ignore */ }
-      }
-    }
-
-    const dirBriefs: DirectoryBriefEntry[] = allBriefs.slice(0, MAX_DIRECTORY_BRIEFS).map(meta => {
-      const mountedPath = this.briefFilePath(sessionId, meta.name);
-      if (mountedPath) hasFilesOnDisk = true;
-      return {
-        name: meta.name,
-        title: meta.title,
-        version: meta.version,
-        bytes: meta.bytes,
-        ...(mountable && mountedPath ? { mountedPath } : {}),
-      };
-    });
-
-    if (dirBriefs.length === 0 && dirRuns.length === 0) return undefined;
-
-    let mountedRoot: string | undefined;
-    if (mountable && hasFilesOnDisk && base && existsSync(base)) {
-      try { mountedRoot = realpathSync.native(base); } catch { /* ignore */ }
-    }
-
-    return {
-      briefs: dirBriefs,
-      runs: dirRuns,
-      ...(mountedRoot ? { mountedRoot } : {}),
-    };
+    return briefs.length || runs.length ? { briefs, runs } : undefined;
   }
 }

@@ -380,10 +380,11 @@ export class OctopusRouter {
               'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
             );
             lines.push(
-              'Agents may receive a redacted session summary. Pass confirmed constraints in context, known workspace paths in focus_files, completed upstream findings in context_from_runs (do not re-transcribe them), and shared specs in briefs' +
+              'Agents may receive a redacted session summary. Directory entries, Skills and memory search tools indicate what can be requested. Their contents are not automatically delivered. ' +
+              'Pass user instructions, applicable project rules and confirmed constraints in context, known workspace paths in focus_files, completed upstream findings in context_from_runs and shared specs in briefs.' +
               (visibleTools?.has('local_agent_brief')
-                ? ' (manage shared specs via local_agent_brief; approved plans are archived automatically as approved-plan.md).'
-                : '.') +
+                ? ' Manage specs via local_agent_brief. Check the automatic approved-plan.md archive for completeness and split plans over 28 KiB into smaller briefs.'
+                : '') +
               ' Use inspect_run_id for read-only review directly inside an active unmerged worktree. Prefer resume_run_id to continue the same worktree/module or answer a blocker rather than starting a fresh run.',
             );
           }
@@ -440,7 +441,6 @@ export class OctopusRouter {
         if (typeof plan !== 'string' || !plan.trim()) return;
         this.localAgents.sessionContext.writeBrief(String(exec.agent.id), APPROVED_PLAN_BRIEF_NAME, plan, {
           source: 'plan-mode',
-          truncateOnOversize: true,
         });
       } catch (err) {
         this.ctx.logger?.warn?.(`Could not archive approved plan brief: ${err instanceof Error ? err.message : String(err)}`);

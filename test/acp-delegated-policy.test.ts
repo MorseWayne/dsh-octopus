@@ -129,9 +129,10 @@ test('decideDelegatedPermission honors Plan B host CLI read_paths and hostFullAc
   const codexAccountStore = join(stateDir, 'codex-accounts', 'acct-1');
   const agyAccountStore = join(stateDir, 'agy-acp', 'accounts', 'acct-a');
   const ownSessionCtx = join(stateDir, 'session-context', 'sess-self');
+  const view = join(stateDir, 'session-context', 'turn-123');
   const otherSessionCtx = join(stateDir, 'session-context', 'sess-other');
   const hostSsh = join(fakeHome, '.ssh');
-  for (const dir of [ws, codexSessions, codexAccountStore, agyAccountStore, ownSessionCtx, otherSessionCtx, hostSsh]) {
+  for (const dir of [ws, view, codexSessions, codexAccountStore, agyAccountStore, ownSessionCtx, otherSessionCtx, hostSsh]) {
     mkdirSync(dir, { recursive: true });
   }
   const sessionLog = join(codexSessions, 'weekly.jsonl');
@@ -139,7 +140,9 @@ test('decideDelegatedPermission honors Plan B host CLI read_paths and hostFullAc
   const wsEnv = join(ws, '.env');
   const codexStoreFile = join(codexAccountStore, 'auth.json');
   const agyStoreFile = join(agyAccountStore, 'token.json');
-  const ownBrief = join(ownSessionCtx, 'brief.md');
+  const ownBrief = join(view, 'brief.md');
+  const unrelated = join(ownSessionCtx, 'other.md');
+  writeFileSync(unrelated, 'unrelated');
   const otherBrief = join(otherSessionCtx, 'brief.md');
   writeFileSync(sessionLog, '{"summary":"ok"}\n');
   writeFileSync(sshKey, 'KEY\n');
@@ -180,7 +183,7 @@ test('decideDelegatedPermission honors Plan B host CLI read_paths and hostFullAc
     workspaceRoot: ws,
     stateDir,
     hostHome: fakeHome,
-    additionalReadRoots: [ownSessionCtx],
+    additionalReadRoots: [view],
     hostFullAccess: true,
   };
   for (const allowedRead of [sessionLog, sshKey, wsEnv, ownBrief]) {
@@ -190,7 +193,7 @@ test('decideDelegatedPermission honors Plan B host CLI read_paths and hostFullAc
     );
     assert.equal(res.denied, undefined, `expected full-access read allow for ${allowedRead}`);
   }
-  for (const blockedInternal of [codexStoreFile, agyStoreFile, otherBrief]) {
+  for (const blockedInternal of [codexStoreFile, agyStoreFile, otherBrief, unrelated]) {
     const res = decideDelegatedPermission(
       makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: blockedInternal } }),
       fullAccessReadOnlyCtx,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -40,8 +40,11 @@ import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.
 import { buildDelegatedBwrapMaskArgs } from '../src/adapter/sandbox/bwrap-masks.ts';
 import {
   isSessionContextPath,
+  isWithinAdditionalReadRoots,
   validateExplicitReadPaths,
 } from '../src/adapter/sandbox/path-policy.ts';
+import { bindTurnDelegatedContext, extractParentSessionMessages, openTurnContext, resolveTurnDelegatedContext } from '../src/adapter/dsh/delegation-context.ts';
+import { SessionContextStore } from '../src/adapter/dsh/session-context-store.ts';
 import { NativeHarness } from './helpers.ts';
 
 function initGitRepo(dir: string): void {
@@ -174,7 +177,7 @@ test('coordinator glob and grep delegate path validation to host DSH file search
   }
 });
 
-async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean } = {}) {
+async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean; mountable?: boolean; inspect?: (req: LocalAgentExecutionRequest) => void } = {}) {
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   if (opts.gitRepo) initGitRepo(h.directory);
@@ -224,6 +227,7 @@ async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean } 
       localAgentDiscovery: discovery,
       localAgentRunner: async req => {
         captured.push(req);
+        opts.inspect?.(req);
         if (req.allowWrite && req.inWorktree) {
           writeFileSync(join(req.cwd, 'src', 'auth.ts'), 'export function login() { return "fixed"; }\n');
         }
@@ -235,6 +239,10 @@ async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean } 
       },
     },
   );
+  if (opts.mountable) {
+    const adapter = router.localAgents.adapterRegistry.get('codex');
+    Object.defineProperty(adapter, 'manifest', { value: { ...adapter.manifest, supportsAdditionalReadRoots: true } });
+  }
   await router.start();
   t.after(() => router.stop());
 
@@ -276,7 +284,20 @@ async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean } 
 }
 
 test('end-to-end briefs, Plan auto-archive, progressive disclosure directory, context_from_runs, inspect_run_id, S5 isolation, and AGY MCP budget', async t => {
-  const { h, router, owner, other, stateDir, captured, waitTurn, setPlanning } = await createContextFixture(t, { gitRepo: true });
+  let bwrapArgs: readonly string[] = [];
+  const { h, router, owner, other, stateDir, captured, waitTurn, setPlanning } = await createContextFixture(t, {
+    gitRepo: true, mountable: true,
+    inspect(req) {
+      if (!req.prompt.includes('Fix login() return value.')) return;
+      const view = req.additionalReadRoots!.find(path => isSessionContextPath(path, stateDir))!;
+      assert.ok(view && view !== router.localAgents.sessionContext.sessionRootPath(String(owner.id)));
+      assert.equal(isWithinAdditionalReadRoots(join(view, 'briefs', 'auth-spec.md'), req.cwd, req.additionalReadRoots, stateDir), true);
+      assert.equal(existsSync(join(view, 'index.json')), false);
+      bwrapArgs = buildDelegatedBwrapMaskArgs({
+        mode: 'read-only', workspaceRoot: req.cwd, stateDir, additionalReadRoots: req.additionalReadRoots!, hostHome: stateDir,
+      });
+    },
+  });
 
   // 0) Host tool policy blocks subagents from mutating session briefs.
   assert.equal(isUnshareableHostTool('local_agent_brief'), true);
@@ -367,7 +388,9 @@ test('end-to-end briefs, Plan auto-archive, progressive disclosure directory, co
   assert.match(implReq.prompt, new RegExp(`Upstream Run \`${scout.runId}:1\``));
   assert.equal(implReq.systemInstructions ?? '', '', 'Delegated context must NEVER enter systemInstructions / developerInstructions');
   const sessionCtxRoot = router.localAgents.sessionContext.sessionRootPath(String(owner.id))!;
-  assert.ok(implReq.additionalReadRoots?.some(root => root === sessionCtxRoot || root.endsWith(sessionCtxRoot)));
+  const view = implReq.additionalReadRoots?.find(root => isSessionContextPath(root, stateDir));
+  assert.ok(view && view !== sessionCtxRoot && implReq.prompt.includes(view));
+  assert.equal(existsSync(view), false);
 
   // Task card prompt stays clean; metadata & status transcript record context summary.
   const implSnap = router.localAgents.tracker.get(impl.runId, true)!;
@@ -468,21 +491,28 @@ test('end-to-end briefs, Plan auto-archive, progressive disclosure directory, co
   assert.equal(isSessionContextPath(otherSessionRoot, stateDir), true);
   assert.throws(() => validateExplicitReadPaths([otherSessionRoot], h.directory, stateDir), /protected/);
 
-  // Create a non-/tmp parent root check for bwrap scoped container masking (simulate ~/.dsh-like stateDir).
-  const bwrapArgs = buildDelegatedBwrapMaskArgs({
-    mode: 'read-only',
-    workspaceRoot: h.directory,
-    stateDir,
-    additionalReadRoots: [sessionCtxRoot],
-    hostHome: stateDir,
-  });
   const ctxContainer = join(stateDir, 'session-context');
   const tmpfsIdx = bwrapArgs.indexOf(ctxContainer);
   assert.ok(tmpfsIdx >= 1 && bwrapArgs[tmpfsIdx - 1] === '--tmpfs', 'session-context container must be shadowed with --tmpfs');
-  assert.ok(bwrapArgs.includes(sessionCtxRoot), 'own session context dir must be re-bound read-only');
+  assert.equal(bwrapArgs[bwrapArgs.indexOf(view) - 1], '--ro-bind');
+  assert.equal(bwrapArgs.includes(sessionCtxRoot), false);
   assert.equal(bwrapArgs.includes(otherSessionRoot), false, 'sibling session context dir must never be exposed');
   assert.ok(existsSync(join(sessionCtxRoot, 'briefs', 'auth-spec.md')));
   assert.match(readFileSync(join(sessionCtxRoot, 'runs', `${scout.runId}-t1.md`), 'utf8'), /# Run/);
+
+  await h.ctx.tools.execute({
+    agent: owner, signal: h.signals.signal, toolStep: planStep,
+    calls: [{ type: 'tool-call', id: ToolCallId('p-huge'), name: 'exit_plan_mode',
+      arguments: JSON.stringify({ plan: '# Oversize\n' + '计'.repeat(10000) }) }],
+  });
+  const incomplete = new SessionContextStore(stateDir).readBrief(String(owner.id), APPROVED_PLAN_BRIEF_NAME)!;
+  assert.equal(incomplete.incomplete, true);
+  assert.match(incomplete.title, /incomplete/i);
+  assert.match(incomplete.content, /split/i);
+  assert.doesNotMatch(incomplete.content, /Auth Concurrency Plan/);
+  await assert.rejects(h.tool(owner, 'local_agent_delegate', {
+    prompt: 'Use plan', briefs: [APPROVED_PLAN_BRIEF_NAME],
+  }), /incomplete.*split/i);
 
   // 8) Hard guard: AGY coordinator eager MCP declarations stay under 20 KB without triggering compaction.
   for (const name of ['read', 'glob', 'grep', 'bash', 'ask_user_question', 'todo_write']) {
@@ -651,7 +681,7 @@ test('Phase 3: main-session conversation auto-projection and bidirectional ask_c
   await h.idle(owner);
   const requestsBeforeDelegate = h.requests(owner).length;
 
-  // 2) Minimalist `{ prompt }` delegation with ZERO manual context/briefs automatically projects & mounts main-session context!
+  // Unsupported adapters receive the redacted conversation inline, without an inaccessible overview path.
   const delegated = await h.tool<{ runId: string; turn: number }>(owner, 'local_agent_delegate', {
     prompt: 'Update login() in src/auth.ts.',
   });
@@ -671,10 +701,9 @@ test('Phase 3: main-session conversation auto-projection and bidirectional ask_c
   assert.match(turn1Req.prompt, /Refactor login\(\) in src\/auth\.ts without breaking legacy callers/);
   assert.doesNotMatch(turn1Req.prompt, /sk-live-secret-token-9999999999/);
   const ownerCtxRoot = router.localAgents.sessionContext.sessionRootPath(String(owner.id))!;
-  const overviewFile = join(ownerCtxRoot, 'session-overview.md');
-  assert.ok(existsSync(overviewFile), 'session-overview.md must be written automatically');
-  assert.doesNotMatch(readFileSync(overviewFile, 'utf8'), /sk-live-secret-token-9999999999/);
-  assert.ok(turn1Req.additionalReadRoots?.some(r => r === ownerCtxRoot || r.endsWith(ownerCtxRoot)));
+  assert.equal(turn1Req.additionalReadRoots?.some(r => isSessionContextPath(r, stateDir)) ?? false, false);
+  assert.ok(!turn1Req.prompt.includes(ownerCtxRoot));
+  assert.equal(router.localAgents.tracker.get(delegated.runId)?.delegatedContext?.parentSessionMounted, undefined);
 
   // Cross-session S5 check: `other` does not receive `owner`'s main-session context.
   await h.tool(other, 'local_agent_delegate', { prompt: 'Check status in sibling session.', run_in_background: false });
@@ -717,4 +746,211 @@ test('Phase 3: main-session conversation auto-projection and bidirectional ask_c
   assert.equal(turn2Req.resumeThreadId, 'th-ask-1');
   const finalSnap = router.localAgents.tracker.get(delegated.runId, false)!;
   assert.equal(finalSnap.pendingQuestion, undefined, 'pendingQuestion must be cleared once coordinator resumes the run');
+});
+
+test('checkpoints retain provenance and cannot displace the original user request', () => {
+  const msg = (role: string, kind: string, text: string) => ({ role, source: { kind }, content: [{ type: 'text', text }] });
+  const messages = extractParentSessionMessages({ session: { deriveMessages: () => [
+    msg('system', '', 'PRIVATE'), msg('user', 'tool', 'PRIVATE'), msg('user', 'compact-checkpoint', 'old checkpoint'),
+    msg('user', 'user', 'original'), ...Array.from({ length: 12 }, () => msg('assistant', '', 'answer')),
+    msg('user', 'compact-checkpoint', 'summary'), msg('user', 'user', 'follow-up'),
+  ] } });
+  assert.equal(messages.length, 12);
+  assert.deepEqual(messages[0], { role: 'user', sourceKind: 'user', text: 'original' });
+  assert.deepEqual(messages.at(-2), { role: 'user', sourceKind: 'compact-checkpoint', text: 'summary' });
+  assert.deepEqual(messages.at(-3), { role: 'assistant', text: 'answer' });
+});
+
+test('list and preflight leave projections intact and never substitute later evidence for a completed turn', async t => {
+  const { h, router, owner, waitTurn } = await createContextFixture(t);
+  const { tracker, sessionContext } = router.localAgents;
+  const session = String(owner.id);
+  const { runId } = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', { prompt: 'first', worktree: false });
+  await waitTurn(runId, 1);
+  const snap = tracker.get(runId)!;
+  const evidence = { approvalPolicy: 'auto', writeBoundary: 'read-only' } as const;
+  const later = { ...snap, evidence: { ...evidence, changedFiles: ['LATER.ts'] } };
+  for (const changedFiles of [undefined, []]) {
+    const result = { ...tracker.turnResult(runId, 1)!, evidence: { ...evidence, ...(changedFiles && { changedFiles }) } };
+    const file = sessionContext.ensureRunProjection(session, later, 1, result).path!;
+    const markdown = readFileSync(file, 'utf8');
+    assert.doesNotMatch(markdown, /LATER.ts/);
+    await h.tool(owner, 'local_agent_brief', { action: 'list' });
+    assert.equal(readFileSync(file, 'utf8'), markdown);
+    const source = { list: () => [later], getForSession: () => ({ snapshot: later, archived: false }),
+      turnResult: () => result, turnResultForSession: () => ({ result, archived: false }) };
+    const bound = bindTurnDelegatedContext(session, source as never, sessionContext, { contextFromRuns: [{ runId }] });
+    assert.deepEqual(bound.runs![0]!.changedFiles, changedFiles);
+    const resolved = openTurnContext(sessionContext, bound, false, h.directory, [], [], {});
+    assert.doesNotMatch(resolved.built!.text, /LATER.ts/);
+    assert.equal(readFileSync(file, 'utf8'), markdown);
+  }
+});
+
+for (const mountable of [true, false]) {
+  test(`first dispatch and explicit resume use one binding and final grants (mountable=${mountable})`, async t => {
+    const seen: string[] = [];
+    const content = '# Requested\nBOUND' + (mountable ? '细节'.repeat(4000) : '');
+    const { h, router, owner, other, stateDir, captured, waitTurn } = await createContextFixture(t, {
+      mountable, inspect(req) {
+        if (!req.prompt.includes('consumer')) return;
+        if (!mountable) return;
+        const roots = req.additionalReadRoots!;
+        assert.equal(roots.length, 80);
+        assert.deepEqual(roots.slice(0, 16), explicit);
+        const view = roots[16]!;
+        assert.ok(isSessionContextPath(view, stateDir));
+        assert.deepEqual(roots.slice(17), skills.slice(0, 63));
+        const canRead = (file: string) => isWithinAdditionalReadRoots(file, req.cwd, roots, stateDir);
+        assert.ok(canRead(join(view, 'briefs', 'requested.md')));
+        assert.ok(canRead(join(view, 'runs', runId + '-t1.md')));
+        assert.equal(readFileSync(join(view, 'briefs', 'requested.md'), 'utf8'), content);
+        assert.deepEqual(readdirSync(join(view, 'briefs')), ['requested.md']);
+        for (const id of [owner.id, other.id]) {
+          assert.equal(canRead(store.briefFilePath(String(id), 'other.md')!), false);
+        }
+        assert.ok(req.prompt.includes(view));
+        assert.equal(req.prompt.includes(store.sessionRootPath(String(owner.id))!), false);
+        seen.push(view);
+      },
+    });
+    const { tracker, sessionContext: store } = router.localAgents;
+    const { runId } = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', { prompt: 'produce', worktree: false });
+    await waitTurn(runId, 1);
+    const read = t.mock.method(tracker, 'turnResultForSession');
+    const makeDirs = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => {
+      const path = join(stateDir, prefix + i);
+      mkdirSync(path);
+      return path;
+    });
+    const explicit = mountable ? makeDirs('explicit', 16) : [];
+    const skills = mountable ? makeDirs('skill', 64) : [];
+    if (mountable) {
+      h.ctx.provide('skills', { list: () => skills.map((path, i) => ({ name: 'skill' + i, description: 'test', path })) } as never);
+      h.ctx.tools.register(defineTool({ name: 'skill', description: 'Load skill', parameters: {},
+        output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'ok' }));
+    }
+    for (const id of [owner.id, other.id]) store.writeBrief(String(id), 'other.md', '# Discovery\nUNRELATED');
+    store.writeBrief(String(owner.id), 'requested.md', content);
+    let consumer: string | undefined;
+    for (const turn of [1, 2]) {
+      const task = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', {
+        ...(consumer ? { resume_run_id: consumer } : { worktree: false }), prompt: 'consumer ' + turn,
+        ...(mountable && { read_paths: explicit }), briefs: ['requested.md'], context_from_runs: [runId],
+      });
+      consumer = task.runId;
+      await waitTurn(consumer, turn);
+      const req = captured[turn]!;
+      assert.equal(read.mock.calls.filter(call => call.arguments[1] === runId).length, turn);
+      if (mountable) assert.ok(req.prompt.includes(join(req.additionalReadRoots![16]!, 'briefs', 'requested.md')));
+      else assert.ok(req.prompt.includes(content));
+      assert.match(req.prompt, /other.md/);
+      assert.doesNotMatch(req.prompt, /UNRELATED/);
+      const result = tracker.turnResult(consumer, turn);
+      assert.equal(result?.status, 'completed', result?.error);
+      assert.deepEqual(tracker.get(consumer)?.delegatedContext?.fromRuns, [runId + ':1']);
+      if (mountable) {
+        assert.equal(seen.length, turn);
+        assert.ok(seen.every(path => !existsSync(path)));
+      } else {
+        assert.ok(!req.prompt.includes(join(stateDir, 'session-context')));
+        assert.equal(tracker.get(consumer)?.delegatedContext?.directoryMounted, undefined);
+      }
+    }
+  });
+}
+
+test('bound turn survives later edits and completion, excludes private files and releases each view independently', async t => {
+  const { h, router, owner, stateDir, waitTurn } = await createContextFixture(t);
+  const { tracker, sessionContext: store } = router.localAgents;
+  const session = String(owner.id);
+  const { runId } = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', { prompt: 'first', worktree: false });
+  await waitTurn(runId, 1);
+  const snap = tracker.get(runId)!;
+  const result = { ...tracker.turnResult(runId, 1)!, response: 'ORIGINAL_TURN',
+    evidence: { approvalPolicy: 'auto', writeBoundary: 'read-only', changedFiles: ['first.ts'], changedFilesTruncated: true } };
+  const source = {
+    getForSession: () => ({ snapshot: { ...snap, turns: 2 }, archived: false }),
+    turnResultForSession: t.mock.fn((_session: string, _id: string, turn: number) => turn === 1 ? { result } : undefined),
+    list: () => [snap],
+    turnResult: () => assert.fail('directory re-read the attached run'),
+  };
+  store.writeBrief(session, 'spec.md', 'ORIGINAL_BRIEF');
+  const bound = bindTurnDelegatedContext(session, source as never, store, {
+    briefs: ['spec.md'], contextFromRuns: [{ runId }, { runId, turn: 1 }],
+    owner: { session: { deriveMessages: () => [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'ORIGINAL_MESSAGE sk-live-secret-token-9999999999' }] },
+      { role: 'system', content: [{ type: 'text', text: 'SYSTEM_PRIVATE' }] },
+    ] } },
+  });
+  assert.equal(source.turnResultForSession.mock.callCount(), 2);
+  assert.equal(bound.runs!.length, 1);
+  assert.equal(bound.runs[0]!.changedFilesTruncated, true);
+  result.evidence.changedFiles[0] = 'later.ts';
+  result.response = 'LATER_RESULT';
+  store.writeBrief(session, 'spec.md', 'LATER_BRIEF');
+  const open = () => openTurnContext(store, bound, true, h.directory, [],
+    [store.sessionRootPath(session)!, join(stateDir, 'session-context')], { stateDir });
+  const a = open();
+  const b = open();
+  try {
+    const root = a.sessionReadRoot!;
+    assert.deepEqual(a.additionalReadRoots, [root]);
+    assert.ok(b.sessionReadRoot && root !== b.sessionReadRoot);
+    assert.equal(isWithinAdditionalReadRoots(join(b.sessionReadRoot, 'briefs', 'spec.md'), h.directory, a.additionalReadRoots, stateDir), false);
+    const overview = join(root, 'session-overview.md');
+    assert.ok(a.built!.text.includes(overview));
+    assert.equal(a.built!.summary.parentSessionMounted, true);
+    assert.match(readFileSync(overview, 'utf8'), /ORIGINAL_MESSAGE/);
+    assert.doesNotMatch(readFileSync(overview, 'utf8'), /SYSTEM_PRIVATE|sk-live-secret-token/);
+    assert.equal(readFileSync(join(root, 'briefs', 'spec.md'), 'utf8'), 'ORIGINAL_BRIEF');
+    const report = readFileSync(join(root, 'runs', runId + '-t1.md'), 'utf8');
+    assert.match(report, /ORIGINAL_TURN/);
+    assert.match(report, /first.ts/);
+    assert.doesNotMatch(report + a.built!.text, /LATER_|later.ts/);
+    a.release!();
+    assert.ok(!existsSync(root) && existsSync(b.sessionReadRoot));
+  } finally {
+    a.release?.();
+    b.release?.();
+  }
+});
+
+test('unreadable projections fall back to inline without paths, grants or mounted flags', async t => {
+  const { h, router, owner, stateDir } = await createContextFixture(t);
+  const { tracker } = router.localAgents;
+  const store = new SessionContextStore(join(stateDir, '.ssh'));
+  const session = String(owner.id);
+  store.writeBrief(session, 'small.md', 'SMALL_BODY');
+  const resolved = resolveTurnDelegatedContext(session, tracker, store, {
+    briefs: ['small.md'],
+    owner: { session: { deriveMessages: () => [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'message' }] },
+    ] } },
+  }, true);
+  assert.match(resolved.built!.text, /SMALL_BODY/);
+  assert.ok(!resolved.built!.text.includes(stateDir));
+  assert.equal(resolved.sessionReadRoot, undefined);
+  assert.equal(resolved.built!.summary.parentSessionMounted, undefined);
+  assert.equal(resolved.built!.summary.directoryMounted, undefined);
+  assert.equal(readdirSync(join(stateDir, '.ssh', 'session-context')).length, 1);
+  assert.ok(!existsSync(join(h.directory, 'session-context')));
+});
+
+test('a failed runner releases its view and a refused preflight creates none', async t => {
+  let root: string | undefined;
+  const { h, owner, router, stateDir } = await createContextFixture(t, {
+    mountable: true, inspect(req) {
+      root = req.additionalReadRoots?.[0];
+      throw new Error('fixture failure');
+    },
+  });
+  const container = join(stateDir, 'session-context');
+  await assert.rejects(h.tool(owner, 'local_agent_delegate', { prompt: 'missing', worktree: false, briefs: ['no.md'] }), /not found/);
+  assert.equal(existsSync(container), false);
+  router.localAgents.sessionContext.writeBrief(String(owner.id), 'brief.md', 'body');
+  await assert.rejects(h.tool(owner, 'local_agent_delegate', {
+    prompt: 'fail', worktree: false, briefs: ['brief.md'], run_in_background: false,
+  }), /fixture failure/);
+  assert.ok(root && !existsSync(root));
 });

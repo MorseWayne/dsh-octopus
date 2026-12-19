@@ -20,7 +20,10 @@ import type { ToolStep } from '@deepseek-ai/dsh-tools';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
 import type { ContextRunRef } from '../../core/delegation-context.ts';
 import { buildCategoryPrompt, validateDelegateArgs } from '../../core/delegation.ts';
-import { resolveInspectedWorktree, resolveTurnDelegatedContext } from './delegation-context.ts';
+import {
+  bindTurnDelegatedContext, openTurnContext, resolveInspectedWorktree,
+  type BoundTurnContext, type ResolvedTurnDelegatedContext,
+} from './delegation-context.ts';
 import { SessionContextStore } from './session-context-store.ts';
 import { IncompatibleEffortProfile, scenarioRule } from '../../core/scenario-routing.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
@@ -43,6 +46,7 @@ import {
 import {
   isSensitivePathSegment,
   isSubpath,
+  isWithinDirectory,
   type ProtectedRootOptions,
 } from '../sandbox/paths.ts';
 import {
@@ -51,7 +55,6 @@ import {
   isCodexAccountPath,
   isInsideProtectedRoot,
   isWithinRoots,
-  sanitizeAdditionalReadRoots,
 } from '../sandbox/path-policy.ts';
 import {
   createAgyAttemptTimer, type AgyAttemptTiming,
@@ -719,6 +722,14 @@ export class LocalAgentTools {
     };
   }
 
+  private recordTurnContext(runId: string, turn: number, { built }: ResolvedTurnDelegatedContext): void {
+    if (!built) return;
+    this.tracker.updateMeta(runId, { delegatedContext: built.summary });
+    this.tracker.upsertTranscript(runId, {
+      id: `delegated-context-t${turn}`, kind: 'status', at: Date.now(), title: built.statusSummary, tone: 'info',
+    });
+  }
+
   private async withTurnCapabilityBridge<T>(
     executor: LocalAgentId,
     owner: Agent | undefined,
@@ -726,26 +737,27 @@ export class LocalAgentTools {
     cwd: string,
     readOnlyRun: boolean,
     explicitReadPaths: readonly string[] | undefined,
-    fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
+    fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[], context: ResolvedTurnDelegatedContext) => Promise<T>,
     approvalPolicy?: DelegatedApprovalPolicy,
     constraints: BridgeConstraints = {},
     originatingStep?: ToolStep,
     opened?: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>,
-    sessionContextDir?: string,
+    bound?: BoundTurnContext,
     parentWorkspace?: string,
   ): Promise<T> {
-    const { bridge, supplement, additionalReadRoots } = opened ?? await this.openTurnBridge(
-      executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, constraints, originatingStep, sessionContextDir, parentWorkspace);
+    const capabilities = opened ?? await this.openTurnBridge(
+      executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, constraints, originatingStep, bound, parentWorkspace);
     try {
-      return await fn(bridge, supplement, additionalReadRoots);
+      const { bridge, supplement, additionalReadRoots, context } = capabilities;
+      return await fn(bridge, supplement, additionalReadRoots, context);
     } finally {
-      if (!opened) await bridge?.dispose().catch(() => {});
+      if (!opened) await capabilities.dispose();
     }
   }
 
   private async openTurnBridge(executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
     cwd: string, readOnlyRun: boolean, explicitReadPaths?: readonly string[], approvalPolicy?: DelegatedApprovalPolicy,
-    constraints: BridgeConstraints = {}, originatingStep?: ToolStep, sessionContextDir?: string, parentWorkspace?: string) {
+    constraints: BridgeConstraints = {}, originatingStep?: ToolStep, bound?: BoundTurnContext, parentWorkspace?: string) {
     const { requiresMcpBridge, requiresStrictReadOnly } = constraints;
     const manifest = this.adapterRegistry.get(executor).manifest;
     this.checkWorkspace(cwd);
@@ -754,32 +766,37 @@ export class LocalAgentTools {
     if (refusal) throw new PreparationRefused(refusal);
     const readOnlyOps = availableOperations(executor, manifest.workspaceOperations, true, normalizeDelegatedApproval(approvalPolicy) === 'file-only');
     const shellAccess = readOnlyOps.includes('requiresShell');
-    const mountableContextDir = sessionContextDir && (manifest.supportsAdditionalReadRoots || executor === 'codex')
-      ? sessionContextDir
-      : undefined;
+    const mountable = Boolean(owner && manifest.supportsAdditionalReadRoots && this.stateDir &&
+      !isWithinDirectory(resolve(this.stateDir), resolve(parentWorkspace ?? cwd)) &&
+      !isWithinDirectory(resolve(this.stateDir), resolve(cwd)));
     const run = (bridge?: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>>) => {
       if (requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
       const explicit = explicitReadPaths ?? [];
-      const skillRoots = bridge?.skillReadRoots ?? [];
-      const hostContextRoots = mountableContextDir ? [mountableContextDir] : [];
-      const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots, ...hostContextRoots], cwd, 80, this.protectedRootOptions(owner));
-      // Only discovered skill/context roots are optional. A requested root must still resolve to the validated path.
-      if (explicit.some((path, i) => path !== additionalReadRoots[i]))
-        throw new PreparationRefused('Additional read paths changed during preflight.');
-      const mountedContextDir = mountableContextDir && additionalReadRoots.includes(mountableContextDir)
-        ? mountableContextDir
-        : undefined;
-      const supplement = [
-        executor === 'agy' && readOnlyRun
-          ? agyReadOnlyGuidance(resolve(cwd), shellAccess, bridge, {
-              explicitPaths: explicit,
-              hasSkillRoots: skillRoots.length > 0,
-              ...(mountedContextDir ? { contextDir: mountedContextDir } : {}),
-            })
-          : undefined,
-        bridge?.buildCapabilityPromptSupplement(),
-      ].filter(Boolean).join('\n');
-      return { bridge, supplement: supplement || undefined, additionalReadRoots };
+      const context = openTurnContext(this.sessionContext, bound, mountable, cwd, explicit,
+        manifest.supportsAdditionalReadRoots ? bridge?.skillReadRoots ?? [] : [], this.protectedRootOptions(owner));
+      const release = () => {
+        try { context.release?.(); } catch { this.ctx.logger?.warn?.('Could not remove delegated context view.'); }
+      };
+      try {
+        const supplement = [
+          executor === 'agy' && readOnlyRun
+            ? agyReadOnlyGuidance(resolve(cwd), shellAccess, bridge, {
+                explicitPaths: explicit,
+                hasSkillRoots: context.hasSkillRoots,
+                ...(context.sessionReadRoot && { contextDir: context.sessionReadRoot }),
+              })
+            : undefined,
+          bridge?.buildCapabilityPromptSupplement(),
+        ].filter(Boolean).join('\n');
+        const dispose = async () => {
+          release();
+          await bridge?.dispose().catch(() => {});
+        };
+        return { bridge, supplement: supplement || undefined, additionalReadRoots: context.additionalReadRoots, context, dispose };
+      } catch (error) {
+        release();
+        throw error;
+      }
     };
     if (bridgeKind !== 'shared') {
       if (requiresMcpBridge) throw new PreparationRefused(`${manifest.label} has no compatible host tool bridge.`);
@@ -858,14 +875,14 @@ export class LocalAgentTools {
     if (settledSnap?.turns !== turn) return;
     const settledRepoRoot = settledSnap.worktree?.repoRoot ?? settledSnap.cwd;
     const canPersistSessionProjection = Boolean(
-      this.stateDir && (!settledRepoRoot || !isSubpath(resolve(this.stateDir), resolve(settledRepoRoot))),
+      this.stateDir && (!settledRepoRoot || !isWithinDirectory(resolve(this.stateDir), resolve(settledRepoRoot))),
     );
     if (succeeded && settledSnap.sessionId && canPersistSessionProjection) {
       const savedTurn = this.tracker.turnResult(runId, turn);
       if (savedTurn?.status === 'completed') {
         try {
           this.sessionContext.ensureRunProjection(settledSnap.sessionId, settledSnap, turn, savedTurn);
-        } catch { /* best-effort projection; retried lazily on next dispatch */ }
+        } catch { /* Private cache only. Dispatch reads the saved result. */ }
       }
     }
     if (this.lifetime.signal.aborted || (owner && !this.access.root(owner))) {
@@ -1212,6 +1229,11 @@ export class LocalAgentTools {
             throw new PreparationRefused('Queued prompt is no longer available.');
         };
         checkQueue();
+        const bound = options.context || options.focusFiles?.length || options.briefs?.length || options.contextFromRuns?.length
+          ? bindTurnDelegatedContext(owner ? String(owner.id) : undefined, this.tracker, this.sessionContext, {
+              ...options, excludeRunId: runId, includeParentSession: false,
+            })
+          : undefined;
         const plan = await this.prepareContinuation(run, owner, options, signal, toolCoordinator);
         if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
           try {
@@ -1233,46 +1255,17 @@ export class LocalAgentTools {
           await verifyManagedWorktree(worktree);
         }
         const previous = this.tracker.turnResult(runId, run.turns ?? 1);
-        const hasExplicitResumeContext = Boolean(
-          options.context || options.focusFiles?.length || options.briefs?.length || options.contextFromRuns?.length,
-        );
-        const shouldMountResumeContext = hasExplicitResumeContext || run.delegatedContext?.directoryMounted === true;
-        const resumeManifest = this.adapterRegistry.manifest(plan.agent);
-        const resumeRepoRoot = worktree?.repoRoot ?? plan.cwd;
-        const resumeStateOutsideCwd = Boolean(
-          this.stateDir && !isSubpath(resolve(this.stateDir), resolve(resumeRepoRoot)),
-        );
-        const resumeMountable = Boolean(resumeStateOutsideCwd && (resumeManifest?.supportsAdditionalReadRoots || plan.agent === 'codex'));
-        const resolvedResumeContext = shouldMountResumeContext
-          ? resolveTurnDelegatedContext(
-              owner ? String(owner.id) : undefined,
-              this.tracker,
-              this.sessionContext,
-              {
-                ...(options.context ? { context: options.context } : {}),
-                ...(options.focusFiles?.length ? { focusFiles: options.focusFiles } : {}),
-                ...(options.briefs?.length ? { briefs: options.briefs } : {}),
-                ...(options.contextFromRuns?.length ? { contextFromRuns: options.contextFromRuns } : {}),
-                excludeRunId: runId,
-                includeDirectory: hasExplicitResumeContext,
-              },
-              owner ? resumeMountable : false,
-            )
-          : undefined;
         const baseExecutionPrompt = run.threadId ? prompt : await coldRecoveryPrompt({
           ...this.tracker.get(runId, true)!, ...(worktree && { worktree }),
         }, (run.turns ?? 1) + 1, previous?.error ?? previous?.response, prompt);
-        const executionPrompt = resolvedResumeContext?.built?.hasAttachedContext
-          ? [
-              baseExecutionPrompt,
-              resolvedResumeContext.contextGuidance,
-              resolvedResumeContext.built.text,
-            ].filter(Boolean).join('\n\n')
-          : baseExecutionPrompt;
         plan.recheck();
         const capabilities = opened = await this.openTurnBridge(plan.agent, owner, plan.localCfg, cwd,
           plan.boundary === 'read-only', readPaths, plan.approval, options.constraints, launch.originatingStep,
-          resolvedResumeContext?.sessionReadRoot, worktree?.repoRoot ?? plan.cwd);
+          bound, worktree?.repoRoot ?? plan.cwd);
+        const resolvedResumeContext = capabilities.context;
+        const executionPrompt = resolvedResumeContext.built
+          ? [baseExecutionPrompt, resolvedResumeContext.contextGuidance, resolvedResumeContext.built.text].filter(Boolean).join('\n\n')
+          : baseExecutionPrompt;
         // Recheck after all asynchronous preparation, before consuming any queued input.
         plan.recheck();
         this.driver.checkAdmission(owner, runId);
@@ -1300,26 +1293,16 @@ export class LocalAgentTools {
             ...(plan.cliEffort && { cliEffort: plan.cliEffort }) },
           requireTaskReport: options.requireTaskReport || (run.agent === 'agy' && plan.boundary !== 'read-only') });
         if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
-        if (resolvedResumeContext?.built?.hasAttachedContext) {
-          this.tracker.updateMeta(runId, { delegatedContext: resolvedResumeContext.built.summary });
-          this.tracker.upsertTranscript(runId, {
-            id: `delegated-context-t${prepared.turn}`,
-            kind: 'status',
-            at: Date.now(),
-            title: resolvedResumeContext.built.statusSummary,
-            tone: 'info',
-          });
-        }
+        this.recordTurnContext(runId, prepared.turn, resolvedResumeContext);
         const executionOptions = executionImages ? { ...options, images: executionImages } : options;
         recreated = undefined; // The tracker now owns the new checkout.
         const done = this.launchManagedTurn(owner, runId, prepared.turn, notify,
           signal => this.executeResumedTurn(prepared.snapshot, executionPrompt, prepared.turn, signal,
             executionOptions, plan, capabilities, resumeBaseline), foreground);
-        const dispose = () => capabilities.bridge?.dispose().catch(() => {});
-        void done.then(dispose, dispose);
+        void done.then(capabilities.dispose, capabilities.dispose);
         return { ok: true as const, ...prepared, done, evidence: plan.evidence };
       } catch (err) {
-        await opened?.bridge?.dispose().catch(() => {});
+        await opened?.dispose();
         if (recreated) await discardLocalAgentWorktree(recreated);
         return { ok: false as const, status: 409, error: err instanceof Error ? err.message : String(err) };
       }
@@ -1717,10 +1700,8 @@ export class LocalAgentTools {
       ...(inspectedTarget ? { inspectedWorktree: inspectedTarget.inspected } : {}),
       includeDirectory: true,
     };
-    // Fail fast on invalid/cross-session briefs or incomplete upstream runs before probing or starting a run.
-    if (contextInput.briefs?.length || contextInput.contextFromRuns?.length) {
-      resolveTurnDelegatedContext(caller ? String(caller.id) : undefined, this.tracker, this.sessionContext, contextInput, false);
-    }
+    const bound = bindTurnDelegatedContext(caller ? String(caller.id) : undefined, this.tracker,
+      this.sessionContext, { ...contextInput, ...(caller && { owner: caller }) });
     const { selection, chosenStatus } = await prepare(signal);
     const { agent: finalAgent, model: finalModel, effort: finalEffort, cliModel: finalCliModel, cliEffort: finalCliEffort } = selection;
     if (args.agent || args.accountId || explicitFast !== undefined) markRequested(selection);
@@ -1757,34 +1738,18 @@ export class LocalAgentTools {
       this.uiRootHandles.delete(handle);
       try { void handle.dispose().catch(() => {}); } catch { /* ignore */ }
     };
-    const finalManifest = this.adapterRegistry.manifest(finalAgent);
-    const targetRepoRoot = inspectedTarget?.worktree.repoRoot ?? baseCwd;
-    const stateOutsideCwd = Boolean(this.stateDir && !isSubpath(resolve(this.stateDir), resolve(targetRepoRoot)));
-    const contextMountable = Boolean(stateOutsideCwd && (finalManifest?.supportsAdditionalReadRoots || finalAgent === 'codex'));
-    const resolvedContext = resolveTurnDelegatedContext(
-      caller ? String(caller.id) : undefined,
-      this.tracker,
-      this.sessionContext,
-      { ...contextInput, ...(caller ? { owner: caller } : {}) },
-      contextMountable,
-    );
-    let categoryPrompt: string;
     let opened: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>> | undefined;
     try {
-      categoryPrompt = buildCategoryPrompt(cat, prompt, {
-        ...(resolvedContext.contextGuidance ? { contextGuidance: resolvedContext.contextGuidance } : {}),
-      });
-
       // A required direct bridge must be usable before reserving a turn or saving images.
       opened = constraints.requiresMcpBridge && !requestedWorktree
         ? await this.openTurnBridge(finalAgent, caller, localCfg, baseCwd, !initialAllowWrite,
-          explicitReadPaths, approvalPolicy, constraints, originatingStep, resolvedContext.sessionReadRoot,
+          explicitReadPaths, approvalPolicy, constraints, originatingStep, bound,
           inspectedTarget?.worktree.repoRoot ?? baseCwd) : undefined;
     } catch (error) {
       disposeUiHandle();
       throw error;
     }
-    const dispose = () => opened?.bridge?.dispose().catch(() => {});
+    const dispose = () => opened?.dispose();
     let runId: string;
     try {
       signal.throwIfAborted();
@@ -1823,7 +1788,6 @@ export class LocalAgentTools {
         category: cat.id,
         description,
         prompt,
-        ...(resolvedContext.built ? { delegatedContext: resolvedContext.built.summary } : {}),
         ...(images.length ? { images } : {}),
         readOnly: requestedWorktree || !initialAllowWrite,
         ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
@@ -1834,15 +1798,6 @@ export class LocalAgentTools {
         cliModel: finalCliModel, ...(finalCliEffort && { cliEffort: finalCliEffort }),
         ...(chosen.accountId && { accountId: chosen.accountId }),
       });
-      if (resolvedContext.built) {
-        this.tracker.upsertTranscript(runId, {
-          id: 'delegated-context-t1',
-          kind: 'status',
-          at: Date.now(),
-          title: resolvedContext.built.statusSummary,
-          tone: 'info',
-        });
-      }
     } catch (error) {
       await dispose();
       disposeUiHandle();
@@ -1939,18 +1894,18 @@ export class LocalAgentTools {
       const boundaryLine = useWorktree
         ? WORKTREE_BOUNDARY
         : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
-      const baseFullPrompt = boundaryLine ? `${boundaryLine}\n\n${categoryPrompt}` : categoryPrompt;
-      const fullPrompt = resolvedContext.built
-        ? `${baseFullPrompt}\n\n${resolvedContext.built.text}`
-        : baseFullPrompt;
-
       const runningLabel = `${chosen.label} · ${finalModel}${finalEffort ? ` (${finalEffort})` : ''} running…`;
       this.tracker.setPhase(runId, 'running', runningLabel);
       this.driver.noteActivity(runId, { kind: 'phase', summary: runningLabel });
 
       runSignal.throwIfAborted();
       let appliedPolicy: LocalAgentPolicySnapshot | undefined;
-      const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, explicitReadPaths, async (bridge, supplement, additionalReadRoots) => {
+      const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, explicitReadPaths, async (bridge, supplement, additionalReadRoots, context) => {
+        const categoryPrompt = buildCategoryPrompt(cat, prompt, {
+          ...(context.contextGuidance && { contextGuidance: context.contextGuidance }),
+        });
+        const fullPrompt = [boundaryLine, categoryPrompt, context.built?.text].filter(Boolean).join('\n\n');
+        this.recordTurnContext(runId, 1, context);
         const check = () => {
           assertPolicy();
           this.checkParent(caller, admittedBoundary, worktreeInfo?.repoRoot ?? inspectedTarget?.worktree.repoRoot ?? baseCwd);
@@ -1990,7 +1945,7 @@ export class LocalAgentTools {
           ...fastOpts,
           ...(bridge ? { capabilityBridge: bridge } : {}),
         });
-      }, approvalPolicy, constraints, originatingStep, opened, resolvedContext.sessionReadRoot,
+      }, approvalPolicy, constraints, originatingStep, opened, bound,
         worktreeInfo?.repoRoot ?? inspectedTarget?.worktree.repoRoot ?? baseCwd);
 
       if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
@@ -2028,7 +1983,14 @@ export class LocalAgentTools {
       };
     };
 
-    const done = this.launchManagedTurn(caller, runId, 1, runInBackground && !!callId, executePipeline, runInBackground ? undefined : signal);
+    let done: Promise<CompletedLocalTurn>;
+    try {
+      done = this.launchManagedTurn(caller, runId, 1, runInBackground && !!callId, executePipeline, runInBackground ? undefined : signal);
+    } catch (error) {
+      await dispose();
+      disposeUiHandle();
+      throw error;
+    }
     if (opened) void done.then(dispose, dispose);
     if (createdUiHandle) {
       const releaseUiHandle = () => {

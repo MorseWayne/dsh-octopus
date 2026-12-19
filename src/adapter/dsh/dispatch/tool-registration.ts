@@ -630,7 +630,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const sessionId = String(owner.id);
       if (action === 'list') {
         const briefs = host.sessionContext.listBriefs(sessionId);
-        const dir = host.sessionContext.buildDirectory(sessionId, host.tracker, { mountable: false });
+        const dir = host.sessionContext.buildDirectory(sessionId, host.tracker);
         return JSON.parse(JSON.stringify({
           ok: true,
           action,
@@ -891,10 +891,10 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       category: { type: 'string', description: 'Optional task category ID (auto-selected when omitted).' },
       prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, and checks (or follow-up / steer instruction on resume).' },
       description: { type: 'string', description: 'Optional short UI title (<=200 chars; auto-derived from prompt when omitted).' },
-      context: { type: 'string', description: 'Confirmed facts, user decisions, and constraints for this task (<=16 KiB).' },
+      context: { type: 'string', description: 'Confirmed user guidance, project rules and constraints for this turn (<=16 KiB).' },
       focus_files: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative target files or path:line anchors (max 24).' },
-      briefs: { type: 'array', items: { type: 'string' }, description: 'Session brief names to inline (max 6; e.g. "approved-plan.md").' },
-      context_from_runs: { type: 'array', items: { type: 'string' }, description: 'Completed session run refs to attach ("lar-xxx" or "lar-xxx:2", max 4).' },
+      briefs: { type: 'array', items: { type: 'string' }, description: 'Attach up to 6 complete session briefs by name. Split incomplete plans.' },
+      context_from_runs: { type: 'array', items: { type: 'string' }, description: 'Attach up to 4 completed results ("lar-xxx" for latest completed or "lar-xxx:2" for turn 2).' },
       delivery_group: { type: 'string', description: 'Use one unique short title for all worktree tasks delivering one user request in this session (max 100 chars).' },
       inspect_run_id: { type: 'string', description: 'Read-only: inspect an active worktree run directly inside its worktree.' },
       constraints: {
