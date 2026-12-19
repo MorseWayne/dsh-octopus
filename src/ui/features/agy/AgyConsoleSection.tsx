@@ -140,7 +140,7 @@ export function AgyAcpSettingsSection({
           ]}
         />
         <div className="oct-ds-inline">
-          <StatusDot tone={snap.stream === 'live' ? 'ok' : snap.failed ? 'danger' : 'warn'} />
+          <StatusDot tone={snap.stream === 'live' || snap.stream === 'polling' ? 'ok' : snap.failed ? 'danger' : 'warn'} />
           <span className="oct-ds-hint oct-ds-num">
             {status ? `${t('已同步', 'Synced')} ${formatShortTime(status.updatedAt)}` : notice ?? t('连接中…', 'Connecting…')}
           </span>

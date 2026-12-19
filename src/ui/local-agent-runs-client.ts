@@ -1,3 +1,6 @@
+import { consumeSharedStream, type StreamTopic } from './shared-stream.ts';
+import { readSse, reduceRunList, type SseCallbacks } from './run-stream.ts';
+import { watchStreamMode } from './stream-budget.ts';
 import { DELIVERY_PATH } from '../core/delivery.ts';
 import { applyLocalAgentDetailPatch, type DetailCursor } from './features/runs/detail-patch.ts';
 import { SESSION_PATH, type SessionAction, type SessionResult } from '../core/agent-sessions.ts';
@@ -445,8 +448,7 @@ export async function requestManualMerge(input: ManualMergeRequest, signal?: Abo
 
 export function refreshMergeRuns(members: ManualMember[]) {
   for (const m of members) detailChannels.get(m.runId)?.refresh();
-  const sessions = new Set(members.map(m => m.sessionId));
-  for (const [id, channel] of listChannels) if (id === '__all__' || sessions.has(id)) void channel.refresh();
+  void allRuns.refresh();
 }
 
 // The preview intentionally omits runId: a pre-upgrade server must never
@@ -566,89 +568,17 @@ export function createWorktreeStorageView() {
 // SSE reader helper (fetch ReadableStream with clean abort + 404 detection)
 // ---------------------------------------------------------------------------
 
-interface SseCallbacks {
-  onEvent: (event: string, data: unknown) => void;
-  onNotFound?: () => void;
-  onError?: (err: string) => void;
-}
-
-async function consumeLocalAgentSse(
-  query: { sessionId?: string; runId?: string; delta?: '1' | '2' } | undefined,
+function consumeLocalAgentSse(
+  query: { runId?: string; delta: '1' | '2' },
   signal: AbortSignal,
   callbacks: SseCallbacks,
-): Promise<'not_found' | 'ended' | 'error'> {
-  try {
-    const res = await fetchRoute(
-      LOCAL_AGENT_STREAM_PATH,
-      {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { accept: 'text/event-stream' },
-        cache: 'no-store',
-        signal,
-      },
-      query,
-    );
-    if (!res) return 'error';
-    if (res.status === 404) {
-      callbacks.onNotFound?.();
-      return 'not_found';
-    }
-    if (!res.ok || !res.body) {
-      callbacks.onError?.(`HTTP ${res.status}`);
-      return 'error';
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-    let currentEvent = 'message';
-    let dataLines: string[] = [];
-
-    const dispatchBlock = () => {
-      if (dataLines.length === 0) {
-        currentEvent = 'message';
-        return;
-      }
-      const rawData = dataLines.join('\n');
-      const evtName = currentEvent;
-      currentEvent = 'message';
-      dataLines = [];
-      let data: unknown;
-      try { data = JSON.parse(rawData); }
-      catch { data = rawData; }
-      callbacks.onEvent(evtName, data);
-    };
-
-    try {
-      while (!signal.aborted) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() ?? '';
-        for (const line of lines) {
-          if (line === '') {
-            dispatchBlock();
-          } else if (line.startsWith(':')) {
-            // heartbeat comment
-          } else if (line.startsWith('event:')) {
-            currentEvent = line.slice(6).trim() || 'message';
-          } else if (line.startsWith('data:')) {
-            const rest = line.slice(5);
-            dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest);
-          }
-        }
-      }
-    } finally {
-      try { await reader.cancel(); } catch { /* ignore */ }
-    }
-    return 'ended';
-  } catch (err) {
-    if (signal.aborted) return 'ended';
-    callbacks.onError?.(err instanceof Error ? err.message : 'stream_error');
-    return 'error';
-  }
+) {
+  const topic: StreamTopic = query.runId ? { kind: 'detail', runId: query.runId } : { kind: 'list' };
+  return consumeSharedStream(topic, signal, callbacks) ?? readSse(() => fetchRoute(
+    LOCAL_AGENT_STREAM_PATH,
+    { method: 'GET', credentials: 'same-origin', headers: { accept: 'text/event-stream' }, cache: 'no-store', signal },
+    query,
+  ), signal, callbacks);
 }
 
 // ---------------------------------------------------------------------------
@@ -663,52 +593,50 @@ export interface LocalAgentRunsState {
 
 const EMPTY_RUNS: readonly LocalAgentRunSnapshot[] = [];
 
-function sortRunsLikeServer(runs: LocalAgentRunSnapshot[]): LocalAgentRunSnapshot[] {
-  return [...runs].sort((a, b) => {
-    const aLive = a.phase === 'selecting' || a.phase === 'running';
-    const bLive = b.phase === 'selecting' || b.phase === 'running';
-    if (aLive !== bLive) return aLive ? -1 : 1;
-    const diff = aLive
-      ? b.startedAt - a.startedAt
-      : (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
-    return diff || a.runId.localeCompare(b.runId);
-  });
-}
-
 class RunsListChannel {
-  private readonly key: string;
-  private readonly sessionId: string | undefined;
   private readonly listeners = new Set<() => void>();
   private state: LocalAgentRunsState = { runs: EMPTY_RUNS, loading: true };
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
-  private evictTimer: ReturnType<typeof setTimeout> | undefined;
   private controller: AbortController | undefined;
   private fetchController: AbortController | undefined;
-  private visibilityListener: (() => void) | undefined;
+  private unwatch: (() => void) | undefined;
   private active = false;
   private generation = 0;
   private sseSeq = 0;
   private consecutiveFailures = 0;
 
-  constructor(key: string, sessionId?: string) {
-    this.key = key;
-    this.sessionId = sessionId;
-  }
-
   getSnapshot = (): LocalAgentRunsState => this.state;
 
   subscribe = (listener: () => void): (() => void) => {
-    if (this.evictTimer) {
-      clearTimeout(this.evictTimer);
-      this.evictTimer = undefined;
+    // Different views may subscribe with the same callback.
+    const notify = () => listener();
+    this.listeners.add(notify);
+    if (!this.active) {
+      this.active = true;
+      this.unwatch = watchStreamMode('list', mode => {
+        this.disconnect();
+        this.consecutiveFailures = 0;
+        if (mode === 'stream') void this.connectLoop(this.generation);
+        else this.scheduleBackgroundRefresh(this.generation);
+      });
     }
-    this.listeners.add(listener);
-    if (!this.active) this.start();
     return () => {
-      this.listeners.delete(listener);
-      if (this.listeners.size === 0) this.stop();
+      if (!this.listeners.delete(notify) || this.listeners.size) return;
+      this.active = false;
+      this.disconnect();
+      this.unwatch?.();
+      this.unwatch = undefined;
     };
   };
+
+  // Keep unread/completion notifications working without holding a background socket.
+  private scheduleBackgroundRefresh(gen: number): void {
+    this.retryTimer = setTimeout(async () => {
+      await this.refresh();
+      if (this.active && this.generation === gen) this.scheduleBackgroundRefresh(gen);
+    }, 30_000);
+    (this.retryTimer as { unref?: () => void }).unref?.();
+  }
 
   refresh = async (): Promise<void> => {
     if (!this.active) return;
@@ -721,29 +649,13 @@ class RunsListChannel {
 
   private emit(next: LocalAgentRunsState): void {
     this.state = next;
-    sharedLocalAgentUnread.observeRuns(next.runs, this.sessionId);
+    sharedLocalAgentUnread.observeRuns(next.runs);
     for (const listener of this.listeners) {
       try { listener(); } catch { /* ignore subscriber errors */ }
     }
   }
 
-  private start(): void {
-    this.active = true;
-    this.generation++;
-    this.consecutiveFailures = 0;
-    if (typeof document !== 'undefined') {
-      this.visibilityListener = () => {
-        if (!document.hidden && this.active) {
-          void this.fetchOnce();
-        }
-      };
-      document.addEventListener('visibilitychange', this.visibilityListener);
-    }
-    void this.connectLoop(this.generation);
-  }
-
-  private stop(): void {
-    this.active = false;
+  private disconnect(): void {
     this.generation++;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
@@ -756,20 +668,6 @@ class RunsListChannel {
     if (this.fetchController) {
       this.fetchController.abort();
       this.fetchController = undefined;
-    }
-    if (this.visibilityListener && typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', this.visibilityListener);
-      this.visibilityListener = undefined;
-    }
-    if (this.key !== '__all__' && !this.evictTimer) {
-      this.evictTimer = setTimeout(() => {
-        this.evictTimer = undefined;
-        if (!this.active && this.listeners.size === 0 && listChannels.get(this.key) === this) {
-          listChannels.delete(this.key);
-          this.state = { runs: EMPTY_RUNS, loading: true };
-        }
-      }, 30_000);
-      (this.evictTimer as { unref?: () => void }).unref?.();
     }
   }
 
@@ -787,7 +685,7 @@ class RunsListChannel {
     }
     let res: Awaited<ReturnType<typeof fetchLocalAgentRuns>>;
     try {
-      res = await fetchLocalAgentRuns(this.sessionId, local.signal);
+      res = await fetchLocalAgentRuns(undefined, local.signal);
     } finally {
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     }
@@ -816,46 +714,17 @@ class RunsListChannel {
     const ctrl = new AbortController();
     this.controller = ctrl;
 
-    const query: { sessionId?: string; delta: '1' } = this.sessionId
-      ? { sessionId: this.sessionId, delta: '1' }
-      : { delta: '1' };
-
     const outcome = await consumeLocalAgentSse(
-      query,
+      { delta: '1' },
       ctrl.signal,
       {
         onEvent: (event, data) => {
           if (!this.active || gen !== this.generation) return;
-          if (event === 'snapshot' && data && typeof data === 'object' && Array.isArray((data as { runs?: unknown }).runs)) {
-            this.consecutiveFailures = 0;
-            this.sseSeq++;
-            this.emit({
-              runs: (data as { runs: LocalAgentRunSnapshot[] }).runs,
-              loading: false,
-            });
-          } else if ((event === 'update' || event === 'upsert') && data && typeof data === 'object') {
-            const nextRun = (data as { run?: LocalAgentRunSnapshot }).run;
-            if (nextRun && typeof nextRun.runId === 'string' && (!this.sessionId || nextRun.sessionId === this.sessionId)) {
-              this.consecutiveFailures = 0;
-              this.sseSeq++;
-              const prev = this.state.runs;
-              const idx = prev.findIndex(r => r.runId === nextRun.runId);
-              const nextRuns = idx >= 0
-                ? prev.map((r, i) => (i === idx ? nextRun : r))
-                : [nextRun, ...prev];
-              this.emit({ runs: sortRunsLikeServer(nextRuns), loading: false });
-            }
-          } else if (event === 'delete' && data && typeof data === 'object') {
-            const deletedId = (data as { runId?: unknown }).runId;
-            if (typeof deletedId === 'string') {
-              this.consecutiveFailures = 0;
-              this.sseSeq++;
-              const nextRuns = this.state.runs.filter(r => r.runId !== deletedId);
-              if (nextRuns.length !== this.state.runs.length) {
-                this.emit({ runs: nextRuns, loading: false });
-              }
-            }
-          }
+          const runs = reduceRunList(this.state.runs, event, data);
+          if (!runs) return;
+          this.consecutiveFailures = 0;
+          this.sseSeq++;
+          this.emit({ runs, loading: false });
         },
       },
     );
@@ -866,7 +735,7 @@ class RunsListChannel {
     this.consecutiveFailures = outcome === 'error' ? this.consecutiveFailures + 1 : 0;
     await this.fetchOnce(ctrl.signal);
     if (!this.active || gen !== this.generation || ctrl.signal.aborted) return;
-    const delayMs = outcome === 'error'
+    const delayMs = outcome === 'poll' ? 10_000 : outcome === 'error'
       ? Math.min(8_000, 1_000 * Math.pow(1.6, Math.min(this.consecutiveFailures, 5)))
       : 1_500;
     this.retryTimer = setTimeout(() => {
@@ -877,28 +746,33 @@ class RunsListChannel {
   }
 }
 
-const listChannels = new Map<string, RunsListChannel>();
-
-function getListChannel(sessionId?: string): RunsListChannel {
-  const key = sessionId ?? '__all__';
-  let channel = listChannels.get(key);
-  if (!channel) {
-    channel = new RunsListChannel(key, sessionId);
-    listChannels.set(key, channel);
-  }
-  return channel;
-}
+// The server's session lists are subsets of the same ordered snapshot.
+// Cache each projection so useSyncExternalStore can compare it by identity.
+const allRuns = new RunsListChannel();
 
 export function observeLocalAgentRunsList(sessionId?: string): {
   getSnapshot: () => LocalAgentRunsState;
   refresh: () => Promise<void>;
   subscribe: (listener: () => void) => () => void;
 } {
-  const channel = getListChannel(sessionId);
+  if (!sessionId) return allRuns;
+  let source: LocalAgentRunsState | undefined;
+  let view: LocalAgentRunsState;
   return {
-    getSnapshot: channel.getSnapshot,
-    subscribe: channel.subscribe,
-    refresh: channel.refresh,
+    getSnapshot() {
+      const next = allRuns.getSnapshot();
+      if (source !== next) {
+        const runs = next.runs.filter(run => run.sessionId === sessionId);
+        if (!source || next.loading !== source.loading || next.error !== source.error ||
+            runs.length !== view.runs.length || runs.some((run, i) => run !== view.runs[i])) {
+          view = { ...next, runs };
+        }
+        source = next;
+      }
+      return view;
+    },
+    subscribe: allRuns.subscribe,
+    refresh: allRuns.refresh,
   };
 }
 
@@ -910,7 +784,7 @@ export function useLocalAgentRuns(sessionId?: string): {
   cancelRun: (runId: string, turn: number) => Promise<boolean>;
   deleteRun: (runId: string, options?: { discardWorktree?: boolean; pin?: DiscardPin; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; error: string }>;
 } {
-  const channel = React.useMemo(() => getListChannel(sessionId), [sessionId]);
+  const channel = React.useMemo(() => observeLocalAgentRunsList(sessionId), [sessionId]);
   const snapshot = React.useSyncExternalStore(channel.subscribe, channel.getSnapshot, channel.getSnapshot);
 
   const cancelRun = React.useCallback(async (runId: string, turn: number) => {
@@ -947,12 +821,9 @@ export interface LocalAgentRunDetailState {
 
 const EMPTY_DETAIL_STATE: LocalAgentRunDetailState = { loading: false, notFound: true };
 
-/**
- * Shared reference-counted SSE channel per `runId` so sidebar tab titles and
- * session views share one SSE stream instead of opening duplicate connections
- * and exhausting the browser's HTTP/1.1 per-origin 6-connection limit.
- */
+// Only mounted detail views need transcripts. Titles use the shared run list.
 class RunDetailChannel {
+  private unwatch: (() => void) | undefined;
   private readonly runId: string;
   private readonly listeners = new Set<() => void>();
   private state: LocalAgentRunDetailState = { loading: true, notFound: false };
@@ -1001,8 +872,7 @@ class RunDetailChannel {
       if (this.fetchController === ctrl) this.fetchController = undefined;
       if (!this.active || gen !== this.generation || ctrl.signal.aborted) return;
       if (res.notFound) {
-        this.stopStreams();
-        this.emit({ loading: false, notFound: true });
+        this.missing();
         return;
       }
       if (this.sseSeq !== seqAtStart) return;
@@ -1035,22 +905,36 @@ class RunDetailChannel {
 
   private start(): void {
     this.active = true;
+    if (this.state.notFound) this.state = { loading: true, notFound: false };
+    this.unwatch = watchStreamMode('detail', mode => {
+      this.disconnect();
+      this.consecutiveFailures = 0;
+      if (mode !== 'hidden') void this.connect(this.generation, mode === 'poll');
+    });
+  }
+
+  private disconnect(): void {
     this.generation++;
-    this.consecutiveFailures = 0;
-    if (this.state.notFound) {
-      this.state = { loading: true, notFound: false };
-    }
-    void this.connect(this.generation);
+    this.stopStreams();
+    this.fetchController?.abort();
+    this.fetchController = undefined;
+  }
+
+  private release(): void {
+    this.disconnect();
+    this.unwatch?.();
+    this.unwatch = undefined;
+  }
+
+  private missing(): void {
+    // A deleted view can remain mounted. Hand its stream to the next view now.
+    this.release();
+    this.emit(EMPTY_DETAIL_STATE);
   }
 
   private stop(): void {
     this.active = false;
-    this.generation++;
-    this.stopStreams();
-    if (this.fetchController) {
-      this.fetchController.abort();
-      this.fetchController = undefined;
-    }
+    this.release();
     if (!this.evictTimer) {
       this.evictTimer = setTimeout(() => {
         this.evictTimer = undefined;
@@ -1062,32 +946,32 @@ class RunDetailChannel {
     }
   }
 
-  private async connect(gen: number): Promise<void> {
+  private async connect(gen: number, poll: boolean): Promise<void> {
     if (!this.active || gen !== this.generation) return;
     this.stopStreams();
     const ctrl = new AbortController();
     this.controller = ctrl;
 
-    let sawNotFound = false;
     // HTTP refreshes and optimistic actions can move the displayed run ahead
     // of this connection. Always patch the server's own baseline.
     let cursor: DetailCursor | undefined;
-    const outcome = await consumeLocalAgentSse({ runId: this.runId, delta: '2' }, ctrl.signal, {
+    const outcome = poll ? 'poll' : await consumeLocalAgentSse({ runId: this.runId, delta: '2' }, ctrl.signal, {
       onNotFound: () => {
-        sawNotFound = true;
         if (!this.active || gen !== this.generation) return;
-        this.emit({ loading: false, notFound: true });
+        this.missing();
       },
       onEvent: (event, data) => {
         if (!this.active || gen !== this.generation) return;
         if (event === 'not_found') {
-          sawNotFound = true;
-          this.emit({ loading: false, notFound: true });
-          ctrl.abort();
+          this.missing();
           return;
         }
         if (ctrl.signal.aborted) return;
-        if (event === 'snapshot' || event === 'update') {
+        if (event === 'resume') {
+          // A late subscriber starts at the worker's current sequence.
+          cursor = data as DetailCursor;
+          if (cursor.run.runId !== this.runId || !Number.isSafeInteger(cursor.seq)) throw new Error('invalid_detail_cursor');
+        } else if (event === 'snapshot' || event === 'update') {
           const initial = data as Partial<DetailCursor>;
           if (initial?.run?.runId !== this.runId || (initial.seq !== undefined && initial.seq !== 0))
             throw new Error('invalid_detail_snapshot');
@@ -1107,13 +991,13 @@ class RunDetailChannel {
       },
     });
 
-    if (!this.active || gen !== this.generation || sawNotFound || outcome === 'not_found' || ctrl.signal.aborted) return;
+    if (!this.active || gen !== this.generation || outcome === 'not_found' || ctrl.signal.aborted) return;
 
     const seqAtStart = this.sseSeq;
     const res = await fetchLocalAgentRunDetail(this.runId, ctrl.signal);
     if (!this.active || gen !== this.generation || ctrl.signal.aborted) return;
     if (res.notFound) {
-      this.emit({ loading: false, notFound: true });
+      this.missing();
       return;
     }
     if (res.run && this.sseSeq === seqAtStart) {
@@ -1128,10 +1012,11 @@ class RunDetailChannel {
     }
 
     this.consecutiveFailures = outcome === 'error' ? this.consecutiveFailures + 1 : 0;
-    const delayMs = Math.min(6_000, 900 * Math.pow(1.5, Math.min(this.consecutiveFailures, 5)));
+    const pollDelay = res.run && !isLocalAgentRunLive(res.run.phase) ? 30_000 : 5_000;
+    const delayMs = outcome === 'poll' ? pollDelay : Math.min(6_000, 900 * Math.pow(1.5, Math.min(this.consecutiveFailures, 5)));
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
-      void this.connect(gen);
+      void this.connect(gen, poll);
     }, delayMs);
     (this.retryTimer as { unref?: () => void }).unref?.();
   }

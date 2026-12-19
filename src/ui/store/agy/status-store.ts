@@ -1,3 +1,5 @@
+import { consumeSharedStream } from '../../shared-stream.ts'
+import { watchStreamMode } from '../../stream-budget.ts'
 import type { StatusSnapshot } from '../../../core/agy-types.ts'
 import { initialSnapshot, reduceSnapshot, type SnapshotState } from './snapshot-state.ts'
 
@@ -8,7 +10,7 @@ export interface EventSourceLike {
 }
 
 export interface StatusStoreDeps {
-  fetchStatus?: () => Promise<StatusSnapshot | null>
+  fetchStatus?: (signal: AbortSignal) => Promise<StatusSnapshot | null>
   createEventSource?: (url: string) => EventSourceLike | null
   closeGraceMs?: number
   setTimeoutFn?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
@@ -47,9 +49,10 @@ function resolveStoreApiUrl(path: string): string {
   return path
 }
 
-async function defaultFetchStatus(): Promise<StatusSnapshot | null> {
+async function defaultFetchStatus(signal: AbortSignal): Promise<StatusSnapshot | null> {
   if (typeof fetch !== 'function') return null
   const res = await fetch(resolveStoreApiUrl('/plugins/agy-acp/status'), {
+    signal,
     credentials: 'same-origin',
     cache: 'no-store',
   })
@@ -83,7 +86,10 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
   let onErrorHandler: (() => void) | null = null
   let closeTimer: ReturnType<typeof setTimeout> | null = null
   let generation = 0
-  let inFlightFetch = false
+  let unwatch: (() => void) | undefined
+  let shared: AbortController | undefined
+  let read: AbortController | undefined
+  let pollTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
 
   const emit = (): void => {
@@ -109,9 +115,14 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
     commit(reduceSnapshot(state, event))
   }
 
-  const closeConnection = (resetLiveToConnecting: boolean): void => {
+  const closeConnection = (): void => {
     generation++
-    inFlightFetch = false
+    shared?.abort()
+    shared = undefined
+    read?.abort()
+    read = undefined
+    if (pollTimer !== undefined) clearTimer(pollTimer)
+    pollTimer = undefined
     if (es) {
       if (onStatusHandler) es.removeEventListener('status', onStatusHandler)
       if (onErrorHandler) es.removeEventListener('error', onErrorHandler)
@@ -124,19 +135,49 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
       onStatusHandler = null
       onErrorHandler = null
     }
-    if (resetLiveToConnecting && !disposed && state.stream === 'live') {
+    if (!disposed && (state.stream === 'live' || state.stream === 'polling')) {
       // Never show a stale snapshot as live after closing SSE during idle grace teardown.
       commit({ ...state, stream: 'connecting' })
     }
   }
 
-  const ensureConnected = (): void => {
-    if (disposed) return
-    if (closeTimer !== null) {
-      clearTimer(closeTimer)
-      closeTimer = null
+  const readStatus = async (poll: boolean): Promise<void> => {
+    if (read || disposed) return
+    const controller = new AbortController()
+    read = controller
+    try {
+      const snap = await fetchStatus(controller.signal)
+      if (!controller.signal.aborted) {
+        dispatch(snap ? { type: poll ? 'poll' : 'initial', value: snap } : { type: 'readFailed' })
+      }
+    } catch {
+      if (!controller.signal.aborted) dispatch({ type: 'readFailed' })
+    } finally {
+      if (read === controller) {
+        read = undefined
+        if (poll) pollTimer = setTimer(() => void readStatus(true), 15_000)
+      }
     }
+  }
 
+  const ensureConnected = (): void => {
+    const controller = new AbortController()
+    const subscription = consumeSharedStream({ kind: 'agy' }, controller.signal, {
+      onEvent: (event, data) => {
+        if (event === 'status' && isValidSnapshot(data)) dispatch({ type: 'sse', value: data })
+      },
+    })
+    if (subscription) {
+      shared = controller
+      void subscription.then(result => {
+        if (controller.signal.aborted || disposed) return
+        shared = undefined
+        dispatch({ type: 'disconnect' })
+        if (result === 'poll') void readStatus(true)
+        else pollTimer = setTimer(ensureConnected, 3_000)
+      })
+      return
+    }
     if (!es) {
       // With no EventSource, another subscriber must not invalidate an in-flight GET.
       const gen = generation
@@ -163,21 +204,13 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
       }
     }
 
-    if (!state.status && !inFlightFetch) {
-      const gen = generation
-      inFlightFetch = true
-      void fetchStatus()
-        .then((snap) => {
-          if (disposed || gen !== generation) return
-          inFlightFetch = false
-          dispatch(snap ? { type: 'initial', value: snap } : { type: 'readFailed' })
-        })
-        .catch(() => {
-          if (disposed || gen !== generation) return
-          inFlightFetch = false
-          dispatch({ type: 'readFailed' })
-        })
-    }
+    if (!state.status || !es) void readStatus(false)
+  }
+
+  const detach = (): void => {
+    closeConnection()
+    unwatch?.()
+    unwatch = undefined
   }
 
   return {
@@ -185,8 +218,17 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
       return state
     },
     subscribe(listener: () => void): () => void {
+      if (disposed) return () => {}
       listeners.add(listener)
-      ensureConnected()
+      if (closeTimer !== null) {
+        clearTimer(closeTimer)
+        closeTimer = null
+      }
+      unwatch ??= watchStreamMode('agy', mode => {
+        closeConnection()
+        if (mode === 'stream') ensureConnected()
+        if (mode === 'poll') void readStatus(true)
+      })
       let active = true
       return () => {
         if (!active) return
@@ -196,7 +238,7 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
           closeTimer = setTimer(() => {
             closeTimer = null
             if (listeners.size === 0) {
-              closeConnection(true)
+              detach()
             }
           }, closeGraceMs)
         }
@@ -219,7 +261,7 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
         clearTimer(closeTimer)
         closeTimer = null
       }
-      closeConnection(false)
+      detach()
       listeners.clear()
       passiveListeners.clear()
     },

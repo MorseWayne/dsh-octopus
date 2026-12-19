@@ -613,7 +613,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       },
       async fetch(url: string, init: RequestInit) {
         if (url.includes('/runs/stream')) {
-          assert.equal(new URL(url).searchParams.get('sessionId'), 'dock-session');
+          assert.equal(new URL(url).searchParams.has('sessionId'), false);
           return new Response(new ReadableStream({ start(controller) { stream = controller; } }));
         }
         requests.push({ url, body: JSON.parse(String(init.body)) });

@@ -570,7 +570,6 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, onV
       cancel();
       if (!res.ok) setError(res.error);
       else {
-        if (run.sessionId) void observeLocalAgentRunsList(run.sessionId).refresh();
         void observeLocalAgentRunsList().refresh();
       }
     } finally { releaseWorktreeAction(run.runId); }

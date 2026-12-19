@@ -54,6 +54,12 @@ const inlineCssMinifyPlugin = {
 };
 
 await build({
+  entryPoints: ['src/ui/stream-worker.ts'],
+  outfile: 'lib/client.streams.js',
+  bundle: true, minify, sourcemap, platform: 'browser', format: 'iife', target: 'es2022',
+});
+
+await build({
   entryPoints: ['src/ui/client.tsx'],
   outfile: 'lib/client.js',
   bundle: true,
