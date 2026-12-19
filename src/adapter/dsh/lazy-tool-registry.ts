@@ -65,12 +65,14 @@ function contentToErrorMessage(content: readonly ContentBlock[], fallback: strin
 }
 
 /**
- * DSH root ToolRegistry that keeps only high-frequency core tools directly declared to
+ * Legacy standalone root for profiles that explicitly opted into it. New
+ * coordinator sessions keep the host root and use native step declarations.
+ * This registry keeps only high-frequency core tools directly declared to
  * direct DSH models (GPT / Codex / DeepSeek / Claude) and folds all remaining tools behind
  * stable `dsh_discover_tools` + `dsh_call_tool` gateway entries.
  *
  * Key invariants:
- * - Preserves prompt prefix caching: the model-visible `tools[]` list stays fixed across turns.
+ * - Folds non-core schemas while respecting explicit eager, lazy and off choices.
  * - Executes folded tools via DSH's `ToolExecutionPipeline`, preserving pre-execute hooks,
  *   user approval prompts, sandbox guards, post-execute hooks, abort signals, and deferred context.
  * - Transparently passes through all underlying tools for unscoped lookups and for providers in

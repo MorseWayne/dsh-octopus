@@ -15,7 +15,7 @@ import type {
   ReviewProviderOption,
   UsageTotals,
 } from '../../../../core/agy-types.ts'
-import type { McpToolView } from '../../../../core/agy-mcp-step.ts'
+import type { CoordinatorBridgePlan, McpToolView } from '../../../../core/agy-mcp-step.ts'
 import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
 import { AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../../../acp/client.ts'
 import type {
@@ -98,6 +98,7 @@ export interface ManagedAcpSession {
   }
   configOptions: AcpConfigOption[]
   hasMcpServers?: boolean
+  declarationSignature?: string
   supportsSystemPromptAppend?: boolean
   appliedSystemHash?: string | null | undefined
   appliedSystemText?: string | null | undefined
@@ -155,7 +156,7 @@ export interface SessionPoolDeps {
   accountProvider?: AccountProvider
   sessionIndex?: SessionIndex
   usageStore?: UsageStore
-  getMcpServers?: (sessionKey: string, opts?: { preferHttp?: boolean; listMcpTools?: McpToolView | undefined }) => Promise<AcpMcpServerSpec[]>
+  getMcpServers?: (sessionKey: string, opts?: { preferHttp?: boolean; bridgePlan?: CoordinatorBridgePlan; listMcpTools?: McpToolView | undefined }) => Promise<AcpMcpServerSpec[]>
   log?: ((msg: string) => void) | undefined
 }
 

@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { defineTool } from '@deepseek-ai/dsh-tools';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { NativeHarness, route } from './helpers.ts';
+import { readUsage, registerUsage } from '../src/adapter/dsh/tool-usage.ts';
+import { startLocalAgentCapabilityBridge } from '../src/adapter/dsh/local-agent-bridge.ts';
+import { createDefaultHostCapabilitiesConfig } from '../src/core/host-tool-policy.ts';
+import { memoryNetwork } from './fixtures/bridge-network.ts';
+import { localAgentHostToolsRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { fetchToolUsage } from '../src/ui/host-tools-client.ts';
+
+const name = 'test_search';
+const tool = () => defineTool({
+  name, description: name, parameters: { q: { type: 'string' } },
+  output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+  execute: async () => 'private result',
+});
+
+test('host usage counts true turns, aggregates same-directory coordinator sessions and never exposes arguments', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+  ctx.tools.register(tool());
+  const owner = await h.lead();
+  const call = async (agent = owner) => {
+    h.adapter.callToolOnNextRequest(agent.id, name, { q: 'private query' });
+    await h.drive(agent, 'start');
+  };
+  await call();
+  await h.drive(owner, 'empty');
+  const handle = await registerUsage(ctx);
+  const undo = ctx.tools.guard(exec => exec.name === name ? 'denied' : undefined);
+  await call();
+  undo();
+  const query = { range: 'session', source: 'main', name } as const;
+  const usage = () => readUsage(ctx, handle, owner, query, h.signals.signal);
+  const first = await usage();
+  assert.equal(first.turns, 3);
+  assert.equal(first.tools[0]!.turns, 2);
+  assert.equal(first.tools[0]!.calls, 2);
+  assert.equal(first.tools[0]!.failed, 1);
+  assert.equal(first.tools[0]!.success, 1);
+  assert.doesNotMatch(JSON.stringify(first), /private|denied/);
+  const otherDir = await h.tempDir();
+  for (const [id, cwd, preset] of [['included', h.directory, 'octopus-coordinator'],
+    ['excluded', otherDir, 'octopus-coordinator'], ['standard', h.directory, 'standard']] as const) {
+    const next = await ctx.agents.create({ sessionId: SessionId(id), meta: { cwd, agentPreset: preset },
+      agentOptions: route('strong') });
+    await call(next.agent);
+    if (id === 'included') await next.dispose();
+    else h.handles.push(next);
+  }
+  assert.equal(ctx.agents.get(SessionId('included')), undefined);
+  const week = await readUsage(ctx, handle, owner, { ...query, range: '7' }, h.signals.signal);
+  assert.equal(week.partial, false);
+  assert.equal(week.sessions, 2);
+  assert.equal(week.tools[0]!.calls, 3);
+  assert.equal(week.details!.daily.reduce((a,b) => a+b, 0), 3);
+  assert.deepEqual(await usage(), first);
+  const endpoint = localAgentHostToolsRoute(() => assert.fail(), undefined,
+    async id => id === owner.id ? usage() : undefined);
+  const environment = { pageOrigin: 'https://host', baseURI: 'https://host/',
+    fetch: async (url: URL | RequestInfo) => endpoint.fetch(new Request(url)) };
+  assert.deepEqual(await fetchToolUsage(owner.id, query, { environment }), first);
+  assert.equal(await fetchToolUsage('other', query, { environment }), undefined);
+  assert.equal((await endpoint.fetch(new Request('https://host/?exposure=test&usage=invalid'))).status, 400);
+});
+
+test('bridge records the resolved tool once, preserves caller separation, and paginates without model messages', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+  const owner = await h.lead();
+  ctx.tools.register(tool());
+  const net = memoryNetwork(t);
+  const handle = await registerUsage(ctx);
+  const stats = (source: 'main' | 'codex' | 'agy' | 'all', offset = 0) =>
+    readUsage(ctx, handle, owner, { source, range: 'session', name, offset }, h.signals.signal);
+  assert.equal((await stats('codex')).workerSince, null);
+  for (const executor of ['codex', 'agy']) {
+    const bridge = await startLocalAgentCapabilityBridge({ executor, ctx, agent: owner,
+      policy: { ...createDefaultHostCapabilitiesConfig(), allowedTools: [name] }, readOnlyRun: true });
+    const http = bridge.toAcpMcpServer({ preferHttp: true });
+    assert.ok('url' in http);
+    const options = { port: Number(new URL(http.url).port), headers: { authorization: http.headers[0]!.value } };
+    bridge.startUsage?.();
+    for (let i = 0; i < 6; i++) {
+      const params = i % 2 ? { name } : { name: 'dsh_call_tool', arguments: { name } };
+      const r = await net.post({ jsonrpc: '2.0', id: i, method: 'tools/call', params }, options);
+      assert.equal(r.value.result.isError, false);
+    }
+    await bridge.dispose();
+  }
+  assert.equal((await stats('main')).tools.length, 0);
+  assert.equal((await stats('codex')).tools[0]?.calls, 6);
+  assert.equal((await stats('agy')).tools[0]?.turns, 1);
+  const all = await stats('all');
+  assert.equal(all.turns, 2);
+  assert.equal(all.tools[0]?.success, 12);
+  assert.equal(all.details?.next, 10);
+  assert.equal((await stats('all', 10)).details?.records.length, 2);
+  assert.equal(owner.session.requestHeader(), undefined);
+});
+
+test('switching the main model separates native and AGY counts without counting the bridge twice', async t => {
+  const { PROVIDER_ID } = await import('../src/core/agy-types.ts');
+  const { OfflineAdapter } = await import('./helpers.ts');
+  const { recordPublication, exposureHistory } = await import('../src/adapter/dsh/tool-usage.ts');
+  const { previewCoordinatorBridge } = await import('../src/adapter/engines/agy/mcp/display.ts');
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+  const agy = new OfflineAdapter();
+  ctx.llm.registerAdapter([PROVIDER_ID], agy);
+  const handle = await registerUsage(ctx);
+  const owner = await h.lead();
+  ctx.tools.register(tool());
+  h.adapter.callToolOnNextRequest(owner.id, name);
+  await h.drive(owner, 'first');
+  owner.model.select({ provider: PROVIDER_ID, model: 'strong' });
+  agy.callToolOnNextRequest(owner.id, name);
+  await h.drive(owner, 'second');
+  const display = previewCoordinatorBridge([{ name }]).display;
+  recordPublication(ctx, owner, display);
+  const read = (engine: 'native' | 'agy' | 'all') => readUsage(ctx, handle, owner,
+    { range: 'session', source: 'main', engine, name }, h.signals.signal);
+  for (const engine of ['agy', 'native'] as const) {
+    const single = await read(engine);
+    assert.equal(single.turns, 1);
+    assert.equal(single.tools[0]?.calls, 1);
+    assert.equal(single.details?.records[0]?.engine, engine);
+  }
+  assert.equal((await read('all')).tools[0]?.calls, 2);
+  const history = await exposureHistory(owner, handle.stateOf(owner.session), previewCoordinatorBridge);
+  assert.equal(history?.replay, false);
+  assert.equal(history?.previousEngine, 'native');
+  assert.equal(history?.engine, 'agy');
+  assert.equal(history?.after.gateways, 2);
+});

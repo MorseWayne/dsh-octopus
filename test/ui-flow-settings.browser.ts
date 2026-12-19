@@ -64,11 +64,12 @@ async function until(predicate: () => unknown, description: string) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
-function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false, layout = false, accounts = false, first = false, withPresets = false) {
+function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false, layout = false, accounts = false, first = false, withPresets = false, oldPrefs = false) {
   document.documentElement.lang = locale;
   const selections: Array<string | null> = [];
   const panels = { selectPanel(id: string | null) { selections.push(id); } };
   const initial: ParsedRoutingConfig = createDefaultRoutingConfig();
+  if (oldPrefs) initial.toolExposure = { mode: 'adaptive', overrides: { mcp__docs__inspect: 'direct' } };
   if (!first) initial.builtins.quick = { binding: retained };
   if (layout && !first) {
     initial.effortProfile = { preset: 'custom', light: 'minimal', standard: 'medium', heavy: 'max' };
@@ -277,6 +278,19 @@ function press(element: HTMLElement, key: string) {
   element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
 }
 
+async function choose(trigger: HTMLElement, label: string, inspect?: (labels: string[]) => void) {
+  check(trigger.isConnected && !trigger.matches(':disabled'), 'Unavailable picker for ' + label + ': ' + trigger.outerHTML.slice(0,280));
+  trigger.focus();
+  press(trigger, 'Enter');
+  await until(() => document.querySelector('[role=option]'), 'keyboard opens choices for ' + label + ': ' + trigger.outerHTML.slice(0,280));
+  const rows = Array.from(document.querySelectorAll<HTMLElement>('[role=option]'));
+  const names = rows.map(option => renderedText(get('.oct-sel-option-label', option)));
+  inspect?.(names);
+  equal(names.filter(name => name === label).length, 1, 'One matching choice for ' + label);
+  rows[names.indexOf(label)]!.click();
+  await until(() => !document.querySelector('[role=option]'), 'choice committed');
+}
+
 async function showPreview(page: HTMLElement, t: Translate) {
   const trigger = button(t('scenarioPreviewReplace'), page);
   await until(() => !trigger.disabled, 'preview available');
@@ -405,6 +419,31 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   check(get('.oct-sim-notice', main).textContent?.includes(t('simulatorSavedOnlyNotice')), 'Simulator scope missing');
   button(t('octopusBasics'), main).click();
   await defaultPresetFlow(fixture, inline, main);
+  const exposure = (view: HTMLElement, mode: string) => get<HTMLInputElement>(`.dtr-exposure input[value="${mode}"]`, view);
+  check(exposure(main, 'adaptive').checked, 'Adaptive tool display is the default');
+  get('.dtr-exposure summary', main).click();
+  await until(() => main.querySelector('.dtr-exposure-tools')?.textContent?.includes('mcp__docs__inspect'), 'session tool details');
+  await until(() => main.querySelector('.dtr-exposure-tools')?.textContent?.includes('50.0%'), 'turn coverage');
+  const firstRow = get('.dtr-tool-item', main);
+  get('.dtr-tool-name', firstRow).click();
+  await until(() => firstRow.querySelector('.dtr-tool-record'), 'tool history loaded');
+  const preview = () => get('.dtr-exposure-stats', main).textContent;
+  const initial = preview();
+  const policy = () => get<HTMLButtonElement>('[role=combobox]', firstRow);
+  policy().click();
+  await until(() => document.querySelector('[role=option]'), 'tool override menu');
+  document.querySelectorAll<HTMLElement>('[role=option]')[1]!.click();
+  await until(() => preview() !== initial, 'manual direct override updates the preview');
+  exposure(main, 'native').click();
+  await until(() => exposure(inline, 'native').checked, 'tool display shares the Work style draft');
+  equal(writes.length, 0, 'Tool display requires saving');
+  exposure(inline, 'adaptive').click();
+  await until(() => exposure(main, 'adaptive').checked, 'adaptive mode restored');
+  check(preview() !== initial, 'Native mode must preserve the saved override draft');
+  policy().click();
+  await until(() => document.querySelector('[role=option]'), 'reset menu');
+  get('[role=option]').click();
+  await until(() => preview() === initial, 'restore adaptive preview');
   button(t('octopusAgents'), main).click();
   await until(() => main.querySelector('[data-agent-tab=shared]'), 'shared tools tab');
   get('[data-agent-tab=shared]', main).click();
@@ -431,6 +470,66 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   equal(fixture.presetWrites.length, 2, 'Saving routing leaves the default preset independent');
   equal(fixture.defaultPreset(), 'standard', 'Routing save preserves the selected default preset');
   unmount('workbench');
+}
+
+async function checkToolSorting(region: HTMLElement, narrow: boolean) {
+  const inspect = 'mcp__docs__inspect', selector = 'octopus_show_tools', history = 'archived_plugin';
+  const head = get('.dtr-tool-head', region);
+  const menu = get('.dtr-tool-sort [role=combobox]', region);
+  const direction = get('.dtr-tool-sort > button:last-child', region);
+  const expanded = get('.dtr-tool-history', region);
+  const names = () => [...region.querySelectorAll('.dtr-tool-name code')].map(el => el.textContent);
+  const checkOrder = async (label: string, ascending: boolean, expected: string[]) => {
+    const order = ascending ? 'ascending' : 'descending';
+    await until(() => head.querySelector('th[aria-sort=' + order + '] button')?.getAttribute('aria-label') === label,
+      label + ' ' + order);
+    equal(head.querySelectorAll('[aria-sort]').length, 1, 'Only the active column has a sort direction');
+    equal(names(), expected, label + ' ' + order);
+    equal(get('.oct-sel-label', menu).textContent, label, 'Sort menu follows header');
+    equal(direction.textContent, ascending ? '↑' : '↓', 'Sort direction follows header');
+    check(expanded.isConnected, 'Sorting must preserve expanded history');
+  };
+  equal(visible(head), !narrow, 'Use the sort menu on compact screens');
+  await checkOrder('声明体积', false, [inspect, selector, 'read', history]);
+  await choose(menu, '工具名称');
+  await checkOrder('工具名称', true, [history, inspect, selector, 'read']);
+  direction.click();
+  await checkOrder('工具名称', false, ['read', selector, inspect, history]);
+  if (!narrow) {
+    equal(head.querySelectorAll('button').length, 5, 'Display policy is not sortable');
+    button('调用次数', head).click();
+    await checkOrder('调用次数', false, ['read', history, inspect, selector]);
+    button('调用次数', head).click();
+    await checkOrder('调用次数', true, [selector, inspect, history, 'read']);
+    button('使用频率', head).click();
+    await checkOrder('使用频率', false, [history, inspect, 'read', selector]);
+    button('最近调用', head).click();
+    await checkOrder('最近调用', false, [inspect, 'read', history, selector]);
+    button('最近调用', head).click();
+    await checkOrder('最近调用', true, [history, 'read', inspect, selector]);
+    button('工具名称', head).click();
+    await checkOrder('工具名称', true, [history, inspect, selector, 'read']);
+    button('声明体积', head).click();
+    await checkOrder('声明体积', false, [inspect, selector, 'read', history]);
+    button('声明体积', head).click();
+    await checkOrder('声明体积', true, ['read', selector, inspect, history]);
+  }
+  await choose(button('展示状态', region), '按需');
+  const search = get<HTMLInputElement>('input[type=search]', region);
+  const setSearch = (value: string) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, value);
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  setSearch('DOCS');
+  await until(() => names().length === 1, 'Filter before sorting');
+  await choose(menu, '声明体积');
+  if (!narrow) button('声明体积', head).click();
+  await checkOrder('声明体积', false, [inspect]);
+  equal(search.value, 'DOCS', 'Sorting retains the search term');
+  equal(get('.oct-sel-label', button('展示状态', region)).textContent, '按需', 'Sorting retains the filter');
+  setSearch('');
+  await choose(button('展示状态', region), '全部状态');
+  await checkOrder('声明体积', false, [inspect, selector, 'read', history]);
 }
 
 async function previewDefaultPreset(fixture: Fixture, page: HTMLElement, narrow: boolean) {
@@ -564,7 +663,10 @@ export async function run(scenario: string) {
   };
   const first = scenario === 'accounts-first';
   const accounts = scenario.startsWith('accounts') ? accountService() : undefined;
-  const presetPreview = scenario === 'work-style-preview' || scenario === 'work-style-mobile-preview';
+  const toolsPreview = scenario === 'tools-preview' || scenario === 'tools-mobile-preview';
+  const unified = scenario.startsWith('unified-');
+  const catalog = scenario === 'unified-catalog';
+  const presetPreview = unified || toolsPreview || scenario === 'work-style-preview' || scenario === 'work-style-mobile-preview';
   const layout = scenario === 'shared' || presetPreview || scenario === 'guard' || !!accounts;
   let probes = 0;
   Object.assign(window, {
@@ -607,7 +709,41 @@ export async function run(scenario: string) {
           models:[{id:'gpt-6.2-sol',label:'Sol',efforts:['low','high']}],
         }],fresh:true});
       }
-      if (String(url).includes('octopus/host-tools')) return Response.json({tools:[]});
+      if (String(url).includes('octopus/host-tools')) {
+        if (!requestUrl.searchParams.has('exposure')) return Response.json({ tools: [] });
+        equal(requestUrl.searchParams.get('exposure'), catalog ? '' : 'primary', 'Tool report must follow the active chat');
+        if (requestUrl.searchParams.has('usage')) {
+          const name = 'mcp__docs__inspect';
+          const time = Date.now();
+          const records = [{ time, source: 'main', sessionId: 'primary', outcome: 'success' }];
+          return Response.json({ usage: { sessions: 1, partial: false, turns: 4, since: time, workerSince: null,
+            tools: [
+              { name, calls: 3, turns: 2, success: 2, failed: 1, last: time },
+              { name: 'read', calls: 12, turns: 1, success: 12, failed: 0, last: time - 60000 },
+              { name: 'archived_plugin', calls: 4, turns: 3, success: 4, failed: 0, last: time - 120000 },
+            ],
+            ...(requestUrl.searchParams.has('tool') && { details: { name, records, daily: [] } }) } });
+        }
+        if (unified) {
+          const name = 'mcp__docs__inspect';
+          const tools = [{ name, bytes: 8000, eligibility: 'auto', state: 'direct', shared: true },
+            { name: 'read', bytes: 940, eligibility: 'required', state: 'direct' },
+            { name: 'local_agent_cancel', bytes: 300, eligibility: 'auto', state: 'direct' }];
+          const published = { direct: ['read', 'local_agent_cancel'], deferred: [name], gateways: ['dsh_call_tool', 'dsh_discover_tools'],
+            compressed: [], conflicts: [], budget: 20000, originalBytes: 10000, estimatedBytes: 10000, catalogBytes: 200, time: Date.now() };
+          const body = init?.body && JSON.parse(String(init.body));
+          const pin = body?.scope === 'coordinators' && body?.overrides?.[name] === 'direct';
+          const plan = pin ? { ...published, direct: [...published.direct, name], deferred: [], compressed: [name],
+            originalBytes: 24000, estimatedBytes: 18000 } : published;
+          return Response.json({ exposure: { reason: catalog ? 'catalog' : 'agy', ready: true, originalBytes: 9240,
+            visibleBytes: 9240, tools: catalog ? [] : tools, catalog: catalog ? tools : [], selectorBytes: 1100,
+            agyDefaultDirect: published.direct, agy: plan, ...(!catalog && { engine: 'agy', model: 'Gemini', published }) } });
+        }
+        return Response.json({ exposure: { reason: 'adaptive', originalBytes: 30131, visibleBytes: 1300, selectorBytes: 1169, tools: [
+          { name: 'read', bytes: 128, state: 'direct', eligibility: 'required' },
+          { name: 'mcp__docs__inspect', bytes: 30000, state: 'deferred', eligibility: 'auto', shared: true },
+        ] } });
+      }
       return deny(`fetch ${init?.method ?? 'GET'} ${String(url)}`)();
     },
     XMLHttpRequest:deny('XHR'), WebSocket:deny('WebSocket'), EventSource:undefined,
@@ -619,7 +755,7 @@ export async function run(scenario: string) {
     const locale = scenario === 'narrow' || scenario === 'medium' || scenario === 'guard' || scenario === 'accounts-narrow' ||
       capture ? 'zh' : 'en';
     const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts, first,
-      scenario === 'shared' || presetPreview);
+      scenario === 'shared' || (presetPreview && !catalog), catalog);
     try {
       if (layout) {
         await until(() => document.querySelector('.oct-launch > details > summary'), 'settings launcher');
@@ -643,7 +779,57 @@ export async function run(scenario: string) {
       check(!page.querySelector('.dtr-diagnostics'), 'Native grants are absent');
       check(!renderedText(page).includes('DSH subagents first'), 'No channel priority settings');
       if (layout) {
-        if (presetPreview) {
+        if (unified) {
+          const region = get('.dtr-exposure', page);
+          get('summary', region).click();
+          await until(() => region.querySelector('.dtr-tool-item'), 'unified tool list');
+          const first = get('.dtr-tool-item', region);
+          const picker = get<HTMLButtonElement>('[role=combobox]', first);
+          check(!picker.disabled, 'Editing global preferences does not depend on the selected engine');
+          if (catalog) {
+            const confirm = button('同时应用到 AGY 总控', region);
+            await until(() => !confirm.disabled, 'old preferences require a successful preview');
+            equal(fixture.writes, [], 'preview cannot migrate preferences');
+            confirm.click();
+          } else {
+            check(first.textContent?.includes('按需'), 'Use the published AGY policy instead of the DSH host row');
+            await choose(button('展示状态', region), '直接');
+            await choose(button('使用情况', region), '未调用');
+            equal([...region.querySelectorAll('.dtr-tool-name')].map(el => el.textContent), ['local_agent_cancel'], 'independent status and usage filters');
+            await choose(button('使用情况', region), '全部使用情况');
+            await choose(button('展示状态', region), '全部状态');
+            await choose(get('[role=combobox]', get('.dtr-tool-item', region)), '始终直接');
+            await until(() => region.textContent?.includes('已压缩描述'), 'AGY budget preview');
+            button('DSH 原生预览', region).click();
+            await until(() => region.textContent?.includes('预计直接'), 'native projection');
+            button('AGY 预览', region).click();
+            await until(() => region.textContent?.includes('已压缩描述'), 'AGY projection');
+            button('当前会话', region).click();
+          }
+          await until(() => !button(t('save'), page).disabled, 'unified draft can save');
+          equal(fixture.writes, [], 'No early writes');
+          button(t('save'), page).click();
+          await until(() => fixture.writes.length === 1, 'unified draft saved');
+          equal(fixture.saved().toolExposure, { mode: 'adaptive', scope: 'coordinators', overrides: { mcp__docs__inspect: 'direct' } },
+            'One config shared by both coordinator engines');
+          equal(fixture.sessionWrites, [], 'No session preset change');
+          equal(agy.writes, [], 'No regular AGY configuration change');
+          region.scrollIntoView({ block: 'start' });
+          steps.push('Global edit, opt-in, independent filters and engine preview verified.');
+        } else if (toolsPreview) {
+          fixture.updateSession(coordinatorPreset, false);
+          const region = get('.dtr-exposure', page);
+          get('summary', region).click();
+          await until(() => region.textContent?.includes('50.0%'), 'tool usage summary');
+          get('.dtr-tool-name', region).click();
+          await until(() => region.querySelector('.dtr-tool-record'), 'recent call history');
+          await checkToolSorting(region, scenario === 'tools-mobile-preview');
+          equal(fixture.writes, [], 'Sorting does not write preferences');
+          get('.dtr-exposure-report', region).scrollIntoView({ block: 'start' });
+          for (const box of [region, get('.dtr-exposure-tools', region), get('.dtr-tool-item', region)])
+            check(box.scrollWidth <= box.clientWidth + 1, 'Tool details overflow the available width');
+          steps.push('Tool sorting, filter retention, history and responsive layout verified.');
+        } else if (presetPreview) {
           await previewDefaultPreset(fixture, page, scenario === 'work-style-mobile-preview');
           steps.push('New-session default mode preview using the fixture preset registry.');
         } else if (accounts && first) {
@@ -953,18 +1139,6 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
 
 async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: ReturnType<typeof accountService>) {
   const { t } = fixture;
-  async function choose(trigger: HTMLElement, label: string, inspect?: (labels: string[]) => void) {
-    check(trigger.isConnected && !trigger.matches(':disabled'), 'Unavailable picker for ' + label + ': ' + trigger.outerHTML.slice(0,280));
-    trigger.focus();
-    press(trigger, 'Enter');
-    await until(() => document.querySelector('[role=option]'), 'keyboard opens choices for ' + label + ': ' + trigger.outerHTML.slice(0,280));
-    const rows = Array.from(document.querySelectorAll<HTMLElement>('[role=option]'));
-    const names = rows.map(option => renderedText(get('.oct-sel-option-label', option)));
-    inspect?.(names);
-    equal(names.filter(name => name === label).length, 1, 'One matching choice for ' + label);
-    rows[names.indexOf(label)]!.click();
-    await until(() => !document.querySelector('[role=option]'), 'choice committed');
-  }
   button(t('octopusLaunchRouting'), page).click();
   const main = fixture.mount('account-workbench', 'main');
   await until(() => main.querySelector('.oct-sim-notice'), 'real saved-only simulator mounted');

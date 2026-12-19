@@ -22,7 +22,7 @@ import {
 } from '../acp/turn-outcome.ts'
 import { mapContextUsage } from '../acp/usage.ts'
 import { callUsageToTokenUsage, TranscriptUsageTailer } from '../acp/transcript-usage.ts'
-import { stepToolSchemas, type McpToolView } from '../../../../core/agy-mcp-step.ts'
+import { stepToolSchemas, type CoordinatorBridgePlan, type McpToolView } from '../../../../core/agy-mcp-step.ts'
 import { defaultEffort, effortLabel } from '../../../../core/agy-effort.ts'
 import {
   AccountVerificationError,
@@ -85,6 +85,8 @@ export interface AcpAdapterDeps {
   // Preflight must use the same policy and schema budget as the live bridge.
   prepareMcpDeclarations: (tools: readonly { name: string; description: string; inputSchema: Record<string, unknown> }[],
     policy: EffectiveMcpToolPolicy) => void
+  planCoordinator?: (key: string, tools: readonly ToolSchema[]) => CoordinatorBridgePlan
+  onCatalogAccepted?: (key: string, signature: string, names: string[], text: string) => void
   hasMcpBridge?: (key: string) => boolean
   pool: AcpSessionPool
   runs: AcpRunStore
@@ -253,7 +255,8 @@ export class AcpAdapter extends LlmAdapter {
     const initialPolicy = this.deps.pool.policy(sessionKey)
     const cwd = initialPolicy.workspaceRoot
     const coordinator = Boolean(initialPolicy.coordinator)
-    const mcpPolicy = this.deps.getMcpPolicy(sessionKey)
+    let mcpPolicy = this.deps.getMcpPolicy(sessionKey)
+    let bridgePlan: CoordinatorBridgePlan | undefined
     if (Boolean(mcpPolicy.coordinatorTool) !== coordinator) throw new SessionPolicyChangedError()
     const requestedModel = options.model || cfg.defaultModel || ''
     const hasMirrorTool = Boolean(options.tools?.some((t) => t.name === MIRROR_TOOL_NAME))
@@ -278,7 +281,10 @@ export class AcpAdapter extends LlmAdapter {
       if (missing.length) {
         throw acpError(`AGY 总控缺少 DSH 必要工具 ${missing.join(', ')}，无法派单或读取结果。`, 'ACP_COORDINATOR_MCP')
       }
-      if (!session) {
+      if (!session && this.deps.planCoordinator) {
+        bridgePlan = this.deps.planCoordinator(sessionKey, tools)
+        mcpPolicy = bridgePlan.policy
+      } else if (!session) {
         const schemas = tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters }))
         this.deps.prepareMcpDeclarations(schemas, mcpPolicy)
       }
@@ -393,6 +399,7 @@ export class AcpAdapter extends LlmAdapter {
             checkReplacementModel: true,
             effort: options.reasoningEffort,
             listMcpTools,
+            ...(bridgePlan && { bridgePlan }),
             compactionId,
           },
         ))
@@ -475,6 +482,7 @@ export class AcpAdapter extends LlmAdapter {
       this.deps.pool.notifyStatusChange()
       let replacementGuidance: string[] | undefined
       let lazyToolCatalog: string | null = null
+      let lazyNames: string[] = []
       let coordinatorTools: Set<string> | undefined
       if (session.hasMcpServers) {
         const sessionHostTools = listMcpTools()
@@ -488,6 +496,7 @@ export class AcpAdapter extends LlmAdapter {
             resolveToolExposure(t.name, mcpPolicy).mode === 'lazy',
         )
         lazyToolCatalog = buildLazyToolCatalogGuidance(lazyTools, undefined, mcpPolicy)
+        lazyNames = lazyTools.map(t => t.name)
       }
       const promptMessages = coordinatorTools ? coordinatorPromptMessages(messages, coordinatorTools) : messages
       const baseBlocks = await buildPromptBlocksWithAttachments(promptMessages, created, undefined, session.promptCapabilities, this.deps.readImage, options.signal, this.deps.readFileStream)
@@ -535,7 +544,9 @@ export class AcpAdapter extends LlmAdapter {
       if (session.currentMode !== targetMode) throw new Error(`Antigravity did not accept permission mode ${targetMode}`)
       // The bridge or step can be withdrawn during option sync or attachment I/O.
       checkCoordinator(session)
-      const launch = { client, session, policy, targetModel, targetMode }
+      const launch = { client, session, policy, targetModel, targetMode,
+        ...(bridgePlan && { catalog: { signature: bridgePlan.signature, names: lazyNames, text: lazyToolCatalog ?? '' } }),
+      }
       const { rec, turn } = this.startRecording(launch, promptBlocks, driveMode, options.signal, pendingSystemHash,
         !crashRetried && !cfg.mcpBridge, pendingSystemText, pendingSystemSectionHashes)
       if (recovered) rec.recoveredShellCommand = recovered.command
@@ -725,6 +736,10 @@ export class AcpAdapter extends LlmAdapter {
           }
           if (pendingSystemHash) {
             this.deps.pool.recordAppliedSystemHash(session, pendingSystemHash, pendingSystemText, pendingSystemSectionHashes)
+            if (launch.catalog && !cancelled && this.deps.pool.owns(session)) {
+              const { signature, names, text } = launch.catalog
+              this.deps.onCatalogAccepted?.(sessionKey, signature, names, text)
+            }
           }
           if (reason.kind === 'stop') this.deps.pool.reportAccountSuccess(session.accountId, targetModel)
           this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: !cancelled })
@@ -1503,6 +1518,7 @@ interface DriveRecordingMode {
 }
 
 interface PromptSession {
+  readonly catalog?: { signature: string; names: string[]; text: string }
   readonly client: AcpClient
   readonly session: ManagedAcpSession
   readonly policy: ReturnType<AcpSessionPool['policy']>

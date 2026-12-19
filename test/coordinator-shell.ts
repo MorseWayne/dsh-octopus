@@ -19,6 +19,8 @@ export async function shellFixture(t: TestContext) {
     remote: false,
   };
   const presets = {
+    composedPreset: () => COORDINATOR_PRESET,
+    presetForSession: () => COORDINATOR_PRESET,
     serviceFor: (_agent: Agent, name: string) => name === 'planMode' && state.plan ? { get: () => state.plan } : undefined,
   };
   ctx.provide('agentPresets', presets);

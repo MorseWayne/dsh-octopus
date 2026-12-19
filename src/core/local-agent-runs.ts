@@ -116,6 +116,7 @@ export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
 }
 
 export interface LocalAgentPreviewSelection {
+  sharedHostTools?: string[];
   workspaceOperations?: readonly WorkspaceRequirement[];
   agent: string;
   agentLabel: string;

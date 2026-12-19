@@ -52,6 +52,7 @@ export interface McpBridgeStats {
 }
 
 export interface ReverseMcpBridgeOptions {
+  onPublished?: (declarations: ReturnType<typeof prepareMcpDeclarations>) => void
   listTools: () => BridgeToolSchema[] | Promise<BridgeToolSchema[]>
   callTool: (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<BridgeToolResult>
   blockedTools?: readonly string[]
@@ -139,7 +140,7 @@ const gatewayTools = (coordinator: boolean): readonly NormalizedBridgeTool[] => 
   {
     name: DSH_DISCOVER_TOOLS_NAME,
     description: coordinator
-      ? 'Inspect descriptions and full JSON inputSchema for any bridged dsh-tools tool, direct (local_agent_*, read, glob, grep) or on-demand via dsh_call_tool. Pass names, search by query, or omit both to list.'
+      ? 'Inspect descriptions and full JSON inputSchema for any bridged dsh-tools tool, direct or on-demand via dsh_call_tool. Pass names, search by query, or omit both to list.'
       : 'Inspect full descriptions and JSON input schemas for on-demand DSH host tools before calling them via dsh_call_tool. Pass exact tool names to fetch full schemas, or pass a keyword query (or omit both) to search/list available on-demand tools.',
     inputSchema: {
       type: 'object',
@@ -202,6 +203,18 @@ function partitionMcpTools(
   return { eager, lazy }
 }
 
+export class SchemaBudgetExceeded extends Error {
+  readonly originalBytes: number
+  readonly bytes: number
+  readonly limit: number
+  constructor(originalBytes: number, bytes: number, limit: number) {
+    super(`AGY 总控 MCP 工具声明压缩后仍超出预算 (${originalBytes} -> ${bytes} bytes, limit ${limit}). 请精简工具 schema。`)
+    this.originalBytes = originalBytes
+    this.bytes = bytes
+    this.limit = limit
+  }
+}
+
 // Preflight and tools/list must count the same declarations, including the synthetic gateways.
 export function prepareMcpDeclarations(
   tools: readonly BridgeToolSchema[],
@@ -213,7 +226,7 @@ export function prepareMcpDeclarations(
   const exposed = lazy.length ? [...eager, ...gatewayTools(Boolean(policy?.coordinatorTool))] : eager
   const budgeted = compactToolsForAgyBudget(exposed, maxBytes)
   if (policy?.coordinatorTool && maxBytes > 0 && budgeted.finalEstimatedBytes > maxBytes) {
-    throw new Error(`AGY 总控 MCP 工具声明压缩后仍超出预算 (${budgeted.originalEstimatedBytes} -> ${budgeted.finalEstimatedBytes} bytes, limit ${maxBytes}). 请精简工具 schema。`)
+    throw new SchemaBudgetExceeded(budgeted.originalEstimatedBytes, budgeted.finalEstimatedBytes, maxBytes)
   }
   return { eager, lazy, budgeted }
 }
@@ -504,7 +517,11 @@ export class ReverseMcpBridge {
     if (res.destroyed) ac.abort()
 
     try {
-      const result = await this.dispatchRpc(method, params, ac.signal)
+      const result = await this.dispatchRpc(method, params, ac.signal, declarations => {
+        res.once('finish', () => {
+          try { this.opts.onPublished?.(declarations) } catch { /* Reporting never changes the MCP response. */ }
+        })
+      })
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ jsonrpc: '2.0', id, result }))
     } catch (err) {
@@ -519,6 +536,7 @@ export class ReverseMcpBridge {
     method: string,
     params: Record<string, unknown>,
     signal: AbortSignal,
+    onList?: ReverseMcpBridgeOptions['onPublished'],
   ): Promise<unknown> {
     if (method === 'initialize') {
       return {
@@ -536,7 +554,9 @@ export class ReverseMcpBridge {
     if (method === 'tools/list') {
       this.publishedHistoryMode = undefined
       const tools = await this.opts.listTools()
-      const { lazy, budgeted } = prepareMcpDeclarations(tools, this.readPolicy(), this.maxEstimatedSchemaBytes, this.blocked)
+      const declarations = prepareMcpDeclarations(tools, this.readPolicy(), this.maxEstimatedSchemaBytes, this.blocked)
+      const { lazy, budgeted } = declarations
+      onList?.(declarations)
       this.publishedHistoryMode = budgeted.finalEstimatedBytes > this.maxEstimatedSchemaBytes ? undefined
         : budgeted.tools.some(t => t.name === READ_HISTORY_TOOL_NAME) ? 'eager'
         : lazy.some(t => t.name === READ_HISTORY_TOOL_NAME) && budgeted.tools.some(t => t.name === DSH_CALL_TOOL_NAME) ? 'lazy'

@@ -1,3 +1,4 @@
+import { HOST_TOOL_NAME_RE } from './host-tool-policy.ts';
 import { SCENARIO_GROUPS, scenarioRule, type ScenarioRouteRule, type EffortProfile, type RouteEndpoint } from './scenario-routing.ts';
 import { BUILTINS, BUILTIN_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, isBuiltinId } from './categories.ts';
 import type { BuiltinId } from './categories.ts';
@@ -42,8 +43,16 @@ export function candidateSelected(pool: readonly CandidatePoolEntry[] | undefine
     && (row.effort === undefined || row.effort === candidate.effort));
 }
 export interface SmartPolicy { mode: 'best-effort' }
+export interface ToolExposureConfig {
+  mode: 'adaptive' | 'native';
+  /** Existing overrides without scope are native-only until the user opts in. */
+  scope?: 'coordinators';
+  overrides?: Record<string, 'direct' | 'deferred'>;
+}
 export interface RoutingConfig {
   version: 3;
+  /** Missing in older profiles. Presentation only, outside the dispatch policy digest. */
+  toolExposure?: ToolExposureConfig;
   scenarioRoutes?: Record<string, ScenarioRouteRule>;
   effortProfile?: EffortProfile;
   /** Automatic selection for categories following the default. */
@@ -195,9 +204,27 @@ export function createDefaultRoutingConfig(): RoutingConfig {
 
 /** Defaults fill omitted top-level values only; present invalid data is never reset. */
 export function parseRoutingConfig(input: unknown): ParsedRoutingConfig {
-  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart', 'localAgents', 'scenarioRoutes', 'effortProfile']);
+  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart', 'localAgents', 'scenarioRoutes', 'effortProfile', 'toolExposure']);
   if (source.version !== 3) fail('routing.version', 'must be 3');
   const result: ParsedRoutingConfig = baseConfig({});
+  if (source.toolExposure !== undefined) {
+    const { mode, scope, overrides } = record(source.toolExposure, 'routing.toolExposure', ['mode', 'scope', 'overrides']);
+    if (scope !== undefined && scope !== 'coordinators') fail('routing.toolExposure.scope', 'expected coordinators');
+    if (mode !== 'adaptive' && mode !== 'native') fail('routing.toolExposure.mode', 'expected adaptive or native');
+    result.toolExposure = { mode, ...(scope && { scope }) };
+    if (overrides !== undefined) {
+      const path = 'routing.toolExposure.overrides';
+      const input = record(overrides, path);
+      const entries: NonNullable<ToolExposureConfig['overrides']> = {};
+      for (const name of Object.keys(input).sort()) {
+        const value = input[name];
+        if (!HOST_TOOL_NAME_RE.test(name) || (value !== 'direct' && value !== 'deferred'))
+          fail(path, 'expected exact tool names mapped to direct or deferred');
+        entries[name] = value;
+      }
+      if (Object.keys(entries).length) result.toolExposure.overrides = entries;
+    }
+  }
   const parsePriority = (v: unknown, path: string): ReviewedPolicy['priority'] =>
     v === 'balanced' || v === 'quality' || v === 'cost' || v === 'speed' ? v : fail(path, 'invalid priority');
   if (source.candidatePool !== undefined) result.candidatePool = parseCandidatePool(source.candidatePool);

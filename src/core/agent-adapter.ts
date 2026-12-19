@@ -106,6 +106,8 @@ export type LegacyBuiltinRunEvidence = {
 };
 
 export type LocalAgentRunEvidence = LegacyBuiltinRunEvidence & {
+  /** Host tools granted at turn startup, excluding bridge control endpoints. */
+  sharedHostTools?: string[];
   writeBoundary: 'read-only' | 'worktree' | 'workspace-write';
   approvalPolicy: DelegatedApprovalPolicy;
   accountId?: string;

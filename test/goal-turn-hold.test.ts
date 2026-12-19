@@ -10,6 +10,7 @@ import { createDefaultHostCapabilitiesConfig, resolvePermittedBridgeToolNames } 
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
+import * as coordinatorPreset from '../src/adapter/dsh/coordinator-preset.ts';
 import { installGoalTurnHold } from '../src/adapter/dsh/goal-turn-hold.ts';
 import { NativeHarness, text } from './helpers.ts';
 
@@ -69,6 +70,7 @@ async function setupRouter(t: TestContext, opts: { coordinator?: boolean; goalSt
   await router.start();
   t.after(() => router.stop());
   const owner = await h.lead('owner');
+  if (opts.coordinator) await owner.ctx.plugin(coordinatorPreset);
   return { h, ctx, router, owner, gates, goalBox };
 }
 
@@ -97,11 +99,7 @@ test('ordinary chat yields immediately to idle so user can interject while backg
   });
   await h.drive(owner, 'please review');
   assert.equal(owner.status, 'idle', 'main session must return to idle immediately after delegating');
-  await new Promise<void>(resolve => {
-    const check = () => (gates.has('bg-task-1') ? resolve() : setTimeout(check, 5));
-    check();
-  });
-  assert.equal(gates.has('bg-task-1'), true);
+  await t.waitFor(() => assert.ok(gates.has('bg-task-1')));
 
   // User freely interjects while the background run is still running!
   await h.drive(owner, 'quick side question');
@@ -154,10 +152,7 @@ test('Goal mode holds agent/turn-stopping while background runs are live, contin
   owner.followup(userMsg('start goal'));
 
   // Wait until background task is running and turn is being held in running state.
-  await new Promise<void>(resolve => {
-    const check = () => (gates.has('goal-bg-task') && h.requests(owner).length >= 2 ? resolve() : setTimeout(check, 10));
-    check();
-  });
+  await t.waitFor(() => assert.ok(gates.has('goal-bg-task') && h.requests(owner).length >= 2));
   await new Promise(r => setTimeout(r, 80));
   assert.equal(owner.status, 'running', 'Goal turn boundary should stay held while background work runs');
   assert.equal(goalRoundSteers, 0, 'Goal round driver must NOT fire while held');

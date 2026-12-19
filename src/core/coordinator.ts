@@ -1,3 +1,6 @@
+import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from './agy-types.ts';
+import { HOST_TOOL_NAME_RE, SHOW_TOOLS_NAME, isMnemonReadOnlyTool, isNativeControlTool, isPresetHostTool } from './host-tool-policy.ts';
+
 /** Public capabilities and canonical prompt constants of an Octopus Coordinator. */
 export const COORDINATOR_PRESET = 'octopus-coordinator';
 
@@ -9,17 +12,52 @@ export const COORDINATOR_ASYNC_GUIDANCE =
   'completion and stall notices arrive automatically and resume the session. ' +
   'Prioritize user input and handle notices. For confirmation use the normal question flow and yield.';
 
-const allowed = new Set([
-  'local_agent_delegate', 'local_agent_result', 'local_agent_status', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief',
-  'bash', 'pwsh', 'read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'skill', 'ask_user_question', 'todo_write', 'exit_plan_mode', 'present',
-  'web_search', 'web_fetch', 'create_goal', 'get_goal', 'update_goal',
-  'timeline_tree', 'timeline_tasks', 'timeline_read', 'timeline_reply', 'timeline_pull',
-  'mnemon_recall', 'mnemon_document_search', 'mnemon_document_manage', 'mnemon_document_create',
-  'mnemon_runtime_memory', 'mnemon_view_route', 'mnemon_view_action',
-]);
+export const COORDINATOR_DENIED_INHERITED_TOOLS = [
+  // Legacy editor alias not part of standard DSH file tools
+  'str_replace_editor', 'local_terminal', 'run_command', 'call_mcp_tool', 'dsh_call_tool', 'dsh_discover_tools',
+  'plugin_manager', 'create_skill', 'create_worktree', 'working_directory', 'change_host',
+  // Native subagents, subagent control, workflows, and ralph
+  'subagent', 'subagent_fork', 'list_subagent_models',
+  'list_agents', 'wait_agent', 'send_message', 'interrupt_agent',
+  'workflow', 'ralph',
+  // Background jobs
+  'job_output', 'job_list', 'job_kill',
+  // Interactive PTY terminals and user terminal panel
+  'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
+  'user_terminal_list', 'user_terminal_read',
+  // Computer use
+  'cua', 'cua_run_code',
+  // Session query and control
+  'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
+  'session_send_message',
+  // Schedules, shared agent teams, worktree tools, exec hosts, MCP resources, and cordis inspect
+  'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
+  'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
+  'enter_worktree', 'exit_worktree', 'list_host', 'cordis_inspect', 'load_workspace_dependencies',
+  'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
+] as const;
+
+// DSH restrict() masks inherited registrations only. Apply the same role boundary
+// to agent-owned entries, future members of control families and direct dispatch.
+const denied = new Set<string>([...COORDINATOR_DENIED_INHERITED_TOOLS,
+  MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME, SHOW_TOOLS_NAME, 'ask_coordinator']);
+const controlPrefixes = ['terminal_', 'user_terminal_', 'job_', 'schedule_', 'session_', 'cua_', 'ops_'];
 
 export function isCoordinatorTool(name: string): boolean {
-  return allowed.has(name);
+  return HOST_TOOL_NAME_RE.test(name) && !denied.has(name) && !isNativeControlTool(name)
+    && !controlPrefixes.some(prefix => name.startsWith(prefix));
+}
+
+// Plan mode has a narrower contract. Local task operations additionally check
+// the requested action and write boundary at their own dispatch sites.
+const planningTools = new Set([
+  'local_agent_delegate', 'local_agent_result', 'local_agent_status', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief',
+  'read', 'glob', 'grep', 'ask_user_question', 'todo_write', 'exit_plan_mode', 'present', 'web_search', 'get_goal',
+  'timeline_tree', 'timeline_tasks', 'timeline_read', MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME,
+]);
+
+export function isCoordinatorPlanningTool(name: string): boolean {
+  return planningTools.has(name) || isMnemonReadOnlyTool(name) || isPresetHostTool(name);
 }
 
 export const WORKTREE_REVIEW_GUIDANCE =

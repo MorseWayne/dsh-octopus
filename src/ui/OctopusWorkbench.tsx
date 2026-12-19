@@ -549,6 +549,12 @@ export function TaskForm({
           <p>
             {executionLabel(selection.writeBoundary, t)} · {executionLabel(selection.approvalPolicy, t)}
           </p>
+          {selection.sharedHostTools && (
+            <details>
+              <summary>{zh ? '预计共享的宿主工具' : 'Expected host tools'} · {selection.sharedHostTools.length}</summary>
+              <p style={{ overflowWrap: 'anywhere' }}>{selection.sharedHostTools.join(', ') || (zh ? '无' : 'None')}</p>
+            </details>
+          )}
           {selection.explanation.excluded.length > 0 && (
             <ul>
               {selection.explanation.excluded.map((e, i) => (

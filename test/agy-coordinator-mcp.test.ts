@@ -15,6 +15,7 @@ import {
 import { MIRROR_TOOL_NAME, PROVIDER_ID, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../src/core/agy-types.ts'
 import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts'
 import { prepareMcpDeclarations, ReverseMcpBridge, type BridgeToolResult } from '../src/adapter/engines/agy/mcp/server.ts'
+import { planCoordinatorBridge } from '../src/adapter/engines/agy/mcp/display.ts'
 import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts'
 import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
 import { buildMidTurnPromptBlock, buildPromptBlocks } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
@@ -35,7 +36,7 @@ const coordinatorEager = [...local, 'read', 'glob', 'grep']
 const coordinatorEdits = ['write', 'edit', 'apply_patch']
 const coordinatorLazy = [...shells, ...coordinatorEdits]
 const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command',
-  'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'unknown_plugin']
+  'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'terminal_run', 'octopus_show_tools']
 const standard = resolveEffectiveMcpToolPolicy({
   replace: { subagents: 'native', shell_jobs: 'replace' },
   overrides: { local_agent_delegate: 'off', local_agent_worktree: 'lazy', unknown_plugin: 'eager', run_code: 'eager' },
@@ -162,11 +163,11 @@ test('coordinator discovery lists and searches live direct and on-demand schemas
   const discover = async (args = {}) => JSON.parse(text(await call(bridge, 'dsh_discover_tools', args)))
   const listing = await discover()
   assert.equal(listing.totalEager, 2)
-  assert.equal(listing.totalOnDemand, 1)
-  assert.equal(listing.matched, 3)
-  for (const tool of tools.slice(0, 3)) {
+  assert.equal(listing.totalOnDemand, 2)
+  assert.equal(listing.matched, 4)
+  for (const tool of tools) {
     const entry = listing.tools.find((t: { name: string }) => t.name === tool.name)
-    const lazy = tool.name === 'web_search'
+    const lazy = tool.name === 'web_search' || tool.name === 'unknown_plugin'
     assert.equal(entry.mode, lazy ? 'on-demand' : 'eager')
     assert.equal(entry.invokeVia, `mcp_dsh-tools_${lazy ? 'dsh_call_tool' : tool.name}`)
     assert.equal(entry.description, tool.description)
@@ -175,7 +176,7 @@ test('coordinator discovery lists and searches live direct and on-demand schemas
     assert.deepEqual((await discover({ query })).tools, [entry])
     assert.deepEqual((await discover({ names: [tool.name] })).tools, [entry])
   }
-  assert.deepEqual((await discover({ query: 'unknown_plugin' })).tools, [])
+  assert.deepEqual((await discover({ query: 'terminal_run' })).tools, [])
 })
 
 test('broad coordinator discovery summarizes both modes and caps explicit schema requests', async () => {
@@ -374,7 +375,7 @@ test('result and worktree pages retain UTF-8 and continuation fields without nat
 })
 
 // Stop exactly at the adapter's ACP launch boundary. No process, account or model is used.
-function fixture({ root = true, enabled = true, connected = true, live = true, revokeAtSync = false } = {}) {
+function fixture({ root = true, enabled = true, connected = true, live = true, revokeAtSync = false, unified = false } = {}) {
   const cfg = resolveConfig({ mcpBridge: enabled })
   const session = { hasMcpServers: connected, currentMode: 'auto', currentModel: 'fixture',
     configOptions: [{ id: 'mode', options: [{ value: 'auto' }] }] }
@@ -382,6 +383,8 @@ function fixture({ root = true, enabled = true, connected = true, live = true, r
   const adapter = new AcpAdapter({
     getMcpPolicy: () => sessionMcpPolicy(resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools), root),
     prepareMcpDeclarations,
+    ...(unified && { planCoordinator: (_key, tools) => planCoordinatorBridge(tools,
+      { plugin_query: 'direct', local_agent_worktree: 'deferred' }) }),
     getConfig: () => cfg, runs: new AcpRunStore(), hasMcpBridge: () => live,
     pool: {
       policy: () => ({ coordinator: root, preset: 'auto', mode: 'danger-full-access', workspaceRoot: process.cwd() }),
@@ -687,4 +690,14 @@ test('engine passes the live structured agent to the injected selector and inval
   assert.ok(!engine.pool.policy('root').coordinator)
   assert.deepEqual(await list(0), [])
   assert.ok((await list(1)).includes('bash'))
+})
+
+
+test('coordinator prompt, preflight and publication use the same custom display policy', async () => {
+  const { run, stop, trace } = fixture({ unified: true })
+  await assert.rejects(run([...all, schema('plugin_query'), schema('plugin_other')]), stop)
+  assert.ok(trace.tools.includes('plugin_query') && trace.tools.includes('local_agent_worktree'))
+  assert.match(trace.prompt, /local_agent_worktree/)
+  assert.match(trace.prompt, /plugin_other/)
+  assert.doesNotMatch(trace.prompt, /plugin_query/)
 })

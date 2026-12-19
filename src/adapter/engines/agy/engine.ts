@@ -30,6 +30,9 @@ import {
 } from '../../../core/agy-types.ts'
 import { scopedToolView } from '../../../core/agy-mcp-step.ts'
 import { prepareMcpDeclarations, ReverseMcpBridge } from './mcp/server.ts'
+import type { BridgeDisplay } from '../../../core/lazy-tool-policy.ts'
+import type { ToolExposureConfig } from '../../../core/routing-policy.ts'
+import { bridgeSummary, declarationSignature, planCoordinatorBridge } from './mcp/display.ts'
 import { sessionMcpPolicy } from './mcp/session-policy.ts'
 import { AcpAdapter, resolveAutoReviewRedirectOptions } from './provider/adapter.ts'
 import { createShellReceiptRecovery } from './provider/continuation.ts'
@@ -84,6 +87,8 @@ function existingOwner(ctx: Context): AgyOwnershipConflict | undefined {
 }
 
 interface AgyEngineOptions {
+  coordinatorPreferences?: (agent: SessionAgent) => NonNullable<ToolExposureConfig['overrides']>
+  onPublished?: (agent: SessionAgent, display: BridgeDisplay) => void
   confinement?: AgentConfinement
   prepareDefaultStorageDir?: (targetStorageDir: string) => void
   isCoordinator?: (agent: SessionAgent) => boolean
@@ -146,7 +151,7 @@ function pendingLoginEnv(pendingId: string, homeDir: string, proxyUrl?: string):
 }
 
 function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storageDir?: string, stateDir?: string,
-  { isCoordinator, inheritHostConfig, confinement }: AgyEngineOptions = {}) {
+  { isCoordinator, inheritHostConfig, confinement, coordinatorPreferences, onPublished }: AgyEngineOptions = {}) {
   const storeOptions = (file: string) => ({ log, ...(storageDir ? { filePath: join(storageDir, file) } : {}) })
   const baseCfg = resolveConfig(entryConfig)
   const log = (msg: string): void => {
@@ -195,6 +200,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   let toolRevision = 0
   let bridgeTools: DshToolsServiceLike | undefined
   const bridges = new Map<string, ReverseMcpBridge>()
+  const publications = new Map<string, { owner: SessionAgent; signature: string; display: BridgeDisplay }>()
   let archivedBridgeCalls = 0
   let archivedBridgeFailures = 0
   let lastBridgeToolName: string | null = null
@@ -204,6 +210,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   function releaseBridge(key: string) {
     const bridge = bridges.get(key)
     bridges.delete(key)
+    publications.delete(key)
     if (bridge) {
       const stats = bridge.getStats()
       archivedBridgeCalls += stats.totalCalls
@@ -442,6 +449,15 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     accountProvider: multiAccountPool,
     sessionIndex,
     ...permissions,
+    onPermission(req, key, signal, policy, opts) {
+      const active = policy.coordinator && opts?.hasReverseMcpBridge && cfg.mcpBridge && bridges.get(key)?.isRunning
+        ? runs.getActiveForOwner(key) : undefined
+      if (active?.delegatesMcp && pool.activeSignal(key)) {
+        const coordinatorTools = new Set(active.listMcpTools?.().map(tool => tool.name))
+        return permissions.onPermission(req, key, signal, policy, { ...opts, coordinatorTools })
+      }
+      return permissions.onPermission(req, key, signal, policy, opts)
+    },
     isMcpBridgeActive: () => bridges.size > 0,
     getMcpBridgeSnapshot: collectMcpBridgeSnapshot,
     getMcpToolCatalog: collectMcpToolCatalog,
@@ -510,8 +526,20 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
         if (active) return pool.activeSignal(key) ? active.listMcpTools?.() ?? [] : []
         return opts?.listMcpTools?.() ?? []
       }
+      // Keep the rendering choice fixed for this connection. Authority and tool
+      // identities still come from the live, active DSH step on every call.
+      const pinned = coordinator ? opts?.bridgePlan?.policy : undefined
       const bridge = new ReverseMcpBridge({
-        toolPolicy: () => getMcpPolicy(key),
+        toolPolicy: () => pinned ?? getMcpPolicy(key),
+        onPublished: declarations => {
+          if (!pinned || bridges.get(key) !== bridge || permissions.agent(key) !== owner ||
+              !declarations.eager.some(t => t.name === 'local_agent_delegate')) return
+          const signature = declarationSignature(declarations)
+          const display = { ...bridgeSummary(declarations, pinned), time: Date.now() }
+          const previous = publications.get(key)
+          publications.set(key, { owner, signature, display })
+          if (previous?.signature !== signature) onPublished?.(owner, display)
+        },
         listTools: () => sessionTools().map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
         callTool: async (name, args, signal) => {
           const turn = authority()
@@ -613,6 +641,16 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   })
   const adapter = new AcpAdapter({
     getMcpPolicy,
+    planCoordinator: (key, tools) => planCoordinatorBridge(tools, coordinatorPreferences?.(permissions.agent(key))),
+    onCatalogAccepted(key, signature, names, text) {
+      // A lazy-only change uses the normal system prompt update. Never infer
+      // delivery of the direct schemas from a successful prompt.
+      const current = publications.get(key)
+      if (!current || current.signature !== signature ||
+        JSON.stringify(current.display.deferred) === JSON.stringify(names)) return
+      current.display = { ...current.display, deferred: names, catalogBytes: Buffer.byteLength(text), time: Date.now() }
+      try { onPublished?.(current.owner, current.display) } catch { /* Observational only. */ }
+    },
     recoverShellReceipt: shellRecovery.claim,
     prepareMcpDeclarations,
     hasMcpBridge: key => Boolean(cfg.mcpBridge && bridges.get(key)?.isRunning),
@@ -620,10 +658,15 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
       const tools = bridgeTools
       const owner = permissions.agent(key)
       const revision = toolRevision
+      // Do not let a replacement with the same name inherit this step's approval.
+      const captured = !codeMode && tools && getMcpPolicy(key).coordinatorTool
+        ? new Map(declared.map(({ name }) => [name, tools.get(name, owner)])) : undefined
       return scopedToolView(declared, codeMode, name => {
         if (!tools || bridgeTools !== tools || permissions.agent(key) !== owner) return false
         // The PTC root exposes only run_code. Its SDK snapshot expires when registrations change.
-        return (!codeMode || revision === toolRevision) && Boolean(tools.get(name, owner))
+        if (codeMode && revision !== toolRevision) return false
+        const live = tools.get(name, owner)
+        return !!live && (!captured || captured.get(name) === live)
       })
     },
     get readImage() { return readImage },
@@ -952,6 +995,10 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     }
   })
   return { pool, accounts: multiAccountPool, usageStore, accountStore, delegation,
+    publication(owner: SessionAgent) {
+      const published = publications.get(owner.session.id)
+      return published?.owner === owner ? published : undefined
+    },
     getConfig: () => cfg, resolveBin: () => resolveAgyBin(cfg.agyBin),
     // File-credential preflight still needs the host sandbox even with injected confinement.
     canConfine: () => Boolean(delegation && ctx.get('sandbox') && ctx.get('sandboxPolicy') &&

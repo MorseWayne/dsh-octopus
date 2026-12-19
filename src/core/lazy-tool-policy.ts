@@ -1,3 +1,4 @@
+import type { ToolExposureConfig } from './routing-policy.ts'
 import {
   classifyDshTool,
   DSH_CALL_TOOL_NAME,
@@ -114,4 +115,135 @@ export function formatLazyToolSummary(tool: LazyCatalogToolEntry): { name: strin
     group: classifyDshTool(tool.name).label,
     summary: firstLineSummary(tool.description ?? '', 140),
   }
+}
+
+/** Soft budget for independently adjustable declarations. */
+export const COORDINATOR_SCHEMA_BUDGET = 16 * 1024
+
+export const EXPOSURE_REASONS = ['adaptive', 'native', 'standard', 'agy', 'plan', 'legacy', 'unsupported', 'catalog', 'within-budget', 'protected'] as const
+export type ExposureReason = typeof EXPOSURE_REASONS[number]
+export const EXPOSURE_STATES = ['direct', 'shared', 'host', 'activated', 'deferred'] as const
+export type ExposureState = typeof EXPOSURE_STATES[number]
+export interface ExposureReport {
+  reason: ExposureReason
+  originalBytes: number
+  visibleBytes: number
+  selectorBytes?: number
+  tools: ExposureTool[]
+  /** Additional global preferences, never execution authority. */
+  catalog?: ExposureTool[]
+  agy?: BridgeDisplay
+  published?: BridgeDisplay
+  pending?: boolean
+  ready?: boolean
+  model?: string
+  engine?: 'native' | 'agy'
+  agyDefaultDirect?: string[]
+  history?: ExposureHistory
+  lastNative?: { names: string[]; time: number }
+}
+
+export interface BridgeDisplay {
+  direct: string[]
+  deferred: string[]
+  gateways: string[]
+  originalBytes: number
+  estimatedBytes: number
+  budget: number
+  catalogBytes: number
+  compressed: string[]
+  conflicts: string[]
+  unavailable?: boolean
+  time?: number
+}
+
+export interface DisplayCounts {
+  host: number
+  direct: number
+  deferred: number
+  gateways: number
+  bytes: number
+  catalogBytes: number
+}
+
+export interface ExposureHistory {
+  time: number
+  engine: 'agy' | 'native'
+  previousEngine: 'agy' | 'native'
+  before: DisplayCounts
+  after: DisplayCounts
+  added: string[]
+  removed: string[]
+  replay: boolean
+}
+
+export function adjustableTool(tool: Pick<ExposureTool, 'eligibility'>): boolean {
+  return tool.eligibility === 'auto' || tool.eligibility === 'manual'
+}
+
+export function displayPreferences(config: ToolExposureConfig | undefined, tools: readonly ExposureTool[]) {
+  const entries = config?.mode === 'adaptive' && config.overrides
+  if (!entries) return {}
+  return Object.fromEntries(tools.filter(t => adjustableTool(t) && Object.hasOwn(entries, t.name))
+    .map(t => [t.name, entries[t.name]!])) as NonNullable<ToolExposureConfig['overrides']>
+}
+
+export type ExposureEligibility = 'auto' | 'manual' | 'host' | 'required'
+export interface ExposureTool {
+  name: string
+  bytes: number
+  state: ExposureState
+  eligibility?: ExposureEligibility
+  shared?: boolean
+  policy?: 'direct' | 'deferred' | 'auto'
+  activatedBy?: 'auto' | 'deferred'
+}
+
+export function selectDeferredTools(
+  candidates: readonly { name: string; bytes: number }[],
+  totalBytes: number,
+  selectorBytes: number,
+): Set<string> {
+  const deferred = new Set<string>()
+  if (totalBytes <= COORDINATOR_SCHEMA_BUDGET) return deferred
+  let saved = 0
+  // Stable tie break independent of plugin registration order. Never reorder the visible list.
+  for (const tool of [...candidates].sort((a, b) => b.bytes - a.bytes || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    deferred.add(tool.name)
+    saved += tool.bytes + 1
+    if (totalBytes - saved + selectorBytes <= COORDINATOR_SCHEMA_BUDGET) break
+  }
+  return deferred
+}
+
+/** One deterministic decision for the host and the settings draft preview.
+ * Activation is applied last so it cannot evict another declaration. */
+export function planExposure(tools: readonly ExposureTool[], selectorBytes: number, config: ToolExposureConfig) {
+  const automatic: ExposureTool[] = []
+  const forced = new Set<string>()
+  let budgeted = 0
+  for (const tool of tools) {
+    if (!adjustableTool(tool)) continue
+    const override = config.overrides?.[tool.name]
+    if (override === 'deferred') forced.add(tool.name)
+    else if (tool.eligibility === 'auto' && override !== 'direct') {
+      // Pinning one oversize tool must not fold every other tool in the registry.
+      budgeted += tool.bytes + 1
+      automatic.push(tool)
+    }
+  }
+  const hidden = selectDeferredTools(automatic, budgeted, selectorBytes + 1)
+  for (const tool of tools) {
+    if (tool.activatedBy === 'auto') hidden.delete(tool.name)
+    if (tool.activatedBy === 'deferred') forced.delete(tool.name)
+  }
+  const savings = automatic.reduce((n, t) => n + (hidden.has(t.name) ? t.bytes + 1 : 0), 0)
+  if (!forced.size && savings <= selectorBytes + 1) hidden.clear()
+  for (const name of forced) hidden.add(name)
+  if (config.mode === 'native') hidden.clear()
+  const visible = tools.filter(t => !hidden.has(t.name))
+  const count = visible.length + Number(hidden.size > 0)
+  const visibleBytes = visible.reduce((n, t) => n + t.bytes, 2 + Math.max(0, count - 1))
+    + (hidden.size ? selectorBytes : 0)
+  return { hidden, visibleBytes, overBudget: budgeted > COORDINATOR_SCHEMA_BUDGET }
 }

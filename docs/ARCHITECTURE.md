@@ -13,6 +13,15 @@ DSH 0.3.0-rc.4 提供主会话、工具执行、权限和设置。Octopus 仅向
 - Web 通过 `sessionPanelActivities` 订阅当前会话。原生 `local-agents` 活动行负责计时、折叠、详情、跳转与停止确认。`local-agent-review` 单独展示工作树验收、合并记录和仅审阅的修改。
 - 续改、取消和查收绑定原任务与轮次。总控通过 `local_agent_worktree` 查看所属会话的工作树，合入和丢弃操作需通过宿主权限和工作树状态校验。
 
+## 工具展示与使用记录
+
+- [总控注册表](../src/adapter/dsh/coordinator-preset.ts)在系统提示词组装时按 DSH 的 `ToolStep` 固定可共享定义。共享桥按当前作用域、原始定义身份及实时共享策略重新校验，展示偏好不参与任务指纹。
+- [展示策略](../src/core/lazy-tool-policy.ts)供设置草稿和总控共用。手动按需激活跟随 `turnBoundaryOf` 返回的轮次，工具执行与审批继续由 DSH 负责。
+- [调用统计](../src/adapter/dsh/tool-usage.ts)用 `sessionData` 增量汇总事件。共享桥向所属会话追加可忽略的调用元数据。通过同源设置路由按需读取，跨会话使用 `sessionQuery` 的目录过滤和只读观察，跳过继承事件，读取完成后释放观察对象。
+
+- [统一管理](../src/adapter/dsh/tool-management.ts)从已注册工具生成只读清单。会话工具只能按当前所有者作用域查询，目录和草稿不参与授权。前端复用设置草稿和版本冲突保护。预览使用同源 `POST /api/octopus/host-tools?exposure=…`，只返回摘要。
+- [AGY 预检和预览](../src/adapter/engines/agy/mcp/display.ts)使用相同的 MCP 声明和预算计算。每次新请求按最终直接声明判断是否可以复用空闲连接。桥接成功响应 `tools/list` 后记录发布摘要。目录更新沿用提示词更新路径。现有 ACP 权限策略和运行时工具身份校验继续独立执行。
+
 ## 手动合入与恢复
 
 [共享契约](../src/core/manual-merge.ts)通过需认证、同源的 `POST /api/octopus/worktrees/manual-merge` 暴露。[手动合入服务](../src/adapter/dsh/manual-merge.ts)按会话、任务、轮次从 tracker 获取工作树。每个成员都要核对用户权限、写入边界、目录身份、原生登记及未完成日志。离线会话只读已保存状态，不能确认时拒绝写入。

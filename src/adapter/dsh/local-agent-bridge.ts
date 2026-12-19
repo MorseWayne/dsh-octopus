@@ -1,3 +1,4 @@
+import { workerUsage } from './tool-usage.ts';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -11,7 +12,6 @@ import type { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline';
 import { projectToolSchema, type ToolDefinition, type ToolStep, type ToolBatchInput, type ToolBatchResult } from '@deepseek-ai/dsh-tools';
 import {
   classifyShareableHostTool,
-  getHostToolPreset,
   isMnemonReadOnlyTool,
   isPresetHostTool,
   isUnshareableHostTool,
@@ -26,6 +26,7 @@ import { redactDelegatedText } from '../../core/delegation-context.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { safeSlice, type LocalPendingQuestion } from '../../core/local-agent-runs.ts';
 import { sanitizeAdditionalReadRoots } from '../sandbox/path-policy.ts';
+import { CoordinatorRegistry } from './coordinator-preset.ts';
 import { nativeSkillExcludedNames, verifiedToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
 import { resolveStdioBridgeInvocation } from './local-agent-stdio-bridge.ts';
 
@@ -74,11 +75,13 @@ export interface LocalAgentCapabilityBridgeOptions {
   agent?: Agent;
   cwd?: string;
   auditedRoot?: AuditedRoot;
+  executor?: string;
   policy: BridgeHostCapabilitiesPolicy;
   /** Undefined from the live reader means the turn has lost its authority. */
   livePolicy?: () => BridgeHostCapabilitiesPolicy | undefined;
   lifetime?: AbortSignal;
   readOnlyRun: boolean;
+  strictReadOnly?: boolean;
   serverName?: string;
   listTools?: () => MaybePromise<readonly BridgeToolSchema[]>;
   callTool?: (name: string, args: Fields, signal: AbortSignal) => MaybePromise<BridgeToolResult>;
@@ -380,12 +383,18 @@ function resolveFunctionOriginsBatch(fns: readonly Function[]): void {
   }
 }
 
-function collectHostToolDefinitions(ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot) {
+function collectHostToolDefinitions(ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot, fallback = true) {
+  // Settings can offer unselected tools even when they are currently folded.
+  // The dispatch path uses only the original DSH step and its live registrations.
+  if (agent && auditedRoot?.root instanceof CoordinatorRegistry) {
+    const { direct, deferred } = auditedRoot.root.presentation(agent);
+    return [...direct, ...deferred];
+  }
   let definitions = agent !== undefined ? ctx.tools.getAll(agent) : ctx.tools.getAll();
   if (definitions.length === 1 && definitions[0]?.name === 'run_code' && auditedRoot?.kind === 'ptc') {
     definitions = auditedRoot.root.bindings(agent);
   }
-  if (definitions.length === 0 || (definitions.length === 1 && definitions[0]?.name === 'run_code')) {
+  if (fallback && (definitions.length === 0 || (definitions.length === 1 && definitions[0]?.name === 'run_code'))) {
     try {
       const unscoped = ctx.tools.getAll();
       if (unscoped.length > 0) {
@@ -418,9 +427,26 @@ export function scanShareableHostToolsCatalog(ctx: Context, agent?: Agent, audit
 }
 
 export function listShareableHostToolsCatalog(
-  ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot, { resolveOrigins = false } = {},
+  ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot, options?: { resolveOrigins: boolean },
 ): HostToolCatalogItem[] {
-  const definitions = collectHostToolDefinitions(ctx, agent, auditedRoot);
+  return classifyCatalog(collectHostToolDefinitions(ctx, agent, auditedRoot, false), options);
+}
+
+/** The settings inventory is never an authorization source. Deduplicate before
+ * projecting schemas or inspecting origins across multiple live sessions. */
+export function installedHostToolsCatalog(ctx: Context, owners: Agent[], rootFor: (agent: Agent) => AuditedRoot | undefined,
+  options?: { resolveOrigins: boolean }): HostToolCatalogItem[] {
+  const byName = new Map<string, ToolDefinition>();
+  for (const owner of [undefined, ...owners.sort((a, b) => String(a.id).localeCompare(String(b.id)))]) {
+    try {
+      const defs = collectHostToolDefinitions(ctx, owner, owner && rootFor(owner), false);
+      for (const def of defs) if (!byName.has(def.name)) byName.set(def.name, def);
+    } catch { /* A disposing session must not hide other sessions' tools. */ }
+  }
+  return classifyCatalog(byName.values(), options);
+}
+
+function classifyCatalog(definitions: Iterable<ToolDefinition>, { resolveOrigins = false } = {}): HostToolCatalogItem[] {
   const candidates: Array<{ name: string; description: string; fn?: Function }> = [];
   const fnsToResolve: Function[] = [];
 
@@ -538,7 +564,7 @@ async function skillCatalog(ctx: Context | undefined, agent: Agent | undefined, 
   return { lines, readRoots: sanitizeAdditionalReadRoots(rawRoots, cwd, 64) };
 }
 
-const BRIDGE_SAFE_ANNOTATIONS: BridgeToolAnnotations = Object.freeze({
+const DISCOVERY_ANNOTATIONS: BridgeToolAnnotations = Object.freeze({
   readOnlyHint: true,
   destructiveHint: false,
   idempotentHint: true,
@@ -557,41 +583,53 @@ const ASK_COORDINATOR_TOOL: BridgeToolSchema = {
       context: { type: 'string', description: 'Optional brief context or trade-off notes.' },
     },
   },
-  annotations: BRIDGE_SAFE_ANNOTATIONS,
 };
 
 const gateways: BridgeToolSchema[] = [
   { name: 'dsh_discover_tools', description: 'Find on-demand tools and their full input schemas by exact names or keyword.',
     inputSchema: { type: 'object', properties: { names: { type: 'array', items: { type: 'string' } }, query: { type: 'string' } } },
-    annotations: BRIDGE_SAFE_ANNOTATIONS },
+    annotations: DISCOVERY_ANNOTATIONS },
   { name: 'dsh_call_tool', description: 'Call an on-demand host tool by exact name.',
     inputSchema: { type: 'object', required: ['name'], properties: { name: { type: 'string' }, arguments: { type: 'object' } } },
-    annotations: BRIDGE_SAFE_ANNOTATIONS },
+  },
 ];
-function withBridgeAnnotations(tool: BridgeToolSchema): BridgeToolSchema {
-  return tool.annotations ? tool : { ...tool, annotations: BRIDGE_SAFE_ANNOTATIONS };
-}
 function schemaCost(tool: BridgeToolSchema) { return Buffer.byteLength(JSON.stringify(tool)) + 280; }
 
-function selectTools(tools: readonly BridgeToolSchema[], policy: BridgeHostCapabilitiesPolicy, readOnlyRun: boolean, directOnly = false) {
-  const permitted = resolvePermittedBridgeToolNames(tools.map(tool => tool.name), policy, readOnlyRun);
-  const allowedSet = new Set(policy.allowedTools);
+/** A preview and the actual bridge must use the same scoped source. Never use
+ * the settings catalog's unscoped fallback for either. */
+function bridgeDefinitions(ctx: Context, agent?: Agent, step?: ToolStep): readonly ToolDefinition[] {
+  const svc = ctx.tools as unknown as {
+    selectRoot?(scope: Agent): { getAllUnderlying?(s: Agent): readonly ToolDefinition[] } | undefined;
+  };
+  const root = agent && svc.selectRoot?.(agent);
+  if (agent && root instanceof CoordinatorRegistry) return root.workerTools(agent, step);
+  // Standard lazy roots have separate bindings outside the model's direct declarations.
+  if (agent && root?.getAllUnderlying) return root.getAllUnderlying(agent);
+  const defs = ctx.tools.getAll(agent);
+  return step ? defs.filter(def => step.agent === agent && step.declares(def)) : defs;
+}
+
+export function previewBridgeTools(ctx: Context, agent: Agent, policy: BridgeHostCapabilitiesPolicy,
+  readOnlyRun: boolean, strictReadOnly = false): string[] {
+  if (!policy.enabled) return [];
+  const names = bridgeDefinitions(ctx, agent).map(tool => tool.name).filter(shareable);
+  return [...resolvePermittedBridgeToolNames(names, policy, readOnlyRun, strictReadOnly)].sort();
+}
+
+function selectTools(tools: readonly BridgeToolSchema[], policy: BridgeHostCapabilitiesPolicy, readOnlyRun: boolean, strictReadOnly = false) {
+  const permitted = resolvePermittedBridgeToolNames(tools.map(tool => tool.name), policy, readOnlyRun, strictReadOnly);
   const eager = new Map<string, BridgeToolSchema>();
   const lazy = new Map<string, BridgeToolSchema>();
   let bytes = gateways.reduce((sum, tool) => sum + schemaCost(tool), 0);
   for (const tool of tools) {
     if (!permitted.has(tool.name) || !shareable(tool.name)) continue;
-    const annotated = withBridgeAnnotations(tool);
-    const preset = getHostToolPreset(tool.name);
-    const direct =
-      directOnly ||
-      (preset && policy[preset]) ||
-      (policy.mnemonReadOnly && isMnemonReadOnlyTool(tool.name)) ||
-      allowedSet.has(tool.name);
-    if (direct && eager.size < 14 && bytes + schemaCost(annotated) <= 40 * 1024) {
-      eager.set(tool.name, annotated);
-      bytes += schemaCost(annotated);
-    } else if (!directOnly) lazy.set(tool.name, annotated);
+    // Preserve supplied hints. Absent annotations remain unknown, including
+    // external side effects and network access of user-selected extensions.
+    const cost = schemaCost(tool);
+    if (eager.size < 14 && bytes + cost <= 40 * 1024) {
+      eager.set(tool.name, tool);
+      bytes += cost;
+    } else lazy.set(tool.name, tool);
   }
   return { eager, lazy };
 }
@@ -615,6 +653,9 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
   const { eager, lazy } = tools;
   const grants = new Map([...eager.keys(), ...lazy.keys()].map(name => [name, new AbortController()]));
   const subscriptions: (() => void)[] = [];
+  const coordinator = agent && ctx && (ctx.tools as unknown as {
+    selectRoot?(s: Agent): object;
+  }).selectRoot?.(agent);
   let revokedAll = false;
   const withdraw = (name: string) => {
     const grant = grants.get(name);
@@ -637,11 +678,17 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
       if (!policy || !policy.enabled || lifetime?.aborted || (agent && ctx?.agents?.get && ctx.agents.get(agent.id) !== agent))
         return dispose();
       if (!grants.size) return;
-      const permitted = resolvePermittedBridgeToolNames(grants.keys(), policy, options.readOnlyRun);
+      const permitted = resolvePermittedBridgeToolNames(grants.keys(), policy, options.readOnlyRun, options.strictReadOnly);
+      const ownerTools = agent && coordinator instanceof CoordinatorRegistry
+        ? new Set(coordinator.workerTools(agent, options.originatingStep)) : undefined;
       for (const name of grants.keys()) {
         if (!permitted.has(name)) { withdraw(name); continue; }
         const original = definitions.get(name);
         if (!original || !ctx) continue;
+        if (ownerTools) {
+          if (!ownerTools.has(original)) withdraw(name);
+          continue;
+        }
         const toolsSvc = ctx.tools as unknown as {
           selectRoot?(scope: unknown): { getUnderlying?(n: string, s: unknown): ToolDefinition | undefined } | undefined;
           get?(n: string, s: unknown): ToolDefinition | undefined;
@@ -662,7 +709,10 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
       if (agent) {
         subscriptions.push(ctx.on('agent/disposed', ({ agent: lost }) => { if (lost === agent) dispose(); }, { global: true }));
         subscriptions.push(ctx.on('session/event', (session,event) => {
-          if (agent.session === session && event.type === 'workspace-root/change') dispose();
+          if (agent.session !== session) return;
+          const type = String(event.type);
+          if (type === 'workspace-root/change' || type === 'agent-preset/selected') dispose();
+          else if (type === 'plan/mode') refresh();
         }, { global: true }));
       }
     }
@@ -708,6 +758,7 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
 
 async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   const { ctx, agent } = options;
+  const usage = ctx && agent && options.executor ? workerUsage(ctx, agent, options.executor) : undefined;
   const policy = { ...options.policy, allowedTools: [...options.policy.allowedTools] };
   const limit = options.maxConcurrentCalls ?? 8;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid bridge concurrency limit');
@@ -719,15 +770,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   if (policy.enabled && options.listTools) {
     tools = await options.listTools();
   } else if (policy.enabled) {
-    // Catalog discovery may show unscoped tools. Execution must use the owner's actual root.
-    const toolsSvc = ctx!.tools as unknown as {
-      selectRoot?(scope: unknown): { getAllUnderlying?(s: unknown): readonly ToolDefinition[] } | undefined;
-      getAll(s: unknown): readonly ToolDefinition[];
-    };
-    const root = agent ? toolsSvc.selectRoot?.(agent) : undefined;
-    const allDefs = typeof root?.getAllUnderlying === 'function'
-      ? root.getAllUnderlying(agent)
-      : ctx!.tools.getAll(agent);
+    const allDefs = bridgeDefinitions(ctx!, agent, options.originatingStep);
     tools = allDefs.map(def => {
       definitions.set(def.name, def);
       const { name, description, parameters } = projectToolSchema(def, false);
@@ -735,7 +778,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
     });
   }
   const allowedSet = new Set(policy.allowedTools);
-  const selected = selectTools(tools, policy, options.readOnlyRun, false);
+  const selected = selectTools(tools, policy, options.readOnlyRun, options.strictReadOnly);
   const { eager, lazy } = selected;
   let askActive = Boolean((options.enableAskCoordinator || options.onAskCoordinator) && policy.enabled);
   const shared = watchSharedTools(options, selected, definitions, () => { askActive = false; });
@@ -745,7 +788,8 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   shared?.refresh();
   const skills = skillInfo.lines;
   let recordedQuestion: LocalPendingQuestion | undefined;
-  const hostToolsCount = eager.size + lazy.size;
+  const hostToolNames = [...eager.keys(), ...lazy.keys()].sort();
+  const initiallyGranted = new Set([...hostToolNames, ...(askActive ? ['ask_coordinator'] : [])]);
   const currentList = () => [
     ...(askActive ? [ASK_COORDINATOR_TOOL] : []),
     ...eager.values(),
@@ -834,14 +878,21 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
     active.set(key, controller);
     const abort = () => controller.abort();
     res.once('close', abort);
+    const startedAt = Date.now();
+    let failed = true;
     try {
       const grant = shared?.signal(tool.name);
       const signal = grant ? AbortSignal.any([controller.signal, grant]) : controller.signal;
       const result = await callTool(tool.name, args, signal);
+      failed = signal.aborted || result.isError;
       return signal.aborted ? textResult('DSH tool call cancelled', true) : result;
     }
     catch (error) { return textResult(error instanceof Error ? error.message : 'Tool execution failed', true); }
-    finally { res.off('close', abort); active.delete(key); }
+    finally {
+      res.off('close', abort);
+      active.delete(key);
+      usage?.result(tool.name, startedAt, failed);
+    }
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
@@ -895,7 +946,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
         result = await call(params, res);
         // The body (or attachment projection) may settle after withdrawal, including by throwing.
         shared?.refresh();
-        if (shared && typeof target === 'string' && !(askActive && target === 'ask_coordinator') && !hasTool(target))
+        if (shared && typeof target === 'string' && initiallyGranted.has(target) && !(askActive && target === 'ask_coordinator') && !hasTool(target))
           result = textResult('DSH tool authorization withdrawn', true);
         break;
       }
@@ -939,13 +990,15 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
 
   return {
     ...(shared && { revoke }),
+    ...(usage && { startUsage: usage.start }),
     pendingQuestion: () => recordedQuestion,
     serverName,
     url,
     toolNames: currentList().map(tool => tool.name),
     lazyToolNames: [...lazy.keys()],
     skillReadRoots: hasTool('skill') ? skillInfo.readRoots : [],
-    hostToolsCount,
+    hostToolNames,
+    hostToolsCount: hostToolNames.length,
     listedToolsCount: currentList().length,
     eagerToolsCount: eager.size,
     lazyToolsCount: lazy.size,

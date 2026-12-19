@@ -1,3 +1,7 @@
+import { parseRoutingConfig, type ToolExposureConfig } from '../../core/routing-policy.ts';
+import { USAGE_ENGINES, USAGE_RANGES, USAGE_SOURCES, type UsageQuery, type UsageReport } from '../../core/tool-usage.ts';
+import { HOST_TOOL_NAME_RE } from '../../core/host-tool-policy.ts';
+import type { ExposureReport } from '../../core/lazy-tool-policy.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
@@ -355,17 +359,54 @@ export function localAgentStatusRoute(
 
 type HostToolCatalogProvider = (options: { resolveOrigins: boolean }) => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>;
 
-export function localAgentHostToolsRoute(listTools: HostToolCatalogProvider) {
+type UsageProvider = (sessionId: string, query: UsageQuery, signal: AbortSignal) => Promise<UsageReport | undefined>;
+
+type ExposureProvider = (sessionId: string, draft?: ToolExposureConfig) =>
+  ExposureReport | undefined | Promise<ExposureReport | undefined>;
+
+export function localAgentHostToolsRoute(listTools: HostToolCatalogProvider, exposure?: ExposureProvider, usage?: UsageProvider) {
   return {
     path: `/${LOCAL_AGENT_HOST_TOOLS_PATH}`,
-    methods: ['GET'] as const,
+    methods: ['GET', 'POST'] as const,
     requestBody: 'buffered' as const,
     async fetch(request: Request): Promise<Response> {
-      if (request.signal.aborted || request.method !== 'GET') {
+      if (request.signal.aborted || !['GET', 'POST'].includes(request.method)) {
         return Response.json({ error: 'invalid_request' }, { status: 400, headers: noStore });
       }
       try {
-        const tools = await listTools({ resolveOrigins: new URL(request.url).searchParams.get('origins') === '1' });
+        const params = new URL(request.url).searchParams;
+        let draft: ToolExposureConfig | undefined;
+        if (request.method === 'POST') {
+          // Read-only preview. Never store drafts or include user preferences in URLs.
+          if (params.has('exposure') && !params.has('usage') &&
+              request.headers.get('content-type')?.split(';')[0] === 'application/json') {
+            try {
+              const text = await request.text();
+              if (text.length <= 262144) draft = parseRoutingConfig({ version: 3, toolExposure: JSON.parse(text) }).toolExposure;
+            } catch { /* invalid draft */ }
+          }
+          if (!draft) return Response.json({ error: 'invalid_preview' }, { status: 400, headers: noStore });
+        }
+        if (params.has('usage')) {
+          const engine = USAGE_ENGINES.find(key => key === (params.get('engine') ?? 'all'));
+          const range = USAGE_RANGES.find(key => key === params.get('usage'));
+          const source = USAGE_SOURCES.find(key => key === params.get('source'));
+          const name = params.get('tool');
+          const offset = Number(params.get('offset') ?? '0');
+          if (!engine || !range || !source || (name !== null && !HOST_TOOL_NAME_RE.test(name))
+            || !Number.isSafeInteger(offset) || offset < 0 || !params.get('exposure'))
+            return Response.json({ error: 'invalid_request' }, { status: 400, headers: noStore });
+          const result = await usage?.(params.get('exposure')!, { range, source, engine, offset, ...(name && { name }) }, request.signal)
+            .catch(() => undefined);
+          return result ? Response.json({ usage: result }, { headers: noStore })
+            : Response.json({ error: 'usage_unavailable' }, { status: 409, headers: noStore });
+        }
+        if (params.has('exposure')) {
+          const report = await exposure?.(params.get('exposure')!, draft);
+          return report ? Response.json({ exposure: report }, { headers: noStore })
+            : Response.json({ error: 'session_unavailable' }, { status: 409, headers: noStore });
+        }
+        const tools = await listTools({ resolveOrigins: params.get('origins') === '1' });
         return Response.json({ tools }, { headers: noStore });
       } catch (error) {
         return Response.json(
@@ -382,6 +423,8 @@ export function installLocalAgentStatusRoute(
   getConfig: () => LocalAgentsConfig,
   discovery: LocalAgentDiscovery,
   listHostTools?: HostToolCatalogProvider,
+  exposure?: ExposureProvider,
+  usage?: UsageProvider,
 ): void {
   if (!ctx.get('connection', false)) {
     ctx.logger.warn('Octopus discovery routes are waiting for the Host Connection service.');
@@ -397,7 +440,7 @@ export function installLocalAgentStatusRoute(
     const status = localAgentStatusRoute(getConfig, discovery);
     const routes: LocalAgentFetchRoute[] = [status];
     if (listHostTools) {
-      const tools = localAgentHostToolsRoute(listHostTools);
+      const tools = localAgentHostToolsRoute(listHostTools, exposure, usage);
       routes.push(tools);
     }
     for (const route of routes) {

@@ -67,10 +67,11 @@ test('coordinator checks every file and bridge argument, denies other requests b
   for (const target of [file, outside, join(cwd, '.env')]) writeFileSync(target, 'fixture')
   symlinkSync(file, join(cwd, 'link'))
   linkSync(outside, join(cwd, 'other'))
+  const coordinatorTools = new Set(['local_agent_delegate', 'read', 'bash', 'pwsh', 'mcp__docs__query'])
   const decide = async (call: Partial<RequestPermissionParams['toolCall']>, bridge = true, choices = options) => {
     const { outcome } = await host.onPermission({ sessionId: 'native', options: choices,
       toolCall: { sessionUpdate: 'tool_call', toolCallId: 'tool', ...call } },
-    'main', signal, host.readPolicy('main'), { hasReverseMcpBridge: bridge })
+    'main', signal, host.readPolicy('main'), { hasReverseMcpBridge: bridge, coordinatorTools })
     return outcome.outcome === 'selected' ? outcome.optionId : 'cancelled'
   }
   const read = { name: 'read_file', kind: 'read', rawInput: { Path: file, StartLine: 1 }, locations: [{ path: file }] }
@@ -82,6 +83,11 @@ test('coordinator checks every file and bridge argument, denies other requests b
   const readWrapped = { name: 'call_mcp_tool', kind: 'other', rawInput: { ServerName: 'dsh-tools', ToolName: 'read' } }
   const readDirect = { name: 'mcp_dsh-tools_read', kind: 'other' }
   const readProxy = { ...readWrapped, kind: 'execute', rawInput: { ...readWrapped.rawInput, Arguments: { file_path: file } } }
+  const extension = { ...direct, name: 'mcp_dsh-tools_mcp__docs__query' }
+  const viaGateway = { ...proxy, rawInput: { ...proxy.rawInput, ToolName: 'dsh_call_tool', Arguments: { name: 'mcp__docs__query' } } }
+  for (const call of [extension, viaGateway]) assert.equal(await decide(call), 'yes')
+  coordinatorTools.delete('mcp__docs__query')
+  for (const call of [extension, viaGateway]) assert.equal(await decide(call), 'no')
   for (const call of [direct, wrapped, proxy, readDirect, readWrapped, readProxy]) {
     assert.equal(await decide(call), 'yes')
     assert.equal(await decide(call, false), 'no')
@@ -278,7 +284,10 @@ function poolFixture(t: TestContext) {
   })
   const index = new SessionIndex({ filePath: join(root, 'sessions.json') })
   const pool = new AcpSessionPool({
-    ...host, getConfig: () => resolveConfig({ geoFenceMode: 'off', requestTimeoutMs: 3000 }), resolveBin: () => process.execPath,
+    ...host,
+    onPermission: (req, key, signal, policy, opts) => host.onPermission(req, key, signal, policy,
+      { ...opts, coordinatorTools: new Set(['local_agent_delegate']) }),
+    getConfig: () => resolveConfig({ geoFenceMode: 'off', requestTimeoutMs: 3000 }), resolveBin: () => process.execPath,
     accountProvider: {
       acquire: lease, acquireQuotaLease: lease, getHealthSnapshots: () => [], isAccountEligible: () => true,
       getAccountStates: () => [{ id: 'account', enabled: true }], getProfile: () => ({ ...profile }),
@@ -627,4 +636,25 @@ test('coordinator allows ancestor coordination root with atomic masks and splits
     () => prepareCoordinator(badCmd, ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--', ...badCmd.command], fakeHome, profile, env, { stateDir, hostHome: fakeHome }),
     /\[isolation_conflict\]/,
   )
+})
+
+test('coordinator republish replaces only an idle connection whose direct declarations changed', sandbox, async t => {
+  const { pool, cwd, state } = poolFixture(t)
+  state.coordinator = true
+  const { planCoordinatorBridge } = await import('../src/adapter/engines/agy/mcp/display.ts')
+  const tools = ['read', 'plugin_query', 'plugin_other'].map(name => ({ name, description: name }))
+  const plan = planCoordinatorBridge(tools)
+  const next = planCoordinatorBridge(tools, { plugin_query: 'direct' })
+  const open = (bridgePlan: typeof plan) => pool.getOrCreateSession('main', cwd, 'a', undefined, undefined,
+    { checkReplacementModel: true, bridgePlan })
+  const first = await open(plan)
+  const turn = pool.beginPrompt(first.session)
+  await assert.rejects(open(next), /active turn/)
+  assert.ok(first.client.isRunning)
+  turn.finish()
+  assert.equal((await open(plan)).client, first.client)
+  const second = await open(next)
+  assert.notEqual(second.client, first.client)
+  assert.equal(second.session.declarationSignature, next.signature)
+  assert.equal((await open(next)).client, second.client)
 })

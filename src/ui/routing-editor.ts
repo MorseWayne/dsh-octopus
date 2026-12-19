@@ -11,7 +11,7 @@ import {
 } from '../core/local-agents.ts';
 import { compareCategoryIds, fingerprintNormalized } from '../core/routing-fingerprint.ts';
 import {
-  resolveRoutingConfig, resolveRoutingSettings, routingConfigFingerprint, routingConfigForSave,
+  resolveRoutingConfig, resolveRoutingSettings, parseRoutingConfig, routingConfigForSave,
 } from '../core/routing-policy.ts';
 import type {
   BuiltinOverride, CustomCategory, ParsedRoutingConfig, RoutingBehavior, RoutingConfig,
@@ -48,6 +48,7 @@ export interface CustomCategoryDraft {
   proactive: boolean;
 }
 export interface RoutingDraft {
+  toolExposure?: NonNullable<RoutingConfig['toolExposure']>;
   scenarioRoutes?: NonNullable<RoutingConfig['scenarioRoutes']>;
   effortProfile?: NonNullable<RoutingConfig['effortProfile']>;
   localAgents?: LocalAgentsConfig;
@@ -120,6 +121,7 @@ const defaultAgents = JSON.stringify(parseLocalAgentsConfig(createDefaultLocalAg
 
 // Keep optional settings absent when a control is put back to its implicit value.
 function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
+  if (!saved.toolExposure && draft.toolExposure?.mode === 'adaptive' && !Object.keys(draft.toolExposure.overrides ?? {}).length) delete draft.toolExposure;
   const profile = draft.effortProfile;
   if (profile) {
     for (const tier of ['light', 'standard', 'heavy'] as const) {
@@ -161,7 +163,7 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
 }
 
 // Partition parsed fields once. Invalid intermediate input still belongs to its own section.
-function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes }: RoutingConfig | RoutingDraft) {
+function sectionValues({ localAgents, effortProfile, toolExposure, behavior, custom, ...routes }: RoutingConfig | RoutingDraft) {
   const { delegationMode, ...routingBehavior } = behavior;
   const config = effectiveLocalAgentsConfig(localAgents);
   const { writePolicy, worktreeSyncUncommitted, ...agents } = config;
@@ -173,7 +175,7 @@ function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes
     agents.agents[id] = executor;
   }
   return {
-    basics: [delegationMode, effortProfile, writePolicy, worktreeSyncUncommitted],
+    basics: [delegationMode, toolExposure ?? { mode: 'adaptive' }, effortProfile, writePolicy, worktreeSyncUncommitted],
     agents,
     routing: [LOCAL_AGENT_IDS.map(id => automaticParticipation(id, config)),
       routingBehavior, routes, [...custom].sort(compareCategoryIds)],
@@ -209,9 +211,14 @@ export function routingFormConfig(value: RoutingFormValue): RoutingConfig {
   return resolveRoutingSettings(value.routing).config;
 }
 
+// Editing presentation must not invalidate a worker dispatch in progress.
+function formDigest(config: ParsedRoutingConfig): string {
+  return JSON.stringify([config.toolExposure ?? { mode: 'adaptive' }, fingerprintNormalized(config)]);
+}
+
 // Compare the validated source for concurrency, including legacy-only changes and absence.
 export function routingFormFingerprint(value: RoutingFormValue): string | undefined {
-  return value.routing === undefined ? undefined : routingConfigFingerprint(value.routing);
+  return value.routing === undefined ? undefined : formDigest(parseRoutingConfig(value.routing));
 }
 
 export function routingConfigToDraft(input: unknown, persistedCustomIds?: ReadonlySet<string>): RoutingDraft {
@@ -237,6 +244,7 @@ function draftFromConfig(config: RoutingConfig, persistedCustomIds?: ReadonlySet
   }));
   return {
     ...(config.scenarioRoutes && {scenarioRoutes: structuredClone(config.scenarioRoutes)}),
+    ...(config.toolExposure && { toolExposure: structuredClone(config.toolExposure) }),
     ...(config.effortProfile && {effortProfile: structuredClone(config.effortProfile)}),
     behavior: { ...config.behavior },
     ...(config.localAgents ? {localAgents:structuredClone(config.localAgents)} : {}),
@@ -267,6 +275,7 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
   return resolveRoutingConfig({
     version: 3,
     ...(draft.scenarioRoutes && {scenarioRoutes: draft.scenarioRoutes}),
+    ...(draft.toolExposure && { toolExposure: draft.toolExposure }),
     ...(draft.effortProfile && {effortProfile: draft.effortProfile}),
     behavior: draft.behavior,
     ...(draft.localAgents ? { localAgents: draft.localAgents } : {}),
@@ -373,8 +382,10 @@ export class RoutingEditor {
   private activeSave: Promise<boolean> | undefined;
   private disposed = false;
   private readonly form: RoutingForm;
+  private readonly validateDisplay?: ((draft: NonNullable<RoutingConfig['toolExposure']>) => Promise<string | undefined>) | undefined;
 
-  constructor(form: RoutingForm, options: { suspendWhenUnmounted?: boolean } = {}) {
+  constructor(form: RoutingForm, options: { suspendWhenUnmounted?: boolean; validateDisplay?: RoutingEditor['validateDisplay'] } = {}) {
+    this.validateDisplay = options.validateDisplay;
     this.form = form;
     this.suspendWhenUnmounted = Boolean(options.suspendWhenUnmounted);
     this.accept();
@@ -452,7 +463,7 @@ export class RoutingEditor {
     let before, after;
     try {
       const parsed = routingDraftToConfig(draft);
-      if (fingerprintNormalized(parsed) === this.savedFingerprint) return [];
+      if (formDigest(parsed) === this.savedFingerprint) return [];
       before = sectionValues(saved);
       after = sectionValues(parsed);
     } catch {
@@ -470,7 +481,7 @@ export class RoutingEditor {
       const config = host.value === undefined ? undefined : routingFormConfig(host.value);
       this.sourceFingerprint = host.value && routingFormFingerprint(host.value);
       this.savedConfig = config;
-      this.savedFingerprint = config && fingerprintNormalized(config);
+      this.savedFingerprint = config && formDigest(config);
       this.persistedCustomIds = new Set(config?.custom.map(entry => entry.id) ?? []);
       const draft = config === undefined ? undefined : draftFromConfig(config, this.persistedCustomIds);
       this.publish({
@@ -731,13 +742,25 @@ export class RoutingEditor {
       return false;
     }
 
-    const configDirty = fingerprintNormalized(parsedConfig) !== this.savedFingerprint;
+    const configDirty = formDigest(parsedConfig) !== this.savedFingerprint;
     if (!configDirty) return false;
 
     this.scenario = undefined;
     this.publish({ ...state, saving: true, issue: undefined, error: undefined, notice: undefined });
     const run = (async () => {
       try {
+        const exposure = parsedConfig.toolExposure;
+        if (this.validateDisplay && exposure?.mode === 'adaptive' && exposure.scope === 'coordinators'
+            && Object.values(exposure.overrides ?? {}).includes('direct')
+            && JSON.stringify(this.savedConfig?.toolExposure) !== JSON.stringify(exposure)) {
+          const detail = await this.validateDisplay(exposure);
+          if (this.disposed) return false;
+          if (detail || this.baselineChanged(this.form.getSnapshot())) {
+            this.publish({ ...state, saving: false, stale: this.baselineChanged(this.form.getSnapshot()),
+              error: detail ? { kind: 'validation', detail } : { kind: 'refused', detail: '' } });
+            return false;
+          }
+        }
         if (!await this.form.mutate(routingConfigMutations(parsedConfig), state.revision)) {
           this.publish({
             ...state, saving: false, stale: this.baselineChanged(this.form.getSnapshot()),

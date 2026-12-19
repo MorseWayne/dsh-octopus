@@ -117,6 +117,40 @@ Previously enabled OpenCode entries migrate to a generic ACP preset with their c
 
 Refresh agent status after saving to check model, image and HTTP MCP support. For tasks requiring DSH tools, configure **Shared tools** and request `constraints.requiresMcpBridge`. A real dispatch can send code, images and tool output to the provider and incur charges.
 
+### Coordinator tools and worker grants
+
+The coordinator can use plugins and MCP tools available in its DSH session. Native subagent orchestration, independent workflows, terminal control, and native worktree management stay restricted. Active or pending plan mode limits tools to investigation and coordination. New or replaced definitions become available on the next model step.
+
+**Agents & accounts → Shared tools** controls which host tools workers may receive. The settings catalog combines available choices across root sessions. Selecting a tool leaves the main assistant's access unchanged. Select the owning session in a route preview to see expected tools. Task details show the host grants at turn start under **Route details**. A grant still requires DSH approvals and any checks the plugin performs. `constraints.requiresMcpBridge` requires a usable bridge without guaranteeing a specific tool.
+
+Ordinary read-only tasks may receive additional selected tools according to settings. These tools run on the host and can access the network or change external data. `constraints.requiresStrictReadOnly` limits sharing to permitted built-in read-only groups and Mnemon read tools. Selections match exact names. Removing access and saving narrows active grants immediately. Additions apply on the next turn.
+
+### Tool display
+
+Open **Octopus → Work style → Tool display → Manage tools and view usage** in a coordinator chat. Select a tool name for its history. Click a column header to sort by tool name, schema size, calls, frequency or last use. Click it again to reverse the order. On narrow screens, use the sort menu and the arrow beside it. Sorting preserves search and filters and takes effect without saving.
+
+Preferences apply across coordinator chats in one profile. Edit known tools in an AGY chat, standard chat, plan mode or without an open chat. **Current chat** shows runtime status. **DSH preview** and **AGY preview** evaluate the same draft without changing models or granting access. Standard chats and workers keep their own mechanisms.
+
+| Preference | Native DSH coordinator | AGY coordinator |
+|---|---|---|
+| Auto (default) | Independent MCP and plugin definitions share a soft 16 KiB budget. Activated tools remain available across turns for the same agent and tool identity. | Use the default coordinator groups. |
+| Always direct | Pin a declaration even above the soft budget. | Declare directly over MCP and shorten descriptions as needed. |
+| On demand | Use `octopus_show_tools` to activate a tool for the remainder of this turn. Call it by its original name from the next step. | Use the existing `dsh_discover_tools` and `dsh_call_tool` gateways. |
+
+Save changes to apply preferences on the next native step. AGY checks direct declarations before a fresh prompt. A changed list replaces that chat’s idle connection. Lazy-only updates travel through the system prompt. Active turns finish on their original connection. **Engine defaults** pauses overrides while keeping them editable.
+
+- **Published** means the bridge returned its tool list. AGY totals count direct tools and gateways. The name index and internal tools are separate. AGY built-ins are outside the totals. DSH’s tool updates describe host declarations. Open **Last declaration change** to compare them. Missing publication summaries are labeled as reconstructed.
+- Previews use AGY’s existing 20,000-byte budget. Resolve over-budget pins before saving. If a plugin upgrade makes pins too large, AGY reports the conflicts and falls back to default direct declarations while preserving manual deferrals. An oversized required baseline still fails preflight.
+- `routing.toolExposure.mode` accepts `adaptive` (default) or `native` (engine defaults). The optional `overrides` maps exact names to `direct` or `deferred`. Unified preferences use `scope: coordinators`. Previously saved overrides without this field stay native-only until you preview, choose **Apply to AGY coordinators too**, then save.
+- Display preferences leave DSH approvals, plan mode and worker grants unchanged. Required controls and host-managed tools remain protected. DSH's `load_tools` handles servers configured for `on-demand` loading. For first-dispatch sharing, register the server with `eager` and configure **Shared tools**. Leave the legacy `dsh-octopus/lazy-tools` disabled.
+- Sizes estimate schema JSON. AGY budgets include per-tool wrapper overhead. Token usage depends on protocol, history and caching.
+
+#### Tool usage
+
+The default view covers the active chat. Filter by main engine, display state, usage and manual preferences independently. The 7- and 30-day windows include coordinator sessions created in the same directory and skip inherited fork events. Frequency is the share of turns using a tool. Every request counts, including repeated calls in one turn. Outcomes reflect tool results. Select a name to see timestamps, callers, outcomes and daily trends. Refresh to reload.
+
+Worker data covers shared bridge calls recorded from this release onward, with separate worker turns. The first available record is shown because earlier worker calls cannot be reconstructed. A grant or activation does not count as a call to the target. Statistics do not affect display or routing.
+
 ### AGY: main chat versus delegated tasks
 
 AGY reacts to upstream location errors by pausing the affected account for 60 seconds by default. Octopus makes no separate IP or geolocation checks.

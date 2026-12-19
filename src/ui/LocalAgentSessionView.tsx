@@ -611,6 +611,11 @@ export function LocalAgentSessionInner({
               {(parentSessionTitle || run.sessionId) && <p>{t('octopusParentSession')} · {parentSessionTitle || run.sessionId}</p>}
               {account && <p>{t('octopusAccount')} · {account}</p>}
               {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
+              {run.evidence?.sharedHostTools && (
+                <p style={{ overflowWrap: 'anywhere' }}>
+                  {zh ? '本轮启动时共享的宿主工具' : 'Host tools granted at turn start'} · {run.evidence.sharedHostTools.join(', ')}
+                </p>
+              )}
               {run.background && <p>{t('localAgentsBackgroundTag')}</p>}
               {reviewVerdict && <p>✓ {reviewVerdict}{run.review?.reviewer ? ` (${run.review.reviewer})` : ''}</p>}
               {(worktreeDiff || run.evidence?.changedFiles) && <p>{t('octopusFileCount', { count: worktreeDiff?.files.length ?? run.evidence?.changedFiles?.length ?? 0 })}</p>}

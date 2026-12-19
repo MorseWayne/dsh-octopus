@@ -67,7 +67,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
     assert.ok(ctx.tools.get(name, owner), name);
   }
   for (const name of ['str_replace_editor', 'subagent', 'subagent_fork', 'workflow',
-    'job_list', 'job_output', 'job_kill', 'terminal_open', 'dsh_call_tool', 'late_plugin']) {
+    'job_list', 'job_output', 'job_kill', 'terminal_open', 'dsh_call_tool', 'dsh_discover_tools', 'change_host', 'team_task_future', 'terminal_future']) {
     ctx.tools.register(def(name));
     assert.ok(ctx.tools.get(name, standard));
     assert.equal(ctx.tools.get(name, owner), undefined);
@@ -75,6 +75,20 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
       calls: [{ type: 'tool-call', id: ToolCallId(name), name, arguments: '{}' }] });
     assert.ok(batch.results[0]!.result.isError, name);
   }
+  const beforePlugin = ToolStep.capture(ctx.tools, owner);
+  ctx.tools.register(def('late_plugin'));
+  assert.ok(ctx.tools.get('late_plugin', owner));
+  const invokePlugin = async (toolStep: ToolStep) => (await ctx.tools.execute({ agent: owner, signal: h.signals.signal, toolStep,
+    calls: [{ type: 'tool-call', id: ToolCallId('plugin'), name: 'late_plugin', arguments: '{}' }] })).results[0]!.result;
+  assert.ok((await invokePlugin(beforePlugin)).isError);
+  const withPlugin = ToolStep.capture(ctx.tools, owner);
+  assert.equal((await invokePlugin(withPlugin)).value, true);
+  planning = true;
+  assert.equal(ctx.tools.get('late_plugin', owner), undefined);
+  assert.ok((await invokePlugin(withPlugin)).isError);
+  planning = false;
+  owner.ctx.tools.register(def('subagent'));
+  assert.equal(ctx.tools.get('subagent', owner), undefined);
   owner.ctx.tools.register(def('local_terminal'));
   assert.equal(ctx.tools.get('local_terminal', owner), undefined);
   const step = ctx.tools.getAll(owner);
@@ -544,4 +558,30 @@ test('coordinator system-prompt governance scopes identity, tool visibility, wit
   assert.equal(retiredPres.sections[1]!.text, 'The background-job tools are no longer available.');
   assert.equal(retiredPres.sections[2]!.text, '');
   assert.equal(retiredPres.sections[2]!.replacement, 'Goal updated.');
+});
+
+test('coordinator honors the selected native root filters and live replacements', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+  const { createScope } = await import('@deepseek-ai/dsh-scope');
+  const key = {};
+  const preset = createScope(ctx, key);
+  t.after(() => preset.dispose());
+  const native = await import('@deepseek-ai/dsh-tool-registry-native');
+  const root = await preset.ctx.plugin(native, { allow: ['web_fetch'] });
+  await preset.ctx.plugin(coordinatorPreset);
+  const agent = {};
+  const scoped = createScope(ctx, agent, { parent: key });
+  t.after(() => scoped.dispose());
+  for (const name of ['web_fetch', 'web_search', 'job_kill']) ctx.tools.register(defineTool({
+    name, description: name, parameters: {}, execute: async () => true,
+    output: { schema: { type: 'boolean' }, render: () => [] },
+  }));
+  assert.deepEqual(ctx.tools.getAll(agent).map(t => t.name), ['web_fetch']);
+  assert.equal(ctx.tools.get('web_search', agent), undefined);
+  await root.dispose();
+  assert.throws(() => ctx.tools.getAll(agent));
+  await preset.ctx.plugin(native, { allow: ['web_search', 'job_kill'] });
+  assert.deepEqual(ctx.tools.getAll(agent).map(t => t.name), ['web_search']);
 });

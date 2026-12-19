@@ -19,6 +19,8 @@ import {
   RoutingEditor, routingFormConfig, routingFormFingerprint, type RoutingDirtySection, type RoutingField, type RoutingForm, type RoutingFormValue, type RoutingIssueReason
 } from './routing-editor.ts';
 import { NS, en, zh, type Translate } from './settings-copy.ts';
+import { validateToolDisplay } from './ToolDisplaySummary.tsx';
+import { ToolExposure } from './ToolExposure.tsx';
 import { PresetModes } from './PresetModes.tsx';
 import { createPresetDefault } from './preset-default.ts';
 import { createPresetSession } from './preset-session.ts';
@@ -142,7 +144,10 @@ export function apply(ctx: Context): void {
 
   // A plugin instance owns one in-memory draft. A reconnect must be verified
   // even if all editors were collapsed when the connection reset.
-  const shared = new RoutingEditor(form, { suspendWhenUnmounted: true });
+  const shared = new RoutingEditor(form, {
+    suspendWhenUnmounted: true,
+    validateDisplay: draft => validateToolDisplay(conversation.getSnapshot().seat?.id ?? '', draft, t('language') === 'zh'),
+  });
   let rememberedToolTab: AgentToolTabId | undefined;
   ctx.effect(() => client.on('connection/reset', revisions.reconnect), 'octopus: verify settings on reconnect');
   ctx.effect(() => () => shared.dispose(), 'octopus: dispose routing editor');
@@ -251,6 +256,9 @@ export function apply(ctx: Context): void {
         <PresetModes t={t} defaults={defaults} session={conversation} onStart={id => leaveAgy(effectiveAgyGuardRef.current, () => {
           if (conversation.start(id)) close?.();
         })}/>
+        <ToolExposure session={conversation} zh={locale === 'zh'} disabled={disabled} revision={state.revision}
+          saved={savedRouting?.toolExposure} config={draft.toolExposure ?? { mode: 'adaptive' }} onChange={toolExposure => editor.edit({ ...draft, toolExposure })}
+          onNavigate={() => { if (!state.dirty) close?.(); }} />
         <fieldset disabled={disabled}>{agents('basics')}</fieldset>
       </div>}
       {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} disabled={disabled}

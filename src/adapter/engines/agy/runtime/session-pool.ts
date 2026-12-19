@@ -14,7 +14,7 @@ import { addAbortListener, EventEmitter } from 'node:events'
 import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../../../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
 import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../../../acp/prompt-diagnostics.ts'
-import type { McpToolView } from '../../../../core/agy-mcp-step.ts'
+import type { CoordinatorBridgePlan, McpToolView } from '../../../../core/agy-mcp-step.ts'
 import { resolveModelAccountRoute } from '../../../../core/agy-account-routing.ts'
 import {
   AccountVerificationError,
@@ -1103,6 +1103,7 @@ export class AcpSessionPool extends EventEmitter {
       checkReplacementModel?: boolean
       effort?: string | undefined
       listMcpTools?: McpToolView | undefined
+      bridgePlan?: CoordinatorBridgePlan
       compactionId?: string | null
     },
   ): Promise<{ client: AcpClient; session: ManagedAcpSession; created: boolean }> {
@@ -1122,6 +1123,10 @@ export class AcpSessionPool extends EventEmitter {
     const existingCompactionChanged = Boolean(
       compactionId && existing && existing.appliedCompactionId !== compactionId,
     )
+    // Only a fresh turn reaches this point. An active recording must finish
+    // with its original bridge. Reuse the connection if only lazy names changed.
+    const bridgePlan = policy.coordinator ? options?.bridgePlan : undefined
+    const refreshTools = bridgePlan && existing && existing.declarationSignature !== bridgePlan.signature
     const forceNew = Boolean(options?.forceNew || existingCompactionChanged)
     if (forceNew) {
       if (existingCompactionChanged) {
@@ -1139,7 +1144,7 @@ export class AcpSessionPool extends EventEmitter {
           liveEffort !== effort && !values(existingThought).some(option => option.value === effort))))
     )
     if (
-      !forceNew && !refreshLive &&
+      !forceNew && !refreshTools && !refreshLive &&
       // A model hint must not mask an unhealthy live account. Let the scheduler decide.
       (!options?.checkReplacementModel || effectiveExclude === exclude) &&
       existing &&
@@ -1158,7 +1163,7 @@ export class AcpSessionPool extends EventEmitter {
       return { client: current, session: existing, created: false }
     }
     // Only an idle, still-authorized live binding is eligible for a model handoff.
-    const preserve = options?.checkReplacementModel && model && !forceNew && existing && current?.isRunning &&
+    const preserve = options?.checkReplacementModel && model && !forceNew && !refreshTools && existing && current?.isRunning &&
       this.policies.get(key) === fingerprint && this.accountStates().some(a => a.id === existing.accountId && a.enabled)
     if (!preserve && (existing || current)) this.invalidate(key)
     const opening = new AbortController()
@@ -1272,6 +1277,7 @@ export class AcpSessionPool extends EventEmitter {
       }
       const mcpServers = await this.deps.getMcpServers?.(key, {
         preferHttp: supportsMcpHttp(launched.initResult),
+        ...(bridgePlan && { bridgePlan }),
         listMcpTools: () => this.opening.get(key) === opening && !opening.signal.aborted
           ? options?.listMcpTools?.() ?? [] : [],
       }) ?? []
@@ -1406,6 +1412,7 @@ export class AcpSessionPool extends EventEmitter {
             ? 'http'
             : 'stdio'
       const session: ManagedAcpSession = {
+        ...(bridgePlan && { declarationSignature: bridgePlan.signature }),
         models,
         modelRoutes,
         dshSessionKey: key,

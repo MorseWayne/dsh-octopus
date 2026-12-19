@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import { startLocalAgentCapabilityBridge } from '../src/adapter/dsh/local-agent-bridge.ts';
@@ -8,6 +9,7 @@ import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
 import { BUILTIN_AGENT_MANIFESTS, createDefaultHostCapabilitiesConfig, createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { memoryNetwork } from './fixtures/bridge-network.ts';
+import { shellFixture } from './coordinator-shell.ts';
 import { NativeHarness } from './helpers.ts';
 
 function client(net: ReturnType<typeof memoryNetwork>, bridge: LocalAgentBridgeBinding) {
@@ -210,4 +212,128 @@ test('a failed skill catalog load releases the shared bridge listeners', async t
   await assert.rejects(startLocalAgentCapabilityBridge({ ctx: host.ctx, agent: owner, policy: policy(), readOnlyRun: true }),
     /catalog failed/);
   assert.deepEqual(effects(host), before);
+});
+
+test('coordinator shares only selected extensions, keeps host guards and withdraws grants in plan mode', async t => {
+  const { ctx, owner, state } = await shellFixture(t);
+  const net = memoryNetwork(t);
+  const calls: string[] = [];
+  const tools = ['web_fetch', 'plugin_search', 'mcp__docs__query', 'other_plugin', 'mnemon_related', 'terminal_spawn'];
+  for (const name of tools) ctx.tools.register(query(name, async () => { calls.push(name); return name; }));
+  const current = { ...policy(), allowedTools: ['plugin_search', 'mcp__docs__query', 'terminal_spawn'] };
+  const bridge = await startLocalAgentCapabilityBridge({ ctx, agent: owner, policy: current, readOnlyRun: true });
+  t.after(() => bridge.dispose());
+  const { call, lazy, list } = client(net, bridge);
+  assert.deepEqual((await list()).sort(), ['mcp__docs__query', 'mnemon_related', 'plugin_search', 'web_fetch']);
+  assert.ok(ctx.tools.get('other_plugin', owner));
+  assert.equal((await call('other_plugin')).isError, true);
+  assert.equal((await lazy('plugin_search')).isError, false);
+  ctx.tools.guard(exec => exec.name === 'mcp__docs__query' ? 'approval refused' : undefined);
+  assert.match((await call('mcp__docs__query')).content[0].text, /approval refused/);
+  state.plan = { active: false, pending: true };
+  owner.session.append('plan/mode', { active: true });
+  state.plan = { active: false };
+  assert.deepEqual((await list()).sort(), ['mnemon_related', 'web_fetch']);
+  assert.equal((await lazy('plugin_search')).isError, true);
+  assert.deepEqual(calls, ['plugin_search']);
+  owner.session.append('agent-preset/selected', { preset: 'standard' });
+  assert.deepEqual(await list(), []);
+});
+
+test('settings inventory is never used as a grant and previews agree with strict dispatch', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const owner = await h.lead('target');
+  const other = await h.lead('another');
+  const net = memoryNetwork(t);
+  const routing = createDefaultRoutingConfig();
+  const local = routing.localAgents = createDefaultLocalAgentsConfig();
+  local.hostCapabilities = policy();
+  owner.ctx.tools.register(query('lookup', async () => 'target'));
+  other.ctx.tools.register(query('keep', async () => 'other'));
+  h.ctx.tools.register(query('web_fetch', async () => 'ok'));
+  const actual: string[][] = [];
+  const adapterRegistry = new AgentAdapterRegistry([{
+    manifest: BUILTIN_AGENT_MANIFESTS.codex,
+    async probe() { return { id: 'codex', label: 'codex', available: true, enabled: true, probedAt: 1,
+      models: [{ id: 'fixture', label: 'fixture', efforts: [] }] }; },
+    async executeTurn(req) {
+      actual.push(await client(net, req.capabilityBridge!).list());
+      return { durationMs: 1, response: 'done' };
+    },
+  }]);
+  const tools = new LocalAgentTools(h.ctx, { config: () => routing, root: () => true }, { adapterRegistry });
+  assert.deepEqual(tools.listShareableHostTools().map(t => t.name).sort(), ['keep', 'lookup', 'web_fetch']);
+  assert.deepEqual(tools.listShareableHostTools(owner).map(t => t.name).sort(), ['lookup', 'web_fetch']);
+  for (const strict of [false, true]) {
+    const request = { agent: 'codex', sessionId: String(owner.id), category: 'scout',
+      prompt: 'test', requiresMcpBridge: true, requiresStrictReadOnly: strict };
+    const preview = await tools.previewRoute(request);
+    assert.ok(preview.ok, JSON.stringify(preview));
+    const expected = strict ? ['web_fetch'] : ['lookup', 'web_fetch'];
+    assert.deepEqual(preview.selection.sharedHostTools, expected);
+    const run = await tools.startRunFromUi(request);
+    assert.ok(run.ok, JSON.stringify(run));
+    await t.waitFor(() => assert.ok(tools.tracker.turnResult(run.runId, 1)));
+    assert.deepEqual(actual.at(-1)?.sort(), ['ask_coordinator', ...expected]);
+    assert.deepEqual(tools.tracker.get(run.runId)?.evidence?.sharedHostTools, expected);
+  }
+});
+
+test('a model step cannot grant new or replaced tools during delegation preparation', async t => {
+  const { ctx, owner } = await shellFixture(t);
+  memoryNetwork(t);
+  ctx.tools.register(query('web_fetch', async () => 'ok'));
+  const remove = ctx.tools.register(query('lookup', async () => 'original'));
+  const originatingStep = ToolStep.capture(ctx.tools, owner);
+  remove();
+  ctx.tools.register(query('lookup', async () => 'replacement'));
+  ctx.tools.register(query('keep', async () => 'late'));
+  const bridge = await startLocalAgentCapabilityBridge({ ctx, agent: owner, policy: policy(), readOnlyRun: false, originatingStep });
+  t.after(() => bridge.dispose());
+  assert.deepEqual(bridge.hostToolNames, ['web_fetch']);
+});
+
+test('a real coordinator step delegates a folded tool before activation and only records worker use', async t => {
+  const { createVolatile } = await import('@deepseek-ai/cosmokit');
+  const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
+  const { readUsage, registerUsage } = await import('../src/adapter/dsh/tool-usage.ts');
+  const preset = await import('../src/adapter/dsh/coordinator-preset.ts');
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+  const net = memoryNetwork(t);
+  const routing = createDefaultRoutingConfig();
+  routing.localAgents = { ...createDefaultLocalAgentsConfig(), hostCapabilities: policy() };
+  routing.toolExposure = { mode: 'adaptive', overrides: { lookup: 'deferred' } };
+  ctx.provide('agentPresets', { composedPreset: () => 'octopus-coordinator', presetForSession: () => 'octopus-coordinator',
+    serviceFor: () => ({ get: () => ({ active: false }) }) });
+  const usage = await registerUsage(ctx);
+  const called: string[] = [];
+  ctx.tools.register(query('lookup', async () => 'worker only'));
+  const adapterRegistry = new AgentAdapterRegistry([{
+    manifest: BUILTIN_AGENT_MANIFESTS.codex,
+    async probe() { return { id: 'codex', label: 'codex', available: true, enabled: true, probedAt: 1,
+      models: [{ id: 'fixture', label: 'fixture', efforts: [] }] }; },
+    async executeTurn(req) {
+      const result = await client(net, req.capabilityBridge!).lazy('lookup');
+      called.push(result.content[0].text);
+      return { durationMs: 1, response: 'done' };
+    },
+  }]);
+  const router = new TeamRouter(ctx, { routing: createVolatile(routing), stateDir: await h.tempDir() } as never, { adapterRegistry });
+  t.after(() => router.stop());
+  await router.start();
+  const owner = await h.lead();
+  await owner.ctx.plugin(preset);
+  h.adapter.callToolOnNextRequest(owner.id, 'local_agent_delegate', {
+    agent: 'codex', category: 'scout', prompt: 'read only', worktree: false, run_in_background: false,
+    constraints: { requiresMcpBridge: true },
+  });
+  await h.drive(owner, 'dispatch', 2);
+  assert.ok(h.requests(owner).every(r => !r.tools?.some(t => t.name === 'lookup')));
+  assert.deepEqual(called, ['worker only']);
+  const stats = await readUsage(ctx, usage, owner, { range: 'session', source: 'all', name: 'lookup' }, h.signals.signal);
+  assert.deepEqual(stats.details?.records.map(r => r.source), ['codex']);
+  assert.equal(stats.tools.find(t => t.name === 'local_agent_delegate')?.success, 1);
 });

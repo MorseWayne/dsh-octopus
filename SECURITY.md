@@ -30,9 +30,17 @@ The following boundaries apply to delegated agents. The coordinator's own host s
 - Linux `bwrap` confinement masks sensitive host directories and files (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, Octopus account stores and private key files) with read-only empty `tmpfs` or `/dev/null` binds before executing child agent processes.
 - Additional read roots (`additionalReadRoots` / `read_paths`) are canonicalized and rejected if they resolve inside any protected store or sensitive segment.
 
+### Tool usage metadata
+
+The usage view derives coordinator counts from existing DSH events. For workers, Octopus appends ignorable metadata to the owner session with the executor group, a random turn ID, tool name, timestamp and error flag. It never copies tool arguments or result text into statistics. Historical queries require a live coordinator and check the same creation directory on both listing and observation. The settings API returns aggregate counts and paginated metadata. Session retention governs the records. AGY publication records contain only aggregate counts and sizes. Engine and preference filters operate on those records and existing request headers. Display previews use an authenticated, read-only calculation and never dispatch tools. A cached presentation, published list or inventory cannot authorize a call.
+
 ### S3. Host-Side MCP Tool Bridge Gating
 - Host-executed MCP tools bypass the child's OS sandbox by design because they run in the DSH host process.
-- Octopus enforces per-turn tool allowlists (`host-tool-policy.ts`), restricts read-only turns to read-only tools, and revokes bridge authority immediately on turn completion, cancellation, or abort.
+- The coordinator uses the tools its DSH session exposes, subject to role restrictions and the host approval pipeline. Installing or enabling a plugin can expand the main assistant's tool set, including tools with side effects. Review installed extensions and their credentials. Worker sharing settings cannot restrict the main assistant.
+- Adaptive display can defer MCP and plugin schemas, including tools shared with workers. Worker bindings pin the original definitions at prompt assembly and recheck live eligibility before dispatch. The coordinator's `octopus_show_tools` selector only changes future step declarations for its own agent. It never invokes a target, grants worker access or relaxes a guard. Use host permissions to restrict actual access.
+- Each worker bridge grants a subset of the owner's tools. Approval checks still run as the owning session. A worker's checkout or sandbox does not redirect a host tool to that checkout. Ordinary read-only turns can use explicitly selected extensions when `allowWhitelistInReadOnly` is enabled. Those extensions may perform external writes.
+- Strict read-only turns admit only the configured built-in helper and skill groups and known Mnemon read tools. This policy relies on trusted host registrations for those names. MCP annotations never grant permission. A plugin's own interactive authorization may require the main session.
+- Removing a grant aborts pending calls and withholds late results. This cannot undo effects an external tool already committed. Turn completion, cancellation, or abort ends the bridge.
 
 ### S4. No Unsandboxed Escalation & Thin External Redlines
 - Delegated turns reject requests to escalate outside the sandbox (`danger-full-access`, unsandboxed execution).

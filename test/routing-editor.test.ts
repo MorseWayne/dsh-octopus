@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { BUILTIN_IDS, CLASSIC7_IDS, CUSTOM_CATEGORY_TEMPLATES, MAX_CUSTOM_CATEGORIES } from '../src/core/categories.ts';
 import { Config, readRoutingConfig, readRoutingSettings } from '../src/adapter/dsh/config.ts';
 import { scenarioRule } from '../src/core/scenario-routing.ts';
-import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
+import { createDefaultRoutingConfig, routingConfigFingerprint, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 import {
   RoutingEditor, routingConfigMutations, routingConfigToDraft, routingDraftIssue, routingDraftToConfig, routingFormConfig,
 } from '../src/ui/routing-editor.ts';
@@ -806,4 +806,68 @@ describe('session storage and native cleanup routing settings', () => {
       editor.dispose();
     }
   });
+});
+
+it('tool display defaults to adaptive, saves through Work style and never changes a dispatch digest', async () => {
+  const form = new FakeForm();
+  const editor = new RoutingEditor(form);
+  const initial = editor.getSnapshot().draft!;
+  const digest = routingConfigFingerprint(form.state.value!.routing);
+  editor.edit({ ...initial, toolExposure: { mode: 'adaptive' } });
+  assert.equal(editor.getSnapshot().dirty, false);
+  for (const mode of ['native', 'adaptive'] as const) {
+    editor.edit({ ...editor.getSnapshot().draft!, toolExposure: { mode } });
+    assert.deepEqual(editor.getSnapshot().dirtySections, ['basics']);
+    assert.ok(await editor.save());
+    assert.equal(form.state.value!.routing?.toolExposure?.mode, mode);
+    assert.equal(routingConfigFingerprint(form.state.value!.routing), digest);
+  }
+  assert.throws(() => routingConfigToDraft({ version: 3, toolExposure: { mode: 'automatic' } }), /toolExposure.mode/);
+  assert.throws(() => routingConfigToDraft({ version: 3, toolExposure: { mode: 'native', allow: [] } }), /toolExposure/);
+  editor.dispose();
+});
+
+it('round-trips individual display preferences without changing grants or invalidating dispatch', async () => {
+  const form = new FakeForm();
+  const editor = new RoutingEditor(form);
+  const before = routingConfigFingerprint(form.state.value!.routing);
+  const overrides = { z: 'deferred', 'mcp__docs__a': 'direct' } as const;
+  editor.edit({ ...editor.getSnapshot().draft!, toolExposure: { mode: 'adaptive', overrides } });
+  assert.deepEqual(editor.getSnapshot().dirtySections, ['basics']);
+  assert.equal(await editor.save(), true);
+  assert.deepEqual(form.state.value!.routing?.toolExposure?.overrides, overrides);
+  assert.equal(routingConfigFingerprint(form.state.value!.routing), before);
+  const draft = editor.getSnapshot().draft!;
+  editor.edit({ ...draft, toolExposure: { ...draft.toolExposure!, mode: 'native' } });
+  assert.ok(await editor.save());
+  assert.deepEqual(form.state.value!.routing?.toolExposure?.overrides, overrides);
+  editor.edit({ ...editor.getSnapshot().draft!, toolExposure: { mode: 'adaptive' } });
+  assert.ok(await editor.save());
+  assert.equal(form.state.value!.routing?.toolExposure?.overrides, undefined);
+  for (const invalid of [{ '*': 'direct' }, { a: 'off' }, { constructor: 'direct' }, null, []]) {
+    assert.throws(() => routingConfigToDraft({ version: 3, toolExposure: { mode: 'adaptive', overrides: invalid } }), /overrides/);
+  }
+  editor.dispose();
+});
+
+it('validates shared display pins before a save, preserves rejected drafts and rechecks concurrent updates', async () => {
+  const form = new FakeForm();
+  let pending = Promise.withResolvers<string | undefined>();
+  const editor = new RoutingEditor(form, { validateDisplay: () => pending.promise });
+  const toolExposure = { mode: 'adaptive', scope: 'coordinators', overrides: { query: 'direct' } } as const;
+  editor.edit({ ...editor.getSnapshot().draft!, toolExposure });
+  const refused = editor.save();
+  pending.resolve('budget conflict');
+  assert.equal(await refused, false);
+  assert.equal(editor.getSnapshot().error?.detail, 'budget conflict');
+  assert.deepEqual(editor.getSnapshot().draft?.toolExposure, toolExposure);
+  assert.equal(form.writes.length, 0);
+  pending = Promise.withResolvers();
+  const stale = editor.save();
+  form.push(v3());
+  pending.resolve(undefined);
+  assert.equal(await stale, false);
+  assert.equal(form.writes.length, 0);
+  assert.ok(editor.getSnapshot().stale);
+  editor.dispose();
 });

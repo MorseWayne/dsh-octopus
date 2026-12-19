@@ -386,6 +386,8 @@ export type NativeAutoReviewer = (
 export interface DecidePermissionOptions {
   /** True only when this plugin attached its own `dsh-tools` reverse MCP bridge to the ACP session. */
   hasReverseMcpBridge?: boolean
+  /** Names from the active coordinator recording after the live DSH step check. */
+  coordinatorTools?: ReadonlySet<string>
   /** Optional LLM auto-reviewer used for native ACP permission requests under DSH `auto` preset. */
   autoReview?: NativeAutoReviewer
 }
@@ -444,7 +446,8 @@ function coordinatorTerminalFrame(call: AcpToolCallUpdate): boolean {
   return Object.hasOwn(call, 'command') || terminalFrame({ ...call })
 }
 
-export function coordinatorMcp(call: AcpToolCallUpdate): boolean {
+export function coordinatorMcp(call: AcpToolCallUpdate, declared?: ReadonlySet<string>): boolean {
+  if (!declared?.size) return false
   // AGY 1.5.31 tags the authenticated proxy as execute, unlike the direct
   // server entries. Only this exact proxy envelope can use that wire kind.
   const proxy = call.name === 'call_mcp_tool'
@@ -454,6 +457,7 @@ export function coordinatorMcp(call: AcpToolCallUpdate): boolean {
   const direct = call.name && DIRECT_DSH_MCP_NAME_RE.test(call.name) ? call.name.slice('mcp_dsh-tools_'.length) : undefined
   if (!direct && !proxy) return false
   let tool = direct
+  let target: string | undefined
   for (const raw of [call.rawInput, call.args]) {
     if (raw === undefined) continue
     const input = asRecord(raw)
@@ -465,8 +469,15 @@ export function coordinatorMcp(call: AcpToolCallUpdate): boolean {
           (tool && input.ToolName !== tool)) return false
       tool = input.ToolName
     }
+    if (tool === DSH_CALL_TOOL_NAME) {
+      const inner = proxy ? asRecord(input.Arguments) : input
+      if (typeof inner?.name !== 'string' || (target !== undefined && target !== inner.name)) return false
+      target = inner.name
+    }
   }
-  return !!tool && (isCoordinatorTool(tool) || tool === DSH_DISCOVER_TOOLS_NAME || tool === DSH_CALL_TOOL_NAME || tool === READ_HISTORY_TOOL_NAME)
+  if (tool === DSH_DISCOVER_TOOLS_NAME) return true
+  const name = tool === DSH_CALL_TOOL_NAME ? target : tool
+  return !!name && declared.has(name) && (isCoordinatorTool(name) || name === READ_HISTORY_TOOL_NAME)
 }
 
 function disposition(
@@ -559,7 +570,7 @@ export async function decidePermission(
           !Array.isArray(req.options) || new Set(req.options.map(o => o.optionId)).size !== req.options.length ||
           req.options.some(o => typeof o.optionId !== 'string' || !o.optionId.trim() || o._meta)) return cancelled()
       if (!isInteractionQuestion(req)) {
-        const allowed = opts?.hasReverseMcpBridge === true && coordinatorMcp(call)
+        const allowed = opts?.hasReverseMcpBridge === true && coordinatorMcp(call, opts.coordinatorTools)
         const choice = req.options.filter(o => o.kind === (allowed ? 'allow_once' : 'reject_once'))
         if (choice.length !== 1 || signal.aborted || policyKey(readPolicy()) !== policyKey(p)) return cancelled()
         return { outcome: { outcome: 'selected', optionId: choice[0]!.optionId } }

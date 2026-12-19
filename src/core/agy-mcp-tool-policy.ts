@@ -315,6 +315,8 @@ export function classifyDshTool(toolName: string): SupplementGroupMeta | Replace
 export interface EffectiveMcpToolPolicy {
   /** Runtime-only session boundary. Never persisted or taken from a config patch. */
   readonly coordinatorTool?: (name: string) => boolean
+  /** Normal AGY group overrides and disabled routes never enter a coordinator. */
+  readonly coordinatorDisplay?: Readonly<Record<string, 'direct' | 'deferred'>>
   groups: Record<SupplementGroupId, SupplementGroupMode>
   replace: Record<ReplaceGroupId, ReplaceGroupMode>
   overrides: Record<string, ToolExposureMode>
@@ -367,8 +369,11 @@ export function resolveToolExposure(
       toolName !== DSH_CALL_TOOL_NAME && toolName !== DSH_DISCOVER_TOOLS_NAME &&
       effective.coordinatorTool(toolName)
     )
-    const mode = !allowed ? 'off' : (group.id === 'subagents' || toolName === 'read' || toolName === 'glob' || toolName === 'grep') ? 'eager' : 'lazy'
-    return { mode, group, replacedNative: false, overridden: false }
+    const preferred = allowed && effective.coordinatorDisplay && Object.hasOwn(effective.coordinatorDisplay, toolName)
+      ? effective.coordinatorDisplay[toolName] : undefined
+    const direct = group.id === 'subagents' || toolName === 'read' || toolName === 'glob' || toolName === 'grep'
+    const mode = !allowed ? 'off' : (preferred ? preferred === 'direct' : direct) ? 'eager' : 'lazy'
+    return { mode, group, replacedNative: false, overridden: Boolean(preferred) }
   }
   const override = Object.hasOwn(effective.overrides, toolName) ? effective.overrides[toolName] : undefined
   if (override) {
@@ -769,6 +774,9 @@ export function estimateToolSchemaBytes(
 
 export function equalEffectiveMcpToolPolicy(a: EffectiveMcpToolPolicy, b: EffectiveMcpToolPolicy): boolean {
   if (a.coordinatorTool !== b.coordinatorTool) return false
+  const left = a.coordinatorDisplay ?? {}
+  const right = b.coordinatorDisplay ?? {}
+  if (Object.keys(left).length !== Object.keys(right).length || Object.keys(left).some(k => left[k] !== right[k])) return false
   for (const g of SUPPLEMENT_GROUPS) {
     if (a.groups[g.id] !== b.groups[g.id]) return false
   }

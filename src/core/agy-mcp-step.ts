@@ -1,3 +1,4 @@
+import type { EffectiveMcpToolPolicy } from './agy-mcp-tool-policy.ts'
 import { WRAPPER_TOOL_NAME } from './agy-types.ts'
 
 interface ToolSchema {
@@ -5,6 +6,12 @@ interface ToolSchema {
   description: string
   parameters: Record<string, unknown>
   deferLoading?: true
+}
+
+export interface CoordinatorBridgePlan {
+  policy: EffectiveMcpToolPolicy
+  /** Includes only projected direct declarations. No arguments or grant identities. */
+  signature: string
 }
 
 export type McpToolView = () => readonly ToolSchema[]

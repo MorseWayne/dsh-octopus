@@ -1,5 +1,9 @@
+import { previewCoordinatorBridge } from '../engines/agy/mcp/display.ts';
+import { coordinatorPreferences, managementReport } from './tool-management.ts';
+import { readUsage, registerUsage, recordPublication } from './tool-usage.ts';
+import type { ExposureSettings } from './coordinator-exposure.ts';
 import { installOctopusCommand } from './octopus-command.ts';
-import { coordinatorEntry, isLiveRoot, sessionMode } from './coordinator-preset.ts';
+import { coordinatorView, isLiveRoot, sessionMode } from './coordinator-preset.ts';
 import { PROVIDER_ID as AGY_PROVIDER_ID, type StatusSnapshot } from '../../core/agy-types.ts';
 import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-migration.ts';
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
@@ -107,6 +111,8 @@ export class OctopusRouter {
     this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, stateDir, {
       confinement,
       inheritHostConfig: inheritHostConfig('agy'),
+      coordinatorPreferences: owner => coordinatorPreferences(ctx, owner as Agent),
+      onPublished: (owner, display) => recordPublication(ctx, owner as Agent, display),
       isCoordinator: owner => {
         const agent = owner as Agent;
         const mode = sessionMode(ctx, agent);
@@ -125,6 +131,19 @@ export class OctopusRouter {
       ...(this.agyEngine.active ? { accountHomes: this.agyEngine.pool.getAccountHomes() } : {}),
     });
     ctx.provide('octopusProtectedRoots', this.protectedRootOptions);
+    // The volatile routing object is replaced on save. Resolve its presentation
+    // settings once per revision, including explicit worker grants.
+    let exposure: { source: unknown; settings: ExposureSettings } | undefined;
+    ctx.provide('octopusExposureSettings', () => {
+      const source = configuration.routing.get();
+      if (!exposure || exposure.source !== source) {
+        const routing = readRoutingConfig(configuration);
+        exposure = { source, settings: {
+          ...(routing.toolExposure ?? { mode: 'adaptive' }), sharing: routing.localAgents?.hostCapabilities,
+        } };
+      }
+      return exposure.settings;
+    });
     const effectiveCoverage = dependencies?.coverage ?? hostToolCoverage(ctx);
     const checkIsolated = () => this.checkCodexLogin(join(stateDir, 'isolated-homes'));
     this.codexAccounts = new CodexAccounts(stateDir, () => {
@@ -310,8 +329,8 @@ export class OctopusRouter {
       const mode = sessionMode(this.ctx, agent);
       if (mode === 'unavailable') throw new Error('Octopus preset mismatch. Start a new coordinator session.');
       if (mode === 'standard') return next();
-      if (!this.isLiveRoot(agent) || this.ctx.tools.getAll(agent).some(tool => !coordinatorEntry(tool.name)))
-        throw new Error('Octopus Coordinator requires a restricted root session. Check the preset and start a new session.');
+      if (!this.isLiveRoot(agent) || !coordinatorView(this.ctx, agent))
+        throw new Error('Octopus Coordinator requires a live root session with a compatible tool registry. Check the preset and execution host.');
       if (modelSelection.provider === AGY_PROVIDER_ID && !agyReady())
         throw new Error('AGY 总控需要启用 Octopus 内置 AGY 和主对话反向 MCP 桥，请检查主模型和桥接设置。');
       return next();
@@ -449,11 +468,28 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   installConfigValidation(ctx);
   installCodexAccounts(ctx, router.codexAccounts);
 
+  let usage: Awaited<ReturnType<typeof registerUsage>> | undefined;
+  try {
+    if (ctx.get('sessionData')) usage = await registerUsage(ctx);
+  } catch { ctx.logger.warn('Tool usage statistics are unavailable.'); }
   installLocalAgentStatusRoute(
     ctx,
     () => effectiveLocalAgentsConfig(readRoutingConfig(config).localAgents),
     router.localAgents.discovery,
     options => router.localAgents.listShareableHostTools(undefined, options),
+    (id, draft) => managementReport(ctx, {
+      ready: router.agyEngine.active && router.agyEngine.getConfig().enabled && router.agyEngine.getConfig().mcpBridge,
+      preview: previewCoordinatorBridge,
+      publication: owner => router.agyEngine.active ? router.agyEngine.publication(owner) : undefined,
+    }, usage, id, draft),
+    async (sessionId, query, signal) => {
+      const agent = ctx.agents.list().find(candidate => candidate.session.id === sessionId);
+      if (!agent || !usage) return;
+      const valid = () => isLiveRoot(ctx, agent) && sessionMode(ctx, agent) === 'coordinator' && coordinatorView(ctx, agent);
+      if (!valid()) return;
+      const report = await readUsage(ctx, usage, agent, query, signal);
+      return valid() ? report : undefined;
+    },
   );
   installLocalAgentRunRoutes(ctx, router.localAgents.tracker, router.localAgents.routeActions());
   ctx.inject(['settings'], child => {

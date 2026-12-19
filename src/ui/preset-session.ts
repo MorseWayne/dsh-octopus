@@ -7,7 +7,8 @@ type Session = {
   running: boolean;
   origin?: string;
   retainedBy: { mainView?: number };
-  projectionValues?: { agentPreset?: string; agentPresetSelectable?: boolean };
+  projectionValues?: { agentPreset?: string; agentPresetSelectable?: boolean;
+    modelSelection?: { next?: { provider?: string; model?: string } | null } };
 };
 type Reply = { ok: true; value: string | null } | { ok: false; error: { code: string; message: string } };
 type Host = {
@@ -25,10 +26,10 @@ type Host = {
   } };
 };
 type Navigation = {
-  uiWorkspace: { startSession(workspace: string | undefined, options: { agentPreset: string; clearPreviousDraft: false }): void };
+  uiWorkspace: { openSession?(id: string): void; startSession(workspace: string | undefined, options: { agentPreset: string; clearPreviousDraft: false }): void };
   workspaces: { list: { getSnapshot(): { phase: string; items: readonly { workspaceId: string; sessionIds: readonly string[] }[] } } };
 };
-type Seat = { id: string; blank: boolean; preset?: string; binding?: object };
+type Seat = { id: string; blank: boolean; activity?: string; preset?: string; binding?: object };
 type State = {
   seat?: Seat;
   canStart: boolean;
@@ -44,7 +45,8 @@ function current(host: Host): Seat | undefined {
   if (!row || row.origin === 'subagent') return;
   const binding = host.sessions.binding(row.id);
   const preset = row.projectionValues?.agentPreset;
-  return { id: row.id, ...(binding && { binding }), ...(preset && { preset }),
+  const next = row.projectionValues?.modelSelection?.next;
+  return { id: row.id, activity: JSON.stringify([row.running, next?.provider, next?.model]), ...(binding && { binding }), ...(preset && { preset }),
     blank: row.blank === true && !row.running && row.projectionValues?.agentPresetSelectable !== false };
 }
 
@@ -65,7 +67,7 @@ export function createPresetSession(ctx: Context) {
     const same = previous?.id === seat?.id && previous?.binding === seat?.binding;
     // A newer Host lock takes precedence over a lagging blank summary.
     if (same && seat && state.error === 'locked') seat.blank = false;
-    if (!force && same && previous?.blank === seat?.blank && projection === seat?.preset) return;
+    if (!force && same && previous?.blank === seat?.blank && previous?.activity === seat?.activity && projection === seat?.preset) return;
     const token = ++version;
     projection = seat?.preset;
     publish({ canStart: !!navigation, ...(seat && { seat }) });
@@ -125,6 +127,16 @@ export function createPresetSession(ctx: Context) {
       } catch {
         if (token === version) publish({ canStart: !!navigation, seat: expected, error: 'refused' });
       }
+    },
+    canOpen(id: string) {
+      const list = navigation?.workspaces.list.getSnapshot();
+      return !!navigation?.uiWorkspace.openSession && list?.phase === 'ready'
+        && list.items.some(item => item.sessionIds.includes(state.seat?.id ?? '') && item.sessionIds.includes(id));
+    },
+    open(id: string) {
+      if (!this.canOpen(id) || !host || current(host)?.id !== state.seat?.id) return false;
+      navigation!.uiWorkspace.openSession!(id);
+      return true;
     },
     start(id: string) {
       if (!navigation || !isMode(id)) return false;

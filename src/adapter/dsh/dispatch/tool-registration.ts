@@ -998,9 +998,11 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const inspectRunId = parseInspectRunId(args.inspect_run_id);
 
       const runInBackground = args.run_in_background ?? true;
-      const originatingStep = args.constraints?.requiresMcpBridge && exec.toolStep?.agent === caller && typeof exec.token === 'symbol' &&
+      const originatingStep = exec.toolStep && exec.toolStep.agent === caller && typeof exec.token === 'symbol' &&
         exec.definition && exec.definition === host.registry.get(LOCAL_AGENT_DELEGATE_TOOL, caller) &&
         exec.toolStep.declares(exec.definition) ? exec.toolStep : undefined;
+      if (coordinator && exec.toolStep && !originatingStep)
+        throw new PreparationRefused('Delegation no longer belongs to the declaring coordinator step.');
       const rawReadPaths = args.read_paths;
       const rawImagePaths = args.image_paths;
       const boundAgent = requestedAgent ?? (resumeRunId && host.tracker.get(resumeRunId, false)?.agent);

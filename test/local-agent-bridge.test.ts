@@ -88,7 +88,7 @@ test('eager and lazy tools respect disclosure, schema budgets and toolSummary de
   assert.doesNotMatch(guide, /mnemon_document_search/);
   assert.deepEqual(await h.call('lookup', { toolSummary: 'direct input' }), ok('lookup'));
   assert.deepEqual(await h.call('web_fetch', { url: 'test', toolSummary: 'synthetic' }), ok('web_fetch'));
-  assert.deepEqual(JSON.parse((await h.call('dsh_discover_tools', { names: ['read_image'] })).content[0].text), [{ ...huge, annotations: expectedAnnotations }]);
+  assert.deepEqual(JSON.parse((await h.call('dsh_discover_tools', { names: ['read_image'] })).content[0].text), [huge]);
   assert.deepEqual(await h.call('dsh_call_tool', { name: 'lookup', arguments: { toolSummary: 'real input' } }), ok('lookup'));
   assert.deepEqual(h.calls, [
     { name: 'lookup', args: { toolSummary: 'direct input' } },
@@ -565,4 +565,15 @@ test('capability bridge collects safe skillReadRoots and forwards MCP image bloc
 
   const noSkills = await fixture(t, { ctx: fakeCtx, cwd: base, readOnlyRun: true, policy: { ...policy, skills: false } });
   assert.deepEqual(noSkills.bridge.skillReadRoots, []);
+});
+
+test('extension hints survive forwarding without granting strict read-only access', async t => {
+  const listTools = () => [tool('web_fetch'), annotatedTool('lookup'), tool('mnemon_status')];
+  const config = { ...policy, allowWhitelistInReadOnly: true };
+  const regular = await fixture(t, { listTools, policy: config, readOnlyRun: true });
+  assert.deepEqual(await regular.list(), listTools());
+  const strict = await fixture(t, { listTools, policy: config, readOnlyRun: true, strictReadOnly: true });
+  assert.deepEqual(strict.bridge.hostToolNames, ['mnemon_status', 'web_fetch']);
+  assert.match((await strict.call('dsh_call_tool', { name: 'lookup' })).content[0].text, /unavailable in this run/);
+  assert.deepEqual(strict.calls, []);
 });

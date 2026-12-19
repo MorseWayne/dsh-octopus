@@ -80,7 +80,9 @@ export function isNativeControlTool(name: string): boolean {
   return nativeControlTools.has(name) || name.startsWith('team_task_') || name.startsWith('subagent_');
 }
 
+export const SHOW_TOOLS_NAME = 'octopus_show_tools';
 const blockedTools = new Set<string>([
+  SHOW_TOOLS_NAME,
   'local_agent_delegate',
   'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief', 'workflow', 'ask_user_question', 'agy_acp_tool',
   'agy_read_history', 'run_code', 'create_skill', 'timeline_tree', 'timeline_tasks', 'timeline_reply', 'timeline_pull',
@@ -109,7 +111,7 @@ const KNOWN_DSH_BUILTIN_TOOLS = new Set<string>([
   'cordis_inspect',
 ]);
 
-function isKnownDshBuiltinTool(name: string): boolean {
+export function isKnownDshBuiltinTool(name: string): boolean {
   return KNOWN_DSH_BUILTIN_TOOLS.has(name) || name.startsWith('office_') || name.startsWith('schedule_');
 }
 
@@ -223,6 +225,7 @@ export function classifyShareableHostTool(
 
 export function resolvePermittedBridgeToolNames(
   availableNames: Iterable<string>, config: BridgeHostCapabilitiesPolicy | undefined, readOnlyRun: boolean,
+  strictReadOnly = false,
 ): Set<string> {
   const effective = config ?? createDefaultHostCapabilitiesConfig();
   const result = new Set<string>();
@@ -239,7 +242,9 @@ export function resolvePermittedBridgeToolNames(
       result.add(name);
       continue;
     }
-    if (allowed.has(name)) result.add(name);
+    // Opting in to extra tools on ordinary read-only turns does not classify
+    // arbitrary third-party tools as safe for a strict read-only request.
+    if (allowed.has(name) && (!strictReadOnly || preset || MNEMON_READ_ONLY_SET.has(name))) result.add(name);
   }
   return result;
 }

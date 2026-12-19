@@ -72,7 +72,7 @@ import {
 } from '../../core/local-agents.ts';
 import { scenarioSchema } from '../../core/reviewed-routing.ts';
 import { routingConfigFingerprint, type RoutingConfig } from '../../core/routing-policy.ts';
-import { listShareableHostToolsCatalog, startLocalAgentCapabilityBridge } from './local-agent-bridge.ts';
+import { installedHostToolsCatalog, listShareableHostToolsCatalog, previewBridgeTools, startLocalAgentCapabilityBridge } from './local-agent-bridge.ts';
 import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 import { LocalAgentDiscovery } from './local-agent-discovery.ts';
 import {
@@ -165,6 +165,8 @@ export {
 };
 
 export type LocalAgentRunner = (request: LocalAgentExecutionRequest) => Promise<LocalAgentExecutionResult>;
+
+type BridgeConstraints = Pick<TaskConstraints, 'requiresMcpBridge' | 'requiresStrictReadOnly'>;
 
 type TurnRequest = Omit<LocalAgentExecutionRequest, 'onLiveControl' | 'onEvent'>;
 
@@ -313,16 +315,10 @@ export class LocalAgentTools {
 
   listShareableHostTools(preferredOwner?: Agent, options?: { resolveOrigins: boolean }): HostToolCatalogItem[] {
     if (typeof this.ctx.tools?.getAll !== 'function') return [];
-    const owner = preferredOwner
-      ?? (typeof this.ctx.agents?.list === 'function'
-        ? this.ctx.agents.list().find(candidate => this.access.root(candidate))
-        : undefined);
-    try {
-      const auditedRoot = owner ? this.coverage?.auditedRoot?.(owner) : undefined;
-      return listShareableHostToolsCatalog(this.ctx, owner, auditedRoot, options);
-    } catch {
-      return [];
-    }
+    const rootFor = (agent: Agent) => this.coverage?.auditedRoot?.(agent);
+    if (preferredOwner) return listShareableHostToolsCatalog(this.ctx, preferredOwner, rootFor(preferredOwner), options);
+    const owners = (this.ctx.agents?.list?.() ?? []).filter(agent => this.access.root(agent));
+    return installedHostToolsCatalog(this.ctx, owners, rootFor, options);
   }
 
   private isParentReadOnly(owner?: Agent): boolean {
@@ -568,7 +564,9 @@ export class LocalAgentTools {
     attempts: AgyAttemptTiming[] = [], onSubmission?: () => void) {
     this.checkWorkspace(request.cwd, true);
     const approvalPolicy = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
+    request.capabilityBridge?.startUsage?.();
     const evidence: LocalAgentRunEvidence = {
+      ...(request.capabilityBridge?.hostToolNames && { sharedHostTools: [...request.capabilityBridge.hostToolNames] }),
       approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
       ...(request.accountId ? { accountId: request.accountId } : {}),
       ...(request.resumeThreadId ? { threadId: request.resumeThreadId } : {}),
@@ -726,14 +724,14 @@ export class LocalAgentTools {
     explicitReadPaths: readonly string[] | undefined,
     fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
     approvalPolicy?: DelegatedApprovalPolicy,
-    requiresMcpBridge = false,
+    constraints: BridgeConstraints = {},
     originatingStep?: ToolStep,
     opened?: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>,
     sessionContextDir?: string,
     parentWorkspace?: string,
   ): Promise<T> {
     const { bridge, supplement, additionalReadRoots } = opened ?? await this.openTurnBridge(
-      executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, requiresMcpBridge, originatingStep, sessionContextDir, parentWorkspace);
+      executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, constraints, originatingStep, sessionContextDir, parentWorkspace);
     try {
       return await fn(bridge, supplement, additionalReadRoots);
     } finally {
@@ -743,7 +741,8 @@ export class LocalAgentTools {
 
   private async openTurnBridge(executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
     cwd: string, readOnlyRun: boolean, explicitReadPaths?: readonly string[], approvalPolicy?: DelegatedApprovalPolicy,
-    requiresMcpBridge = false, originatingStep?: ToolStep, sessionContextDir?: string, parentWorkspace?: string) {
+    constraints: BridgeConstraints = {}, originatingStep?: ToolStep, sessionContextDir?: string, parentWorkspace?: string) {
+    const { requiresMcpBridge, requiresStrictReadOnly } = constraints;
     const manifest = this.adapterRegistry.get(executor).manifest;
     this.checkWorkspace(cwd);
     const bridgeKind = hostMcpBridgeKind(executor, manifest);
@@ -794,11 +793,13 @@ export class LocalAgentTools {
       const authTarget = parentWorkspace ?? cwd;
       bridge = await startLocalAgentCapabilityBridge({
         ctx: this.ctx,
+        ...(owner && this.coordinator(owner) && { executor }),
         ...(owner ? { agent: owner, enableAskCoordinator: true } : {}),
         cwd,
         ...(auditedRoot ? { auditedRoot } : {}),
         policy,
         readOnlyRun,
+        strictReadOnly: requiresStrictReadOnly === true,
         ...(originatingStep && { originatingStep }),
         lifetime: this.lifetime.signal,
         livePolicy: () => {
@@ -1260,7 +1261,7 @@ export class LocalAgentTools {
           : baseExecutionPrompt;
         plan.recheck();
         const capabilities = opened = await this.openTurnBridge(plan.agent, owner, plan.localCfg, cwd,
-          plan.boundary === 'read-only', readPaths, plan.approval, options.constraints?.requiresMcpBridge, launch.originatingStep,
+          plan.boundary === 'read-only', readPaths, plan.approval, options.constraints, launch.originatingStep,
           resolvedResumeContext?.sessionReadRoot, worktree?.repoRoot ?? plan.cwd);
         // Recheck after all asynchronous preparation, before consuming any queued input.
         plan.recheck();
@@ -1385,7 +1386,7 @@ export class LocalAgentTools {
         approvalPolicy?: DelegatedApprovalPolicy,
         parentWorkspace?: string,
       ) => this.withTurnCapabilityBridge(
-        executor, owner, localCfg, cwd, readOnly, originatingStep, task, approvalPolicy, false, undefined, undefined, undefined, parentWorkspace,
+        executor, owner, localCfg, cwd, readOnly, originatingStep, task, approvalPolicy, {}, undefined, undefined, undefined, parentWorkspace,
       ),
       runFreshTurn: (
         runId: string,
@@ -1600,7 +1601,16 @@ export class LocalAgentTools {
       const readOnly = route.writeBoundary === 'read-only';
       const approvalPolicy = selection.agent === 'agy' ? normalizeDelegatedApproval(route.approvalPolicy) : 'auto';
       const operations = availableOperations(selection.agent, manifest?.workspaceOperations, readOnly, approvalPolicy === 'file-only');
+      let sharedHostTools: string[] | undefined;
+      if (hostMcpBridgeKind(selection.agent, manifest) !== 'shared') sharedHostTools = [];
+      else if (caller && typeof this.ctx.tools?.getAll === 'function') {
+        try {
+          sharedHostTools = previewBridgeTools(this.ctx, caller, effectiveHostCapabilitiesConfig(route.localCfg.hostCapabilities),
+            readOnly, route.constraints.requiresStrictReadOnly);
+        } catch { /* An unavailable registry gives no estimate. Dispatch still performs its own checks. */ }
+      }
       const result: LocalAgentPreviewSelection = { ...selection,
+        ...(sharedHostTools && { sharedHostTools }),
         workspaceOperations: operations,
         agentLabel: selection.explanation.chosen.label,
         writeBoundary: route.writeBoundary, approvalPolicy };
@@ -1756,7 +1766,7 @@ export class LocalAgentTools {
       // A required direct bridge must be usable before reserving a turn or saving images.
       opened = constraints.requiresMcpBridge && !requestedWorktree
         ? await this.openTurnBridge(finalAgent, caller, localCfg, baseCwd, !initialAllowWrite,
-          explicitReadPaths, approvalPolicy, constraints.requiresMcpBridge, originatingStep, resolvedContext.sessionReadRoot,
+          explicitReadPaths, approvalPolicy, constraints, originatingStep, resolvedContext.sessionReadRoot,
           inspectedTarget?.worktree.repoRoot ?? baseCwd) : undefined;
     } catch (error) {
       disposeUiHandle();
@@ -1946,7 +1956,7 @@ export class LocalAgentTools {
           ...fastOpts,
           ...(bridge ? { capabilityBridge: bridge } : {}),
         });
-      }, approvalPolicy, constraints.requiresMcpBridge, originatingStep, opened, resolvedContext.sessionReadRoot,
+      }, approvalPolicy, constraints, originatingStep, opened, resolvedContext.sessionReadRoot,
         worktreeInfo?.repoRoot ?? inspectedTarget?.worktree.repoRoot ?? baseCwd);
 
       if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
