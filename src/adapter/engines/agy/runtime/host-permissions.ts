@@ -52,7 +52,7 @@ export function hostPermissions(
     const owner = agent(key)
     const { session } = owner
     const target = host.workingDirectory.host(session)
-    if (target) throw new Error(`Antigravity ACP 仅支持本机执行。请将会话从远程主机 "${target.id}" 切回本机后重试。`)
+    if (target) throw new Error(`Octopus 内置 AGY 仅支持本机执行。请将会话从远程主机 "${target.id}" 切回本机后重试。`)
     const file = host.sandboxPolicy.resolve({ session })
     const approval = host.approval.overrideOf(session) ?? host.approval.config.policy
     const preset = host.permissionPresets.current(session)

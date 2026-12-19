@@ -122,7 +122,7 @@ exec "$@"
     geoFenceMode: 'off', mcpBridge: false, quotaAwareScheduling: true,
   } });
   const root = await h.lead();
-  assert.ok(h.ctx.llm.listProviders().some(p => p.id === provider));
+  assert.equal(h.ctx.llm.listProviders().find(p => p.id === provider)?.name, 'DSH Octopus · Antigravity (AGY)');
   assert.ok(h.ctx.tools.get('octopus_agy_tool', root));
   assert.equal(h.ctx.tools.get('agy_acp_tool', root), undefined);
   assert.ok(h.ctx.tools.get('agy_read_history', root));
@@ -136,6 +136,7 @@ exec "$@"
   await statusRoute.handler({ method: 'GET' } as IncomingMessage, response as unknown as ServerResponse, { principal: { kind: 'owner' } });
   const command = await h.ctx.commands.execute(root, '/agy-acp status', [], h.signals.signal);
   assert.equal(command?.result.kind, 'success');
+  assert.match(command.result.text ?? '', /Octopus 内置 AGY/);
   assert.match(command.result.text ?? '', /acct-a/);
   assert.match(command.result.text ?? '', /acct-b/);
   const { agents } = await h.tool<LocalAgentStatusResponse>(root, 'local_agent_status', { refresh: true });

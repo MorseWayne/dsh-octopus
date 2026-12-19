@@ -1,6 +1,7 @@
 import type { McpToolPolicyConfig, ToolExposureMode, ToolGroupId } from './agy-mcp-tool-policy.ts'
 
 export const PROVIDER_ID = 'antigravity-acp'
+export const AGY_DISPLAY_NAME = 'DSH Octopus · Antigravity (AGY)'
 export const MIRROR_TOOL_NAME = 'octopus_agy_tool'
 export const LEGACY_MIRROR_TOOL_NAME = 'agy_acp_tool'
 // Use both names for history and isolation. Only MIRROR_TOOL_NAME is executable.

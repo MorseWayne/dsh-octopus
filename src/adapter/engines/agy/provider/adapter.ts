@@ -41,6 +41,7 @@ import {
   type EffectiveMcpToolPolicy,
 } from '../../../../core/agy-mcp-tool-policy.ts'
 import {
+  AGY_DISPLAY_NAME,
   isMirrorToolName,
   MIRROR_TOOL_NAME,
   PROVIDER_ID,
@@ -150,7 +151,7 @@ export class AcpAdapter extends LlmAdapter {
   }
 
   override providerInfo(_provider: string): LlmProviderInfo {
-    return { id: PROVIDER_ID, name: 'Octopus embedded AGY (Antigravity ACP)' }
+    return { id: PROVIDER_ID, name: AGY_DISPLAY_NAME }
   }
 
   override async listModels(_provider: string): Promise<LlmModelInfo[]> {
