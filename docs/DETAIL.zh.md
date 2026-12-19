@@ -228,7 +228,7 @@ AGY 在收到上游地区限制错误时，默认暂停受影响账号 **60 秒*
 2. **npm CLI / Web 插件页**：运行 `dsh plugin --profile web add dsh-octopus`（或在 **插件 → 添加插件** 输入 `dsh-octopus`），可在 [npm](https://www.npmjs.com/package/dsh-octopus) 查看发布版本。
 3. **Git 源码链接安装（贡献者 / 未发布标签）**：
    ```bash
-   git clone --depth 1 --branch v3.5.1 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.6.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

@@ -4,6 +4,24 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.0] - 2026-12-19
+
+### Breaking / Tool Contract Changes
+- **Two-step discard** in `local_agent_worktree` starts with a preview. Even with `ok: true`, `confirmationRequired: true` means nothing was deleted. Only after explicit user confirmation, repeat `discard` with the exact returned `members`. This removes the branch and checkout, including ignored and untracked files.
+- **HTTP discard** requires authenticated, same-origin requests. Send `runId` with the preview’s `turn` and `token` to confirm. When deleting a run with `discardWorktree: true`, pass the preview’s `pin` object or receive HTTP 409. Ordinary run deletion keeps the worktree.
+- **Cached approvals** for manual merges and storage cleanup may expire on upgrade. Refresh any pending previews before proceeding.
+
+### Added
+- **Grouped delivery** lets you set `delivery_group` when delegating or group existing tasks in chat. Review the combined diff and confirm one local squash commit per repository.
+- **Conflict checks** with `local_agent_worktree` use the new `preflight` action to inspect selected worktrees without committing. Conflicts stay visible during unrelated work.
+- **Verify together** requires separate confirmation and runs a local agent on the combined candidate in an isolated checkout. This may incur model costs. Verify again if the candidate or target changes.
+- **Delivery history** keeps the diff, verification report and task history together for each published batch, even after cleanup.
+
+### Changed
+- **Interrupted tasks** can resume in place or move to another agent with their edits and delivery group intact.
+- **Verification cleanup** reclaims only unchanged checkouts that match the published result and have a completed report. Octopus explains why it retains other checkouts.
+- **On-demand updates** reach the owning assistant at its next step without waking the model just to sync delivery status.
+
 ## [3.5.1] - 2026-12-19
 
 ### Changed
@@ -97,6 +115,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.6.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.5.1...v3.6.0
 [3.5.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.5.0...v3.5.1
 [3.5.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.3.2...v3.4.0
