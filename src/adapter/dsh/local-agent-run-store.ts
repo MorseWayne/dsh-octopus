@@ -289,7 +289,7 @@ export class LocalAgentRunStore {
       }
       this.writeVersion++;
       if (previousFiles.length > 0) {
-        void Promise.all(previousFiles.map(name => this.removeAsync(name)));
+        await Promise.all(previousFiles.map(name => this.removeAsync(name)));
       }
       return { superseded: false };
     } catch (err) {

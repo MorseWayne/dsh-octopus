@@ -338,7 +338,7 @@ test('stream flushes replace only the dirty detail file and recover the latest e
     assert.equal(statSync(idlePath).mode & 0o777, 0o600);
     assert.equal(statSync(storagePath + '.runs').mode & 0o777, 0o700);
   }
-  assert.equal(readdirSync(storagePath + '.runs').length, 2);
+  await t.waitFor(() => assert.equal(readdirSync(storagePath + '.runs').length, 2));
   const before = statSync(storagePath, { bigint: true });
   tracker.flushToDisk();
   assert.equal(statSync(storagePath, { bigint: true }).ino, before.ino);
