@@ -2,6 +2,7 @@ import * as React from 'react';
 import { pendingPublication, type LocalAgentRunSnapshot as Run, type LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
 import { canOpenLocalAgentRunInSidebar, discardLocalAgentWorktree, useDiscardConfirmation, openLocalAgentRunInSidebar, observeLocalAgentRunsList, useLocalAgentRuns } from './local-agent-runs-client.ts';
 import { DeliveryHistory } from './DeliveryHistory.tsx';
+import { DockTaskTimes } from './DockTimes.tsx';
 import { deliveryBatches, deliveryOpen, deliveryStatus } from '../core/delivery.ts';
 import { DeliveryCards, GroupPicker, RecoveryActions } from './DeliveryCard.tsx';
 import { deliveryStyles } from './delivery-styles.ts';
@@ -177,6 +178,26 @@ ${deliveryStyles}
 .wt-tray .wt-task-panel > ul {
   max-height: none;
   overflow: visible;
+}
+.wt-tray time {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: normal;
+  color: var(--wt-muted);
+  font-size: 12px;
+}
+.wt-tray .dl-card time,
+.wt-tray time + time {
+  margin-inline-start: 8px;
+  max-width: calc(100% - 8px);
+}
+.wt-tray .wt-item-identity:has(.wt-times) {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.wt-tray .wt-item-identity > .wt-times {
+  flex-basis: 100%;
+  max-width: 100%;
 }
 .wt-task {
   display: flex;
@@ -628,8 +649,8 @@ export function WorktreeActions({ run, t, discard = false, disabled = false, onV
   </>;
 }
 
-function PendingWorktreeRow({ run, t, disabled, onView }: {
-  run: PendingRun; t: Translate; disabled: boolean; onView?: (() => void) | undefined;
+function PendingWorktreeRow({ run, t, disabled, onView, dock }: {
+  run: PendingRun; t: Translate; disabled: boolean; onView?: (() => void) | undefined; dock: boolean;
 }) {
   const titleText = run.description.trim() || run.runId;
   const canView = !!onView || canOpenLocalAgentRunInSidebar();
@@ -661,6 +682,7 @@ function PendingWorktreeRow({ run, t, disabled, onView }: {
             )}
           </span>
         )}
+        {dock && <DockTaskTimes run={run} t={t}/>}
       </div>
     </div>
     <WorktreeActions run={run} t={t} discard disabled={disabled} {...(onView && { onView })}/>
@@ -687,7 +709,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
   }).length;
   const singleDockRow = !sidebar && pending.length === 1;
   const content = <>
-    {grouped.length > 0 && <DeliveryCards runs={scoped} t={t} disabled={!!error} onView={onView}/>}
+    {grouped.length > 0 && <DeliveryCards runs={scoped} t={t} dock={!sidebar} disabled={!!error} onView={onView}/>}
     {groupable.length > 1 && <GroupPicker key={JSON.stringify(groupable.map(r => [r.runId, r.turns]))}
       runs={groupable} t={t} disabled={!!error}/>}
     {singleDockRow ? (
@@ -697,6 +719,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
         data-run-id={pending[0]!.runId}
       >
         <PendingWorktreeRow
+          dock
           run={pending[0]!}
           t={t}
           disabled={!!error}
@@ -715,6 +738,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
         </summary>
         <ul>{pending.map(run => <li className="wt-task" key={run.runId + '/' + run.turns} data-run-id={run.runId}>
           <PendingWorktreeRow
+            dock={!sidebar}
             run={run}
             t={t}
             disabled={!!error}
@@ -735,6 +759,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
       </summary>
       <ul>{history.map(r => <li key={r.runId} className="wt-task wt-task-history">
         <strong className="wt-title" title={r.description || r.runId}>{r.description || r.runId}</strong>
+        {!sidebar && <DockTaskTimes run={r} t={t} history/>}
         <WorktreeHistory worktree={r.worktree} t={t}/>
       </li>)}</ul>
     </details>}

@@ -1,4 +1,5 @@
 import { reportedTests } from './DeliveryHistory.tsx';
+import { DockSummaryTime, DockTaskTimes } from './DockTimes.tsx';
 import { acquirePreview, releasePreview, type Preview } from './store/delivery-preview.ts';
 import * as React from 'react';
 import { deliveryMember, deliveryOpen, deliveryStatus, matchesVerification, verificationReported } from '../core/delivery.ts';
@@ -132,7 +133,7 @@ function usePreflight(scope: string, rows: Run[], all: Run[], enabled: boolean, 
   return { pre, previous, changing, changed, reload: store.refresh, target: state.target, setTarget: store.select };
 }
 
-function DeliveryCard({ runs, checks, t, disabled, onView, single }: Props & { checks: Run[]; single: boolean }) {
+function DeliveryCard({ runs, checks, t, disabled, onView, single, dock }: Props & { checks: Run[]; single: boolean; dock: boolean }) {
   const [expanded, expand] = React.useState(single);
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState('');
@@ -184,7 +185,10 @@ function DeliveryCard({ runs, checks, t, disabled, onView, single }: Props & { c
   }
   return <details className="dl-card" open={expanded} onToggle={e => expand(e.currentTarget.open)}>
     <summary>
-      <div><strong>{name}</strong><small>{t('dlTasks', { count: runs.length, ready: Math.max(0, done - affectedCount) })}</small></div>
+      <div><strong>{name}</strong><small>
+        {t('dlTasks', { count: runs.length, ready: Math.max(0, done - affectedCount) })}
+        {dock && <DockSummaryTime runs={runs} t={t}/>}
+      </small></div>
       <div className="dl-dest" title={runs[0]?.worktree?.repoRoot}>{runs[0]?.worktree?.repoRoot.split('/').pop()}{(pre?.ref || previous?.ref || target) && ' → ' + (pre?.ref || previous?.ref || target).slice(11)}</div>
     </summary>
     <div className="dl-content">
@@ -199,7 +203,9 @@ function DeliveryCard({ runs, checks, t, disabled, onView, single }: Props & { c
               <strong>{run.description || run.runId}</strong>
               <small>{[run.agentLabel || run.agent, t(affected && state === 'live' ? 'dlRelatedLive' : affected && changed && state === 'review' ? 'dlRechecking' : affected && state === 'review' ? 'dlConflict' : run.phase === 'killed' ? 'dlPaused' : statusText[state]),
                 state === 'interrupted' && run.worktree && (count && !run.evidence?.changedFilesTruncated ? t('dlSaved', { count }) : t('dlKept'))]
-                  .filter(Boolean).join(' · ')}</small>
+                  .filter(Boolean).join(' · ')}
+                {dock && <DockTaskTimes run={run} t={t}/>}
+              </small>
             </div>
             <div className="dl-actions">
               {run.worktree && (onView || canOpenLocalAgentRunInSidebar()) &&
@@ -253,7 +259,7 @@ function DeliveryCard({ runs, checks, t, disabled, onView, single }: Props & { c
   </details>;
 }
 
-export function DeliveryCards({ runs, ...props }: Props) {
+export function DeliveryCards({ runs, ...props }: Props & { dock: boolean }) {
   React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
   const groups = new Map<string, Run[]>();
   for (const run of runs.filter(deliveryOpen)) {

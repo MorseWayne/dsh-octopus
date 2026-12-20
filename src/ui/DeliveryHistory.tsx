@@ -1,5 +1,6 @@
 import * as React from 'react';
 import type { DeliveryBatch } from '../core/delivery.ts';
+import { DockSummaryTime, DockTaskTimes } from './DockTimes.tsx';
 import type { VerificationCleanup } from '../core/manual-merge.ts';
 import { canOpenLocalAgentRunInSidebar, openLocalAgentRunInSidebar, requestDelivery } from './local-agent-runs-client.ts';
 import { mergeError } from './manual-merge-client.ts';
@@ -61,7 +62,7 @@ export function DeliveryHistory({ batch, t, sidebar = false }: { batch: Delivery
     onClick={() => openLocalAgentRunInSidebar(r.runId)}>
     <span title={r.description || r.runId}>{r.description || r.runId}</span>
     <span>{!sidebar && ' · '}{t('dlTurn', { turn: r.turns! })} · {t(r.worktree?.directoryRemovedAt ? 'wtCleaned' : 'mmRetained')}</span>
-  </button></div>);
+  </button>{!sidebar && <DockTaskTimes run={r} t={t}/>}</div>);
   return <details className={sidebar ? 'dl-panel-delivery' : 'dl-card dl-delivered'} data-batch-id={batchId}>
     {sidebar ? <summary data-session-panel-row="">
       <span data-row-part="body">
@@ -78,7 +79,7 @@ export function DeliveryHistory({ batch, t, sidebar = false }: { batch: Delivery
       <span data-row-part="trailing">{t('dlDelivered')}</span>
       <span aria-hidden="true" className="dl-fold"/>
     </summary> : <summary>
-      <div><strong>{delivery.group}</strong><small>{stats}</small></div>
+      <div><strong>{delivery.group}</strong><small>{stats}<DockSummaryTime runs={members} t={t} merged/></small></div>
       <div className="dl-dest" title={commit}>{branch} · {commit.slice(0, 10)}</div>
       <strong className="dl-complete">✓ {t('dlDelivered')}</strong>
     </summary>}

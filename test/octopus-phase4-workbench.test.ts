@@ -516,7 +516,7 @@ test('a missing Host Fetch registry reports only a sanitized diagnostic', async 
   ]);
 });
 
-test('shipped client registers native slots, navigates the global layout and retains the headless editor', async () => {
+test('shipped client registers native slots, navigates the global layout and retains the headless editor', async context => {
   const require = createRequire(import.meta.url);
   const source = await readFile(require.resolve('dsh-octopus/client'), 'utf8');
   for (const hasLayout of [false, true]) {
@@ -603,7 +603,11 @@ test('shipped client registers native slots, navigates the global layout and ret
           .apply(ctx);
       },
     };
+    const today = (hour: number, minute: number) => new Date(2026, 0, 2, hour, minute).getTime();
     runInNewContext(source, {
+      Date: class extends Date {
+        constructor(at = today(15, 0)) { super(at); }
+      },
       window: { __ModuleLoader__: loader, location: new URL('http://fixture.local/dsh/') },
       console,
       URL,
@@ -704,6 +708,58 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.match(sidebar, /<details class="wt-task-panel" open=""/);
       assert.equal(sidebar.split('>Fix toolbar<').length - 1, 1);
       assert.match(sidebar, />Discard</);
+      const times = (html: string) => Array.from(html.matchAll(/<time\b[^>]*>([^<]+)<\/time>/g), m => m[1]);
+      if (hasLayout) await context.test('dock timestamps follow local calendar days and task phases', async () => {
+        const start = today(13, 18);
+        await publish({ ...run, startedAt: new Date(2026, 0, 1, 23, 59).getTime(), finishedAt: today(0, 1) });
+        assert.deepEqual(times(renderDock()), ['Started 01/01, 23:59', 'Ended 00:01']);
+        assert.deepEqual(times(renderDock(zh)), ['01/01 23:59 开始', '00:01 结束']);
+        await publish({ ...run, phase: 'killed', startedAt: new Date(2025, 11, 31, 23, 59).getTime(), finishedAt: 0 });
+        assert.deepEqual(times(renderDock()), ['Started 12/31/2025, 23:59']);
+        assert.deepEqual(times(renderDock(zh)), ['2025/12/31 23:59 开始']);
+        await publish({ ...run, startedAt: -1, finishedAt: 9e15 });
+        assert.deepEqual(times(renderDock()), []);
+        await publish({ ...run, finishedAt: today(0, 0) });
+        assert.deepEqual(times(renderDock()), ['Ended 00:00']);
+        await publish({ ...grouped, startedAt: start, updatedAt: today(13, 35) },
+          { ...run, deliveryGroup: 'Release', phase: 'failed', startedAt: today(13, 20), finishedAt: today(13, 30), updatedAt: today(13, 31) },
+          { ...run, deliveryGroup: 'Release', runId: 'stopped', phase: 'killed', startedAt: today(13, 22), finishedAt: today(13, 34), updatedAt: 9e15 });
+        const html = renderDock(zh);
+        assert.deepEqual(times(html), ['13:35 更新', '13:18 开始', '13:20 开始', '13:30 结束', '13:22 开始', '13:34 结束']);
+        assert.ok(html.includes('dateTime="' + new Date(start).toISOString() + '"'));
+        assert.deepEqual(times(dockHeader(html)), []);
+        assert.deepEqual(times(renderToStaticMarkup(React.createElement(activity, { sessionId, t }))), []);
+      });
+      if (hasLayout) await context.test('only recorded merge times appear in dock history, even after cleanup', async () => {
+        const merged = { ...run, startedAt: today(10, 0), finishedAt: today(10, 5), updatedAt: today(12, 0),
+          worktree: { ...run.worktree, status: 'merged', mergedAt: today(11, 0), directoryRemovedAt: today(11, 45) } };
+        await publish(merged);
+        assert.deepEqual(times(renderDock()), ['Started 10:00', 'Ended 10:05', 'Merged 11:00']);
+        for (const fields of [{ mergedAt: undefined }, { acknowledgedWithoutProof: true }]) {
+          await publish({ ...merged, worktree: { ...merged.worktree, ...fields } });
+          assert.deepEqual(times(renderDock()), ['Started 10:00', 'Ended 10:05']);
+        }
+        const commit = 'c'.repeat(40);
+        const member = (runId: string, mergedAt?: number) => ({ ...merged, runId, worktree: {
+          ...merged.worktree, mergedAt, mergeCommit: commit, agentMerge: {
+            batchId: 'batch', status: 'merged', stage: 'complete', outcome: 'newly_merged', verified: true,
+            commit, plannedCommit: commit, checkoutSync: { commit, head: 'a'.repeat(40) }, cleanup: 'removed',
+            manual: { runId, sessionId, turn: 1, memberCount: 2, targetRef: 'refs/heads/main', repoId: 'repo',
+              delivery: { group: 'Release', tree: 'b'.repeat(40), checks: [], fileCount: 2 } },
+          },
+        } });
+        await publish(member('a', today(11, 1)), member('b', today(11, 2)));
+        const batch = renderDock();
+        assert.match(batch, /data-batch-id="batch"/);
+        const tasks = ['Started 10:00', 'Ended 10:05', 'Started 10:00', 'Ended 10:05'];
+        assert.deepEqual(times(batch), ['Merged 11:02', ...tasks]);
+        await publish(member('a'), member('b', today(11, 1)));
+        assert.deepEqual(times(renderDock()), ['Merged 11:01', ...tasks]);
+        await publish(member('a'), member('b', 0));
+        assert.deepEqual(times(renderDock()), tasks);
+        await publish(run, { ...merged, runId: 'legacy' }, member('a', today(11, 1)), member('b', today(11, 2)));
+        assert.deepEqual(times(renderToStaticMarkup(React.createElement(activity, { sessionId, t }))), []);
+      });
       await publish(run, ...Array.from({ length: 11 }, (_, i) => ({
         ...run, runId: 'menu-' + i, finishedAt: i + 2, description: 'Fix menu ' + i,
       })));
