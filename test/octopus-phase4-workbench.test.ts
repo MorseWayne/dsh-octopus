@@ -529,6 +529,7 @@ test('shipped client registers native slots, navigates the global layout and ret
     let taskForm: React.ComponentType<any>;
     let taskFormProps: Record<string, unknown>;
     let copy: Record<string, string> = {};
+    let zh: Record<string, string> = {};
     const t = (key: string) => copy[key] ?? key;
     const form = {
       getSnapshot: () => ({ status: 'ready', writable: true, value: {}, revision: 1 }),
@@ -556,8 +557,9 @@ test('shipped client registers native slots, navigates the global layout and ret
           }
         : {}),
       locale: {
-        register(_ns: string, dictionaries: { en: typeof copy }) {
+        register(_ns: string, dictionaries: { en: typeof copy; zh: typeof copy }) {
           copy = dictionaries.en;
+          zh = dictionaries.zh;
           return () => {};
         },
         bind: () => t,
@@ -582,6 +584,10 @@ test('shipped client registers native slots, navigates the global layout and ret
     };
     const jsx = require('react/jsx-runtime');
     const capture = (render: typeof jsx.jsx) => (type: unknown, props: any, key: unknown) => {
+      if (type === 'details' && props.className === 'wt-task-panel wt-dock-panel') {
+        assert.equal(key, undefined, 'snapshot changes must not remount the dock disclosure');
+        assert.equal(props.open, undefined, 'the browser owns the user’s open or closed choice');
+      }
       if (type === 'form') submit = props.onSubmit;
       if (typeof type === 'function' && props?.simulator && props?.config && props?.agents) { taskForm = type as React.ComponentType<any>; taskFormProps = props; }
       if (type === 'button' && typeof props.children === 'string') buttons.set(props.children, props.onClick);
@@ -631,7 +637,7 @@ test('shipped client registers native slots, navigates the global layout and ret
     assert.equal(renderToStaticMarkup(React.createElement(dock, { sessionId: 'empty', t })), '');
     const sessionId = 'dock-session';
     const run = { runId: 'first', sessionId, turns: 1, readOnly: false, description: 'Fix toolbar', finishedAt: 1, phase: 'completed',
-      receipt: { source: 'worker', delivery: 'answer' }, worktree: { status: 'active', branch: 'toolbar', directoryIdentity: '1/2' } };
+      receipt: { source: 'worker', delivery: 'answer' }, worktree: { status: 'active', repoRoot: '/repo', branch: 'toolbar', directoryIdentity: '1/2' } };
     const foreignRun = { ...run, runId: 'foreign', sessionId: 'other-session', description: 'Foreign leak' };
     let updated = Promise.withResolvers<void>();
     assert.equal(slots.has('conversation.session.panel.section/local-agents'), false);
@@ -642,7 +648,16 @@ test('shipped client registers native slots, navigates the global layout and ret
       stream.enqueue(new TextEncoder().encode('event: snapshot\ndata: ' + JSON.stringify({ runs }) + '\n\n'));
       await updated.promise;
     };
-    const renderDock = () => renderToStaticMarkup(React.createElement(dock, { sessionId, t }));
+    const renderDock = (dict = copy) => renderToStaticMarkup(React.createElement(dock, {
+      sessionId,
+      t: (key: string, params?: Record<string, string | number>) =>
+        (dict[key] ?? key).replace(/\{(\w+)\}/g, (match, name) => String(params?.[name] ?? match)),
+    }));
+    const dockHeader = (html: string) => {
+      const header = html.match(/<details class="wt-task-panel wt-dock-panel"><summary>(.*?)<\/summary><div class="wt-tray">/);
+      assert.ok(header, 'the dock starts closed with its summary outside the scrolling tray');
+      return header[1]!;
+    };
     try {
       const live = { ...run, runId: 'live', phase: 'running', startedAt: 123, turns: 2, canCancel: true };
       await publish(run, foreignRun, live);
@@ -668,14 +683,24 @@ test('shipped client registers native slots, navigates the global layout and ret
       for (const pattern of [/>Fix toolbar</, />toolbar</, />View Diff</, /data-manual-merge="first"/, />Discard</]) assert.match(single, pattern);
       assert.doesNotMatch(single, /Foreign leak/);
       assert.match(single, /<div class="wt-dock-shell"/);
-      assert.match(single, /<div class="wt-tray"/);
+      assert.match(single, /\.wt-tray\s*\{[^}]*max-height:[^}]*dvh[^}]*overflow:\s*auto/);
+      assert.match(dockHeader(single), />Tasks and deliveries<.*>1 pending</);
+      assert.match(dockHeader(renderDock(zh)), />任务与交付<.*>1 项待处理</);
       assert.match(single, /<div\b[^>]*class="wt-task wt-task-single"[^>]*\bdata-run-id="first"/);
       await publish({ ...run, worktree: { ...run.worktree, status: 'merged' } });
-      assert.match(renderDock(), /Merge history/);
+      const history = renderDock();
+      assert.match(history, /Merge history/);
+      assert.doesNotMatch(dockHeader(history), /wt-dock-status/);
+      const grouped = { ...live, deliveryGroup: 'Release' };
+      await publish(grouped);
+      assert.doesNotMatch(dockHeader(renderDock()), /wt-dock-status/);
+      await publish(grouped, { ...run, deliveryGroup: 'Release', phase: 'failed' });
+      assert.match(dockHeader(renderDock()), />1 pending</);
       await publish(run, foreignRun);
       const activity = slots.get('conversation.session.panel.section/local-agent-review')!;
       const sidebar = renderToStaticMarkup(React.createElement(activity, { sessionId, t }));
       assert.doesNotMatch(sidebar, /Foreign leak/);
+      assert.doesNotMatch(sidebar, /<details class="wt-task-panel wt-dock-panel"/);
       assert.match(sidebar, /<details class="wt-task-panel" open=""/);
       assert.equal(sidebar.split('>Fix toolbar<').length - 1, 1);
       assert.match(sidebar, />Discard</);
@@ -683,6 +708,7 @@ test('shipped client registers native slots, navigates the global layout and ret
         ...run, runId: 'menu-' + i, finishedAt: i + 2, description: 'Fix menu ' + i,
       })));
       const multi = renderDock();
+      assert.match(dockHeader(multi), />12 pending</);
       assert.match(multi, /<details class="wt-task-panel">/);
       assert.match(multi, /<span class="wt-count-pill">12<\/span>/);
       assert.equal((multi.match(/<li\b[^>]*\bdata-run-id="/g) ?? []).length, 12);

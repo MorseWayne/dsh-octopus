@@ -2,7 +2,7 @@ import * as React from 'react';
 import { pendingPublication, type LocalAgentRunSnapshot as Run, type LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
 import { canOpenLocalAgentRunInSidebar, discardLocalAgentWorktree, useDiscardConfirmation, openLocalAgentRunInSidebar, observeLocalAgentRunsList, useLocalAgentRuns } from './local-agent-runs-client.ts';
 import { DeliveryHistory } from './DeliveryHistory.tsx';
-import { deliveryBatches, deliveryOpen } from '../core/delivery.ts';
+import { deliveryBatches, deliveryOpen, deliveryStatus } from '../core/delivery.ts';
 import { DeliveryCards, GroupPicker, RecoveryActions } from './DeliveryCard.tsx';
 import { deliveryStyles } from './delivery-styles.ts';
 import { ManualMergeButton } from './ManualMerge.tsx';
@@ -54,13 +54,25 @@ ${deliveryStyles}
 .wt-sidebar-root * {
   box-sizing: border-box;
 }
-.wt-tray {
-  display: flex;
-  flex-direction: column;
+.wt-dock-panel {
   background: var(--wt-surface);
   border: 1px solid var(--wt-border);
   border-radius: 10px;
   overflow: hidden;
+}
+.wt-dock-status {
+  margin-inline-start: auto;
+  color: var(--wt-muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.wt-tray {
+  max-height: min(42dvh, 360px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--wt-border-strong) transparent;
+  border-top: 1px solid var(--wt-border);
 }
 .wt-sidebar-root {
   display: flex;
@@ -161,6 +173,10 @@ ${deliveryStyles}
   overflow: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--wt-border-strong) transparent;
+}
+.wt-tray .wt-task-panel > ul {
+  max-height: none;
+  overflow: visible;
 }
 .wt-task {
   display: flex;
@@ -658,16 +674,20 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
   const scoped = runs.filter(r => r.sessionId === sessionId && !r.sessionArchived);
   const pending = scoped.filter(r => !r.deliveryGroup && (!r.verification || r.worktree?.reconcileState !== 'empty')).filter(hasPendingWorktree);
   const groupable = pending.filter(r => !r.verification && !pendingFor(r) && !pendingPublication(r.worktree) && !!r.turns);
-  const grouped = scoped.some(deliveryOpen);
+  const grouped = scoped.filter(deliveryOpen);
   React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
   const deliveries = deliveryBatches(scoped).filter(batch => !batch.members.some(pendingFor));
   const delivered = new Set(deliveries.flatMap(b => b.members.map(r => r.runId)));
   const history = scoped.filter(r => !delivered.has(r.runId) && !deliveryOpen(r) && r.worktree && !pending.includes(r as PendingRun) &&
     (r.worktree.agentMerge || r.worktree.status === 'merged'));
-  if (!grouped && !pending.length && !history.length && !deliveries.length) return null;
+  if (!grouped.length && !pending.length && !history.length && !deliveries.length) return null;
+  const pendingCount = pending.length + grouped.filter(run => {
+    const status = deliveryStatus(run);
+    return status === 'review' || status === 'blocked' || status === 'interrupted' || pendingFor(run);
+  }).length;
   const singleDockRow = !sidebar && pending.length === 1;
   const content = <>
-    {grouped && <DeliveryCards runs={scoped} t={t} disabled={!!error} onView={onView}/>}
+    {grouped.length > 0 && <DeliveryCards runs={scoped} t={t} disabled={!!error} onView={onView}/>}
     {groupable.length > 1 && <GroupPicker key={JSON.stringify(groupable.map(r => [r.runId, r.turns]))}
       runs={groupable} t={t} disabled={!!error}/>}
     {singleDockRow ? (
@@ -721,7 +741,14 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
   </>;
   return <div className={sidebar ? 'wt-sidebar-root' : 'wt-dock-shell'}>
     <style>{worktreeActionStyles}</style>
-    {sidebar ? content : <div className="wt-tray">{content}</div>}
+    {sidebar ? content : <details className="wt-task-panel wt-dock-panel">
+      <summary>
+        <span className="wt-panel-title">{t('wtDockTitle')}</span>
+        {pendingCount > 0 && <span className="wt-dock-status">{t('wtDockPending', { count: pendingCount })}</span>}
+        <span className="wt-panel-chev" aria-hidden="true"><ChevronIcon /></span>
+      </summary>
+      <div className="wt-tray">{content}</div>
+    </details>}
   </div>;
 }
 

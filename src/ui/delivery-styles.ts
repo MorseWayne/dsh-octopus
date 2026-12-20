@@ -48,8 +48,7 @@ export const deliveryStyles = `
 .dl-card button:disabled,.dl-group button:disabled{cursor:default;opacity:.55}
 .dl-pick{display:grid;gap:8px;padding:0 16px 12px;max-height:36dvh;overflow:auto}
 .dl-pick input[type=text]{cursor:text;flex:1;min-width:108px;max-width:100%}
-.wt-tray:has(.dl-card){max-height:55dvh;overflow:auto;overscroll-behavior:contain}
-.wt-tray:has(.dl-card)>*{flex-shrink:0}
+.wt-tray .dl-content,.wt-tray .dl-pick{max-height:none;overflow:visible}
 @container (max-width:530px){
   .dl-row .dl-actions:has(:nth-child(2)){width:100%;padding-left:34px}
   .dl-row .dl-actions:has(:only-child) button{white-space:nowrap}
