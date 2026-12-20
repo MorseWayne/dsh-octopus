@@ -10,6 +10,7 @@
 
 ## Table of Contents
 
+- [Release Highlights (v3.7.1)](#release-highlights-v371)
 - [Release Highlights (v3.7.0)](#release-highlights-v370)
 - [Release Highlights (v3.5.0)](#release-highlights-v350)
 - [Quick Start & First-Run Verification](#quick-start--first-run-verification)
@@ -21,6 +22,13 @@
 - [Tool Reference & Async Coordinator Semantics](#tool-reference--async-coordinator-semantics)
 - [Troubleshooting](#troubleshooting)
 - [Installation, Upgrades & Development](#installation-upgrades--development)
+
+---
+
+## Release Highlights (v3.7.1)
+
+- **Task and delivery dock.** By default, the dock in the chat composer shows just one row with the pending count. It stays collapsed through updates until you expand it.
+- **Recorded times.** Expand the dock to see when each group was last updated, when tasks started and ended, and when merges took place. All times use your browser’s local time zone. Only recorded times are shown.
 
 ---
 
@@ -239,7 +247,7 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 2. **npm CLI / Web UI:** Run `dsh plugin --profile web add dsh-octopus` (or enter `dsh-octopus` in **Plugins → Add plugin**). Check available versions on [npm](https://www.npmjs.com/package/dsh-octopus).
 3. **Git Source (`link:$PWD`):** Useful for unreleased tags or local development:
    ```bash
-   git clone --depth 1 --branch v3.7.0 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.7.1 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

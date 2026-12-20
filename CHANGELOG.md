@@ -4,6 +4,12 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.1] - 2026-12-20
+
+### Changed
+- The **task and delivery dock** in the chat composer now starts collapsed to one row showing the pending count. Updates leave it collapsed.
+- **Expanded records** show each group’s latest update, task start and end times, and the actual merge time in the browser’s local time zone. Missing times are never inferred.
+
 ## [3.7.0] - 2026-12-20
 
 ### Changed
@@ -125,6 +131,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.7.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.6.0...v3.7.0
 [3.6.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.5.1...v3.6.0
 [3.5.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.5.0...v3.5.1

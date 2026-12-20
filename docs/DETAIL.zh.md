@@ -10,6 +10,7 @@
 
 ## 目录
 
+- [v3.7.1 核心变化](#v371-核心变化)
 - [v3.7.0 核心变化](#v370-核心变化)
 - [v3.5.0 核心变化](#v350-核心变化)
 - [快速上手与首轮核验](#快速上手与首轮核验)
@@ -21,6 +22,13 @@
 - [工具参数规范与异步协同机制](#工具参数规范与异步协同机制)
 - [常见问题排查](#常见问题排查)
 - [安装方式、升级迁移与开发测试](#安装方式升级迁移与开发测试)
+
+---
+
+## v3.7.1 核心变化
+
+- **任务与交付面板**。聊天输入区的面板默认折叠为一行，显示待处理数量。手动收起后，记录更新时面板也不会自动展开。
+- **记录时间**。展开面板可查看各组的最近更新时间、任务的开始和结束时间，以及实际合并时间。所有时间均按浏览器所在时区显示，只展示已有记录，不推算缺失的时间。
 
 ---
 
@@ -239,7 +247,7 @@ AGY 在收到上游地区限制错误时，默认暂停受影响账号 **60 秒*
 2. **npm CLI / Web 插件页**：运行 `dsh plugin --profile web add dsh-octopus`（或在 **插件 → 添加插件** 输入 `dsh-octopus`），可在 [npm](https://www.npmjs.com/package/dsh-octopus) 查看发布版本。
 3. **Git 源码链接安装（贡献者 / 未发布标签）**：
    ```bash
-   git clone --depth 1 --branch v3.7.0 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.7.1 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build
