@@ -93,6 +93,16 @@ describe('phase 2: quota parsing & quota-aware automatic routing', () => {
     assert.equal(exhaustedQuota?.tightestUsedPercent, 100);
   });
 
+  test('parseCodexRateLimits keeps a lone reached marker without exposing its value or inventing a window', () => {
+    const marker = { rateLimitReachedType: 'SECRET-limit' };
+    for (const input of [marker, { rateLimits: marker }])
+      assert.deepEqual(parseCodexRateLimits(input, 42), { status: 'exhausted', windows: [], probedAt: 42 });
+    assert.deepEqual(parseCodexRateLimits({ rateLimits: { ...marker, credits: { hasCredits: true, unlimited: true } } }, 42),
+      { status: 'warning', windows: [], probedAt: 42 });
+    for (const rateLimitReachedType of [null, '', '  ', true, {}, []])
+      assert.equal(parseCodexRateLimits({ rateLimits: { rateLimitReachedType } }), undefined);
+  });
+
   test('parseCodexRateLimits distinguishes exhausted cap vs cap with spendable credits', () => {
     const withCredits = parseCodexRateLimits({
       ordinaryUsageAllowed: false,

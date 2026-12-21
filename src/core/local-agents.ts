@@ -893,7 +893,7 @@ export function parseCodexRateLimits(result: unknown, now = Date.now()): LocalAg
   const ordinaryUsageAllowed = typeof root.ordinaryUsageAllowed === 'boolean' ? root.ordinaryUsageAllowed : undefined;
   const limitReached = typeof rl.rateLimitReachedType === 'string' && rl.rateLimitReachedType.trim().length > 0;
 
-  if (windows.length === 0 && !planType && !creditsBalance && ordinaryUsageAllowed === undefined) {
+  if (!limitReached && windows.length === 0 && !planType && !creditsBalance && ordinaryUsageAllowed === undefined) {
     return undefined;
   }
 

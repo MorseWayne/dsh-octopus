@@ -7,7 +7,7 @@ import { resolveRoutingConfig } from '../../core/routing-policy.ts';
 import { coordinatorPlanning, type sessionMode } from './coordinator-preset.ts';
 import { sessionAccess } from './session-access.ts';
 import { agyReadOnlyGuidance, availableOperations, requiredOperations, turnInputRequirements, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
-import { taskReportPrompt } from '../../core/local-turn-receipt.ts';
+import { LocalTurnFailure, taskReportPrompt } from '../../core/local-turn-receipt.ts';
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
@@ -521,7 +521,7 @@ export class LocalAgentTools {
             request.signal.aborted || request.resumeThreadId || request.turnIndex !== 1 || selection.accountPinned ||
             !route.accountId || err.accountId !== route.accountId || err.model !== request.cliModel) throw err;
         triedAccounts.add(err.accountId);
-        this.discovery.invalidate();
+        if (!err.code) this.discovery.invalidate();
         const model = status.models.find(m => m.id === chosen.model);
         const accounts = status.accounts?.filter(a => !triedAccounts.has(a.accountId));
         if (!model || !accounts?.length) throw err;
@@ -532,8 +532,11 @@ export class LocalAgentTools {
         const next = chooseAccount({ ...status, accounts }, model, status.manifest, undefined, chosen.effort, [],
           attached, undefined, false, attached || !!request.requiresImage);
         if (!next?.accountId) throw err;
-        excluded.unshift({ agent: chosen.agent, model: chosen.model, accountId: err.accountId,
-          reason: 'account-unsupported', detail: 'Account rejected the model before submission.' });
+        const reason = err.code === 'SIGNED_OUT' ? 'account-mismatch'
+          : err.code === 'QUOTA_EXHAUSTED' ? 'account-exhausted' : 'account-unsupported';
+        const detail = err.code === 'SIGNED_OUT' ? 'Account signed out'
+          : err.code === 'QUOTA_EXHAUSTED' ? 'Quota exhausted' : 'Model selection failed';
+        excluded.unshift({ agent: chosen.agent, model: chosen.model, accountId: err.accountId, reason, detail });
         Object.assign(chosen, next);
         route.accountId = next.accountId;
         route.routeSummary = routeSummary(chosen, selection.selectionMode);
@@ -544,7 +547,7 @@ export class LocalAgentTools {
           ...(attempts.length && { agyAttemptTimings: [...attempts] }),
         } });
         this.tracker.upsertTranscript(runId, { id: `account-failover-${triedAccounts.size}`, kind: 'status',
-          at: Date.now(), tone: 'warning', title: `Model selection failed on ${err.accountId}. Retrying on ${next.accountId}.` });
+          at: Date.now(), tone: 'warning', title: `${detail} on ${err.accountId}. Retrying on ${next.accountId}.` });
       }
     }
   }
@@ -695,6 +698,13 @@ export class LocalAgentTools {
         continuationMode: evidence.continuationMode,
         evidence,
       };
+    } catch (err) {
+      // Invalidate stale observations even for bound or already submitted turns.
+      // Only runFreshTurn can authorize a different account.
+      if ((err instanceof AccountModelUnsupportedError || err instanceof LocalTurnFailure) &&
+          (err.code === 'SIGNED_OUT' || err.code === 'QUOTA_EXHAUSTED'))
+        this.discovery.invalidateAgent(request.agent);
+      throw err;
     } finally {
       collecting = false;
       request.signal.removeEventListener('abort', cancel);

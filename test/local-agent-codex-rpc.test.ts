@@ -20,6 +20,7 @@ const expectedClientInfo = { name: pkg.name, title: 'DSH Octopus', version: pkg.
 const server = String.raw`
 const fs = require('node:fs');
 const mode = fs.readFileSync('mode', 'utf8');
+const bridgeReplies = fs.existsSync('bridge-replies') ? JSON.parse(fs.readFileSync('bridge-replies', 'utf8')) : [];
 if (process.argv[2] !== 'app-server') process.exit(17);
 fs.writeFileSync('pid', String(process.pid));
 fs.writeFileSync('home', process.env.CODEX_HOME ?? '');
@@ -76,6 +77,14 @@ require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 
       if (mode === 'exit-archive') process.exit(1);
       error('unsupported'); break;
     case 'mcpServerStatus/list':
+      if (bridgeReplies.length) {
+        const reply = bridgeReplies.length === 1 ? bridgeReplies[0] : bridgeReplies.shift();
+        if (reply === 'exit') {
+          fs.writeSync(2, 'SECRET upstream stderr');
+          process.exit(1);
+        }
+        return send({id, ...reply});
+      }
       ok({data:[{name:'dsh_3',runtimeStatus:mode.endsWith('bridge-fail') ? 'failed' : 'connected'}]}); break;
     case 'turn/start':
       if (mode === 'exit-start') process.exit(1);
@@ -163,6 +172,7 @@ test('start handshakes, merges the bridge without owner collisions, and streams 
   assert.deepEqual(frames[0].params, { clientInfo: expectedClientInfo, capabilities:{} });
   assert.deepEqual(frames[3].params, { cwd:f.cwd,model:'model',sandbox:'read-only',approvalPolicy:'never',
     developerInstructions:'DSH capabilities on dsh_3: lookup.', config:{'mcp_servers.dsh_3.command':'bridge','mcp_servers.dsh_3.args':['run']} });
+  assert.deepEqual(frames[4].params, { threadId: 'thread', serverName: 'dsh_3' });
   assert.deepEqual(frames[5].params, { threadId:'thread',input:[{type:'text',text:'hello',text_elements:[]}],
     model:'model',effort:'high',approvalPolicy:'never',sandboxPolicy:{type:'readOnly'} });
   assert.ok(f.events.some(e => e.summary.includes('dsh_3: connected')));
@@ -230,6 +240,138 @@ for (const mode of ['bridge-fail', 'missing-bridge-fail']) test('required bridge
   assert.ok(!(await f.frames()).some(m => m.method === 'turn/start'));
   await f.assertExited();
 });
+
+const requiredBridge = { bridgeServerName: 'dsh', bridgeServerConfig: { command: 'bridge' }, requireBridgeConnected: true };
+const scopedBridge = { threadId: 'thread', serverName: 'dsh_3' };
+const legacyTools = { lookup: { name: 'lookup', inputSchema: { type: 'object' } } };
+const bridgePage = (server: object) => ({ result: { data: [{ name: 'dsh_3', ...server }] } });
+const unsupportedFilters = { error: { code: -32602, message: 'unknown field threadId SECRET' } };
+const bridgeRpcError = { error: { code: -32000, message: 'SECRET upstream error' } };
+
+async function bridgeFixture(t: TestContext, ...replies: unknown[]) {
+  const f = await fixture(t);
+  await writeFile(join(f.cwd, 'bridge-replies'), JSON.stringify(replies));
+  return f;
+}
+
+async function assertBridgeBlocked(f: Awaited<ReturnType<typeof fixture>>, reason: RegExp,
+  options: Partial<CodexRpcExecutionRequest> = {}) {
+  let sending = 0;
+  await assert.rejects(f.run({ ...requiredBridge, ...options, onPromptSending: () => sending++ }), error => {
+    assert.match(String(error), reason);
+    assert.doesNotMatch(String(error), /SECRET/);
+    return true;
+  });
+  assert.equal(sending, 0);
+  assert.ok(!f.events.some(e => e.promptAccepted));
+  assert.doesNotMatch(JSON.stringify(f.events), /SECRET/);
+  assert.ok(!(await f.frames()).some(m => m.method === 'turn/start'));
+  await f.assertExited();
+}
+
+for (const runtimeStatus of ['disabled', 'authenticationRequired', 'cancelled', 'failed', 'SECRET unknown', null]) {
+  test(`required bridge rejects ${runtimeStatus} even with cached tools`, async t => {
+    const f = await bridgeFixture(t, bridgePage({ runtimeStatus, tools: legacyTools }));
+    await assertBridgeBlocked(f, /dsh_3: (disabled|authenticationRequired|cancelled|failed|unconfirmed)$/);
+  });
+}
+
+for (const [label, reply] of Object.entries({
+  'connected with toolsError': bridgePage({ runtimeStatus: 'connected', toolsError: 'SECRET discovery failure' }),
+  'legacy toolsError': bridgePage({ tools: legacyTools, toolsError: 'SECRET discovery failure' }),
+  'empty legacy catalog': bridgePage({ tools: {} }),
+  'malformed legacy catalog': bridgePage({ tools: { lookup: null } }),
+  'missing server': bridgePage({ name: 'dsh', runtimeStatus: 'connected' }),
+  'malformed response': { result: {} },
+  'ambiguous server': { result: { data: [{ name: 'dsh_3', runtimeStatus: 'connected' }, { name: 'dsh_3', runtimeStatus: 'disabled' }] } },
+  'RPC error': bridgeRpcError,
+  'transport error': 'exit',
+})) test('required bridge blocks submission on ' + label, async t => {
+  const f = await bridgeFixture(t, reply);
+  await assertBridgeBlocked(f, /Codex MCP bridge/);
+  assert.equal((await f.frames()).filter(m => m.method === 'mcpServerStatus/list').length, 1);
+});
+
+test('a required bridge cannot be satisfied by an inherited registration alone', async t => {
+  const f = await fixture(t);
+  await assertBridgeBlocked(f, /bridge not configured/, { bridgeServerConfig: {} });
+});
+
+test('required bridge follows cursors and rechecks the resumed thread until connected', async t => {
+  const f = await bridgeFixture(t,
+    { result: { data: [{ name: 'dsh', runtimeStatus: 'connected' }], nextCursor: 'page2' } },
+    bridgePage({ runtimeStatus: 'notStarted' }), bridgePage({ runtimeStatus: 'starting' }),
+    bridgePage({ runtimeStatus: 'connected', toolsError: null }));
+  const result = await f.run({ ...requiredBridge, resumeThreadId: 'old' });
+  assert.equal(result.continuationMode, 'resumed');
+  const calls = (await f.frames()).filter(m => ['mcpServerStatus/list', 'turn/start'].includes(m.method));
+  assert.deepEqual(calls.slice(0, -1).map(m => m.params), [scopedBridge, { ...scopedBridge, cursor: 'page2' }, scopedBridge, scopedBridge]);
+  assert.equal(calls.at(-1).method, 'turn/start');
+});
+
+test('required bridge stops pagination on a repeated cursor', async t => {
+  const f = await bridgeFixture(t, { result: { data: [], nextCursor: 'same' } });
+  await assertBridgeBlocked(f, /unconfirmed/);
+  assert.equal((await f.frames()).filter(m => m.method === 'mcpServerStatus/list').length, 2);
+});
+
+test('legacy bridge requires exact-name tool evidence after explicit filter rejection', async t => {
+  const f = await bridgeFixture(t, unsupportedFilters,
+    { result: { data: [{ name: 'dsh', tools: legacyTools }], nextCursor: 'next' } },
+    bridgePage({ tools: legacyTools }));
+  await f.run(requiredBridge);
+  assert.deepEqual((await f.frames()).filter(m => m.method === 'mcpServerStatus/list').map(m => m.params),
+    [scopedBridge, {}, { cursor: 'next' }]);
+  assert.doesNotMatch(JSON.stringify(f.events), /SECRET/);
+  const unscoped = await bridgeFixture(t, unsupportedFilters, bridgePage({ runtimeStatus: 'connected' }));
+  await assertBridgeBlocked(unscoped, /unconfirmed/);
+});
+
+test('older servers ignoring filters can confirm the injected name with a tool catalog', async t => {
+  const f = await bridgeFixture(t, bridgePage({ tools: legacyTools, toolsError: null }));
+  await f.run(requiredBridge);
+  assert.ok(f.events.some(e => e.promptAccepted));
+});
+
+test('required bridge bounds startup retries even with a long task deadline', { timeout: 3000 }, async t => {
+  const replies = Array.from({ length: 42 }, (_, i) => bridgePage({ runtimeStatus: i % 2 ? 'starting' : 'notStarted' }));
+  const f = await bridgeFixture(t, ...replies);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await assertBridgeBlocked(f, /dsh_3: notStarted/, {
+    timeoutMs: 60000,
+    onEvent(event) {
+      f.events.push(event);
+      if (event.summary.includes('dsh_3:')) setImmediate(() => t.mock.timers.tick(250));
+    },
+  });
+  assert.equal((await f.frames()).filter(m => m.method === 'mcpServerStatus/list').length, 41);
+});
+
+for (const action of ['cancel', 'timeout']) test('required bridge startup wait respects ' + action, { timeout: 3000 }, async t => {
+  const f = await bridgeFixture(t, bridgePage({ runtimeStatus: 'starting' }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const timeoutMs = 1200;
+  await assertBridgeBlocked(f, action === 'cancel' ? /cancelled/ : /timed out/, {
+    timeoutMs,
+    onEvent(event) {
+      f.events.push(event);
+      if (event.summary.endsWith('dsh_3: starting')) {
+        setImmediate(() => action === 'cancel' ? f.controller.abort() : t.mock.timers.tick(timeoutMs));
+      }
+    },
+  });
+  assert.equal((await f.frames()).filter(m => m.method === 'mcpServerStatus/list').length, 1);
+});
+
+for (const reply of [bridgeRpcError, bridgePage({ runtimeStatus: 'starting' })]) {
+  test('optional bridge degrades without polling or exposing diagnostics: ' + ('error' in reply ? 'RPC error' : 'starting'), async t => {
+    const f = await bridgeFixture(t, reply);
+    await f.run({ ...requiredBridge, requireBridgeConnected: false });
+    assert.equal((await f.frames()).filter(m => m.method === 'mcpServerStatus/list').length, 1);
+    assert.ok(f.events.some(e => e.transcript?.kind === 'status' && e.transcript.tone === 'warning' && e.summary.includes('dsh_3')));
+    assert.doesNotMatch(JSON.stringify(f.events), /SECRET/);
+  });
+}
 
 test('Codex adapter stops before turn/start if recording the pending prompt fails', async t => {
   const f = await fixture(t, 'missing');

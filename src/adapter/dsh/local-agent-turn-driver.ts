@@ -2,7 +2,7 @@ import { LocalTurnFailure, type LocalPendingQuestion, type LocalTaskReport, type
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
-import { DEFAULT_LOCAL_EXECUTION } from '../../core/local-agents.ts';
+import { AccountModelUnsupportedError, DEFAULT_LOCAL_EXECUTION } from '../../core/local-agents.ts';
 import { DIRECT_RESULT_PAGE_BYTES, NOTICE_INLINE_BYTES } from '../../core/local-agent-delivery.ts';
 import { formatRunDuration, truncateRunText } from '../../core/local-agent-runs.ts';
 import { buildHeadTailPreview, capForegroundReply, resultPage } from './coordinator-delivery.ts';
@@ -147,6 +147,8 @@ export class LocalAgentTurnDriver {
         const source = abort.signal.aborted ? 'host_cancel' : err instanceof LocalTurnFailure ? err.source : 'host';
         const saved = this.tracker.finish(runId, {
           source,
+          ...(!abort.signal.aborted && (err instanceof LocalTurnFailure || err instanceof AccountModelUnsupportedError)
+            && err.code && { code: err.code }),
           ...(err instanceof LocalTurnFailure ? { policyDenials: err.policyDenials } : {}),
           phase: source === 'host_cancel' || source === 'peer_cancel' ? 'killed' : 'failed', error: message, phaseDetail: truncateRunText(message, 180),
         }, turn);

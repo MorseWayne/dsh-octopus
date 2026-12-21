@@ -7,6 +7,9 @@ import { test, type TestContext } from 'node:test';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createAccountCodexAdapter } from '../src/adapter/agents/codex-account-adapter.ts';
+import { AccountModelUnsupportedError } from '../src/core/agent-adapter.ts';
+import { CodexTurnFailure } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
+import { LocalTurnFailure } from '../src/core/local-turn-failure.ts';
 import { createCodexAdapter } from '../src/adapter/agents/codex-adapter.ts';
 import { CodexAccounts } from '../src/adapter/dsh/codex-accounts.ts';
 import { codexAccountRoute, installCodexAccounts } from '../src/adapter/dsh/codex-account-route.ts';
@@ -118,6 +121,9 @@ const handleLine = line => {
     } else if(method==='account/login/cancel') result({});
     else if(method==='account/read') {
       if(managed && mode==='read-error') return error();
+      if(managed && mode==='read-hang') return;
+      if(managed && mode==='ambiguous') return result({account:null,requiresOpenaiAuth:false});
+      if(managed && mode==='out-'+id) return result({account:null,requiresOpenaiAuth:true});
       if((managed && (mode==='no-identity'||(mode==='not-persisted' && !loggedIn))) || (!managed && mode==='cli-out'))
         return result({account:null,requiresOpenaiAuth:true});
       const uid=managed && mode==='changed'?'other':mode==='duplicate'?'duplicate':id;
@@ -135,6 +141,8 @@ const handleLine = line => {
         ...(!unknown && {inputModalities:capable?['text','image']:['text'], serviceTiers:[capable?'priority':'standard']})});
       result({data:[row('shared','high'),row('only-'+id,managed?'low':'high')]});
     } else if(method==='account/rateLimits/read') {
+      if(mode==='marker' || (!managed && mode.startsWith('dispatch-')))
+        return result({rateLimits:{rateLimitReachedType:'SECRET-limit'}});
       if(mode==='switch') tell('account/updated',{});
       const exhausted=mode==='exhaust-'+id;
       result({rateLimits:{primary:{usedPercent:exhausted?100:managed?33:10,windowDurationMins:300},
@@ -149,8 +157,14 @@ const handleLine = line => {
       if(params.threadId !== 'thread-'+id) return error();
       result({});
     } else if(method==='turn/start') {
+      if(mode==='dispatch-lost') process.exit(3);
       result({turn:{id:'turn'}});
       if(mode==='hold') return;
+      if(mode==='dispatch-limit' || mode==='text-only') {
+        const error = {message:mode==='text-only'?'SECRET usageLimitExceeded signed out':'SECRET',additionalDetails:'SECRET-detail',
+          codexErrorInfo:mode==='dispatch-limit'?'usageLimitExceeded':'SECRET-unknown'};
+        return tell('turn/completed',{turn:{id:'turn',status:'failed',error}});
+      }
       tell('item/completed',{item:{type:'agentMessage',id:'output',text:'executed '+id}});
       tell('turn/completed',{turn:{id:'turn',status:'completed'}});
     }
@@ -417,7 +431,54 @@ test('default environment is unchanged, named credentials never fall back, and c
   await exited();
 });
 
-test('runtime owner route → discovery → common selection → real adapter → persisted resume never changes accounts', async t => {
+test('managed Codex exposes only fixed diagnostics and certifies just pre-prompt account rejections', async t => {
+  const { adapter, route, mode, turn, events } = await fixture(t);
+  await login(route);
+  const [{ accountId }] = (await call(route, { action: 'list' })).accounts;
+  for (const [scenario, code, submitted] of [
+    ['no-identity', 'SIGNED_OUT', false], ['marker', 'QUOTA_EXHAUSTED', false],
+    ['ambiguous', 'CODEX_IDENTITY_UNCONFIRMED', false], ['read-error', 'CODEX_IDENTITY_UNCONFIRMED', false],
+    ['read-hang', 'CODEX_IDENTITY_TIMEOUT', false], ['model-error', 'CODEX_RPC_FAILED', false],
+    ['changed', 'CODEX_IDENTITY_CHANGED', false], ['switch', 'CODEX_IDENTITY_CHANGED', false],
+    ['hang', 'CODEX_TIMEOUT', false], ['bridge', 'CODEX_BRIDGE_UNAVAILABLE', false],
+    ['dispatch-limit', 'QUOTA_EXHAUSTED', true], ['text-only', 'CODEX_TURN_FAILED', true],
+    ['dispatch-lost', 'CODEX_TRANSPORT', true],
+  ] as const) {
+    await mode(scenario);
+    const stream: unknown[] = [];
+    let sending = 0;
+    await assert.rejects(adapter.executeTurn({
+      ...turn, accountId, timeoutMs: scenario.endsWith('hang') ? 750 : 5000,
+      onPromptSending() { sending++; }, onEvent(event) { stream.push(event); },
+      ...(scenario === 'bridge' && { requiresMcpBridge: true, capabilityBridge: {
+        serverName: 'dsh', toAcpMcpServer() { throw Error(); },
+        // Exercise the managed boundary independently of bridge readiness checks.
+        toCodexServerConfig() { throw new CodexTurnFailure('CODEX_BRIDGE_UNAVAILABLE'); },
+      } }),
+    }), (error: Error & { code?: string }) => {
+      assert.equal(error.code, code, scenario);
+      assert.doesNotMatch([error.stack, JSON.stringify(error), JSON.stringify(stream)].join(' '), secret);
+      assert.equal(error.cause, undefined);
+      if (scenario === 'no-identity' || scenario === 'marker') {
+        assert.ok(error instanceof AccountModelUnsupportedError && error.beforePrompt);
+        assert.equal(error.accountId, accountId);
+        assert.equal(error.model, turn.cliModel);
+      } else assert.ok(!(error instanceof AccountModelUnsupportedError));
+      if (scenario === 'dispatch-limit') assert.ok(error instanceof LocalTurnFailure && error.source === 'upstream');
+      return true;
+    });
+    assert.equal(sending, Number(submitted), scenario);
+  }
+  assert.equal((await events()).filter(e => e.method === 'turn/start').length, 3);
+  await mode('dispatch-limit');
+  await assert.rejects(adapter.executeTurn(turn), (err: Error) =>
+    err instanceof LocalTurnFailure && err.code === 'QUOTA_EXHAUSTED' && !secret.test(err.message));
+  await rm(turn.command);
+  await assert.rejects(adapter.executeTurn({ ...turn, accountId }), (err: Error) =>
+    err instanceof LocalTurnFailure && err.code === 'CODEX_START_FAILED' && !err.message.includes(turn.command));
+});
+
+async function runtimeFixture(t: TestContext) {
   const { command, mode, events, dir } = await fixture(t);
   const routing = createDefaultRoutingConfig();
   const local = createDefaultLocalAgentsConfig();
@@ -450,6 +511,51 @@ test('runtime owner route → discovery → common selection → real adapter �
     ...(!args.resume_run_id && { cwd }), ...args,
   });
   const status = async () => (await h.tool<{agents: LocalAgentStatus[]}>(lead, 'local_agent_status')).agents.find(a => a.id === 'codex')!;
+  return { h, mode, events, reload, route, delegate, status };
+}
+
+test('Codex dispatch switches only on fresh unpinned sign-out and never replays a submitted prompt', async t => {
+  const { route, delegate, mode, events } = await runtimeFixture(t);
+  await login(route());
+  await login(route());
+  const request = { agent: 'codex', model: 'shared' };
+  const starts = async () => (await events()).filter(e => e.method === 'turn/start').map(e => e.id);
+  await mode('dispatch-ready');
+  const first = await delegate({ ...request, refresh: true });
+  assert.ok(first.accountId);
+  // Discovery still has two healthy accounts. The execution process sees the sign-out.
+  await mode('out-' + first.accountId);
+  const next = await delegate(request);
+  assert.ok(next.accountId && first.accountId !== next.accountId);
+  assert.deepEqual(await starts(), [first.accountId, next.accountId]);
+  // A normal dispatch must re-probe and see the restored implicit CLI.
+  assert.equal((await delegate(request)).accountId, undefined);
+  await mode('dispatch-ready');
+  await delegate({ ...request, refresh: true });
+  await mode('out-' + first.accountId);
+  await assert.rejects(delegate({ ...request, account_id: first.accountId }), /SIGNED_OUT/);
+  await assert.rejects(delegate({ resume_run_id: first.runId }));
+  assert.equal((await starts()).length, 4);
+  for (const [scenario, code] of [['dispatch-limit', 'QUOTA_EXHAUSTED'], ['dispatch-lost', 'CODEX_TRANSPORT']] as const) {
+    await mode(scenario);
+    const count = (await starts()).length;
+    await assert.rejects(delegate({ ...request, refresh: true }), (error: Error) => {
+      assert.doesNotMatch(error.message, secret);
+      const { receipt } = JSON.parse(error.message);
+      assert.equal(receipt.code, code);
+      assert.equal(receipt.source, scenario === 'dispatch-limit' ? 'upstream' : 'host');
+      return true;
+    });
+    assert.equal((await starts()).length, count + 1);
+    if (scenario === 'dispatch-limit') {
+      await mode('normal');
+      assert.equal((await delegate(request)).accountId, undefined);
+    }
+  }
+});
+
+test('runtime owner route → discovery → common selection → real adapter → persisted resume never changes accounts', async t => {
+  const { h, mode, events, reload, route, delegate, status } = await runtimeFixture(t);
   const before = await delegate({ agent: 'codex', model: 'shared' });
   assert.equal(before.accountId, undefined);
   assert.equal(before.response, 'executed cli');

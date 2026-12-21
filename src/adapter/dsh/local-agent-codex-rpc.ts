@@ -93,6 +93,29 @@ export class CodexAutoReviewError extends LocalTurnFailure {
   }
 }
 
+// Managed turns can expose these diagnostics without retaining the peer's error or cause.
+const codexFailures = {
+  QUOTA_EXHAUSTED: ['upstream', 'Codex usage limit exceeded. Check the account quota.'],
+  CODEX_IDENTITY_TIMEOUT: ['host', 'Codex account verification timed out.'],
+  CODEX_IDENTITY_UNCONFIRMED: ['host', 'Managed Codex account identity could not be confirmed.'],
+  CODEX_TIMEOUT: ['host', 'Codex execution timed out.'],
+  CODEX_START_FAILED: ['host', 'Codex app-server could not start.'],
+  CODEX_TRANSPORT: ['host', 'Codex app-server connection lost or invalid.'],
+  CODEX_IDENTITY_CHANGED: ['host', 'Managed Codex account identity changed. Verify the account.'],
+  CODEX_BRIDGE_UNAVAILABLE: ['host', 'Required Codex MCP bridge unavailable.'],
+  CODEX_RPC_FAILED: ['upstream', 'Codex app-server rejected a request.'],
+  CODEX_TURN_FAILED: ['upstream', 'Codex reported a failed turn.'],
+} as const;
+
+export class CodexTurnFailure extends LocalTurnFailure {
+  declare readonly code: keyof typeof codexFailures;
+  constructor(code: keyof typeof codexFailures, denials = 0) {
+    const [source, message] = codexFailures[code];
+    super(source, message, denials);
+    this.code = code;
+  }
+}
+
 export class RpcError extends Error {
   readonly code: number | undefined;
   constructor(message: string, code?: unknown) {
@@ -167,7 +190,7 @@ function buildCodexLaunchPlan(
 }
 
 // A session owns one subprocess. Transport failures wake both the handshake and an idle active turn.
-export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir' | 'inheritHostConfig'> & { signal?: AbortSignal; maintenance?: boolean; enforceManagedConfig?: boolean },
+export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'managed' | 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir' | 'inheritHostConfig'> & { signal?: AbortSignal; maintenance?: boolean; enforceManagedConfig?: boolean },
   notify: (method: string, params: Fields) => void, home?: string, prepared?: PreparedCodexLaunch) {
   // Start outside the project and user home unless a prepared confined launch overrides argv/cwd.
   const plan = prepared ?? buildCodexLaunchPlan(req, home);
@@ -181,7 +204,7 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
   const failure = deferred<never>();
   const closed = deferred<void>();
   let stopped: Error | undefined;
-  let verifyingAccount = false;
+  let identityRequestId: number | undefined;
   let nextId = 0;
   let stderr = '';
   function stop(error: Error) {
@@ -190,6 +213,9 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
     failure.reject(error);
     for (const call of pending.values()) call.reject(error);
     pending.clear();
+  }
+  function transportFailure(error: Error) {
+    stop(req.managed ? new CodexTurnFailure('CODEX_TRANSPORT') : error);
   }
   function send(frame: Fields) {
     if (stopped) throw stopped;
@@ -200,7 +226,8 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
     if (typeof msg.method === 'string') {
       // Login itself may emit account/updated. Once an identity check begins
       // the connection must never continue under a different identity.
-      if (verifyingAccount && msg.method === 'account/updated') throw new Error('Codex account changed');
+      if (identityRequestId !== undefined && msg.method === 'account/updated')
+        return stop(new CodexTurnFailure('CODEX_IDENTITY_CHANGED'));
       if ('id' in msg) send({ id: msg.id, ...replyToServer(msg.method) });
       else notify(msg.method, fields(msg.params));
     } else if (typeof msg.id === 'number') {
@@ -226,23 +253,29 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
         parts = [];
         length = 0;
         if (line.trim()) frame(line);
+        if (stopped) return;
       }
-    } catch (err) { stop(new Error(`Invalid Codex RPC frame: ${err}`)); }
+    } catch (err) { transportFailure(new Error(`Invalid Codex RPC frame: ${err}`)); }
   });
   child.stderr.setEncoding('utf8').on('data', (s: string) => { if (!home) stderr = (stderr + s).slice(-4096); });
   child.on('error', err => {
-    if (!child.pid) closed.resolve();
-    stop(err);
+    if (child.pid) return transportFailure(err);
+    closed.resolve();
+    stop(req.managed ? new CodexTurnFailure('CODEX_START_FAILED') : err);
   });
-  for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', stop);
+  for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', transportFailure);
   child.once('close', (code, signal) => {
     closed.resolve();
-    stop(new Error(`Codex app-server exited (${signal ?? code}) ${stderr.trim()}`.trim()));
+    transportFailure(new Error(`Codex app-server exited (${signal ?? code}) ${stderr.trim()}`.trim()));
   });
   const abort = () => stop(new Error('Codex execution cancelled'));
   req.signal?.addEventListener('abort', abort, { once: true });
   if (req.signal?.aborted) abort();
-  const timer = setTimeout(() => stop(new Error(`Codex execution timed out after ${req.timeoutMs}ms`)), req.timeoutMs);
+  const timer = setTimeout(() => {
+    if (!req.managed) return stop(new Error(`Codex execution timed out after ${req.timeoutMs}ms`));
+    const verifying = identityRequestId !== undefined && pending.has(identityRequestId);
+    stop(new CodexTurnFailure(verifying ? 'CODEX_IDENTITY_TIMEOUT' : 'CODEX_TIMEOUT'));
+  }, req.timeoutMs);
   function kill(signal: NodeJS.Signals) {
     if (!child.pid) return;
     try {
@@ -261,8 +294,8 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
       return config;
     },
     async call(method: string, params: Fields) {
-      if (home && method === 'account/read') verifyingAccount = true;
       const id = ++nextId;
+      if (home && method === 'account/read') identityRequestId = id;
       send({ method, params, id });
       const call = deferred<unknown>();
       pending.set(id, call);
@@ -302,6 +335,60 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
 }
 
 export type CodexConnection = ReturnType<typeof connectCodex>;
+
+const BRIDGE_MAX_PAGES = 32;
+const BRIDGE_MAX_RETRIES = 40;
+const BRIDGE_POLL_MS = 250;
+
+function bridgeState(server: Fields) {
+  // A connected transport can still have failed tool discovery. Never surface peer diagnostics.
+  if (server.toolsError != null) return 'failed';
+  if (!Object.hasOwn(server, 'runtimeStatus')) {
+    // Legacy inventories omit runtimeStatus. A modern null may indicate a stale catalog.
+    return Object.entries(fields(server.tools)).some(([name, tool]) => name.trim() && isFields(tool))
+      ? 'connected' : 'unconfirmed';
+  }
+  switch (server.runtimeStatus) {
+    case 'connected': case 'starting': case 'notStarted': case 'disabled':
+    case 'authenticationRequired': case 'cancelled': case 'failed':
+      return server.runtimeStatus;
+    default: return 'unconfirmed';
+  }
+}
+
+async function readBridgeState(rpc: CodexConnection, threadId: string, serverName: string) {
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let scoped = true;
+  while (seen.size < BRIDGE_MAX_PAGES) {
+    let page: Fields;
+    try {
+      page = await rpc.call('mcpServerStatus/list', {
+        ...(scoped && { threadId, serverName }), ...(cursor && { cursor }),
+      });
+    } catch (error) {
+      if (!(error instanceof RpcError)) throw error;
+      // Only retry without filters when an older peer explicitly rejects those fields.
+      if (scoped && !cursor && /(?:unknown|unexpected|unsupported) field\W+(?:threadId|serverName)\b/i.test(error.message)) {
+        scoped = false;
+        continue;
+      }
+      return 'unconfirmed';
+    }
+    if (!Array.isArray(page.data)) return 'unconfirmed';
+    const matches = page.data.filter((server): server is Fields => isFields(server) && server.name === serverName);
+    if (matches.length > 1) return 'unconfirmed';
+    const server = matches[0];
+    if (server) {
+      if (!scoped && Object.hasOwn(server, 'runtimeStatus')) return 'unconfirmed';
+      return bridgeState(server);
+    }
+    cursor = string(page.nextCursor);
+    if (!cursor || seen.has(cursor)) break;
+    seen.add(cursor);
+  }
+  return 'unconfirmed';
+}
 
 function display(value: unknown): string {
   if (value == null) return '';
@@ -528,6 +615,9 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       transcript.flush();
       if (turn.status === 'completed') completed.resolve();
       else if (turn.status === 'interrupted' && policyDenials) completed.reject(new CodexAutoReviewError(policyDenials));
+      else if (fields(turn.error).codexErrorInfo === 'usageLimitExceeded')
+        completed.reject(new CodexTurnFailure('QUOTA_EXHAUSTED', policyDenials));
+      else if (req.managed) completed.reject(new CodexTurnFailure('CODEX_TURN_FAILED', policyDenials));
       else completed.reject(new Error(string(fields(turn.error).message) || `Codex turn ${turn.status ?? 'failed'}`));
     } else if (method === 'thread/tokenUsage/updated') {
       const tokenUsage = fields(p.tokenUsage);
@@ -584,6 +674,24 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     ? { approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' } as const
     : { approvalPolicy: 'never' } as const;
   const rpc = connectCodex(req, notify, req.managed?.home, launchPlan);
+  let checkingBridge = false;
+  async function checkBridge(serverName: string) {
+    let previous: string | undefined;
+    for (let attempt = 0; ; attempt++) {
+      const state = await readBridgeState(rpc, threadId, serverName);
+      const title = `Codex MCP bridge ${serverName}: ${state}`;
+      if (state !== previous) status('codex-bridge', title, state === 'connected' ? 'info' : 'warning');
+      if (!req.requireBridgeConnected || state === 'connected') return;
+      if ((state !== 'starting' && state !== 'notStarted') || attempt >= BRIDGE_MAX_RETRIES) return title;
+      previous = state;
+      // The connection's existing timeout and cancellation also interrupt the pause between polls.
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([rpc.failure, new Promise<void>(resolve => { timer = setTimeout(resolve, BRIDGE_POLL_MS); })]);
+      } finally { clearTimeout(timer); }
+    }
+  }
+
   const input = codexUserInput;
   async function execute() {
     const configObj = await rpc.initialize();
@@ -662,13 +770,13 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       'Codex auto-review unavailable without the outer sandbox. Approval requests are disabled.', 'warning');
     if (req.fastMode) status('codex-fast', fastApplied ? 'Codex Fast mode enabled (priority)' :
       'Codex Fast mode skipped: selected model does not advertise priority tier', fastApplied ? 'info' : 'warning');
+    if (req.requireBridgeConnected && (!config || !Object.keys(config).length))
+      throw new Error('Codex MCP bridge not configured');
     if (bridge) {
-      const list = await rpc.call('mcpServerStatus/list', {});
-      const server = Array.isArray(list.data) ? list.data.map(fields).find(s => s.name === bridge) : undefined;
-      const state = string(server?.runtimeStatus) || (server?.toolsError ? 'failed' : server && Object.keys(fields(server.tools)).length ? 'connected' : 'unconfirmed');
-      const title = `Codex MCP bridge ${bridge}: ${state}`;
-      status('codex-bridge', title, state === 'connected' ? 'info' : 'warning');
-      if (state === 'failed' && req.requireBridgeConnected) throw new Error(title);
+      checkingBridge = true;
+      const failure = await checkBridge(bridge);
+      checkingBridge = false;
+      if (failure) throw new Error(failure);
     }
 
     const worktreeGitRoots = !externallyConfined && req.allowWrite ? resolveSafeWorktreeGitWritableDirs(req.cwd) : [];
@@ -749,6 +857,12 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     }
     return outcome;
   } catch (error) {
+    if (checkingBridge) {
+      // A transport failure can include stderr or an invalid frame from the bridge.
+      if (req.signal.aborted) throw new Error('Codex execution cancelled');
+      if (error instanceof Error && error.message === `Codex execution timed out after ${req.timeoutMs}ms`) throw error;
+      throw new Error('Codex MCP bridge status unavailable');
+    }
     if (autoReview && !turnId && error instanceof RpcError && /approvals?[_ ]?reviewer|auto_review/i.test(error.message))
       throw new CodexAutoReviewError();
     throw error;

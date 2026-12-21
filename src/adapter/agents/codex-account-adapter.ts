@@ -2,7 +2,7 @@ import { AccountModelUnsupportedError } from '../../core/agent-adapter.ts';
 import { parseCodexModelList, parseCodexRateLimits, type AgentAccountStatus, type LocalAgentModelEntry,
   type LocalAgentQuotaInfo, type LocalAgentStatus } from '../../core/local-agents.ts';
 import { CodexSignedOutError, inspectCodex, readCodexIdentity, type CodexAccounts } from '../dsh/codex-accounts.ts';
-import { CodexAutoReviewError, type CodexConnection } from '../dsh/local-agent-codex-rpc.ts';
+import { CodexAutoReviewError, CodexTurnFailure, RpcError, type CodexConnection } from '../dsh/local-agent-codex-rpc.ts';
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { createCodexAdapter, editCodexSession, executeCodexTurn } from './codex-adapter.ts';
 import type { AgentAdapter } from './types.ts';
@@ -15,7 +15,11 @@ interface Inventory {
 }
 
 async function inventory(rpc: CodexConnection, identity: string): Promise<Inventory> {
-  if (await readCodexIdentity(rpc) !== identity) throw new Error('Codex identity changed');
+  const current = await readCodexIdentity(rpc).catch(error => {
+    if (error instanceof CodexSignedOutError || error instanceof CodexTurnFailure) throw error;
+    throw new CodexTurnFailure('CODEX_IDENTITY_UNCONFIRMED');
+  });
+  if (current !== identity) throw new CodexTurnFailure('CODEX_IDENTITY_CHANGED');
   const [data, limits] = await Promise.all([
     rpc.call('model/list', {}), rpc.call('account/rateLimits/read', {}).catch(() => undefined),
   ]);
@@ -131,21 +135,34 @@ export function createAccountCodexAdapter(
       try {
         signal.throwIfAborted();
         return await manager.store.use(accountId, command, (home, identity) =>
-          executeCodexTurn({ ...(stateDir && { stateDir }), ...request, inheritHostConfig: request.inheritHostConfig ?? inheritHostConfig?.() ?? true, signal }, {
+          executeCodexTurn({
+            ...(stateDir && { stateDir }), ...request, inheritHostConfig: request.inheritHostConfig ?? inheritHostConfig?.() ?? true, signal,
+          }, {
             home, accountId,
             async verify(rpc) {
-              const data = await inventory(rpc, identity);
+              // Only this identity check precedes thread creation and prompt delivery.
+              let data: Inventory;
+              try { data = await inventory(rpc, identity); }
+              catch (error) {
+                if (error instanceof CodexSignedOutError)
+                  throw new AccountModelUnsupportedError(accountId, request.cliModel, 'Managed Codex account is signed out.', true, 'SIGNED_OUT');
+                throw error;
+              }
+              if (data.quota?.status === 'exhausted')
+                throw new AccountModelUnsupportedError(accountId, request.cliModel, 'Codex quota exhausted.', true, 'QUOTA_EXHAUSTED');
               const model = data.models.find(m => m.id === request.cliModel);
-              if (!model || data.quota?.status === 'exhausted' ||
+              if (!model ||
                   (request.cliEffort && !model.efforts.includes(request.cliEffort)) ||
                   ((request.images?.length || request.requiresImage) && model.imageInput !== true) ||
                   (request.fastMode && request.modelSupportsFastTier !== false && model.serviceTiers !== undefined && !model.serviceTiers.includes('priority')))
-                throw new AccountModelUnsupportedError(accountId, request.cliModel, 'Codex model or quota unavailable', true);
+                throw new AccountModelUnsupportedError(accountId, request.cliModel, 'Codex model or capabilities unavailable', true);
             },
           }, confinement));
       } catch (err) {
-        if (err instanceof AccountModelUnsupportedError || err instanceof CodexAutoReviewError) throw err;
-        throw new Error(signal.aborted ? 'Codex execution cancelled' : 'Managed Codex turn failed. Check the account, model and quota.');
+        if (signal.aborted) throw new Error('Codex execution cancelled');
+        if (err instanceof AccountModelUnsupportedError || err instanceof CodexAutoReviewError || err instanceof CodexTurnFailure) throw err;
+        if (err instanceof RpcError) throw new CodexTurnFailure('CODEX_RPC_FAILED');
+        throw new Error('Managed Codex turn failed. Check the account and configuration.');
       }
     },
   };

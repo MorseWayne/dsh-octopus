@@ -16,18 +16,20 @@ export function isDelegatedApprovalPolicy(value: unknown): value is DelegatedApp
 }
 export type LocalAgentContinuationMode = 'new_thread' | 'forked_thread' | 'resumed_thread' | 'restarted_with_history';
 
-/** Adapters may certify a model/effort rejection only before sending the first prompt. */
+/** Only a certified pre-prompt rejection can permit another account to run the turn. */
 export class AccountModelUnsupportedError extends Error {
   readonly accountId: string;
   readonly model: string;
   readonly beforePrompt: boolean;
+  readonly code?: 'SIGNED_OUT' | 'QUOTA_EXHAUSTED';
 
-  constructor(accountId: string, model: string, message: string, beforePrompt: boolean) {
+  constructor(accountId: string, model: string, message: string, beforePrompt: boolean, code?: AccountModelUnsupportedError['code']) {
     super(message);
     this.name = 'AccountModelUnsupportedError';
     this.accountId = accountId;
     this.model = model;
     this.beforePrompt = beforePrompt;
+    if (code) this.code = code;
   }
 }
 
