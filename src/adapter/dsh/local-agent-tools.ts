@@ -137,7 +137,7 @@ import {
   presentLocalAgentWorktreeResult,
 } from './local-agent-presenters.ts';
 import { LocalAgentWorktreeMaintenance } from './local-agent-worktree-maintenance.ts';
-import { buildLocalAgentRouteActions } from './dispatch/route-actions.ts';
+import { buildLocalAgentRouteActions, type AnalyticsSource } from './dispatch/route-actions.ts';
 import { runHandoffFromUi, runQueueActionFromUi, type PendingSteerEntry } from './dispatch/handoff-queue.ts';
 import {
   installLocalAgentTools,
@@ -207,6 +207,7 @@ export class LocalAgentTools {
   private readonly uiRootHandles = new Set<{ dispose(): Promise<void> }>();
   private readonly liveControls = new Map<string, LocalAgentLiveControl>();
   private readonly maintenance: LocalAgentWorktreeMaintenance;
+  private readonly analytics: AnalyticsSource | undefined;
 
   constructor(
     ctx: Context,
@@ -217,6 +218,7 @@ export class LocalAgentTools {
       discovery?: LocalAgentDiscovery;
       runner?: LocalAgentRunner;
       tracker?: LocalAgentRunTracker;
+      analytics?: AnalyticsSource;
       policy?: LocalExecutionPolicy;
       coverage?: HostToolCoverage;
     },
@@ -246,6 +248,9 @@ export class LocalAgentTools {
         }
       },
     });
+    this.analytics = dependencies?.analytics;
+    this.analytics?.store.backfillFromTracker(this.tracker);
+    this.analytics?.store.attachTracker(this.tracker);
     this.runner = dependencies?.runner ?? (request => this.adapterRegistry.get(request.agent).executeTurn(request));
     this.coverage = dependencies?.coverage;
     this.driver = new LocalAgentTurnDriver(this.tracker, owner => this.access.root(owner),
@@ -2057,6 +2062,7 @@ export class LocalAgentTools {
 
   routeActions(): LocalAgentRouteActions {
     return buildLocalAgentRouteActions({
+      ...(this.analytics && { analytics: this.analytics }),
       delivery: async (input, signal) => {
         try {
           if (input.action === 'diff') {
@@ -2160,7 +2166,8 @@ export class LocalAgentTools {
       await this.driver.dispose();
       await this.maintenance.awaitAllWorktreeWrites();
     } finally {
-      await this.tracker.dispose();
+      try { await this.tracker.dispose(); }
+      finally { await this.analytics?.store.dispose(); }
     }
   }
 

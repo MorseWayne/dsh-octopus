@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { NativeCleanupSummary } from '../../core/agent-sessions.ts';
 import { z } from 'zod';
 import { DELIVERY_PATH, type DeliveryRequest, type DeliveryResponse } from '../../core/delivery.ts';
-import { accountRoute, sameOrigin } from './account-route.ts';
+import { ANALYTICS_RANGES, LOCAL_AGENT_ANALYTICS_PATH, type AnalyticsDashboardSnapshot, type AnalyticsQuery } from '../../core/analytics.ts';
+import { accountReply, accountRoute, sameOrigin } from './account-route.ts';
 import { sessionsRoute, type ManageSessions } from './agent-sessions.ts';
 import { focuses, workloads } from '../../core/reviewed-routing.ts';
 import type { Context } from '@deepseek-ai/cordis';
@@ -277,6 +278,7 @@ export interface LocalAgentHandoffRequest {
 }
 
 export interface LocalAgentRouteActions {
+  analytics?: (query: AnalyticsQuery) => Promise<AnalyticsDashboardSnapshot>;
   delivery?: (input: DeliveryRequest, signal: AbortSignal) => Promise<DeliveryResponse>;
   sessions?: ManageSessions;
   allowFollowUp?: (runId: string, request: Request, path: string) => boolean;
@@ -929,6 +931,39 @@ function localAgentDiscardRoute(actions: LocalAgentRouteActions) {
 
 const MAX_SELECTED_WORKTREE_CLEANUP_IDS = 500;
 
+const analyticsQuery = z.strictObject({
+  range: z.enum(ANALYTICS_RANGES).default('7d'),
+  agent: z.string().trim().min(1).max(128).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
+  project: z.string().trim().min(1).max(4096).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
+});
+
+export function localAgentAnalyticsRoute(handle: NonNullable<LocalAgentRouteActions['analytics']>) {
+  const path = '/' + LOCAL_AGENT_ANALYTICS_PATH;
+  return {
+    path, methods: ['GET'] as const, requestBody: 'buffered' as const, auth: 'required' as const,
+    async fetch(request: Request): Promise<Response> {
+      const url = new URL(request.url);
+      // Same-origin browser GETs over plain HTTP LAN omit both Origin and Sec-Fetch-Site;
+      // auth: 'required' authenticates the owner, while present Fetch Metadata / Origin headers are enforced.
+      const site = request.headers.get('sec-fetch-site');
+      const badSite = site !== null && site !== 'same-origin';
+      const badOrigin = request.headers.has('origin') && !sameOrigin(request, url);
+      if (request.method !== 'GET' || url.pathname !== path || badSite || badOrigin)
+        return accountReply({ error: 'forbidden' }, 403);
+      const params = Object.fromEntries(url.searchParams);
+      const parsed = analyticsQuery.safeParse(params);
+      if (request.signal.aborted || url.searchParams.size !== Object.keys(params).length || !parsed.success)
+        return accountReply({ error: 'invalid_request' }, 400);
+      const { range, agent, project } = parsed.data;
+      try {
+        return accountReply(await handle({ range, ...(agent && { agent }), ...(project && { project }) }));
+      } catch {
+        return accountReply({ error: 'analytics_unavailable' }, 500);
+      }
+    },
+  };
+}
+
 function localAgentWorktreesRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_WORKTREES_PATH}`,
@@ -1121,6 +1156,7 @@ export function installLocalAgentRunRoutes(
     if (!registry) return;
     const routes = [
       localAgentRunsRoute(tracker), localAgentStreamRoute(tracker), localAgentCancelRoute(tracker), localAgentImageRoute(tracker),
+      ...(actions.analytics ? [localAgentAnalyticsRoute(actions.analytics)] : []),
       ...(actions.sessions ? [sessionsRoute(actions.sessions)] : []),
       ...(actions.start ? [workbenchRoute('start', actions)] : []),
       ...(actions.preview ? [workbenchRoute('preview', actions)] : []),

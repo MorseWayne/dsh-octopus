@@ -10,6 +10,9 @@ import {
   type WorktreeStorageSnapshot,
 } from '../../../core/local-agent-runs.ts';
 import { effectiveLocalAgentsConfig } from '../../../core/local-agents.ts';
+import type { AccountUsageSnapshot } from '../../../core/agy-types.ts';
+import { buildAnalyticsSnapshot } from '../../../core/analytics.ts';
+import type { OctopusAnalyticsStore } from '../analytics-store.ts';
 import type { RoutingConfig } from '../../../core/routing-policy.ts';
 import type { ManualMergeRequest, ManualMergeResult } from '../../../core/manual-merge.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
@@ -30,7 +33,13 @@ import {
 import { manualMerge } from '../manual-merge.ts';
 import { forceRemoveRunWorktree } from '../worktree/force-remove.ts';
 
+export interface AnalyticsSource {
+  store: OctopusAnalyticsStore;
+  accountUsage?: () => AccountUsageSnapshot | undefined;
+}
+
 export interface RouteActionsHost {
+  analytics?: AnalyticsSource;
   delivery: NonNullable<LocalAgentRouteActions['delivery']>;
   readonly tracker: LocalAgentRunTracker;
   readonly adapterRegistry: AgentAdapterRegistry;
@@ -69,8 +78,35 @@ function cancelAndWait(tracker: LocalAgentRunTracker, runId: string, turn?: numb
   });
 }
 
+function analyticsAction(host: RouteActionsHost, source: AnalyticsSource): NonNullable<LocalAgentRouteActions['analytics']> {
+  let inspection: Promise<WorktreeStorageSnapshot | undefined> | undefined;
+  let expires = 0;
+  return async query => {
+    if (!inspection || Date.now() >= expires) {
+      inspection = Promise.resolve().then(() => host.inspectWorktrees()).catch(() => undefined);
+      expires = Date.now() + 15000;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 750); });
+    const trees = await Promise.race([inspection, timeout]).finally(() => clearTimeout(timer));
+    const sessions = host.tracker.sessions();
+    let accountUsage: AccountUsageSnapshot | undefined;
+    try { accountUsage = source.accountUsage?.(); } catch { /* AGY may be shutting down. */ }
+    return buildAnalyticsSnapshot({
+      query, now: Date.now(), records: source.store.getMergedRecords(host.tracker),
+      ...(accountUsage && { accountUsage }),
+      workspace: {
+        worktreesAvailable: !!trees, worktreeCount: trees?.totalCount ?? 0, worktreeBytes: trees?.totalBytes ?? 0,
+        pendingCount: trees?.pendingCount ?? 0, orphanCount: trees?.orphanCount ?? 0, safeCleanBytes: trees?.safeCleanBytes ?? 0,
+        sessionCount: sessions.length, sessionBytes: sessions.reduce((sum, row) => sum + (row.storageBytes ?? 0), 0),
+      },
+    });
+  };
+}
+
 export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentRouteActions {
   return {
+    ...(host.analytics && { analytics: analyticsAction(host, host.analytics) }),
     sessions: async (input, signal) => {
       if (input.action === 'list') return { sessions: host.tracker.sessions() };
       const manage = (busy?: ReadonlySet<string>) => manageSession(

@@ -1755,6 +1755,17 @@ export class LocalAgentRunTracker {
       ...Array.from(this.store?.saved.values() ?? [], row => ({ ...row }))];
   }
 
+  /** Stream cold shards one at a time without reopening runs or changing hot retention. */
+  *listSavedSnapshots(): IterableIterator<LocalAgentRunSnapshot | SessionSummary> {
+    if (!this.store) return;
+    for (const [id, summary] of this.store.saved) {
+      let snapshot: LocalAgentRunSnapshot | undefined;
+      try { snapshot = this.store.readSession(id)?.snapshot; }
+      catch { /* A missing shard still has a manifest summary. */ }
+      yield snapshot ?? { ...summary };
+    }
+  }
+
   // Read a cold receipt without reopening the run or evicting another session.
   sessionWorktree(runId: string) {
     return (this.records.get(runId)?.snapshot ?? this.store?.readSession(runId)?.snapshot)?.worktree;

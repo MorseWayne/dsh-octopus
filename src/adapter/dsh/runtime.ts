@@ -1,3 +1,4 @@
+import { OctopusAnalyticsStore } from './analytics-store.ts';
 import { installDeliveryContext } from './delivery-context.ts';
 import { previewCoordinatorBridge } from '../engines/agy/mcp/display.ts';
 import { coordinatorPreferences, managementReport } from './tool-management.ts';
@@ -246,6 +247,10 @@ export class OctopusRouter {
       adapterRegistry,
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
+      analytics: {
+        store: new OctopusAnalyticsStore(stateDir),
+        accountUsage: () => this.agyEngine.active ? this.agyEngine.pool.getStatus().accountUsage : undefined,
+      },
       protectedRoots: this.protectedRootOptions,
       policy: configuration.localAgentExecution,
       coverage: effectiveCoverage,
