@@ -309,6 +309,90 @@ export const UNIFIED_DESIGN_CSS = `
   color: var(--oct-text-muted);
 }
 
+.oct-agy-models {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.oct-agy-models .oct-agy-models-scroll {
+  container-type: inline-size;
+  overflow-x: auto;
+}
+.oct-agy-models .oct-agy-models-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--oct-text-md);
+}
+.oct-agy-models th,
+.oct-agy-models td {
+  box-sizing: border-box;
+  text-align: center;
+  padding: 9px 4px;
+  font-weight: 500;
+}
+.oct-agy-models th:first-child {
+  min-width: 8em;
+  padding-inline: 10px;
+  text-align: left;
+}
+.oct-agy-models thead th {
+  padding-block: 6px;
+  background: var(--oct-surface-raised);
+  font-size: var(--oct-text-sm);
+  color: var(--oct-text-muted);
+}
+.oct-agy-models thead th:first-child {
+  border-start-start-radius: var(--oct-radius-sm);
+  border-end-start-radius: var(--oct-radius-sm);
+}
+.oct-agy-models thead th:last-child {
+  border-start-end-radius: var(--oct-radius-sm);
+  border-end-end-radius: var(--oct-radius-sm);
+}
+.oct-agy-models thead th + th {
+  /* Keep effort columns near their label width and give spare room to names. */
+  width: 1%;
+  min-width: clamp(32px, 10cqi, 52px);
+  max-width: 9em;
+  overflow-wrap: break-word;
+}
+.oct-agy-models tbody :is(th, td) {
+  border-bottom: 1px solid var(--oct-border);
+}
+.oct-agy-models th code {
+  display: block;
+  font-size: var(--oct-text-sm);
+  font-weight: 400;
+  color: var(--oct-text-muted);
+}
+.oct-agy-models [data-listed] {
+  display: block;
+  margin-inline: auto;
+  color: color-mix(in srgb, var(--oct-success) 65%, currentColor);
+}
+.oct-agy-models [data-listed="false"] {
+  color: var(--oct-text-muted);
+  opacity: 0.6;
+}
+.oct-agy-models :is(.oct-agy-models-ids, .oct-agy-models-more) {
+  border: none;
+  color: var(--oct-text-muted);
+}
+.oct-agy-models .oct-agy-models-more {
+  align-self: center;
+}
+.oct-agy-models .oct-agy-models-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.oct-agy-models :is(.oct-agy-models-ids, .oct-agy-models-more):hover,
+.oct-agy-models .oct-agy-models-ids[aria-pressed="true"] {
+  color: var(--oct-text);
+}
+.oct-agy-models :is(.oct-ds-btn, .oct-agy-models-scroll):focus-visible {
+  outline: 2px solid var(--oct-accent);
+  outline-offset: 2px;
+}
+
 .oct-ds-modal-backdrop {
   position: fixed;
   inset: 0;

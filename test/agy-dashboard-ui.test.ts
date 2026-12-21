@@ -29,6 +29,14 @@ function button(controls: RecordedControl[], text: string, index = 0) {
   return control.props;
 }
 
+function modelHeaders(html: string, scope: 'col' | 'row') {
+  const table = html.match(/<table\b.*?<\/table>/s)?.[0];
+  assert.ok(table, 'Missing model table');
+  return Array.from(table.matchAll(/<th\b[^>]*scope="(col|row)".*?<\/th>/gs))
+    .filter(([, kind]) => kind === scope)
+    .map(([header]) => header.replace(/<[^>]+>/g, '').trim());
+}
+
 test('AgyAccountsTab shares one CLI check across snapshots, forces retry and ignores old binary results', async t => {
   const calls: unknown[] = [];
   const pending = Promise.withResolvers<Response>();
@@ -132,7 +140,8 @@ test('AgyAccountsTab checks only the chosen account, preserves stale results and
   });
   t.after(h.resetHooks);
   const preferred = { ...account, id: 'other', label: 'Other', isPreferred: true };
-  let status = makeAgySnapshot({ accounts: [preferred, account], models: [{ ...model, value: 'shared-only' }] });
+  const shared = { ...model, name: 'Shared model', value: 'shared-only' };
+  let status = makeAgySnapshot({ accounts: [preferred, account], models: [shared] });
   const render = (locale = 'zh') => h.render(h.exports.AgyAccountsTab, {
     status, locale, onStatusUpdate(next: StatusSnapshot) { status = next; },
   });
@@ -140,7 +149,7 @@ test('AgyAccountsTab checks only the chosen account, preserves stale results and
   assert.match(initial.html, /本地凭据已保存/);
   assert.match(initial.html, /尚未检测/);
   assert.match(initial.html, /企业账号不支持查询额度/);
-  assert.doesNotMatch(initial.html, /已在线验证|暂未采样|刷新配额|shared-only/);
+  assert.doesNotMatch(initial.html, /已在线验证|暂未采样|刷新配额|Shared model|shared-only/);
   assert.deepEqual(requests, []);
   await setImmediate();
   const check = button(initial.controls, '检测模型', 1).onClick();
@@ -159,9 +168,9 @@ test('AgyAccountsTab checks only the chosen account, preserves stale results and
   assert.match(updated.html, /部分列表/);
   assert.match(updated.html, /10:35/);
   assert.match(updated.html, /未测试推理/);
-  assert.match(updated.html, /Pro model.*pro-id.*low \/ high/);
-  assert.equal(updated.html.match(/pro-id/g)?.length, 1);
-  assert.doesNotMatch(updated.html, /shared-only/);
+  assert.deepEqual(modelHeaders(updated.html, 'col'), ['模型 / 推理强度', '低', '高']);
+  assert.deepEqual(modelHeaders(updated.html, 'row'), ['Pro model']);
+  assert.doesNotMatch(updated.html, /pro-id|Shared model|shared-only/);
 
   const failed = {
     ...verified, lastError: 'private details',
@@ -171,14 +180,14 @@ test('AgyAccountsTab checks only the chosen account, preserves stale results and
     error: 'private details', status: { ...status, accounts: [preferred, failed] },
   }, { status: 502 }));
   await button(updated.controls, '检测模型', 1).onClick();
-  assert.match(render().html, /10:36.*创建 ACP 会话.*超时.*网络.*上次成功结果.*pro-id/);
+  assert.match(render().html, /10:36.*创建 ACP 会话.*超时.*网络.*上次成功结果.*Pro model/);
   assert.match(render('en').html, /ACP session setup.*Timed out.*stale.*Partial list.*Inference untested/);
   assert.doesNotMatch(render().html, /private details/);
 
   status = { ...status, accounts: [preferred, verified] };
   response = Promise.resolve(new Response('not a snapshot'));
   await button(render().controls, '检测模型', 1).onClick();
-  assert.match(render().html, /检测失败.*上次成功结果.*pro-id/);
+  assert.match(render().html, /检测失败.*上次成功结果.*Pro model/);
   assert.deepEqual(requests, Array(3).fill([modelsPath, 'POST', { accountId: 'biz' }]));
 });
 
@@ -251,10 +260,55 @@ test('AgyAccountsTab discards late checks after closing the panel', async t => {
   assert.doesNotMatch(render().html, /9\.0\.0/);
 });
 
-test('AgyAccountsTab keeps complete lists compact and does not offer disabled accounts a probe', async t => {
+test('AgyAccountsTab merges efforts across all models and toggles IDs and extra rows', async t => {
   const h = await loadStatefulUiBundle(entry, { fetch: async () => version() });
   t.after(h.resetHooks);
-  const models = Array.from({ length: 4 }, (_, i) => ({ name: `Model ${i}`, value: `id-${i}`, efforts: [] }));
+  const models = [
+    { ...model, efforts: ['high', 'low'] },
+    { name: 'Lite', value: 'lite-id', efforts: ['max', 'low'] },
+    { name: 'Plus', value: 'plus-id', efforts: ['custom', 'xhigh'] },
+    { name: 'Mini', value: 'mini-id', efforts: ['medium'] },
+  ];
+  const status = makeAgySnapshot({
+    accounts: [{ ...account, authVerification: 'verified', modelCatalog: { checkedAt, models, complete: true } }],
+  });
+  const render = (locale = 'en') => h.render(h.exports.AgyAccountsTab, { status, locale, onStatusUpdate() {} });
+  const cells = Array.from(render('zh').html.matchAll(/aria-label="(已列出|未列出)"/g), m => m[1]);
+  assert.equal(cells.length, 18);
+  assert.deepEqual(cells.slice(0, 6), ['已列出', '未列出', '已列出', '未列出', '未列出', '未列出']);
+
+  const compact = render();
+  const visible = ['Pro model', 'Lite', 'Plus'];
+  assert.deepEqual(modelHeaders(compact.html, 'col'), ['Model / Effort', 'Low', 'Medium', 'High', 'Extra', 'Max', 'custom']);
+  assert.deepEqual(modelHeaders(compact.html, 'row'), visible);
+  assert.doesNotMatch(compact.html, /pro-id|lite-id|plus-id|mini-id|Mini|Partial list/);
+
+  const show = button(compact.controls, 'Show IDs');
+  assert.equal(show['aria-pressed'], false);
+  show.onClick();
+  const withIds = render();
+  assert.deepEqual(withIds.html.match(/(?:pro|lite|plus|mini)-id/g), ['pro-id', 'lite-id', 'plus-id']);
+  const hide = button(withIds.controls, 'Hide IDs');
+  assert.equal(hide['aria-pressed'], true);
+  hide.onClick();
+  const hidden = render();
+  assert.doesNotMatch(hidden.html, /pro-id|lite-id|plus-id/);
+
+  const more = button(hidden.controls, 'Show all 4 models');
+  assert.equal(more['aria-expanded'], false);
+  more.onClick();
+  const expanded = render();
+  assert.deepEqual(modelHeaders(expanded.html, 'row'), [...visible, 'Mini']);
+  const less = button(expanded.controls, 'Show less');
+  assert.equal(less['aria-expanded'], true);
+  less.onClick();
+  assert.deepEqual(modelHeaders(render().html, 'row'), visible);
+});
+
+test('AgyAccountsTab lists models without efforts and does not offer disabled accounts a probe', async t => {
+  const h = await loadStatefulUiBundle(entry, { fetch: async () => version() });
+  t.after(h.resetHooks);
+  const models = [{ ...model, efforts: [] }, { name: '', value: 'fallback-id', efforts: [] }];
   const status = makeAgySnapshot({
     accounts: [
       { ...account, authVerification: 'verified', modelCatalog: { checkedAt, models, complete: true } },
@@ -264,8 +318,9 @@ test('AgyAccountsTab keeps complete lists compact and does not offer disabled ac
     ],
   });
   const panel = h.render(h.exports.AgyAccountsTab, { status, locale: 'en', onStatusUpdate() {} });
-  assert.match(panel.html, /Model 0.*id-0.*Model 2.*id-2.*<details>.*1 more model.*Model 3.*id-3.*<\/details>/);
-  assert.doesNotMatch(panel.html, /Partial list|Effort|Quota not sampled/);
+  assert.deepEqual(modelHeaders(panel.html, 'col'), ['Model']);
+  assert.deepEqual(modelHeaders(panel.html, 'row'), ['Pro model', 'fallback-id']);
+  assert.doesNotMatch(panel.html, /Partial list|Effort|Quota not sampled|pro-id|data-listed/);
   assert.match(panel.html, /Model discovery.*No models returned.*project/);
   assert.equal(button(panel.controls, 'Check models', 1).disabled, true);
 });
