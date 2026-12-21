@@ -8,7 +8,6 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createAccountCodexAdapter } from '../src/adapter/agents/codex-account-adapter.ts';
 import { AccountModelUnsupportedError } from '../src/core/agent-adapter.ts';
-import { CodexTurnFailure } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
 import { LocalTurnFailure } from '../src/core/local-turn-failure.ts';
 import { createCodexAdapter } from '../src/adapter/agents/codex-adapter.ts';
 import { CodexAccounts } from '../src/adapter/dsh/codex-accounts.ts';
@@ -150,6 +149,9 @@ const handleLine = line => {
     } else if(method==='thread/start' || method==='thread/resume') {
       if(method==='thread/resume' && params.threadId!=='thread-'+id) return error();
       result({thread:{id:'thread-'+id},approvalPolicy:params.approvalPolicy,approvalsReviewer:params.approvalsReviewer});
+    } else if(method==='mcpServerStatus/list') {
+      if(mode==='bridge-lost') return process.kill(process.pid, 'SIGKILL');
+      result({data:[{name:'dsh',runtimeStatus:'disabled',toolsError:'SECRET discovery failure'}]});
     } else if(method==='thread/read') {
       if(params.threadId !== 'thread-'+id) return error();
       result({thread:{id:params.threadId,name:'named'}});
@@ -157,7 +159,9 @@ const handleLine = line => {
       if(params.threadId !== 'thread-'+id) return error();
       result({});
     } else if(method==='turn/start') {
-      if(mode==='dispatch-lost') process.exit(3);
+      // A synchronous process.exit can wait on the fixture's outstanding stdin read
+      // while loopback event recording is in use. Simulate actual transport loss.
+      if(mode==='dispatch-lost') return process.kill(process.pid, 'SIGKILL');
       result({turn:{id:'turn'}});
       if(mode==='hold') return;
       if(mode==='dispatch-limit' || mode==='text-only') {
@@ -441,6 +445,7 @@ test('managed Codex exposes only fixed diagnostics and certifies just pre-prompt
     ['read-hang', 'CODEX_IDENTITY_TIMEOUT', false], ['model-error', 'CODEX_RPC_FAILED', false],
     ['changed', 'CODEX_IDENTITY_CHANGED', false], ['switch', 'CODEX_IDENTITY_CHANGED', false],
     ['hang', 'CODEX_TIMEOUT', false], ['bridge', 'CODEX_BRIDGE_UNAVAILABLE', false],
+    ['bridge-lost', 'CODEX_TRANSPORT', false],
     ['dispatch-limit', 'QUOTA_EXHAUSTED', true], ['text-only', 'CODEX_TURN_FAILED', true],
     ['dispatch-lost', 'CODEX_TRANSPORT', true],
   ] as const) {
@@ -450,10 +455,9 @@ test('managed Codex exposes only fixed diagnostics and certifies just pre-prompt
     await assert.rejects(adapter.executeTurn({
       ...turn, accountId, timeoutMs: scenario.endsWith('hang') ? 750 : 5000,
       onPromptSending() { sending++; }, onEvent(event) { stream.push(event); },
-      ...(scenario === 'bridge' && { requiresMcpBridge: true, capabilityBridge: {
+      ...(scenario.startsWith('bridge') && { requiresMcpBridge: true, capabilityBridge: {
         serverName: 'dsh', toAcpMcpServer() { throw Error(); },
-        // Exercise the managed boundary independently of bridge readiness checks.
-        toCodexServerConfig() { throw new CodexTurnFailure('CODEX_BRIDGE_UNAVAILABLE'); },
+        toCodexServerConfig() { return { command: 'fake-bridge' }; },
       } }),
     }), (error: Error & { code?: string }) => {
       assert.equal(error.code, code, scenario);

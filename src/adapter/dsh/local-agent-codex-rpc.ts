@@ -272,7 +272,6 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'managed' | 'co
   req.signal?.addEventListener('abort', abort, { once: true });
   if (req.signal?.aborted) abort();
   const timer = setTimeout(() => {
-    if (!req.managed) return stop(new Error(`Codex execution timed out after ${req.timeoutMs}ms`));
     const verifying = identityRequestId !== undefined && pending.has(identityRequestId);
     stop(new CodexTurnFailure(verifying ? 'CODEX_IDENTITY_TIMEOUT' : 'CODEX_TIMEOUT'));
   }, req.timeoutMs);
@@ -770,12 +769,15 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       'Codex auto-review unavailable without the outer sandbox. Approval requests are disabled.', 'warning');
     if (req.fastMode) status('codex-fast', fastApplied ? 'Codex Fast mode enabled (priority)' :
       'Codex Fast mode skipped: selected model does not advertise priority tier', fastApplied ? 'info' : 'warning');
-    if (req.requireBridgeConnected && (!config || !Object.keys(config).length))
+    if (req.requireBridgeConnected && (!config || !Object.keys(config).length)) {
+      if (req.managed) throw new CodexTurnFailure('CODEX_BRIDGE_UNAVAILABLE');
       throw new Error('Codex MCP bridge not configured');
+    }
     if (bridge) {
       checkingBridge = true;
       const failure = await checkBridge(bridge);
       checkingBridge = false;
+      if (failure && req.managed) throw new CodexTurnFailure('CODEX_BRIDGE_UNAVAILABLE');
       if (failure) throw new Error(failure);
     }
 
@@ -860,7 +862,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     if (checkingBridge) {
       // A transport failure can include stderr or an invalid frame from the bridge.
       if (req.signal.aborted) throw new Error('Codex execution cancelled');
-      if (error instanceof Error && error.message === `Codex execution timed out after ${req.timeoutMs}ms`) throw error;
+      if (error instanceof CodexTurnFailure) throw error;
       throw new Error('Codex MCP bridge status unavailable');
     }
     if (autoReview && !turnId && error instanceof RpcError && /approvals?[_ ]?reviewer|auto_review/i.test(error.message))
