@@ -536,6 +536,7 @@ test('embedded probe applies strict routes across observed and unprobed accounts
       getAccountCatalogSnapshot: (id: string) => id === 'unprobed' ? undefined : {
         models: id === 'acct-b' ? ['shared', 'exclusive'] : ['shared'], complete: true, unsupportedModels: [],
         modelEfforts: id === 'acct-b' ? { exclusive: ['high'] } : {},
+        ...(id === 'acct-b' && { advertisedEfforts: { shared: ['low'] } }),
       },
     },
   };
@@ -546,6 +547,7 @@ test('embedded probe applies strict routes across observed and unprobed accounts
   assert.deepEqual(a?.unsupportedModels, ['shared']);
   assert.deepEqual(b?.models, ['shared', 'exclusive']);
   assert.deepEqual(b?.modelEfforts, { exclusive: ['high'] });
+  assert.deepEqual(b?.advertisedEfforts, { shared: ['low'] });
   assert.deepEqual(unknown?.unsupportedModels, ['shared']);
   assert.ok(unknown && !('models' in unknown) && !('modelsComplete' in unknown) && !('modelEfforts' in unknown));
 });
@@ -555,12 +557,14 @@ test('embedded discovery starts eligible quota reads together, then refreshes mo
   const slow = Promise.withResolvers<void>();
   const events: string[] = [];
   const quotaOptions: Array<{ maxAgeMs: number; signal: AbortSignal }> = [];
-  const accounts = ['slow', 'failed', 'disabled', 'signed-out'].map(id => ({
+  const accounts = ['slow', 'failed', 'disabled', 'signed-out', 'tos', 'verify', 'geo', 'blocked'].map(id => ({
     id, enabled: id !== 'disabled', authStatus: id === 'signed-out' ? 'not_logged_in' : 'logged_in', families: {},
+    tosBlocked: id === 'tos', verificationRequired: id === 'verify',
+    ...(id === 'geo' && { egress: { status: 'unsupported', expiresAt: Date.now() + 60_000 } }),
   }));
   const engine = {
     active: true, getConfig: () => ({ enabled: true }), resolveBin: () => peer,
-    accounts: { getAccountStates: () => accounts },
+    accounts: { getAccountStates: () => accounts, isAccountEligible: (id: string) => id !== 'blocked' },
     pool: {
       getStatus: () => ({ models: [] }), getAccountHealthSnapshots: () => accounts, getAccountCatalogSnapshot: () => undefined,
       refreshAccountQuota: async (id: string, opts: { maxAgeMs: number; signal: AbortSignal }) => {
@@ -580,7 +584,8 @@ test('embedded discovery starts eligible quota reads together, then refreshes mo
     assert.equal(opts.signal, signal);
   }
   slow.resolve();
-  await probing;
+  const status = await probing;
+  assert.deepEqual(status.accounts?.filter(a => a.signedIn).map(a => a.accountId), ['slow', 'failed']);
   assert.deepEqual(events, ['slow', 'failed', 'models']);
 
   events.length = 0;

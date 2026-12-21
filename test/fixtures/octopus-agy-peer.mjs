@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -42,10 +42,11 @@ let servers;
 const selector = (id, value, options) => ({ id, category: id, type: 'select', currentValue: value,
   options: options.map(v => ({ name: v, value: v })) });
 const startupMode = process.env.OCTOPUS_MOCK_STARTUP_MODE ?? settings.agentMode ?? 'default';
+const efforts = (process.env.OCTOPUS_MOCK_EFFORTS || 'high').split(',');
 const selectors = [selector('model', 'gemini-pro', ['gemini-pro', 'claude-opus',
   ...(account === 'acct-b' ? ['gpt-exclusive'] : []),
   ...(!strict || account === 'acct-b' ? ['gpt-stale'] : [])]),
-  selector('mode', startupMode, ['default', 'plan', 'auto']), selector('thought_level', 'high', ['high'])];
+  selector('mode', startupMode, ['default', 'plan', 'auto']), selector('thought_level', efforts[0], efforts)];
 const send = msg => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 let pending;
 let lastReceiptMode;
@@ -120,13 +121,19 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
       availableModels: selectors[0].options.map(({ value, name }) => ({ modelId: value, name })),
     } } });
   } else if (method === 'session/set_config_option') {
-    if (params.configId === 'mode' && process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE === '1') {
+    if (params.configId === 'thought_level' && process.env.OCTOPUS_MOCK_IGNORE_EFFORT === '1') {
+      send({ id, result: {} });
+    } else if (params.configId === 'mode' && process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE === '1') {
       send({ id, result: { configOptions: selectors } });
     } else {
       selectors.find(s => s.id === params.configId).currentValue = params.value;
       send({ id, result: { configOptions: selectors } });
     }
   } else if (method === 'session/prompt') {
+    if (process.env.OCTOPUS_MOCK_PROMPT_LOG) {
+      const selected = id => selectors.find(s => s.id === id).currentValue;
+      appendFileSync(process.env.OCTOPUS_MOCK_PROMPT_LOG, [account, selected('model'), selected('thought_level')].join('/') + '\n');
+    }
     assert.equal(params.sessionId, sid);
     const warning = /fixture-warning-(quote|credits|limit)/.exec(JSON.stringify(params.prompt))?.[1];
     if (warning) {

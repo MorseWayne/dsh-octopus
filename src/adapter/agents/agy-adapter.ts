@@ -58,8 +58,11 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
           ...(command ? { command } : { unavailableReason: 'missing-executable' as const }) };
       }
       if (!engine.getConfig().enabled) return { ...status, available: false, models: [], error: 'Embedded AGY is disabled' };
+      const canProbe = (a: AccountHealthSnapshot) => a.enabled && a.authStatus !== 'not_logged_in' &&
+        !a.tosBlocked && !a.verificationRequired && !(a.egress?.status === 'unsupported' && a.egress.expiresAt > Date.now()) &&
+        engine.accounts.isAccountEligible?.(a.id) !== false;
       if (entry.enabled && command) {
-        const candidates = engine.pool.getAccountHealthSnapshots().filter(a => a.enabled && a.authStatus !== 'not_logged_in');
+        const candidates = engine.pool.getAccountHealthSnapshots().filter(canProbe);
         options?.signal?.throwIfAborted();
         await Promise.allSettled(candidates.map(account => engine.pool.refreshAccountQuota(account.id, {
           maxAgeMs: 60_000, ...(options?.signal ? { signal: options.signal } : {}),
@@ -79,6 +82,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const routing = engine.accounts.getModelRouting?.();
       const accounts = engine.pool.getAccountHealthSnapshots().map(a => {
         const catalog = engine.pool.getAccountCatalogSnapshot(a.id);
+        const { modelEfforts, advertisedEfforts }: Pick<AgentAccountStatus, 'modelEfforts' | 'advertisedEfforts'> = catalog ?? {};
         const unsupported = new Set(catalog?.unsupportedModels);
         const preferredModels: string[] = [];
         for (const id of new Set([...models.map(m => m.id), ...(catalog?.models ?? [])])) {
@@ -86,12 +90,15 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
           if (rule?.fallback === 'strict' && rule.accountId !== a.id) unsupported.add(id);
           else if (rule && rule.accountId === a.id) preferredModels.push(id);
         }
-        return { ...accountStatus(a, Date.now()),
+        const health = accountStatus(a, Date.now());
+        if (!canProbe(a)) health.signedIn = false;
+        return { ...health,
           ...(preferredModels.length ? { preferredModels } : {}),
           ...(catalog?.image !== undefined && { supportsImageAttachments: catalog.image }),
           ...(catalog ? { models: catalog.models.filter(id => !unsupported.has(id)), modelsComplete: catalog.complete } : {}),
           ...(unsupported.size ? { unsupportedModels: [...unsupported] } : {}),
-          ...(catalog && Object.keys(catalog.modelEfforts).length ? { modelEfforts: catalog.modelEfforts } : {}) };
+          ...(modelEfforts && Object.keys(modelEfforts).length ? { modelEfforts } : {}),
+          ...(advertisedEfforts && Object.keys(advertisedEfforts).length ? { advertisedEfforts } : {}) };
       });
       const signedIn = accounts.some(a => a.signedIn);
       return { ...status, manifest: this.manifest, models, accounts, signedIn, available: Boolean(command && signedIn && models.length),

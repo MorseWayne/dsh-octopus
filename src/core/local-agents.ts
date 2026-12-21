@@ -1076,12 +1076,12 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
       continue;
     }
     let detail: string | undefined;
-    const advertisedEfforts = account.modelEfforts?.[model.id];
+    const knownEfforts = account.modelEfforts?.[model.id];
     if (account.unsupportedModels?.includes(model.id) || (account.modelsComplete && !account.models?.includes(model.id))) {
       detail = `${account.accountId} does not advertise ${model.id}.`;
-    } else if (model.efforts.length && advertisedEfforts && !model.efforts.some(e=>advertisedEfforts.includes(e))) {
+    } else if (model.efforts.length && knownEfforts && !model.efforts.some(e=>knownEfforts.includes(e))) {
       detail = `${account.accountId} has no supported effort for ${model.id}.`;
-    } else if (requestedEffort && advertisedEfforts && !advertisedEfforts.includes(requestedEffort)) {
+    } else if (requestedEffort && knownEfforts && !knownEfforts.includes(requestedEffort)) {
       detail = `${account.accountId} does not support effort "${requestedEffort}" for ${model.id}.`;
     }
     if (detail) {
@@ -1102,10 +1102,12 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   // Smart dispatch repeats the preview's effort at admission. Keep verified support first in both cases.
   const preference = !pin && savedEffort && savedEffort !== 'auto' && (!requestedEffort || requestedEffort === savedEffort) && model.efforts.includes(savedEffort)
     ? savedEffort : undefined;
+  const target = status.id === 'agy' ? requestedEffort ?? preference : preference;
   const effortRank = (account: AgentAccountStatus) => {
-    if (!preference) return 0;
-    const advertised = account.modelEfforts?.[model.id];
-    return !advertised ? 1 : advertised.includes(preference) ? 2 : 0;
+    if (!target) return 0;
+    const known = account.modelEfforts?.[model.id];
+    if (known) return known.includes(target) ? 2 : 0;
+    return status.id === 'agy' && account.advertisedEfforts?.[model.id]?.includes(target) ? 2 : 1;
   };
   available.sort((a, b) => effortRank(b.account) - effortRank(a.account)
     || Number(!!b.account.preferredModels?.includes(model.id)) - Number(!!a.account.preferredModels?.includes(model.id))
@@ -1229,7 +1231,13 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     for (let i = firstAccountExclusion; i < excluded.length; i++) excluded[i]!.model = model.id;
     if (!choice) continue;
     if (choice.quotaState === 'exhausted') { reject('account-exhausted', agent + '/' + model.id + ' is exhausted.'); continue; }
-    const accountEfforts = status.accounts?.find(a => choice.accountId === undefined ? a.implicit : a.accountId === choice.accountId)?.modelEfforts?.[model.id];
+    const selectedAccount = status.accounts?.find(a => choice.accountId === undefined ? a.implicit : a.accountId === choice.accountId);
+    let accountEfforts = selectedAccount?.modelEfforts?.[model.id];
+    // The AGY menu is a union. Automatic effort must come from this account or use its native default.
+    // An explicit or saved choice can still be verified live when its support is unknown.
+    if (agent === 'agy' && selectedAccount && !accountEfforts && !override && (!lock || lock === 'auto' || !model.efforts.includes(lock))) {
+      accountEfforts = selectedAccount.advertisedEfforts?.[model.id] ?? [];
+    }
     const efforts = accountEfforts ? model.efforts.filter(e => accountEfforts.includes(e)) : model.efforts;
     if (override && !efforts.includes(override)) { reject('model-mismatch', 'Requested effort "' + override + '" is not supported by ' + model.id); continue; }
     let effort;

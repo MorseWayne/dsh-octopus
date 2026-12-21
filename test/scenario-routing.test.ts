@@ -215,3 +215,37 @@ test('a saved effort prefers an eligible account on the same model without chang
     assert.throws(() => choose({ constraints, requestedEffort: 'high' }, s), /does not support effort/);
   }
 });
+
+test('AGY explicit effort uses positive account evidence before preferences, with unknowns as backups', () => {
+  const model = fallback.model;
+  const preferred = { accountId: 'A', signedIn: true, preferred: true, preferredModels: [model], models: [model],
+    advertisedEfforts: { [model]: ['low'] } };
+  const other = { accountId: 'B', signedIn: true, models: [model] };
+  const high = { [model]: ['high'] };
+  const choose = (accounts: NonNullable<LocalAgentStatus['accounts']>, changes = {}) =>
+    pick('deep', { requestedModel: model, requestedEffort: 'high', ...changes }, [{ ...both[1]!, accounts }]);
+  for (const b of [{ ...other, modelEfforts: high }, { ...other, advertisedEfforts: high }]) {
+    assert.equal(choose([preferred, b]).accountId, 'B');
+    assert.equal(choose([preferred, b], { requestedEffort: undefined,
+      scenarioRoutes: { engineering: { primary: fallback, effort: 'high' } } }).accountId, 'B');
+    assert.equal(choose([{ ...preferred, advertisedEfforts: high }, b]).accountId, 'A');
+    assert.equal(choose([preferred, b], { accountId: 'A' }).cliEffort, 'high');
+    const backup = choose([preferred, { ...b, quotaState: 'exhausted' }]);
+    assert.equal(backup.accountId, 'A');
+    assert.equal(backup.cliEffort, 'high');
+  }
+  assert.throws(() => choose([{ ...preferred, modelEfforts: { [model]: ['low'] }, advertisedEfforts: high }]), /does not support effort/);
+  const codex = { ...status('codex', [model]), accounts: [preferred, { ...other, modelEfforts: high }] };
+  assert.equal(pick('deep', { requestedModel: model, requestedEffort: 'high' }, [codex]).accountId, 'A');
+});
+
+test('AGY automatic effort stays local to the chosen account even when other accounts advertise high', () => {
+  const model = fallback.model;
+  const a = { accountId: 'A', signedIn: true, models: [model], preferred: true };
+  const b = { accountId: 'B', signedIn: true, models: [model], modelEfforts: { [model]: ['high'] } };
+  const choose = (first: typeof a & { advertisedEfforts?: Record<string, string[]> }) =>
+    pick('deep', { requestedModel: model }, [{ ...both[1]!, accounts: [first, b] }]);
+  assert.equal(choose(a).accountId, 'A');
+  assert.equal(choose(a).cliEffort, undefined);
+  assert.equal(choose({ ...a, advertisedEfforts: { [model]: ['low'] } }).cliEffort, 'low');
+});

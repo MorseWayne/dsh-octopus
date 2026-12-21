@@ -191,6 +191,8 @@ export interface AgentAccountStatus {
   unsupportedModels?: readonly string[];
   /** Only definitive observations. An empty array means the model accepts no effort. */
   modelEfforts?: Readonly<Record<string, readonly string[]>>;
+  /** Positive evidence only. Unlisted efforts still require confirmation on the peer. */
+  advertisedEfforts?: Readonly<Record<string, readonly string[]>>;
   /** Per-account observations take precedence over the combined model catalog. */
   modelCapabilities?: Readonly<Record<string, { imageInput?: boolean; fastTier?: boolean }>>;
   accountId: string;

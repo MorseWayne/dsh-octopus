@@ -227,6 +227,7 @@ export class AcpSessionPool extends EventEmitter {
   private readonly sessionUnsubs = new Map<string, () => void>()
   private readonly accountProvider: AccountProvider
   private readonly geoRejections = new Map<string, AccountEgressSnapshot>()
+  private signedOutAccounts = new Set<string>()
   private readonly menuObservations = new Map<string, MenuObservation>()
   private readonly accountCatalogs = new Map<string, CatalogEntry>()
   // Freshness of a successful targeted handshake, not proof of model or effort support.
@@ -296,13 +297,17 @@ export class AcpSessionPool extends EventEmitter {
     if (!entry || (entry.failure && entry.checkedAt === undefined && !entry.unsupportedModels && entry.image === undefined)) return undefined
     const models = entry.catalog.models.map(m => m.value)
     const modelEfforts: Record<string, string[]> = Object.create(null)
-    for (const model of models) {
+    // A variant proves its listed effort, but cannot rule out other choices on the base selector.
+    const advertisedEfforts: Record<string, string[]> = Object.create(null)
+    for (const { value: model, efforts } of entry.catalog.models) {
       const route = entry.catalog.routes.get(model)
       const observed = entry.observedEfforts?.get(model)
       if (route?.effort) modelEfforts[model] = [route.effort]
       else if (observed) modelEfforts[model] = [...observed].sort()
+      else if (efforts.length) advertisedEfforts[model] = [...efforts]
     }
     return { models, complete: Boolean(entry.complete), unsupportedModels: [...(entry.unsupportedModels ?? [])], modelEfforts,
+      ...(Object.keys(advertisedEfforts).length > 0 && { advertisedEfforts }),
       ...(entry.image !== undefined && { image: entry.image }) }
   }
 
@@ -320,15 +325,16 @@ export class AcpSessionPool extends EventEmitter {
     if (!model?.trim() || this.isStrictModelRoute(model)) return exclude
     const merged = new Set(exclude)
     const unknown: string[] = []
-    let hasKnownEffort = false
+    let hasSupport = false
     for (const { id, enabled } of this.accountStates()) {
       if (!enabled || exclude?.has(id)) continue
-      const effortSupport = effort ? this.accountEffortSupport(id, model, effort) : undefined
-      if (this.isAccountModelKnownUnsupported(id, model) || effortSupport === false) merged.add(id)
-      else if (effortSupport === undefined) unknown.push(id)
-      else if (this.accountEligible(id, model)) hasKnownEffort = true
+      const support = effort ? this.accountEffortSupport(id, model, effort)
+        : this.accountCatalogs.get(id)?.catalog.routes.has(model) || undefined
+      if (this.isAccountModelKnownUnsupported(id, model) || support === false) merged.add(id)
+      else if (support === undefined) unknown.push(id)
+      else if (this.accountEligible(id, model)) hasSupport = true
     }
-    if (effort && hasKnownEffort) for (const id of unknown) merged.add(id)
+    if (hasSupport) for (const id of unknown) merged.add(id)
     return merged.size === (exclude?.size ?? 0) ? exclude : merged
   }
 
@@ -445,9 +451,22 @@ export class AcpSessionPool extends EventEmitter {
     this.emitStatus()
   }
 
+  // Reading credentials can involve disk I/O. Sample once per public read or selection,
+  // then use the cheap roster for menu merges, change events and per-model eligibility.
+  private readAccountHealth(): AccountHealthSnapshot[] {
+    const accounts = this.accountProvider.getHealthSnapshots()
+    this.signedOutAccounts = new Set(accounts.filter(a => a.authStatus === 'not_logged_in').map(a => a.id))
+    return accounts
+  }
+
+  private excludeSignedOut(exclude?: ReadonlySet<string>): ReadonlySet<string> | undefined {
+    this.readAccountHealth()
+    return this.signedOutAccounts.size ? new Set([...this.signedOutAccounts, ...(exclude ?? [])]) : exclude
+  }
+
   getAccountHealthSnapshots(): AccountHealthSnapshot[] {
     const now = Date.now()
-    return (this.accountProvider.getHealthSnapshots?.() ?? []).map(account => {
+    return this.readAccountHealth().map(account => {
       const cachedGeo = this.geoRejections.get(account.id)
       if (cachedGeo && cachedGeo.expiresAt <= now) this.geoRejections.delete(account.id)
       const egress = account.enabled && cachedGeo && cachedGeo.expiresAt > now ? cachedGeo : undefined
@@ -605,18 +624,20 @@ export class AcpSessionPool extends EventEmitter {
     const read = (): CallModelCapabilities | undefined => {
       const account = this.accountCatalogs.get(accountId)
       const modelOption = account?.catalog.models.find(m => m.value === model)
-      if (!account || !modelOption) return undefined
+      if (!account || !modelOption || account.unsupportedModels?.has(model)) return undefined
       return {
         model: modelOption, image: account.image === true,
         contextWindow: account.windows.get(model) ?? this.defaultContextWindowFor(model),
       }
     }
     const observed = read()
-    if (observed?.model.efforts.length) {
-      return { capabilities: observed }
+    const strict = this.isStrictModelRoute(model)
+    if (strict || observed?.model.efforts.length) {
+      this.readAccountHealth()
+      if (this.signedOutAccounts.has(accountId)) throw new Error(`账号“${accountId}”未登录`)
+      if (observed?.model.efforts.length) return { capabilities: this.accountEligible(accountId, model) ? observed : undefined }
     }
-    const enabled = this.accountStates().filter(a => a.enabled)
-    if (!this.isStrictModelRoute(model) && enabled.length === 1 && enabled[0]?.id === accountId) {
+    if (!strict) {
       // Cold single-account preparation may share the existing constrained menu probe.
       await this.refreshModels(undefined, signal, 'request')
     } else {
@@ -625,8 +646,9 @@ export class AcpSessionPool extends EventEmitter {
     }
     signal?.throwIfAborted()
     this.assertModelAccountAvailable(model)
+    if (this.signedOutAccounts.has(accountId)) throw new Error(`账号“${accountId}”未登录`)
     if (this.callAccountFor(model) !== accountId) throw new Error('ACP account routing changed during call preparation; retry the turn')
-    return { capabilities: read() }
+    return { capabilities: this.accountEligible(accountId, model) ? read() : undefined }
   }
 
   private async refreshTargetCatalog(accountId: string, model: string, signal?: AbortSignal): Promise<void> {
@@ -1210,6 +1232,7 @@ export class AcpSessionPool extends EventEmitter {
     if (cwd !== policy.workspaceRoot) throw new Error('DSH workspace changed during startup')
     const fingerprint = policyKey(policy)
     const effort = options?.effort
+    exclude = this.excludeSignedOut(exclude)
     const effectiveExclude = this.excludeUnsupportedAccounts(model, exclude, effort)
     const existing = this.sessions.get(key)
     const current = this.clients.get(key)
@@ -1782,7 +1805,7 @@ export class AcpSessionPool extends EventEmitter {
       assertModelAccountAvailable: m => this.assertModelAccountAvailable(m),
       isStrictModelRoute: m => this.isStrictModelRoute(m),
       enabledAccountCount: () => this.enabledAccountCount(),
-      acquireAccountLease: (k, m, exclude, effort) => this.acquireAccountLease(k, m, exclude, effort),
+      acquireAccountLease: (k, m, exclude, effort) => this.acquireAccountLease(k, m, this.excludeSignedOut(exclude), effort),
       getAccountGenerationSignal: id => this.generation(id).controller.signal,
       newClient: (id, policy, env, signal, onPermission) =>
         this.newClient(id, policy, env, signal, onPermission),
@@ -1902,8 +1925,7 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   private menuAccountIds(): string[] {
-    const preferred = this.accountProvider.getPreferredAccountId?.()
-    return this.accountStates().filter(a => a.enabled && (!preferred || a.id === preferred)).map(a => a.id)
+    return this.accountStates().filter(a => a.enabled && !this.signedOutAccounts.has(a.id)).map(a => a.id)
   }
 
   private accountEligible(id: string, model?: string): boolean {
@@ -1921,8 +1943,9 @@ export class AcpSessionPool extends EventEmitter {
     const result = new Map<string, AcpModelOption>()
     const routing = this.accountProvider.getModelRouting?.()
     for (const [accountId, { catalog }] of entries) {
+      const unsupported = this.accountCatalogs.get(accountId)?.unsupportedModels
       for (const model of catalog.models) {
-        if (!this.accountEligible(accountId, model.value)) continue
+        if (!this.accountEligible(accountId, model.value) || unsupported?.has(model.value)) continue
         const rule = resolveModelAccountRoute(routing, model.value)?.rule
         if (rule?.fallback === 'strict' && rule.accountId !== accountId) continue
         const existing = result.get(model.value)
@@ -1954,7 +1977,7 @@ export class AcpSessionPool extends EventEmitter {
   private reconcileMenuAccounts(): boolean {
     if (this.disposed) return false
     const enabled = this.accountStates().filter(a => a.enabled).map(a => a.id)
-    const scope = JSON.stringify([this.accountProvider.getPreferredAccountId?.() ?? null, enabled])
+    const scope = JSON.stringify(enabled)
     if (scope !== this.catalogScope) {
       this.catalogScope = scope
       this.restartCatalogProbe()
@@ -1980,18 +2003,8 @@ export class AcpSessionPool extends EventEmitter {
     this.catalogProbe = undefined
   }
 
-  async readModelMenu(): Promise<AcpModelOption[]> {
-    if (this.disposed) throw new Error('ACP session pool disposed')
-    if (!this.reconcileMenuAccounts()) return []
-    const cached = this.publicModels()
-    if (!cached.length) return this.refreshModels(undefined, undefined, 'menu')
-
-    const now = Date.now()
-    if (!this.catalogProbe && now >= this.catalogBackoffUntil &&
-        this.menuAccountIds().some(id => this.accountEligible(id) && (this.menuObservations.get(id)?.menuRefreshAt ?? 0) <= now)) {
-      void this.runCatalogProbe(undefined, 'menu').catch(() => { /* 探测已记录错误和重试状态。 */ })
-    }
-    return cached
+  readModelMenu(): Promise<AcpModelOption[]> {
+    return this.refreshModels(undefined, undefined, 'menu')
   }
 
   private runCatalogProbe(cwd: string | undefined, source: CatalogProbeSource): Promise<AcpModelOption[]> {
@@ -2045,10 +2058,23 @@ export class AcpSessionPool extends EventEmitter {
   async refreshModels(cwd?: string, signal?: AbortSignal, source: CatalogRefreshSource = 'runtime'): Promise<AcpModelOption[]> {
     signal?.throwIfAborted()
     if (this.disposed) throw new Error('ACP session pool disposed')
+    this.readAccountHealth()
     if (!this.reconcileMenuAccounts()) return []
+    const ids = this.menuAccountIds()
+    if (!ids.length) return []
     const now = Date.now()
-    const eligible = this.menuAccountIds().filter(id => this.accountEligible(id))
+    const eligible = ids.filter(id => this.accountEligible(id))
     const cached = this.publicModels()
+    if (source === 'menu' && eligible.length) {
+      // A fresh partial menu can be empty after strict routing or family cooldown filters.
+      if (eligible.every(id => (this.menuObservations.get(id)?.menuRefreshAt ?? 0) > now)) return cached
+      if (cached.length) {
+        if (!this.catalogProbe && now >= this.catalogBackoffUntil) {
+          void this.runCatalogProbe(cwd, source).catch(() => { /* 探测已记录错误和重试状态。 */ })
+        }
+        return cached
+      }
+    }
     if (!this.catalogProbe && ((cached.length > 0 && now < this.catalogBackoffUntil) ||
       (eligible.length > 0 && eligible.every(id => (this.menuObservations.get(id)?.expiresAt ?? 0) > now)))) return cached
     const probe = this.runCatalogProbe(cwd, source)
@@ -2074,7 +2100,8 @@ export class AcpSessionPool extends EventEmitter {
 
   async forceRefreshModels(cwd?: string): Promise<AcpModelOption[]> {
     if (this.disposed) throw new Error('ACP session pool disposed')
-    if (!this.reconcileMenuAccounts()) return []
+    this.readAccountHealth()
+    if (!this.reconcileMenuAccounts() || !this.menuAccountIds().length) return []
     this.restartCatalogProbe()
     await this.runCatalogProbe(cwd, 'manual')
     this.reconcileMenuAccounts()
@@ -2210,6 +2237,7 @@ export class AcpSessionPool extends EventEmitter {
    * account back into rotation or retire any of its live sessions. */
   async refreshAccountModels(accountId: string): Promise<void> {
     this.assertAccountEnabled(accountId)
+    this.readAccountHealth()
     try {
       await this.probeCatalog(undefined, undefined, { accountId }, 'account-diagnostic')
     } catch {
@@ -2239,7 +2267,7 @@ export class AcpSessionPool extends EventEmitter {
       probe.checkAccount = () => {
         if (!current()) throw new Error('Account profile changed')
         this.assertAccountEnabled(accountId)
-        if (manual && (!this.deps.getConfig().enabled || !this.accountEligible(accountId))) {
+        if (manual && (!this.deps.getConfig().enabled || this.signedOutAccounts.has(accountId) || !this.accountEligible(accountId))) {
           probe.stage = 'account'
           probe.reason = 'blocked'
           throw new Error('Account unavailable')
@@ -2321,7 +2349,8 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   isStrictModelRoute(model: string): boolean {
-    return this.accountProvider.isStrictModelRoute?.(model) ?? false
+    return this.accountProvider.isStrictModelRoute?.(model) ??
+      resolveModelAccountRoute(this.accountProvider.getModelRouting?.(), model)?.rule.fallback === 'strict'
   }
 
   enabledAccountCount(): number {
@@ -2348,22 +2377,10 @@ export class AcpSessionPool extends EventEmitter {
     if (!states.some(a => a.enabled)) throw new Error(NO_ENABLED_ACCOUNTS)
   }
 
-  /** Switch future turns without interrupting an in-flight prompt. Cold bindings are
-   * resumed only after the scheduler acquires a lease for the same account. */
+  /** Let the next turn's scheduler and selection preflight decide whether to replace a live binding. */
   switchActiveAccount(accountId: string | null): void {
     if (accountId !== null) this.assertAccountEnabled(accountId)
     this.accountProvider.setPreferredAccount?.(accountId)
-    this.reconcileMenuAccounts()
-    if (accountId !== null) {
-      const routing = this.accountProvider.getModelRouting?.()
-      for (const [key, session] of this.sessions) {
-        if (session.accountId === accountId || resolveModelAccountRoute(routing, session.routingModel || session.currentModel)) continue
-        this.deps.sessionIndex?.delete(key)
-        const turn = this.active.get(key)
-        if (turn) turn.retire = true
-        else this.invalidate(key)
-      }
-    }
     this.emitStatus()
   }
 
@@ -2527,9 +2544,8 @@ export class AcpSessionPool extends EventEmitter {
     // The public observation has its own merge history. A targeted preparation may
     // return fewer options, and may not establish a previously unprobed account's menu.
     const previous = this.menuObservations.get(accountId)
-    const menuIds = this.menuAccountIds()
-    if (fromProbe === 'target' || !menuIds.includes(accountId) ||
-      (fromProbe !== 'menu' && !previous && menuIds.length !== 1)) return catalog
+    if (fromProbe === 'target' ||
+      (fromProbe !== 'menu' && !previous && this.enabledAccountCount() !== 1)) return catalog
     const observedAt = Date.now()
     this.menuObservations.set(accountId, {
       catalog: previous ? mergeModelCatalog(previous.catalog, snapshot) : snapshot,

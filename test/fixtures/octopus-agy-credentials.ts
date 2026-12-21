@@ -210,9 +210,24 @@ exec "$@"
   assert.equal((await delegate('gpt-exclusive')).accountId, 'acct-b');
   assert.deepEqual(delegatedLease.mock.calls.slice(direct).map(c => c.arguments[0]), ['acct-b']);
 
+  // Simulate a merged menu with incomplete per-account evidence. The offline peer only accepts high.
+  const getStatus = engine.pool.getStatus.bind(engine.pool);
+  const menu = t.mock.method(engine.pool, 'getStatus', () => {
+    const status = getStatus();
+    return { ...status, models: status.models.map(m => m.value.startsWith('gpt-') ? { ...m, efforts: ['low', 'high'] } : m) };
+  });
+  runtime.localAgents.discovery.invalidate();
+  const requests = engine.usageStore.getSnapshot().allTime.totals.requests;
+  await assert.rejects(delegate('gpt-exclusive', { effort: 'low' }), /did not select reasoning effort low/);
+  assert.equal(engine.usageStore.getSnapshot().allTime.totals.requests, requests);
   const invalidations = t.mock.method(runtime.localAgents.discovery, 'invalidate');
+  const turns = t.mock.method(adapter, 'executeTurn');
   const beforeRetry = delegatedLease.mock.callCount();
-  const retried = await delegate('gpt-stale');
+  const retried = await delegate('gpt-stale', { effort: 'high' });
+  assert.deepEqual(turns.mock.calls.map(({ arguments: [r] }) => [r.accountId, r.cliModel, r.cliEffort]),
+    [['acct-a', 'gpt-stale', 'high'], ['acct-b', 'gpt-stale', 'high']]);
+  menu.mock.restore();
+  turns.mock.restore();
   assert.deepEqual(delegatedLease.mock.calls.slice(beforeRetry).map(c => c.arguments[0]), ['acct-a', 'acct-b']);
   assert.ok(invalidations.mock.callCount());
   const snapshot = runtime.localAgents.tracker.get(retried.runId)!;
@@ -229,6 +244,10 @@ exec "$@"
   const strictStatus = await adapter.probe({ enabled: true });
   assert.ok(strictStatus.accounts?.[0]?.unsupportedModels?.includes('claude-opus'));
   assert.ok(!strictStatus.accounts?.[0]?.models?.includes('claude-opus'));
+  runtime.localAgents.discovery.invalidate();
+  const beforeStrict = delegatedLease.mock.callCount();
+  await assert.rejects(delegate('claude-opus', { account_id: 'acct-a' }), /does not advertise|not available/);
+  assert.equal(delegatedLease.mock.callCount(), beforeStrict);
   engine.accounts.setModelRouting(undefined);
   const beforeLimit = delegatedLease.mock.callCount();
   await assert.rejects(h.ctx.agyAcpDelegation.runReadOnly({ ...read, prompt: 'rate limit this account' }));

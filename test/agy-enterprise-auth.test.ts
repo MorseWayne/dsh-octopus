@@ -213,18 +213,16 @@ function catalogFixture(t: TestContext) {
   return { ...f, personal, refresh, catalog, menu }
 }
 
-test('preferred personal menu stays scoped while verified enterprise selectors are observable and refreshable', async t => {
+test('global discovery and enterprise verification keep the union across preference changes', async t => {
   const { provider, personal, profile, pool, verify, configure, calls, refresh, menu, catalog } = catalogFixture(t)
   provider.syncProfiles([personal, profile])
   provider.setPreferredAccount('personal')
+  const union = ['gemini-flash', 'gemini-pro']
   assert.equal(catalog(), undefined)
-  assert.equal((await refresh({})).status, 200)
-  assert.deepEqual(menu(), ['gemini-flash'])
-  assert.equal(catalog(), undefined)
-
   configure(methods, 'full')
-  pool.publishVerifiedEnterprise('work', await verify())
-  assert.deepEqual(menu(), ['gemini-flash'])
+  assert.equal((await refresh({})).status, 200)
+  assert.deepEqual(menu(), union)
+  assert.equal(calls().filter(m => m === 'session/new').length, 2)
   assert.equal(catalog()?.complete, true)
   assert.deepEqual(catalog()?.models, [{ name: 'gemini-pro', value: 'gemini-pro', efforts: ['high'] }])
   assert.ok(pool.getAccountCatalogSnapshot('work')?.models.includes('gemini-pro-high'))
@@ -236,13 +234,123 @@ test('preferred personal menu stays scoped while verified enterprise selectors a
   assert.deepEqual(result.json.status.accounts[1].modelCatalog, catalog())
   assert.deepEqual(calls(), ['initialize', 'session/new', 'session/close'])
   assert.equal(provider.getPreferredAccountId(), 'personal')
-  assert.deepEqual(menu(), ['gemini-flash'])
-  provider.setPreferredAccount(null)
-  assert.deepEqual(menu(), ['gemini-flash'])
+  const updated = t.mock.fn()
+  pool.on('models-updated', updated)
+  const health = t.mock.method(provider, 'getHealthSnapshots')
+  configure(methods, 'full')
+  for (const id of ['work', null, 'personal']) {
+    pool.switchActiveAccount(id)
+    assert.deepEqual(menu(), union)
+    assert.deepEqual((await pool.readModelMenu()).filter(m => !m.variantOf).map(m => m.value), union)
+    pool.supportsImageInput()
+    assert.equal((await pool.refreshModels()).length, 4)
+  }
+  assert.equal(health.mock.callCount(), 9) // one credential read per status/menu/refresh, none per model
+  assert.equal(updated.mock.callCount(), 0)
+  assert.deepEqual(calls(), [])
   pool.publishVerifiedEnterprise('work', await verify())
-  assert.deepEqual(menu(), ['gemini-flash', 'gemini-pro'])
+  assert.deepEqual(menu(), union)
   assert.equal(await pool.verifyAccountAuthAndRefreshCatalog('work'), 'verified')
+  assert.deepEqual(menu(), union)
+})
+
+test('menu merges selectors and effort evidence by ID without promoting variants or mixing native defaults', async t => {
+  const { pool, provider, profile, personal } = catalogFixture(t)
+  provider.syncProfiles([personal, profile])
+  provider.setPreferredAccount('personal')
+  const select = (id: string, currentValue: string, ...ids: string[]) => ({
+    id, name: id, type: 'select' as const, currentValue, options: ids.map(value => ({ value, name: value })),
+  })
+  const publish = (id: string, native: string, variants: string[], extra: string[] = []) => {
+    pool.publishVerifiedEnterprise(id, {
+      initResult: { protocolVersion: 1 },
+      res: {
+        sessionId: id,
+        configOptions: [select('model', 'base', 'base', 'other', ...extra), select('thought_level', native, native, 'medium')],
+        models: { currentModelId: 'base', availableModels: variants.map(modelId => ({ modelId, name: modelId })) },
+      },
+    })
+  }
+  publish('personal', 'low', ['base-high', 'other-max'])
+  publish('work', 'max', ['other-low'], ['base-high'])
+  assert.deepEqual(pool.getStatus().models, [
+    { value: 'base', name: 'base', efforts: ['low', 'medium', 'high', 'max'] },
+    { value: 'other', name: 'other', efforts: ['low', 'max'] },
+    { value: 'base-high', name: 'base-high', efforts: [] },
+  ])
+  const snapshot = pool.getAccountCatalogSnapshot('personal')!
+  assert.deepEqual({ ...snapshot.modelEfforts }, { base: ['high', 'low', 'medium'], 'base-high': ['high'], 'other-max': ['max'] })
+  assert.deepEqual({ ...snapshot.advertisedEfforts }, { other: ['max'] })
+  snapshot.advertisedEfforts!.other!.push('low')
+  assert.deepEqual(pool.getAccountCatalogSnapshot('personal')?.advertisedEfforts?.other, ['max'])
+  provider.setModelRouting({ models: { base: { accountId: 'work', fallback: 'strict' } } })
+  assert.deepEqual(pool.getStatus().models.find(m => m.value === 'base'), { value: 'base', name: 'base', efforts: ['medium', 'max'], nativeEffort: 'max' })
+  provider.reportFailure('work', 'base', new Error('429 RESOURCE_EXHAUSTED'))
+  assert.deepEqual(pool.getStatus().models.map(m => m.value), ['other'])
+})
+
+test('partial menu stays warm across preference changes and a known model outranks an unknown preferred account', async t => {
+  const { pool, provider, profile, personal, calls, configure, cwd, refresh, menu } = catalogFixture(t)
+  provider.syncProfiles([personal, profile])
+  assert.equal((await refresh()).status, 200)
+  assert.equal(pool.getAccountCatalogSnapshot('work')?.complete, false)
+  pool.switchActiveAccount('personal')
+  const { session } = await pool.getOrCreateSession('main', cwd, 'gemini-pro', undefined, undefined, { checkReplacementModel: true })
+  assert.equal(session.accountId, 'work')
+  assert.deepEqual(menu(), ['gemini-pro'])
+  await pool.forceRefreshModels()
+  configure(methods)
+  pool.switchActiveAccount('work')
+  assert.deepEqual((await pool.readModelMenu()).map(m => m.value), ['gemini-flash', 'gemini-pro'])
+  assert.deepEqual(calls(), [])
+  await pool.refreshModels(undefined, undefined, 'request')
+  assert.equal(calls().filter(m => m === 'session/new').length, 2)
+})
+
+test('switching to a preferred account without the requested model preserves the live binding', async t => {
+  const { pool, provider, profile, personal, configure, calls, cwd } = catalogFixture(t)
+  provider.syncProfiles([personal, profile])
+  configure(methods, 'full')
+  await pool.forceRefreshModels()
+  const turn = () => pool.getOrCreateSession('main', cwd, 'gemini-pro', undefined, undefined, { checkReplacementModel: true })
+  const { session } = await turn()
+  assert.equal(session.accountId, 'work')
+  configure(methods, 'full')
+  pool.switchActiveAccount('personal')
+  assert.ok(pool.owns(session))
+  assert.equal((await turn()).session, session)
+  assert.deepEqual(calls(), [])
+})
+
+test('signed-out or blocked accounts cannot contribute cached models, trigger discovery or outrank an unknown peer', async t => {
+  const { pool, provider, profile, personal, calls, configure, cwd, menu } = catalogFixture(t)
+  provider.syncProfiles([personal, profile])
+  provider.setPreferredAccount('work')
+  const health = provider.getHealthSnapshots.bind(provider)
+  let signedOut = false
+  t.mock.method(provider, 'getHealthSnapshots', () => health().map(a => ({
+    ...a, authStatus: a.id === 'work' && signedOut ? 'not_logged_in' : 'unknown',
+  })))
+  await pool.forceRefreshModels()
   assert.deepEqual(menu(), ['gemini-flash', 'gemini-pro'])
+  signedOut = true
+  assert.deepEqual(menu(), ['gemini-flash'])
+  configure(methods)
+  await pool.forceRefreshModels()
+  assert.equal(calls().filter(m => m === 'session/new').length, 1)
+  const { session } = await pool.getOrCreateSession('main', cwd, 'gemini-pro')
+  assert.equal(session.accountId, 'personal')
+  provider.setModelRouting({ models: { 'gemini-pro': { accountId: 'work', fallback: 'strict' } } })
+  configure(methods)
+  await assert.rejects(pool.resolveCallModelCapabilities('gemini-pro'), /未登录/)
+  await assert.rejects(pool.getOrCreateSession('main', cwd, 'gemini-pro'), /严格锁定/)
+  assert.deepEqual(calls(), [])
+  provider.setModelRouting(undefined)
+  signedOut = false
+  provider.reportFailure('work', '', new Error('TOS_VIOLATION'))
+  assert.deepEqual(menu(), ['gemini-flash'])
+  provider.syncProfiles([personal, { ...profile, enabled: false }])
+  assert.deepEqual(menu(), ['gemini-flash'])
 })
 
 test('strict target preparation in auto mode does not establish a menu, named discovery does', async t => {
@@ -258,8 +366,30 @@ test('strict target preparation in auto mode does not establish a menu, named di
   assert.deepEqual(menu(), ['gemini-pro'])
 })
 
+test('preference changes neither restart discovery nor let a target probe replace the shared menu', async t => {
+  const { pool, provider, personal, profile, configure, calls, menu } = catalogFixture(t)
+  provider.syncProfiles([personal, profile])
+  provider.on('change', () => pool.notifyStatusChange())
+  configure(methods, 'full')
+  const discovery = pool.refreshModels()
+  pool.switchActiveAccount('personal')
+  await Promise.all([discovery, pool.refreshModels()])
+  assert.equal(calls().filter(m => m === 'session/new').length, 2)
+  assert.deepEqual(menu(), ['gemini-flash', 'gemini-pro'])
+  provider.setModelRouting({ models: { 'gemini-flash': { accountId: 'work', fallback: 'strict' } } })
+  configure(methods, 'flash-only')
+  const prepared = await pool.resolveCallModelCapabilities('gemini-flash')
+  assert.equal(prepared?.capabilities?.model.value, 'gemini-flash')
+  assert.deepEqual(menu(), ['gemini-pro'])
+  pool.switchActiveAccount('work')
+  await pool.resolveCallModelCapabilities('gemini-flash')
+  assert.equal(calls().filter(m => m === 'session/new').length, 1)
+  provider.setModelRouting(undefined)
+  assert.deepEqual(menu(), ['gemini-flash', 'gemini-pro'])
+})
+
 test('live selection rejection hides an unsupported base from the account snapshot', async t => {
-  const { pool, cwd, configure, catalog, refresh } = catalogFixture(t)
+  const { pool, cwd, configure, catalog, refresh, menu } = catalogFixture(t)
   configure(methods, 'flash-only')
   const { client, session } = await pool.getOrCreateSession('main', cwd, 'gemini-flash')
   configure(methods)
@@ -267,6 +397,7 @@ test('live selection rejection hides an unsupported base from the account snapsh
   assert.equal(catalog()?.models.length, 2)
   await assert.rejects(pool.syncSessionOptions(client, session, { model: 'gemini-pro', verifySelection: true }))
   assert.deepEqual(catalog()?.models.map(m => m.value), ['gemini-flash'])
+  assert.deepEqual(menu(), ['gemini-flash'])
 })
 
 test('global manual failure and changed credentials cannot publish a successful catalog', async t => {
@@ -313,6 +444,8 @@ test('named failures keep dated results and live session, never exposing peer di
   assert.deepEqual(provider.getHealthSnapshots(), health)
   assert.equal(catalog()?.failure, undefined)
   assert.deepEqual(menu(), []) // family cooldown still applies
+  assert.deepEqual(await pool.readModelMenu(), [])
+  assert.deepEqual(calls(), ['initialize', 'session/new']) // the filtered partial menu is still fresh
 
   configure(methods, 'unselectable')
   assert.equal(await pool.verifyAccountAuthAndRefreshCatalog('work'), 'local_only')
