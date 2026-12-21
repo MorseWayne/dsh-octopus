@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync, type Stats } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice.ts'
 import { isGeoUnsupportedError } from '../../../../core/agy-geo.ts'
 import {
   accountVerificationErrorCode,
@@ -9,7 +10,7 @@ import {
 } from '../../../../core/agy-account-verification.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { AcpRpcError } from '../../../acp/client.ts'
-import type { AcpUsage, SessionPromptResult } from '../../../acp/protocol.ts'
+import type { AcpUsage, SessionPromptResult, SessionUpdatePayload } from '../../../acp/protocol.ts'
 import { antigravityAppDataDirs } from './transcript-usage.ts'
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in Antigravity's native trajectory SQLite log.
@@ -307,7 +308,7 @@ export function evaluateTurnOutcome(
  * trajectory DB (e.g. under `bwrap --ro-bind / /`) and instead emits a single inline
  * `⚠ <STATUS> (code NNN): ...` warning chunk with zero model tokens and `stopReason: "end_turn"`.
  */
-export function evaluateInlineWarningFallback(
+export function evaluateInlineStatusFallback(
   stopReason: string,
   inlineText: string | undefined,
   hasThoughtOrTool: boolean,
@@ -378,8 +379,126 @@ function readLastStepAfter(db: DatabaseSync, startIndex: number): ObservedLastSt
   }
 }
 
+// Match the complete provider sentence, including only known advice and reset suffixes.
+// An assistant can discuss quota or quote the same sentence in an ordinary text chunk.
+const WARNING_FRAME = /^\n⚠ ([^\r\n]+)\n$/
+const QUOTA_SENTENCE = [
+  /^(?:Individual|Third-party|Weekly) quota reached$/,
+  /^(?:5-hour|Weekly) (?:third-party )?(?:(?:usage|quota) )?limit reached$/,
+  /^(?:Third-party (?:usage|quota)|Usage|Quota) limit reached$/,
+  /^You have exhausted your (?:quota|capacity) on this model$/,
+  /^Your organization's prepaid balance is insufficient$/,
+  /^Your AI credits balance is too low to continue$/,
+]
+const QUOTA_ADVICE = new Set([
+  'Please upgrade your subscription to increase your limits',
+  'Switch to Gemini models or wait for your limit to reset',
+  'Contact your administrator to add funds',
+  'Try again in a few minutes',
+])
+
+function quotaResetDelay(raw: string): number | undefined {
+  const compact = raw.replace(/(\d+) (days?|hours?|minutes?|seconds?)(?:, |$)/g, (_, amount, unit) => amount + unit[0])
+  const parts = /^(?:(\d+)d)?(.*)$/.exec(compact)
+  if (!parts) return undefined
+  const rest = parts[2] ? parseGoDurationMs(parts[2]) : 0
+  if (rest === undefined) return undefined
+  const ms = Number(parts[1] ?? 0) * 86_400_000 + rest
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined
+}
+
+function framedQuota(message: string, nowMs: number): TurnOutcomeFailure | undefined {
+  if (!message.endsWith('.')) return undefined
+  const [lead, ...tail] = message.slice(0, -1).split('. ')
+  if (!lead || !QUOTA_SENTENCE.some(pattern => pattern.test(lead))) return undefined
+  if (tail[0] && QUOTA_ADVICE.has(tail[0])) tail.shift()
+  let resetAt: number | undefined
+  if (tail.length) {
+    if (tail.length !== 1 || !tail[0]?.startsWith('Resets in ')) return undefined
+    const delay = quotaResetDelay(tail[0].slice('Resets in '.length))
+    if (!delay) return undefined
+    resetAt = nowMs + delay
+  }
+  return { kind: 'quota', code: 'QUOTA_EXHAUSTED', message, retryable: false, sessionBroken: false, resetAt }
+}
+
+/** Only call with an isolated ACP chunk. Aggregated text cannot prove a frame boundary. */
+export function evaluateInlineWarningFallback(
+  stopReason: string,
+  inlineText: string | undefined,
+  hasThoughtOrTool: boolean,
+  usage: AcpUsage | undefined,
+  nowMs = Date.now(),
+): TurnOutcomeFailure | undefined {
+  if (!inlineText || inlineText.length > 1024 || hasThoughtOrTool || !['end_turn', 'stop'].includes(stopReason)) return undefined
+  if ((usage?.outputTokens ?? 0) > 0 || (usage?.thoughtTokens ?? 0) > 0) return undefined
+  const message = WARNING_FRAME.exec(inlineText)?.[1]
+  if (!message && /[\r\n]/.test(inlineText)) return undefined
+  if (message) {
+    const quota = framedQuota(message, nowMs)
+    if (quota) return quota
+  }
+  const status = evaluateInlineStatusFallback(stopReason, inlineText, false, usage, nowMs)
+  if (status || !isAgyProviderFailureNotice(inlineText)) return status
+  if (message && API_ERROR_RE.test(message)) {
+    return evaluateTurnOutcome(stopReason, {
+      type: ERROR_STEP_TYPE, payload: Buffer.from(message), reachedModel: false,
+    }, nowMs)
+  }
+  return {
+    kind: 'provider_error', code: 'PROVIDER_ERROR', message: 'AGY returned a provider failure notice.',
+    retryable: false, sessionBroken: false,
+  }
+}
+
 export interface TurnOutcomeWatcher {
-  check(result: SessionPromptResult): TurnOutcomeFailure | undefined
+  observe(update: SessionUpdatePayload): void
+  check(result: SessionPromptResult, allowInline?: boolean): TurnOutcomeFailure | undefined
+}
+
+/** Retain only a terminal, single-chunk warning. A fresh keyed error step can
+ * follow a planner response, but a quotation inside that response cannot qualify. */
+function watchPrompt(readStep: () => ObservedLastStep | undefined): TurnOutcomeWatcher {
+  const seen = new Set<string>()
+  let unkeyed = false
+  let tool = false
+  let candidate: string | undefined
+  return {
+    observe(update) {
+      const kind = update.sessionUpdate
+      if (kind === 'tool_call' || kind === 'tool_call_update') {
+        tool = true
+        candidate = undefined
+        return
+      }
+      if (kind !== 'agent_message_chunk' && kind !== 'agent_thought_chunk') return
+      candidate = undefined
+      const id = 'messageId' in update ? update.messageId : undefined
+      const first = !unkeyed && !seen.size && !tool
+      if (typeof id === 'string' && id.length <= 256 && id.trim() && seen.size < 1024) {
+        if (seen.has(id) || unkeyed) return
+        seen.add(id)
+      } else {
+        unkeyed = true
+        if (!first || id !== undefined) return
+      }
+      const c = update.content
+      if (kind !== 'agent_message_chunk' || !c || typeof c !== 'object' || !('type' in c) || c.type !== 'text' ||
+          !('text' in c) || typeof c.text !== 'string' || c.text.length > 1024) return
+      // Older peers also emit a single unframed RPC diagnostic without a message ID.
+      if (WARNING_FRAME.test(c.text) || (id === undefined && !/[\r\n]/.test(c.text))) candidate = c.text
+    },
+    check(result, allowInline = true) {
+      const step = readStep()
+      const failure = evaluateTurnOutcome(result.stopReason, step)
+      if (failure || step?.reachedModel || !allowInline || !candidate) return failure
+      // For a fresh, independently framed step, usage from earlier keyed replies
+      // cannot be attributed to this chunk. A standalone response still needs zero output.
+      const earlierReply = seen.size > 1
+      return evaluateInlineWarningFallback(result.stopReason, candidate, tool && !earlierReply,
+        earlierReply ? undefined : result.usage)
+    },
+  }
 }
 
 /**
@@ -391,10 +510,7 @@ export function createTurnOutcomeWatcher(
   env?: NodeJS.ProcessEnv,
   candidateAppDataDirs?: readonly string[],
 ): TurnOutcomeWatcher {
-  const typedOnly: TurnOutcomeWatcher = {
-    check: (result) => evaluateTurnOutcome(result.stopReason, undefined, Date.now()),
-  }
-  if (!NATIVE_SESSION_ID_RE.test(sessionId)) return typedOnly
+  if (!NATIVE_SESSION_ID_RE.test(sessionId)) return watchPrompt(() => undefined)
 
   const effective = env ?? process.env
   const cliDirs = antigravityAppDataDirs(effective)
@@ -427,17 +543,13 @@ export function createTurnOutcomeWatcher(
     }
   }
 
-  if (!matchedRoot) return typedOnly
-
-  return {
-    check(result: SessionPromptResult): TurnOutcomeFailure | undefined {
-      const afterEntry = resolveManagedProfilePath(matchedRoot!, segments, 'file')
-      const sameFile =
-        afterEntry !== undefined &&
-        (beforeIdentity === undefined ||
-          (afterEntry.info.dev === beforeIdentity.dev && afterEntry.info.ino === beforeIdentity.ino))
-      const step = sameFile ? readDb(afterEntry.path, (db) => readLastStepAfter(db, startIndex)) : undefined
-      return evaluateTurnOutcome(result.stopReason, step, Date.now())
-    },
-  }
+  return watchPrompt(() => {
+    if (!matchedRoot) return undefined
+    const afterEntry = resolveManagedProfilePath(matchedRoot, segments, 'file')
+    const sameFile =
+      afterEntry !== undefined &&
+      (beforeIdentity === undefined ||
+        (afterEntry.info.dev === beforeIdentity.dev && afterEntry.info.ino === beforeIdentity.ino))
+    return sameFile ? readDb(afterEntry.path, (db) => readLastStepAfter(db, startIndex)) : undefined
+  })
 }

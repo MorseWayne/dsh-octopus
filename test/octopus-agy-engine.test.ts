@@ -593,3 +593,28 @@ test('embedded discovery starts eligible quota reads together, then refreshes mo
   await assert.rejects(adapter.probe({ enabled: true }, { signal: cancelled.signal }), { name: 'AbortError' });
   assert.deepEqual(events, []);
 });
+
+test('main and delegated AGY prompts distinguish quoted warnings from fresh quota steps without replay', async t => {
+  const { h, root, engine, cwd } = await readOnlyHarness(t);
+  assert.ok(engine.active);
+  const prompts = t.mock.method(AcpClient.prototype, 'sessionPrompt');
+  const chat = (text: string) => Array.fromAsync(h.ctx.llm.stream({ provider, model: 'gemini-pro', sessionId: root.id,
+    messages: [{ role: 'user', content: [{ type: 'text', text }] }] }));
+  const authority = () => ({ sessionId: 'worker', workspaceRoot: cwd, mode: 'read-only' as const,
+    approval: 'never' as const, preset: 'custom' });
+  const delegate = (text: string) => engine.pool.runDelegatedPrompt('acct-a', 'claude-opus', text,
+    authority, authority, new AbortController().signal);
+  assert.match((await delegate('fixture-warning-quote')).text, /AI credits/);
+  const quoted = await chat('fixture-warning-quote');
+  assert.match(JSON.stringify(quoted), /AI credits/);
+  assert.ok(quoted.some(chunk => chunk.type === 'finish' && chunk.reason.kind === 'stop'));
+  const failed = await chat('fixture-warning-credits');
+  assert.ok(failed.some(chunk => chunk.type === 'finish' && chunk.reason.kind === 'error' &&
+    chunk.reason.failure?.code === 'QUOTA_EXHAUSTED'), JSON.stringify(failed));
+  const before = Date.now();
+  await assert.rejects(delegate('fixture-warning-limit'), { source: 'upstream', message: /QUOTA_EXHAUSTED/ });
+  const health = engine.pool.getAccountHealthSnapshots()[0]!;
+  assert.ok(health.families['gemini-pro']?.cooldownUntil);
+  assert.ok(health.families.claude!.cooldownUntil! >= before + 3 * 3600_000);
+  assert.equal(prompts.mock.callCount(), 4);
+});

@@ -18,7 +18,7 @@ import type {
   SessionNewResult,
   SessionPromptResult,
 } from '../../../acp/protocol.ts'
-import { createTurnOutcomeWatcher, evaluateInlineWarningFallback } from '../acp/turn-outcome.ts'
+import { createTurnOutcomeWatcher, evaluateInlineStatusFallback } from '../acp/turn-outcome.ts'
 import { isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { selectOption, values } from './model-catalog.ts'
 import { cancelled, SessionPolicyChangedError, type FilePolicy, type SessionPolicy } from './permission-manager.ts'
@@ -256,7 +256,7 @@ export async function executeAgyAuxiliaryPrompt(
       runSignal.throwIfAborted()
       const hidden = completed && (
         watcher.check(result) ??
-        evaluateInlineWarningFallback(result.stopReason, inlineText, hasThoughtOrTool, result.usage)
+        evaluateInlineStatusFallback(result.stopReason, inlineText, hasThoughtOrTool, result.usage)
       )
       if (hidden) {
         host.recordTurnUsage(result.usage, { ...meta, countRequest: false })

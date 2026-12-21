@@ -12,6 +12,7 @@ import { createEmbeddedAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
 import type { AgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
 import type { ExactRouteSpec } from '../src/adapter/engines/agy/transport/sse.ts';
 import { MultiAccountPool } from '../src/adapter/engines/agy/runtime/account-pool.ts';
+import { parseQuotaOutput } from '../src/adapter/engines/agy/runtime/account-quota.ts';
 import { AccountStore } from '../src/adapter/engines/agy/runtime/account-store.ts';
 import { AcpSessionPool } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { resolveConfig } from '../src/core/agy-config.ts';
@@ -599,4 +600,77 @@ test('quota transport keeps authorization on approved Google endpoints, limits r
   assert.deepEqual(await fetchViaEnvProxy({ url, headers }), { statusCode: 302, body: 'fixture' });
   assert.equal(mock.mock.callCount(), 1);
   await assert.rejects(fetchViaEnvProxy({ url, headers, maxBytes: 3 }), /大小上限/);
+});
+
+test('quota refresh reuses one confined version check, then selects the matching usage protocol', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-offline-quota-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'acct-a');
+  const store = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(store, { recursive: true, mode: 0o700 });
+  writeFileSync(join(store, 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline' } }), { mode: 0o600 });
+  const legacy = ['-p', '/usage', '--output-format', 'stream-json'];
+  const modern = ['usage', '--output-format', 'json'];
+  const env = { SSH_CONNECTION: 'fixture', OCTOPUS_MOCK_VERSION: '1.6.1', OCTOPUS_MOCK_REFRESH_FAILURE: '',
+    HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '' };
+  const accounts = new MultiAccountPool({ accounts: [{ id: 'acct-a', homeDir: home, env }] });
+  const cfg = resolveConfig({ enabled: true, agyBin: peer, workspaceRoot: dir, geoFenceMode: 'off' });
+  const calls: string[][] = [];
+  const pool = new AcpSessionPool({
+    accountProvider: accounts, getConfig: () => cfg, resolveBin: () => peer,
+    readPolicy: () => assert.fail('quota uses its own read-only policy'),
+    prepareArgv: async (argv, policy) => {
+      assert.equal(policy.mode, 'read-only');
+      calls.push(argv.slice(1));
+      return argv;
+    },
+  });
+  t.after(() => pool.dispose());
+  if (process.getuid) {
+    const direct = t.mock.method(globalThis, 'fetch', async () => Response.json({
+      buckets: [{ bucketId: 'gemini-test', window: '5h', remainingFraction: 0.4 }],
+    }));
+    const file = join(store, 'antigravity-oauth-token');
+    writeFileSync(file, JSON.stringify({ token: { access_token: 'offline', expiry: new Date(Date.now() + 120_000).toISOString() } }));
+    await pool.refreshAccountQuota('acct-a');
+    assert.equal(pool.getAccountHealthSnapshots()[0]?.quota?.source, 'direct');
+    assert.deepEqual(calls.splice(0), [['--version']]);
+    assert.equal(direct.mock.callCount(), 2);
+    writeFileSync(file, JSON.stringify({ token: { refresh_token: 'offline' } }));
+  }
+  for (const [version, args] of [['1.5.21', legacy], ['1.5.22-rc.1', legacy], ['1.5.22', modern], ['1.6.1', modern]] as const) {
+    env.OCTOPUS_MOCK_VERSION = version;
+    accounts.syncProfiles([{ id: 'acct-a', homeDir: home, env }]);
+    await pool.refreshAccountQuota('acct-a');
+    assert.deepEqual(calls.splice(0), [['--version'], args]);
+    const sample = pool.getAccountHealthSnapshots()[0]!.quota;
+    assert.equal(sample?.source, 'cli');
+    assert.equal(sample.groups[0]?.fiveHour?.remainingFraction, 0);
+  }
+  const previous = pool.getAccountHealthSnapshots()[0]!.quota;
+  env.OCTOPUS_MOCK_REFRESH_FAILURE = '1';
+  accounts.syncProfiles([{ id: 'acct-a', homeDir: home, env }]);
+  await assert.rejects(pool.refreshAccountQuota('acct-a'), /检查网络/);
+  assert.deepEqual(calls.splice(0), [['--version'], modern]);
+  const health = pool.getAccountHealthSnapshots()[0]!;
+  assert.equal(health.authVerification, 'verified');
+  assert.equal(health.quota, previous);
+  env.OCTOPUS_MOCK_VERSION = 'unknown';
+  accounts.syncProfiles([{ id: 'acct-a', homeDir: home, env }]);
+  await assert.rejects(pool.refreshAccountQuota('acct-a'), /独立文件凭据/);
+  assert.deepEqual(calls, [['--version']]);
+});
+
+test('usage parsing rejects failed envelopes, model replies and disabled quota buckets', () => {
+  const bucket = { window: '5h', remaining_fraction: 0.5 };
+  const command = { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [bucket] }] } };
+  const json = JSON.stringify({ status: 'SUCCESS', command }, null, 2);
+  assert.equal(parseQuotaOutput(json)[0]?.fiveHour?.remainingFraction, 0.5);
+  for (const output of [
+    { command }, { status: 'FAILED', command }, { status: 'SUCCESS', command: { ...command, name: 'other' } },
+    { event: 'agent_message', status: 'SUCCESS', command }, { event: 'command_result', status: 'FAILED', command },
+    { status: 'SUCCESS', command: { name: 'usage', data: { groups: [
+      { name: 'Gemini Models', buckets: [{ ...bucket, disabled: true }] },
+    ] } } },
+  ]) assert.throws(() => parseQuotaOutput(JSON.stringify(output)), /可识别的配额/);
 });

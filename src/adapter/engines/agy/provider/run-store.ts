@@ -389,7 +389,6 @@ export class AcpRunRecording {
         typeof args.command === 'string' && args.command.trim() === this.recoveredShellCommand.trim()) {
       return Promise.resolve({ isError: true, content: [{ type: 'text', text: 'This command already completed. Use the recovered result. It was not executed again.' }] })
     }
-    this.sawThoughtOrTool = true
     this.diagnostics.textCharsSinceTool = 0
     this.diagnostics.reverseMcpCalls++
     this.flushUsage()
@@ -481,17 +480,6 @@ export class AcpRunRecording {
   private hasModelOutputSinceLastUsage = true
   private spanUsageCount = 0
   private compacted = false
-  private inlineMessageAcc = ''
-  private inlineMessageOverflow = false
-  private sawThoughtOrTool = false
-
-  get hasThoughtOrTool(): boolean {
-    return this.sawThoughtOrTool
-  }
-
-  get inlineMessageText(): string | undefined {
-    return this.inlineMessageOverflow || !this.inlineMessageAcc ? undefined : this.inlineMessageAcc
-  }
 
   /** Attach agy's per-call usage source (the transcript tailer) for this run. */
   attachUsageSource(source: CallUsageSource): void {
@@ -563,7 +551,6 @@ export class AcpRunRecording {
     this.deferredNativeToolIds.clear()
     this.usageSource = null
     this.pendingUsage = null
-    this.inlineMessageAcc = ''
   }
 
   pushUpdate(update: SessionUpdatePayload): number {
@@ -588,26 +575,14 @@ export class AcpRunRecording {
       }
     } else if (update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'agent_message_chunk') {
       this.hasModelOutputSinceLastUsage = true
-      if (timely && update.sessionUpdate === 'agent_thought_chunk') {
-        this.sawThoughtOrTool = true
-      }
       const c = update.content
       if (c && typeof c === 'object' && 'text' in c && typeof c.text === 'string') {
         if (timely && update.sessionUpdate === 'agent_message_chunk' && /\S/u.test(c.text)) this.conclusionOrder = ++this.eventOrder
-        if (timely && update.sessionUpdate === 'agent_message_chunk' && !this.inlineMessageOverflow) {
-          if (this.inlineMessageAcc.length + c.text.length > 1024) {
-            this.inlineMessageOverflow = true
-            this.inlineMessageAcc = ''
-          } else {
-            this.inlineMessageAcc += c.text
-          }
-        }
         storedUpdate = { sessionUpdate: update.sessionUpdate, content: { type: 'text', text: copyBoundedText(c.text) } }
       }
     }
 
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-      this.sawThoughtOrTool = true
       const rawTc = update as AcpToolCallUpdate
       const id = rawTc.toolCallId
       const toolCallId = typeof id === 'string' && id.length ? recordingToolId(id) : `step:${idx}`

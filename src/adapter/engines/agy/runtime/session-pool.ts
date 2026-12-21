@@ -1,7 +1,6 @@
 /// <reference lib="es2024.promise" />
 import { AccountModelUnsupportedError, type AgyTimingPhase } from '../../../../core/agent-adapter.ts'
 import { LocalTurnFailure, hasPostDenialAnswer, permissionWasDenied } from '../../../../core/local-turn-receipt.ts'
-import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice.ts'
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
 import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
 import { agyPromptInput } from '../../../acp/protocol.ts'
@@ -108,7 +107,9 @@ import { UsageStore } from './usage-store.ts'
 import {
   AccountQuotaError,
   mapQuotaGroupsToFamilies,
+  quotaCommandArgs,
   readAccountQuota,
+  readCliVersion,
   readDirectAccountQuota,
   requireFileCredentialMode,
 } from './account-quota.ts'
@@ -121,7 +122,6 @@ import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
 import { computeSystemPromptBlockHashes } from './prompt-hashes.ts'
-import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
 import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
 
@@ -480,9 +480,10 @@ export class AcpSessionPool extends EventEmitter {
       signal.throwIfAborted()
       if (lease.accountId !== id) throw new AccountQuotaError('账号环境不匹配，未查询配额', 409)
       const policy: FilePolicy = { sessionId: '__quota__', mode: 'read-only', workspaceRoot: cwd }
+      let version: string | null = null
       if (lease.requiresFileCredentialMode) {
         const versionArgv = await this.prepareArgv([bin, '--version'], policy, signal)
-        await requireFileCredentialMode(versionArgv, lease.env, cwd, signal)
+        version = await requireFileCredentialMode(versionArgv, lease.env, cwd, signal)
       }
       const profile = this.accountProvider.getProfile?.(id)
       let groups = lease.directQuotaHome
@@ -492,7 +493,11 @@ export class AcpSessionPool extends EventEmitter {
       if (!groups?.length) {
         signal.throwIfAborted()
         source = 'cli'
-        const argv = await this.prepareArgv([bin, '-p', '/usage', '--output-format', 'stream-json'], policy, signal)
+        if (!version) {
+          const versionArgv = await this.prepareArgv([bin, '--version'], policy, signal)
+          version = (await readCliVersion(versionArgv, lease.env, cwd, signal)).version
+        }
+        const argv = await this.prepareArgv([bin, ...quotaCommandArgs(version)], policy, signal)
         groups = await readAccountQuota(argv, lease.env, cwd, signal, lease.directQuotaHome, profile)
       }
       signal.throwIfAborted()
@@ -1611,7 +1616,7 @@ export class AcpSessionPool extends EventEmitter {
         this.selectAdvertisedModel(client, setup, id, m, configOptions, effort, strict),
       recordTurnUsage: (usage, meta) => this.recordTurnUsage(usage, meta),
       reportAccountSuccess: (id, m) => this.reportAccountSuccess(id, m),
-      reportAccountFailure: (id, m, err) => this.reportAccountFailure(id, m, err),
+      reportAccountFailure: (id, m, err, opts) => this.reportAccountFailure(id, m, err, opts),
     }, accountId, model, prompt, authority, ownerSignal, {
       ...options,
       hostFullAccess: resolvedHostFullAccess,

@@ -9,6 +9,7 @@ import {
 } from '../../../../core/agy-account-verification.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { AccountAuthMethod, AccountProfileConfig, AccountQuotaGroup, ModelFamily, QuotaBucketState } from '../../../../core/agy-types.ts'
+import { meetsMinimumVersion } from '../../../acp/version.ts'
 import { readSelectedOAuth } from './account-credentials.ts'
 import { credentialEmail, matchesManagedIdentity } from './account-store.ts'
 import { fetchViaEnvProxy } from './env-http-fetch.ts'
@@ -62,12 +63,26 @@ export function filterUntouchedResetAt(
   return resetAt
 }
 
+function* quotaEvents(stdout: string): Generator<unknown> {
+  try {
+    yield JSON.parse(stdout)
+    return
+  } catch { /* stream-json or CLI diagnostics surrounding a command result */ }
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trimStart().startsWith('{')) continue
+    try { yield JSON.parse(line) } catch { /* diagnostic */ }
+  }
+}
+
 /** Only a usage command result is authoritative, never a token count, diagnostic or model reply. */
 export function parseQuotaOutput(stdout: string, requestedAtMs = Date.now()): AccountQuotaGroup[] {
-  for (const line of stdout.split(/\r?\n/)) {
-    let event: unknown
-    try { event = JSON.parse(line) } catch { continue }
-    if (!object(event) || event.event !== 'command_result' || !object(event.command) || event.command.name !== 'usage') continue
+  for (const event of quotaEvents(stdout)) {
+    if (!object(event) || !object(event.command) || event.command.name !== 'usage') continue
+    // Plain JSON wraps the command in a success envelope. Legacy stream-json
+    // identifies it by event type and may omit status.
+    const json = event.event === undefined && event.status === 'SUCCESS'
+    const stream = event.event === 'command_result' && (event.status === undefined || event.status === 'SUCCESS')
+    if (!json && !stream) continue
     const data = event.command.data
     if (!object(data) || !Array.isArray(data.groups)) continue
     const groups: AccountQuotaGroup[] = []
@@ -75,7 +90,7 @@ export function parseQuotaOutput(stdout: string, requestedAtMs = Date.now()): Ac
       if (!object(raw) || typeof raw.name !== 'string' || !raw.name.trim() || !Array.isArray(raw.buckets)) continue
       const group: AccountQuotaGroup = { name: raw.name.trim().slice(0, 128) }
       for (const bucket of raw.buckets) {
-        if (!object(bucket)) continue
+        if (!object(bucket) || bucket.disabled === true) continue
         const fraction = bucket.remaining_fraction ?? bucket.remainingFraction
         if (typeof fraction !== 'number' || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue
         const window = String(bucket.window || bucket.id || '').toLowerCase()
@@ -232,7 +247,7 @@ function buildDirectUserAgent(): string {
 /**
  * Fast, zero-subprocess quota probe using locally stored OAuth credentials over the account's
  * configured proxy environment. Returns `null` when unavailable/expired so callers fall back
- * cleanly to the read-only sandboxed `agy -p /usage` helper.
+ * cleanly to the read-only sandboxed usage command.
  */
 export async function readDirectAccountQuota(
   env: NodeJS.ProcessEnv | undefined,
@@ -353,17 +368,24 @@ async function runCommand(argv: string[], env: NodeJS.ProcessEnv | undefined, cw
       throw new AccountQuotaError(formatAccountVerificationQuotaError(verificationKind), 403, verificationKind)
     }
     // execFile errors may include the full command, stderr, proxy URL or login details.
-    throw new AccountQuotaError('agy 配额查询失败或超时，请检查对应账号的 CLI 登录环境')
+    // Silent auth also asks to sign in when token refresh fails over the network.
+    throw new AccountQuotaError('agy 暂时无法查询配额，请检查网络后重试')
   }
   return stdout
 }
 
-export async function requireFileCredentialMode(argv: string[], env: NodeJS.ProcessEnv | undefined, cwd: string, signal: AbortSignal): Promise<void> {
-  const version = await runCommand(argv, env, cwd, signal)
-  const match = /\b(?:v)?(\d+)\.(\d+)\.\d+\b/i.exec(version)
-  if (!match || !(Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 5))) {
+export async function requireFileCredentialMode(argv: string[], env: NodeJS.ProcessEnv | undefined, cwd: string, signal: AbortSignal): Promise<string> {
+  const { version, supportsFileCredentials } = await readCliVersion(argv, env, cwd, signal)
+  if (!version || !supportsFileCredentials) {
     throw new AccountQuotaError('无法确认此 agy 版本支持独立文件凭据模式', 409)
   }
+  return version
+}
+
+export function quotaCommandArgs(version: string | null): string[] {
+  return meetsMinimumVersion(version, '1.5.22') && !version?.startsWith('1.5.22-')
+    ? ['usage', '--output-format', 'json']
+    : ['-p', '/usage', '--output-format', 'stream-json']
 }
 
 export async function readCliVersion(

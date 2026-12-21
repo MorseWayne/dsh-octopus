@@ -3,9 +3,8 @@ import { addAbortListener } from 'node:events'
 import { realpathSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
-import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice.ts'
 import { redactCredentials, sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
-import type { AccountProvider, AccountQuotaSample, PluginConfig } from '../../../../core/agy-types.ts'
+import type { AccountFailureOptions, AccountProvider, AccountQuotaSample, PluginConfig } from '../../../../core/agy-types.ts'
 import { hasPostDenialAnswer, LocalTurnFailure, permissionWasDenied, type LocalPendingQuestion } from '../../../../core/local-turn-receipt.ts'
 import { AcpClient, AcpRpcError } from '../../../acp/client.ts'
 import { decideDelegatedPermission, type DelegatedDecision } from '../../../acp/delegated-policy.ts'
@@ -20,7 +19,7 @@ import {
   type RequestPermissionResult,
   type SessionNewResult,
 } from '../../../acp/protocol.ts'
-import { createTurnOutcomeWatcher, evaluateInlineWarningFallback } from '../acp/turn-outcome.ts'
+import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
 import { classifyAccountError } from './account-pool.ts'
 import { mapQuotaGroupsToFamilies, requireFileCredentialMode } from './account-quota.ts'
 import { selectOption, values } from './model-catalog.ts'
@@ -70,7 +69,7 @@ export interface DelegatedRunnerHost {
   ): Promise<{ currentModel: string; configOptions: AcpConfigOption[]; route?: { effort?: string | undefined } | undefined }>
   recordTurnUsage(usage: AcpUsage | undefined, meta?: { accountId?: string | undefined; model?: string | undefined; countRequest?: boolean }): void
   reportAccountSuccess(accountId: string, model: string): void
-  reportAccountFailure(accountId: string, model: string, error: unknown): void
+  reportAccountFailure(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void
 }
 
 /** One named lease for the entire delegated turn, including native resume or load. */
@@ -276,8 +275,9 @@ export async function runAgyDelegatedPrompt(
       return current
     }
     actualCwd()
-    let hasThoughtOrTool = false
+    let watcher = createTurnOutcomeWatcher(sessionId, lease.env)
     client.onSessionUpdate(sessionId, update => {
+      watcher.observe(update)
       if (readOnly && update.sessionUpdate === 'config_option_update') {
         const opts = Array.isArray(update.configOptions) ? update.configOptions : []
         if (findCurrentOption(opts, 'model') !== actualModel || !safeReadOnlyModes.has(findCurrentOption(opts, 'mode') ?? '') ||
@@ -285,8 +285,6 @@ export async function runAgyDelegatedPrompt(
       } else if (update.sessionUpdate === 'current_mode_update') {
         const nextMode = typeof update.currentModeId === 'string' ? update.currentModeId : ''
         if (readOnly && !safeReadOnlyModes.has(nextMode)) local.abort()
-      } else if (update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-        hasThoughtOrTool = true
       } else if (update.sessionUpdate === 'agent_message_chunk' && update.content && typeof update.content === 'object' &&
           'type' in update.content && update.content.type === 'text' && 'text' in update.content && typeof update.content.text === 'string') {
         if (text.length + update.content.text.length > 1024 * 1024) local.abort()
@@ -301,13 +299,10 @@ export async function runAgyDelegatedPrompt(
     })
     stage = 'prompt execution'
     const promptStartedAt = Date.now()
-    const watcher = createTurnOutcomeWatcher(sessionId, lease.env)
     options.onPhase?.('execution')
     const result = await client.sessionPrompt({ sessionId, prompt: acpPromptInput(restartPrompt ?? prompt, options.images) }, timeoutMs)
     const cwd = actualCwd()
-    const failure =
-      watcher.check(result) ??
-      evaluateInlineWarningFallback(result.stopReason, text.slice(denialOffset), hasThoughtOrTool, result.usage)
+    const failure = watcher.check(result)
     host.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })
     let usage = normalizeUsage(result.usage)
     if (usage) options.onUsage?.(usage)
@@ -322,8 +317,6 @@ export async function runAgyDelegatedPrompt(
         `Awaiting coordinator reply: ${pendingQuestion.question}` +
         (pendingQuestion.options?.length ? `\nOptions: ${pendingQuestion.options.join(' | ')}` : '')
     }
-    if (isAgyProviderFailureNotice(answer))
-      throw new LocalTurnFailure('upstream', 'AGY returned a provider failure notice.', policyDenials)
     if (policyDenials && !hasPostDenialAnswer(answer) && !signal.aborted) {
       // AGY formats `reject_once` as a user refusal, which often makes the worker exit silently even
       // after completing its edits. Give it one bounded turn to summarize completed work and gaps.
@@ -335,13 +328,13 @@ export async function runAgyDelegatedPrompt(
           'Do not retry the denied tool call or attempt to circumvent the policy. ' +
           'Using only what you have already completed and inspected, provide your concise final response now (including the required task-report block if requested), stating completed changes, verification performed, and the blocked step as a gap.'
         denialOffset = text.length
-        const recoveryWatcher = createTurnOutcomeWatcher(sessionId, lease.env)
+        watcher = createTurnOutcomeWatcher(sessionId, lease.env)
         try {
           validate()
           options.onPhase?.('recovery')
           const recoveryResult = await client.sessionPrompt({ sessionId, prompt: acpPromptInput(recoveryPrompt) }, recoveryTimeoutMs)
           actualCwd()
-          const recoveryFailure = recoveryWatcher.check(recoveryResult)
+          const recoveryFailure = watcher.check(recoveryResult)
           host.recordTurnUsage(recoveryResult.usage, { accountId: lease.accountId, model: actualModel, countRequest: !recoveryFailure })
           usage = mergeUsage(usage, normalizeUsage(recoveryResult.usage))
           if (usage) options.onUsage?.(usage)
@@ -350,7 +343,7 @@ export async function runAgyDelegatedPrompt(
           }
           if (!recoveryFailure && ['end_turn', 'stop'].includes(recoveryResult.stopReason)) {
             const recovered = text.slice(denialOffset)
-            if (!isAgyProviderFailureNotice(recovered) && hasPostDenialAnswer(recovered)) {
+            if (hasPostDenialAnswer(recovered)) {
               answer = recovered
             }
           }
@@ -386,7 +379,8 @@ export async function runAgyDelegatedPrompt(
     }
   } catch (err) {
     if (!signal.aborted && lease.accountId === accountId && classifyAccountError(err) !== 'other') {
-      host.reportAccountFailure(accountId, model, err)
+      const resetAt = err instanceof LocalTurnFailure && 'resetAt' in err && typeof err.resetAt === 'number' ? err.resetAt : undefined
+      host.reportAccountFailure(accountId, model, err, { resetAt })
     }
     if (signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
     const detail = sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 240)

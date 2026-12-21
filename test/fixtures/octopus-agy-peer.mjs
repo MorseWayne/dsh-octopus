@@ -9,15 +9,22 @@ import { createInterface } from 'node:readline';
 const account = basename(process.env.HOME);
 assert.ok(['acct-a', 'acct-b'].includes(account));
 if (process.argv.includes('--version')) {
-  writeSync(1, 'agy 1.5.26\n');
+  writeSync(1, 'agy ' + (process.env.OCTOPUS_MOCK_VERSION || '1.5.26') + '\n');
   process.exit(0);
 }
-if (process.argv.includes('/usage')) {
+if (process.argv.includes('/usage') || process.argv.includes('usage')) {
+  const legacy = process.argv.includes('/usage');
+  assert.deepEqual(process.argv.slice(2), legacy ? ['-p', '/usage', '--output-format', 'stream-json'] : ['usage', '--output-format', 'json']);
+  assert.equal(process.env.BROWSER, 'none');
+  if (process.env.OCTOPUS_MOCK_REFRESH_FAILURE) {
+    writeSync(2, 'Please sign in to view account usage. Token refresh: network timeout.');
+    process.exit(1);
+  }
   const groups = ['Gemini Models', 'Claude Models', 'GPT Models'].map((name, i) => ({
     name, buckets: ['5h', 'weekly'].map((window, j) => ({ window, remaining_fraction:
       i === j && (account === 'acct-a') === (i === 0) ? 0 : 1 })),
   }));
-  writeSync(1, JSON.stringify({ event: 'command_result', command: { name: 'usage', data: { groups } } }) + '\n');
+  writeSync(1, JSON.stringify({ ...(legacy ? { event: 'command_result' } : { status: 'SUCCESS' }), command: { name: 'usage', data: { groups } } }) + '\n');
   process.exit(0);
 }
 assert.ok(process.argv.includes('acp'));
@@ -121,6 +128,23 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
     }
   } else if (method === 'session/prompt') {
     assert.equal(params.sessionId, sid);
+    const warning = /fixture-warning-(quote|credits|limit)/.exec(JSON.stringify(params.prompt))?.[1];
+    if (warning) {
+      const chunk = (messageId, text) => send({ method: 'session/update', params: { sessionId: sid, update: {
+        sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text },
+      } } });
+      if (warning === 'limit') {
+        send({ method: 'session/update', params: { sessionId: sid, update: {
+          sessionUpdate: 'tool_call', toolCallId: 'read', name: 'read_file', status: 'completed',
+        } } });
+      }
+      chunk('step-1', 'Checking the example.');
+      chunk(warning === 'quote' ? 'step-1' : 'step-2', warning === 'limit'
+        ? '\n⚠ 5-hour third-party usage limit reached. Resets in 3h.\n'
+        : '\n⚠ Your AI credits balance is too low to continue.\n');
+      send({ id, result: { stopReason: 'end_turn', usage: { outputTokens: 4 } } });
+      continue;
+    }
     if (params.prompt[0].text.startsWith('[System notice] The earlier tool denial')) {
       const mode = lastReceiptMode;
       lastReceiptMode = undefined;

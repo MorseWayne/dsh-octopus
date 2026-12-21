@@ -15,7 +15,6 @@ import { AcpProcessExitError, AcpRpcError, AcpTimeoutError, type AcpClient } fro
 import type { AcpToolCallUpdate, PromptContentBlock } from '../../../acp/protocol.ts'
 import {
   createTurnOutcomeWatcher,
-  evaluateInlineWarningFallback,
   extractResetAtMs,
   isCorruptedThoughtSignatureRpc,
   isInvalidThinkingSignatureError,
@@ -631,6 +630,7 @@ export class AcpAdapter extends LlmAdapter {
         if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update' || update.sessionUpdate === 'usage_update') {
           rec.flushUsage()
         }
+        if (!rec.diagnostics.responded) outcomeWatcher.observe(update)
         rec.pushUpdate(update)
         if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number') {
           this.deps.pool.recordContextUsage(session, targetModel, update.used, typeof update.size === 'number' ? update.size : 0)
@@ -679,8 +679,8 @@ export class AcpAdapter extends LlmAdapter {
           // Keep independent, per-prompt trajectory evidence (e.g. TOS/geo). An abnormal
           // terminal reason itself is neither evidence against this account nor eligible for replay.
           const noAccountFailover = reason.kind !== 'stop' && res.stopReason !== 'refusal'
-          const hiddenFailure = cancelled ? undefined : outcomeWatcher.check(res) ?? (!noAccountFailover &&
-            evaluateInlineWarningFallback(res.stopReason, rec.inlineMessageText, rec.hasThoughtOrTool, res.usage))
+          const hiddenFailure = cancelled ? undefined : outcomeWatcher.check(res,
+            !noAccountFailover && !rec.diagnostics.reverseMcpCalls)
           if (hiddenFailure) {
             if (res.usage) this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: false })
             if (hiddenFailure.kind === 'tos') {
