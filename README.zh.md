@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/npm/v/dsh-octopus?style=flat-square&color=547DAE&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.7.2"><img src="https://img.shields.io/badge/release-v3.7.2-3B8276?style=flat-square" alt="Release v3.7.2" /></a>
+  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.8.0"><img src="https://img.shields.io/badge/release-v3.8.0-3B8276?style=flat-square" alt="Release v3.8.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.3.0--rc.4-6E9B90?style=flat-square" alt="DSH 0.3.0-rc.4" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6374A8?style=flat-square" alt="Node.js 24+" />
   <img src="https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square" alt="Linux only" />
@@ -73,7 +73,7 @@
 
 > 请通过 Octopus 派一个本地 Agent 做只读勘察（scout），从源码和测试中找出登录过期后重复请求的原因。列出相关文件、关键行和复现步骤，区分已确认证据与推测，不运行命令、不修改代码。
 
-打开 **调度中心 → 任务工作台**，即可查看接单模型、工具调用与交付回执。
+打开 **调度中心 → 任务工作台**，即可查看接单模型、工具调用与交付回执。从「当前」切换到「全部」，可查看近期已闭环且未归档的任务。
 
 ---
 
@@ -85,7 +85,7 @@
 | [架构与发布检查](docs/ARCHITECTURE.md) | 模块边界、内部架构与发布前检查清单 |
 | [安全边界说明](SECURITY.md) | 沙箱隔离边界、凭据保护与 MCP 桥接信任模型 |
 | [OpenCode 接入指南](docs/opencode.zh.md) | OpenCode ACP 接入配置、认证与迁移细节 |
-| [更新日志](CHANGELOG.md) | 版本演进与 [v3.7.2 变更记录](CHANGELOG.md#372---2026-12-21) |
+| [更新日志](CHANGELOG.md) | 版本演进与 [v3.8.0 变更记录](CHANGELOG.md#380---2026-12-21) |
 
 ---
 
@@ -95,7 +95,7 @@
 ### 从源码安装（贡献者 / 未发布标签）
 
 ```bash
-git clone --depth 1 --branch v3.7.2 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.8.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus && npm ci && npm run build
 dsh plugin --profile web add "link:$PWD"
 ```

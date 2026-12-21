@@ -10,6 +10,7 @@
 
 ## Table of Contents
 
+- [Release Highlights (v3.8.0)](#release-highlights-v380)
 - [Release Highlights (v3.7.2)](#release-highlights-v372)
 - [Release Highlights (v3.7.1)](#release-highlights-v371)
 - [Release Highlights (v3.7.0)](#release-highlights-v370)
@@ -23,6 +24,15 @@
 - [Tool Reference & Async Coordinator Semantics](#tool-reference--async-coordinator-semantics)
 - [Troubleshooting](#troubleshooting)
 - [Installation, Upgrades & Development](#installation-upgrades--development)
+
+---
+
+## Release Highlights (v3.8.0)
+
+- **Current tasks.** Workbench opens on **Current** for running and queued tasks, unanswered questions, unacknowledged results and pending reviews or merges. Choose **All** for recent unarchived history. Acknowledging a result applies to that turn only and never approves or merges changes.
+- **Result history.** With no arguments, `local_agent_result` lists only this session’s current working set. Use `include_history: true` for retained history including cold storage but excluding manual archives, or `include_archived: true` for all retained records.
+- **Chat cards.** Routine tool calls show a compact summary. Failures, questions and pending reviews stay visible when collapsed. Expand a card for details.
+- **Workbench cleanup.** Use **Clear completed tasks** on a task group to delete only closed, unarchived tasks. The server rechecks each task before deletion.
 
 ---
 
@@ -259,7 +269,7 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 2. **npm CLI / Web UI:** Run `dsh plugin --profile web add dsh-octopus` (or enter `dsh-octopus` in **Plugins → Add plugin**). Check available versions on [npm](https://www.npmjs.com/package/dsh-octopus).
 3. **Git Source (`link:$PWD`):** Useful for unreleased tags or local development:
    ```bash
-   git clone --depth 1 --branch v3.7.2 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.8.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

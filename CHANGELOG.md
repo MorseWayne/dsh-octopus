@@ -4,6 +4,19 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.0] - 2026-12-21
+
+### Breaking / Tool Contract Changes
+- **`local_agent_result`** with no arguments now lists only active or unresolved tasks in the current session. To list retained history, including cold storage, pass `include_history: true`. This excludes manually archived tasks. Pass `include_archived: true` to list all retained tasks in the session, including manual archives. It overrides `include_history`.
+
+### Changed
+- **Workbench** opens on **Current** for running and queued tasks, unanswered questions, results awaiting the coordinator, and pending reviews or merges. **All** shows recent unarchived tasks, including closed ones.
+- **Result acknowledgement** applies to one turn at a time. Once the coordinator acknowledges a result, the task leaves **Current** if nothing else needs attention. Opening a card does not acknowledge a result, and acknowledgement neither approves nor merges changes.
+- **Chat tool cards** summarize routine calls and keep failures, policy denials, unanswered questions and pending reviews visible even when collapsed. Expand each card for details.
+
+### Fixed
+- **Clear completed tasks** in Workbench now skips archived tasks and tasks that still need attention, including unacknowledged results and unmerged worktrees. The server rechecks each task before bulk deletion.
+
 ## [3.7.2] - 2026-12-21
 
 ### Fixed
@@ -140,6 +153,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.8.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.2...v3.8.0
 [3.7.2]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.6.0...v3.7.0

@@ -10,6 +10,7 @@
 
 ## 目录
 
+- [v3.8.0 核心变化](#v380-核心变化)
 - [v3.7.2 核心变化](#v372-核心变化)
 - [v3.7.1 核心变化](#v371-核心变化)
 - [v3.7.0 核心变化](#v370-核心变化)
@@ -23,6 +24,15 @@
 - [工具参数规范与异步协同机制](#工具参数规范与异步协同机制)
 - [常见问题排查](#常见问题排查)
 - [安装方式、升级迁移与开发测试](#安装方式升级迁移与开发测试)
+
+---
+
+## v3.8.0 核心变化
+
+- **当前任务**。工作台默认显示「当前」，列出运行中、排队、待回复、结果待确认，以及仍需验收或合并的任务。切换到「全部」可查看近期未归档记录。主助手确认收到结果仅对该轮生效，不会自动验收或合并改动。
+- **历史查询**。`local_agent_result` 空参数只列本会话当前工作集。传入 `include_history: true` 可查看留存历史（含冷存储，不含手动归档），传入 `include_archived: true` 可查看包括手动归档在内的全部留存记录。
+- **聊天卡片**。常规工具调用默认显示摘要，展开可看详情。折叠时仍会显示失败、待回复问题和待验收提示。
+- **工作台清理**。在任务组上选择「清理已完成」，只会删除已闭环且未归档的任务。服务端会在删除前逐项复核。
 
 ---
 
@@ -259,7 +269,7 @@ AGY 在收到上游地区限制错误时，默认暂停受影响账号 **60 秒*
 2. **npm CLI / Web 插件页**：运行 `dsh plugin --profile web add dsh-octopus`（或在 **插件 → 添加插件** 输入 `dsh-octopus`），可在 [npm](https://www.npmjs.com/package/dsh-octopus) 查看发布版本。
 3. **Git 源码链接安装（贡献者 / 未发布标签）**：
    ```bash
-   git clone --depth 1 --branch v3.7.2 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.8.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build
