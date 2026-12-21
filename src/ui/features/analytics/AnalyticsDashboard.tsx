@@ -257,7 +257,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
       { key: 'active', label: t('anWtPending'), value: wt.active, color: 'var(--oct-an-c-warn)' },
       { key: 'handed_off', label: t('anWtHandedOff'), value: wt.handed_off, color: 'var(--oct-an-c-primary)' },
       { key: 'cleaned_empty', label: t('anWtCleanedEmpty'), value: wt.cleaned_empty, color: 'var(--oct-an-c-muted)' },
-      { key: 'discarded', label: t('anWtDiscarded'), value: wt.discarded, color: 'color-mix(in srgb, var(--oct-danger) 55%, var(--oct-warn))' },
+      { key: 'discarded', label: t('anWtDiscarded'), value: wt.discarded, color: 'color-mix(in srgb, var(--oct-text-muted) 68%, var(--oct-an-c-output))' },
       { key: 'failed', label: t('anWtFailed'), value: wt.failed, color: 'var(--oct-an-c-danger)' },
     ];
   }, [overview, t]);
@@ -676,10 +676,11 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
               />
             </article>
 
-            {/* Two-Column Breakdown Grid */}
+            {/* Two-Column Independent Stacks (Agents + Projects | Categories + AGY Health) */}
             <div className="oct-an-two-col">
-              {/* Left: Agents & Models */}
-              <article className="oct-an-card" data-analytics-breakdown="agents-models">
+              <div className="oct-an-col">
+                {/* Left Top: Agents & Models */}
+                <article className="oct-an-card" data-analytics-breakdown="agents-models">
                 <div className="oct-an-card-head">
                   <div className="oct-an-card-title-group">
                     <h3 className="oct-an-card-title">{t('anAgentsModelsTitle')}</h3>
@@ -773,64 +774,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                 )}
               </article>
 
-              {/* Right: Routing Categories */}
-              <article className="oct-an-card" data-analytics-breakdown="categories">
-                <div className="oct-an-card-head">
-                  <div className="oct-an-card-title-group">
-                    <h3 className="oct-an-card-title">{t('anCategoriesTitle')}</h3>
-                    <p className="oct-an-card-sub">{t('anCategoriesSubtitle')}</p>
-                  </div>
-                </div>
-
-                {categoryRows.length === 0 ? (
-                  <div className="oct-an-empty oct-an-empty-inline">{t('anNoBreakdown')}</div>
-                ) : (
-                  <div className="oct-an-list">
-                    {categoryRows.map(row => {
-                      const share = overview.runs > 0 ? row.runs / overview.runs : 0;
-                      const barPct = (row.runs / categoryMaxRuns) * 100;
-                      const displayName = formatCategoryName(row.key, locale);
-                      return (
-                        <div key={row.key} className="oct-an-row-item">
-                          <div className="oct-an-row-top">
-                            <div className="oct-an-row-name-wrap">
-                              <span className="oct-an-row-name" title={displayName}>{displayName}</span>
-                              {displayName !== row.key && (
-                                <span className="oct-an-row-code" title={row.key}>{row.key}</span>
-                              )}
-                            </div>
-                            <span className="oct-an-row-count">
-                              <strong>{formatCompactNumber(row.runs)}</strong>
-                              <span>{formatPercent(share, 0)}</span>
-                            </span>
-                          </div>
-                          <div className="oct-an-bar-track">
-                            <div
-                              className="oct-an-bar-fill"
-                              style={{
-                                width: `${Math.max(3, barPct).toFixed(1)}%`,
-                                background: 'var(--oct-an-c-output)',
-                              }}
-                            />
-                          </div>
-                          <div className="oct-an-row-stats">
-                            <span className="oct-an-pill" data-tone={successTone(row.successRate)}>
-                              {t('anSuccessShort')} {formatPercent(row.successRate, 0)}
-                            </span>
-                            <span>P50 {formatDurationCompact(row.medianDurationMs, locale)}</span>
-                            <span>{formatTokenCount(row.tokens.total)} tok</span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </article>
-            </div>
-
-            {/* Bottom Two-Column Operational Insights Grid */}
-            <div className="oct-an-two-col">
-              {/* Left: Projects & Worktree Delivery */}
+              {/* Left Bottom: Projects & Worktree Delivery */}
               <article className="oct-an-card" data-analytics-insights="projects-worktrees">
                 <div className="oct-an-card-head">
                   <div className="oct-an-card-title-group">
@@ -923,9 +867,65 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                   </div>
                 )}
               </article>
+              </div>
 
-              {/* Right: AGY Account & Rate-Limit Health */}
-              <article className="oct-an-card" data-analytics-insights="agy-health">
+              <div className="oct-an-col">
+                {/* Right Top: Routing Categories */}
+                <article className="oct-an-card" data-analytics-breakdown="categories">
+                  <div className="oct-an-card-head">
+                    <div className="oct-an-card-title-group">
+                      <h3 className="oct-an-card-title">{t('anCategoriesTitle')}</h3>
+                      <p className="oct-an-card-sub">{t('anCategoriesSubtitle')}</p>
+                    </div>
+                  </div>
+
+                  {categoryRows.length === 0 ? (
+                    <div className="oct-an-empty oct-an-empty-inline">{t('anNoBreakdown')}</div>
+                  ) : (
+                    <div className="oct-an-list">
+                      {categoryRows.map(row => {
+                        const share = overview.runs > 0 ? row.runs / overview.runs : 0;
+                        const barPct = (row.runs / categoryMaxRuns) * 100;
+                        const displayName = formatCategoryName(row.key, locale);
+                        return (
+                          <div key={row.key} className="oct-an-row-item">
+                            <div className="oct-an-row-top">
+                              <div className="oct-an-row-name-wrap">
+                                <span className="oct-an-row-name" title={displayName}>{displayName}</span>
+                                {displayName !== row.key && (
+                                  <span className="oct-an-row-code" title={row.key}>{row.key}</span>
+                                )}
+                              </div>
+                              <span className="oct-an-row-count">
+                                <strong>{formatCompactNumber(row.runs)}</strong>
+                                <span>{formatPercent(share, 0)}</span>
+                              </span>
+                            </div>
+                            <div className="oct-an-bar-track">
+                              <div
+                                className="oct-an-bar-fill"
+                                style={{
+                                  width: `${Math.max(3, barPct).toFixed(1)}%`,
+                                  background: 'var(--oct-an-c-output)',
+                                }}
+                              />
+                            </div>
+                            <div className="oct-an-row-stats">
+                              <span className="oct-an-pill" data-tone={successTone(row.successRate)}>
+                                {t('anSuccessShort')} {formatPercent(row.successRate, 0)}
+                              </span>
+                              <span>P50 {formatDurationCompact(row.medianDurationMs, locale)}</span>
+                              <span>{formatTokenCount(row.tokens.total)} tok</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </article>
+
+                {/* Right Bottom: AGY Account & Rate-Limit Health */}
+                <article className="oct-an-card" data-analytics-insights="agy-health">
                 <div className="oct-an-card-head">
                   <div className="oct-an-card-title-group">
                     <h3 className="oct-an-card-title">{t('anAgyTitle')}</h3>
@@ -1038,6 +1038,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                   </div>
                 )}
               </article>
+              </div>
             </div>
           </div>
         )

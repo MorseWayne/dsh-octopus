@@ -1462,9 +1462,9 @@ async function analyticsFlow(fixture: Fixture, scenario: string, mock: ReturnTyp
     // 3. Keyboard focus on a chart bucket hit target shows live readout
     const hits = root.querySelectorAll<SVGRectElement>('.oct-an-chart-hit');
     check(hits.length >= 7, 'Chart bucket hit targets present');
-    hits[hits.length - 1]!.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+    hits[hits.length - 1]!.focus();
     await until(() => !!root.querySelector('.oct-an-readout-active'), 'bucket focus readout visible');
-    hits[hits.length - 1]!.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+    hits[hits.length - 1]!.blur();
 
     // 4. Toggle By Agent <-> By Model
     get<HTMLButtonElement>('[data-breakdown-mode="model"]', root).click();

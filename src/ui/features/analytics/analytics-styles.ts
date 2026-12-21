@@ -9,7 +9,7 @@ export const ANALYTICS_CSS = `
   --oct-an-c-cache: color-mix(in srgb, var(--oct-success) 68%, var(--oct-accent));
   --oct-an-c-output: color-mix(in srgb, var(--oct-accent) 56%, #7c5cff);
   --oct-an-c-muted: color-mix(in srgb, var(--oct-text-muted) 42%, transparent);
-  --oct-an-c-grid: color-mix(in srgb, var(--oct-border) 82%, transparent);
+  --oct-an-c-grid: color-mix(in srgb, var(--oct-text) 12%, transparent);
   --oct-an-card-shadow: 0 1px 2px color-mix(in srgb, var(--oct-text) 4%, transparent);
   gap: 16px;
   font-variant-numeric: tabular-nums;
@@ -265,19 +265,19 @@ export const ANALYTICS_CSS = `
 }
 
 .oct-an-delta[data-tone="good"] {
-  color: var(--oct-success);
+  color: color-mix(in srgb, var(--oct-success) 78%, var(--oct-text));
   background: var(--oct-success-soft);
   border-color: color-mix(in srgb, var(--oct-success) 26%, transparent);
 }
 
 .oct-an-delta[data-tone="bad"] {
-  color: var(--oct-danger);
+  color: color-mix(in srgb, var(--oct-danger) 82%, var(--oct-text));
   background: var(--oct-danger-soft);
   border-color: color-mix(in srgb, var(--oct-danger) 26%, transparent);
 }
 
 .oct-an-delta[data-tone="accent"] {
-  color: var(--oct-accent);
+  color: color-mix(in srgb, var(--oct-accent) 82%, var(--oct-text));
   background: var(--oct-accent-soft);
   border-color: color-mix(in srgb, var(--oct-accent) 26%, transparent);
 }
@@ -320,7 +320,7 @@ export const ANALYTICS_CSS = `
   font-size: 11px;
   font-weight: 580;
   line-height: 1.3;
-  color: var(--oct-success);
+  color: color-mix(in srgb, var(--oct-success) 78%, var(--oct-text));
   background: var(--oct-success-soft);
   border: 1px solid color-mix(in srgb, var(--oct-success) 24%, transparent);
   white-space: nowrap;
@@ -329,13 +329,13 @@ export const ANALYTICS_CSS = `
 }
 
 .oct-an-kpi-highlight[data-tone="accent"] {
-  color: var(--oct-accent);
+  color: color-mix(in srgb, var(--oct-accent) 82%, var(--oct-text));
   background: var(--oct-accent-soft);
   border-color: color-mix(in srgb, var(--oct-accent) 24%, transparent);
 }
 
 .oct-an-kpi-highlight[data-tone="warn"] {
-  color: var(--oct-warn);
+  color: color-mix(in srgb, var(--oct-warn) 78%, var(--oct-text));
   background: var(--oct-warn-soft);
   border-color: color-mix(in srgb, var(--oct-warn) 26%, transparent);
 }
@@ -542,10 +542,18 @@ export const ANALYTICS_CSS = `
   outline: none;
 }
 
-/* Two-column grids */
+/* Two-column independent stacks (avoids dead space when left/right cards differ in height) */
 .oct-an-two-col {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 14px;
+  min-width: 0;
+}
+
+.oct-an-col {
+  display: flex;
+  flex-direction: column;
   gap: 14px;
   min-width: 0;
 }
@@ -674,25 +682,25 @@ export const ANALYTICS_CSS = `
 }
 
 .oct-an-pill[data-tone="ok"] {
-  color: var(--oct-success);
+  color: color-mix(in srgb, var(--oct-success) 78%, var(--oct-text));
   background: var(--oct-success-soft);
   border-color: color-mix(in srgb, var(--oct-success) 25%, transparent);
 }
 
 .oct-an-pill[data-tone="warn"] {
-  color: var(--oct-warn);
+  color: color-mix(in srgb, var(--oct-warn) 78%, var(--oct-text));
   background: var(--oct-warn-soft);
   border-color: color-mix(in srgb, var(--oct-warn) 28%, transparent);
 }
 
 .oct-an-pill[data-tone="danger"] {
-  color: var(--oct-danger);
+  color: color-mix(in srgb, var(--oct-danger) 82%, var(--oct-text));
   background: var(--oct-danger-soft);
   border-color: color-mix(in srgb, var(--oct-danger) 28%, transparent);
 }
 
 .oct-an-pill[data-tone="accent"] {
-  color: var(--oct-accent);
+  color: color-mix(in srgb, var(--oct-accent) 82%, var(--oct-text));
   background: var(--oct-accent-soft);
   border-color: color-mix(in srgb, var(--oct-accent) 26%, transparent);
 }

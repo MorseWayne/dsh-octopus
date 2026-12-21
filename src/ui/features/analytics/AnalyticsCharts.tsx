@@ -289,9 +289,34 @@ function niceMax(rawMax: number, metric: TrendMetric): number {
     return Math.ceil(hours / 6) * 6 * 3_600_000;
   }
   if (metric === 'runs' && rawMax <= 4) return 4;
+  if (metric === 'runs' && rawMax <= 20) return Math.ceil(rawMax / 4) * 4;
   const exp = Math.pow(10, Math.floor(Math.log10(rawMax)));
   const norm = rawMax / exp;
-  const ceilNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+  if (metric === 'runs') {
+    // 4-interval yTicks require multiples of 4 so every tick is an exact evenly spaced integer
+    const ceilNorm = norm <= 1 ? 1
+      : norm <= 1.2 ? 1.2
+      : norm <= 1.6 ? 1.6
+      : norm <= 2 ? 2
+      : norm <= 2.4 ? 2.4
+      : norm <= 3.2 ? 3.2
+      : norm <= 4 ? 4
+      : norm <= 6 ? 6
+      : norm <= 8 ? 8
+      : 10;
+    return ceilNorm * exp;
+  }
+  const ceilNorm = norm <= 1 ? 1
+    : norm <= 1.2 ? 1.2
+    : norm <= 1.5 ? 1.5
+    : norm <= 2 ? 2
+    : norm <= 2.5 ? 2.5
+    : norm <= 3 ? 3
+    : norm <= 4 ? 4
+    : norm <= 5 ? 5
+    : norm <= 6 ? 6
+    : norm <= 8 ? 8
+    : 10;
   return ceilNorm * exp;
 }
 

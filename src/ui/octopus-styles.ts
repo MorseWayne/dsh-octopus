@@ -158,6 +158,7 @@ export const workbenchStyles = `
   min-width: 0;
   flex-wrap: nowrap;
   overflow-x: auto;
+  scroll-snap-type: x proximity;
   gap: 2px;
   padding: 0;
   scrollbar-width: none;
@@ -183,6 +184,7 @@ export const workbenchStyles = `
   border-radius: 0;
   padding: 0 11px;
   white-space: nowrap;
+  scroll-snap-align: start;
   font-size: 13px;
   font-weight: 480;
   color: var(--dsw-alias-label-secondary, GrayText);
@@ -1648,6 +1650,9 @@ export const workbenchStyles = `
     order: 3;
     flex-basis: 100%;
     min-height: 36px;
+    padding-inline-end: 20px;
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
   }
   .oct-back {
     margin-inline-start: auto;
