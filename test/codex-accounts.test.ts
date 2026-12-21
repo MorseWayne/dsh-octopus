@@ -229,6 +229,11 @@ async function fixture(t: TestContext, ttl?: number) {
     eventSockets.add(socket);
     socket.on('close', () => eventSockets.delete(socket));
     let buf = '';
+    // A terminated fake CLI can reset the loopback spy before reading its ACK.
+    // Never mask a truncated event or an unrelated socket error.
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ECONNRESET' || buf.length || !socket.bytesWritten) throw error;
+    });
     socket.setEncoding('utf8');
     socket.on('data', chunk => {
       buf += chunk;
