@@ -1,4 +1,4 @@
-import { isLocalAgentRunLive, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
+import { isLocalAgentRunInWorkingSet, isLocalAgentRunLive, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 import { isRunPendingMerge } from './worktree-state.ts';
 
 export interface WorkbenchSessionInfo { retainedBy?: { mainView?: number }; title?: string; displayTitle?: string; cwd?: string; running?: boolean; updatedAt?: number }
@@ -63,7 +63,8 @@ export function groupWorkbenchRuns(runs: readonly LocalAgentRunSnapshot[], sessi
         key, title, runs: matched, totalCount: matched.length,
         liveCount,
         pendingMergeCount: matched.filter(run => isRunPendingMerge(run)).length,
-        settledDeletableIds: matched.filter(run => !isLocalAgentRunLive(run.phase) && run.worktree?.status !== 'active').map(run => run.runId),
+        settledDeletableIds: matched.filter(run => !run.sessionArchived && !isLocalAgentRunLive(run.phase) &&
+          run.worktree?.status !== 'active' && !isLocalAgentRunInWorkingSet(run)).map(run => run.runId),
         hasUnread: matched.some(run => options.unreadIds?.has(run.runId)),
         latestActivityAt: Math.max(...matched.map(run => run.finishedAt ?? run.updatedAt ?? run.startedAt)),
         ...(cwd ? { cwd } : {}),

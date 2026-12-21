@@ -30,7 +30,7 @@ import {
   type SessionBriefRecord,
 } from '../../core/delegation-context.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
-import type { LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
+import { isLocalAgentRunInWorkingSet, type LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
 import { sha256 } from '../../core/sha256.ts';
 import type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
@@ -66,7 +66,7 @@ function readPrivateFile(path: string, limit: number) {
 }
 
 export interface SessionRunSource {
-  list(sessionId?: string): LocalAgentRunSnapshot[];
+  listWorkingSet(sessionId: string): LocalAgentRunSnapshot[];
   turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined;
 }
 
@@ -518,8 +518,9 @@ export class SessionContextStore {
     const briefs = this.listBriefs(sessionId).slice(0, MAX_DIRECTORY_BRIEFS)
       .map(({ name, title, version, bytes }) => ({ name, title, version, bytes }));
     const runs: DirectoryRunEntry[] = [];
-    const candidates = (options?.sessionRuns ?? tracker.list(sessionId))
-      .filter(run => run.sessionId === sessionId && run.runId !== options?.excludeRunId && !options?.attached?.has(run.runId))
+    const candidates = (options?.sessionRuns ?? tracker.listWorkingSet(sessionId))
+      .filter(run => run.sessionId === sessionId && isLocalAgentRunInWorkingSet(run) &&
+        run.runId !== options?.excludeRunId && !options?.attached?.has(run.runId))
       .sort((a, b) => (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt));
     for (const run of candidates) {
       const latest = latestCompletedTurnForRun(run, tracker);

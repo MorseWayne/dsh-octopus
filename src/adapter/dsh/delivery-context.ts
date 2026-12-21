@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection';
 import { z } from 'zod';
 import { deliveryBatches, deliveryMember, deliveryOpen, deliveryStatus, matchesVerification, verificationReported } from '../../core/delivery.ts';
@@ -102,7 +103,70 @@ export function deliveryNotice(rows: Run[], seen: State['seen']) {
   });
 }
 
+const resultPage = z.object({
+  runId: z.string(), turn: z.number().int().positive(), status: z.enum(['completed', 'failed']),
+  returnedChars: z.number().int().positive(), response: z.string().optional(), error: z.string().optional(),
+}).refine(page => (page.response ?? page.error)?.length === page.returnedChars);
+
+// Only actual pages returned by this tool qualify. Listings, summary previews,
+// failed lookups and other tools quoting a result cannot acknowledge it.
+function readResults(session: Session, event: SessionEvent<'tool/result'>) {
+  const { message, turn, step } = event.data;
+  const seq = event.sourceEventSeqs?.[0];
+  if (message.isError || seq === undefined) return [];
+  const call = session.eventAt(seq);
+  if (call?.type !== 'tool/call' || call.data.name !== 'local_agent_result' || call.data.callId !== message.toolCallId ||
+      call.data.turn !== turn || call.data.step !== step) return [];
+  const block = message.content[0];
+  if (block?.type !== 'text') return [];
+  try {
+    const value = JSON.parse(block.text);
+    const pages: unknown[] = value?.mode === 'batch' && Array.isArray(value.results) ? value.results : [value];
+    return pages.flatMap(page => {
+      const parsed = resultPage.safeParse(page);
+      return parsed.success ? [{ runId: parsed.data.runId, turn: parsed.data.turn }] : [];
+    });
+  } catch { return []; }
+}
+
+function observeResults(ctx: Context, tracker: LocalAgentRunTracker, isRoot: (agent: Agent) => boolean) {
+  type Result = { runId: string; turn: number };
+  // Notices precede the assistant message in this step. Tool results follow
+  // it and can only be received by the next step of the same root turn.
+  const steps = new WeakMap<Session, { turn: number; step: number; current: Result[]; next: Result[] }>();
+  ctx.on('session/event', (session, event) => {
+    const state = steps.get(session);
+    if (event.type === 'step/start') {
+      const { turn, step } = event.data;
+      const current = state && state.turn === turn && state.step + 1 === step ? state.next : [];
+      steps.set(session, { turn, step, current, next: [] });
+      return;
+    }
+    if (!state) return;
+    if (event.type === 'turn/end') steps.delete(session);
+    if (event.type === 'step/end') state.current = [];
+    if (event.type === 'user/message' && event.surfaceOp === 'append') {
+      const source = event.data.source;
+      if (source.kind === 'octopus-local-result' && source.terminalResult === true)
+        state.current.push({ runId: source.runId, turn: source.turn });
+    }
+    if (event.type !== 'assistant/message' && event.type !== 'tool/result') return;
+    if (event.data.turn !== state.turn || event.data.step !== state.step || event.surfaceOp !== 'append') return;
+    if (event.type === 'tool/result') {
+      state.next.push(...readResults(session, event));
+      return;
+    }
+    const results = state.current;
+    state.current = [];
+    if (!results.length || event.data.interrupted) return;
+    const agent = ctx.agents.get(session.id);
+    if (agent?.session === session && agent.id === session.id && isRoot(agent))
+      tracker.acknowledgeResults(String(session.id), session.header.createdAt, results);
+  });
+}
+
 export async function installDeliveryContext(ctx: Context, tracker: LocalAgentRunTracker, isRoot: (agent: Agent) => boolean) {
+  observeResults(ctx, tracker, isRoot);
   const registry = ctx.get('sessionProjections');
   if (!registry) return;
   const projection = await registry.register(deliveryProjection);
@@ -110,6 +174,7 @@ export async function installDeliveryContext(ctx: Context, tracker: LocalAgentRu
     const decision = await next();
     if (decision.kind !== 'enter' || signal.aborted || !decision.messages.length || (step === 1 && !messages.length) ||
         agent.session.id !== agent.id || !isRoot(agent)) return decision;
+    // Closed worktrees still carry new merge/discard/handoff versions.
     const rows = tracker.list(String(agent.id)).filter(r => r.sessionId === agent.id &&
       (!agent.session.header.createdAt || r.startedAt >= agent.session.header.createdAt));
     if (!rows.length) return decision;

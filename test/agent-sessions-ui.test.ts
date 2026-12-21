@@ -553,11 +553,15 @@ test('Workbench passes saved storage to Sessions and describes the configured cl
     ...createDefaultLocalAgentsConfig(), codexSessionStorage: 'shared', nativeCleanupOnForget: 'delete',
   } };
   const render = () => h.render(h.exports.OctopusWorkbench, { t, config, renderEditor: () => null });
+  const findButton = (label: string) => render().controls.find(c => c.tag === 'button' && (c.props['aria-label'] ?? c.text) === label);
   const click = (label: string) => {
-    const button = render().controls.find(c => c.tag === 'button' && c.props['aria-label'] === label);
+    const button = findButton(label);
     assert.ok(button, 'Missing ' + label);
     button.props.onClick({ stopPropagation() {} });
   };
+  assert.equal(findButton(t('octopusDelete')), undefined);
+  assert.equal(findButton(t('octopusClearSettled')), undefined);
+  click(t('octopusAll'));
   click(t('octopusDelete'));
   assert.ok(render().html.includes(t('sessionCleanupDeleteHint')));
   click(t('octopusClose'));

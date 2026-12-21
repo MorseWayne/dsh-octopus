@@ -16,6 +16,7 @@ import {
   canResumeLocalAgentRun,
   isWorktreeClosedForResume, pendingPublication, hasPublicationJournal, hasCheckoutBackups,
   isEmptyCleanedWorktree,
+  isLocalAgentRunInWorkingSet,
   isLocalAgentRunLive,
   validateLocalAgentImages,
   validateLocalAgentImageRef,
@@ -562,6 +563,12 @@ export class LocalAgentRunTracker {
           snapshot.worktree.agentMerge = committed.agentMerge;
         if (committed?.telemetry) snapshot.telemetry = committed.telemetry;
         if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
+        if (committed?.pendingQuestion) snapshot.pendingQuestion = committed.pendingQuestion;
+        if (wasLive) {
+          delete snapshot.resultPendingTurn;
+          if (committed && snapshot.background && (snapshot.notifyCoordinator || snapshot.turnCallId || snapshot.callId))
+            markPendingResult(snapshot);
+        }
         if (committed?.evidence) snapshot.evidence = committed.evidence;
         if (committed?.status === 'completed' && committed.evidence?.threadId)
           snapshot.threadId = committed.evidence.threadId;
@@ -774,6 +781,7 @@ export class LocalAgentRunTracker {
         throw new Error('The source no longer owns the active worktree');
       previousOwner.snapshot = { ...previousSnapshot, updatedAt: now, canResume: false,
         worktree: { ...previousSnapshot.worktree, status: 'handed_off', handedOffToRunId: runId } };
+      delete previousOwner.snapshot.resultPendingTurn;
     }
     this.records.set(runId, {
       delivery,
@@ -958,6 +966,7 @@ export class LocalAgentRunTracker {
     delete rec.snapshot.returnedFromRunId;
     delete rec.snapshot.taskReport;
     delete rec.snapshot.pendingQuestion;
+    delete rec.snapshot.resultPendingTurn;
     delete rec.snapshot.readPaths;
     if (rec.snapshot.worktree) delete rec.snapshot.worktree.agentMerge;
     if (requireTaskReport) rec.snapshot.requireTaskReport = true;
@@ -1243,6 +1252,7 @@ export class LocalAgentRunTracker {
     runId: string,
     outcome: {
       phase: 'completed' | 'failed' | 'killed';
+      notify?: boolean;
       source?: LocalTurnReceipt['source'];
       code?: LocalTurnReceipt['code'];
       policyDenials?: number;
@@ -1299,6 +1309,7 @@ export class LocalAgentRunTracker {
     if (outcome.policyDenials) receipt.policyDenials = outcome.policyDenials;
     rec.snapshot.receipt = receipt;
     rec.snapshot.phase = outcome.phase;
+    if (outcome.notify ?? (rec.snapshot.background && rec.snapshot.notifyCoordinator)) markPendingResult(rec.snapshot);
     rec.snapshot.finishedAt = now;
     rec.snapshot.updatedAt = now;
     rec.snapshot.durationMs = outcome.durationMs ?? Math.max(0, now - rec.snapshot.startedAt);
@@ -1407,6 +1418,21 @@ export class LocalAgentRunTracker {
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
     return this.withIndexWarning(saved);
+  }
+
+  acknowledgeResults(sessionId: string, createdAt: number, results: readonly { runId: string; turn: number }[]): void {
+    const changed: string[] = [];
+    for (const { runId, turn } of results) {
+      const run = this.records.get(runId)?.snapshot;
+      if (!run || run.sessionId !== sessionId || run.startedAt < createdAt ||
+          run.resultPendingTurn !== turn || (run.turns ?? 1) !== turn) continue;
+      delete run.resultPendingTurn;
+      if (this.store) this.dirty.add(runId);
+      changed.push(runId);
+    }
+    if (!changed.length) return;
+    this.flushToDisk();
+    for (const runId of changed) this.emitChange({ type: 'upsert', runId, sessionId }, true);
   }
 
   isLiveTurn(runId: string, turn: number): boolean {
@@ -1909,9 +1935,17 @@ export class LocalAgentRunTracker {
   }
 
   list(sessionId?: string): LocalAgentRunSnapshot[] {
+    return this.listMatching(run => !sessionId || run.sessionId === sessionId);
+  }
+
+  listWorkingSet(sessionId: string): LocalAgentRunSnapshot[] {
+    return this.listMatching(run => run.sessionId === sessionId && isLocalAgentRunInWorkingSet(run));
+  }
+
+  private listMatching(matches: (run: LocalAgentRunSnapshot) => boolean): LocalAgentRunSnapshot[] {
     const items: LocalAgentRunSnapshot[] = [];
     for (const rec of this.records.values()) {
-      if (sessionId && rec.snapshot.sessionId !== sessionId) continue;
+      if (!matches(rec.snapshot)) continue;
       items.push(cloneSnapshot(rec, false));
     }
     items.sort((a, b) => {
@@ -1931,13 +1965,24 @@ export class LocalAgentRunTracker {
       (run.agent && run.threadId) || run.queuedPrompts?.length || this.deliveryBlocker(run.runId) || run.worktree?.agentMerge?.manual);
   }
 
+  private keepHot(run: LocalAgentRunSnapshot) {
+    // Restoring a session is a visibility edit, not a cold-cache load. Keep
+    // outstanding work reachable on restore, even without a native thread.
+    const tree = run.worktree;
+    if (tree && (pendingPublication(tree) || hasCheckoutBackups(tree))) return true;
+    // Unbound read-only checkouts without review state still use the
+    // existing eviction hook to reconcile their temporary storage.
+    if (!run.sessionId && run.readOnly && tree?.status === 'active' && !tree.agentMerge &&
+        !tree.reconcileState && !this.keepSession(run))
+      return isLocalAgentRunLive(run.phase) || !!run.queuedPrompts?.length || !!run.pendingQuestion;
+    return isLocalAgentRunInWorkingSet(run.sessionArchived ? { ...run, sessionArchived: false } : run);
+  }
+
   private prune(protectId?: string): void {
     if (this.records.size <= MAX_RETAINED_RUNS) return;
     const settled = [...this.records.values()]
       .filter(rec => !rec.delivery.inputs.some(input => input.status === 'sending') && rec.snapshot.runId !== protectId && !this.sessionLocks.has(rec.snapshot.runId) &&
-        !(this.keepSession(rec.snapshot) && (rec.snapshot.worktree?.status === 'active' || rec.snapshot.queuedPrompts?.length)) &&
-        !isLocalAgentRunLive(rec.snapshot.phase) && !(rec.snapshot.worktree && (pendingPublication(rec.snapshot.worktree) || hasCheckoutBackups(rec.snapshot.worktree))) &&
-        !(rec.snapshot.worktree?.agentMerge && rec.snapshot.worktree.status === 'active') && !this.imagePins.has(rec.snapshot.runId))
+        !this.keepHot(rec.snapshot) && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
     const toEvict: MutableRunRecord[] = [];
     const keepBatch = new Map<string, MutableRunRecord>();
@@ -1989,6 +2034,11 @@ export class LocalAgentRunTracker {
       }
     }
   }
+}
+
+function markPendingResult(run: LocalAgentRunSnapshot) {
+  if (run.sessionId && !run.pendingQuestion && (run.phase === 'completed' || run.phase === 'failed'))
+    run.resultPendingTurn = run.turns ?? 1;
 }
 
 // Keep raw host call IDs out of UI-visible queue and transcript identifiers.

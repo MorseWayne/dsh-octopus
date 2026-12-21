@@ -702,8 +702,12 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
   const delivered = new Set(deliveries.flatMap(b => b.members.map(r => r.runId)));
   const history = scoped.filter(r => !delivered.has(r.runId) && !deliveryOpen(r) && r.worktree && !pending.includes(r as PendingRun) &&
     (r.worktree.agentMerge || r.worktree.status === 'merged'));
-  if (!grouped.length && !pending.length && !history.length && !deliveries.length) return null;
-  const pendingCount = pending.length + grouped.filter(run => {
+  // A publication or a manual merge awaiting confirmation can still need
+  // attention in the history rows, even after the worktree says "merged".
+  const unresolved = history.filter(r => pendingFor(r) || (r.worktree && pendingPublication(r.worktree)));
+  if (!grouped.length && !pending.length && !unresolved.length &&
+      !(sidebar && (history.length || deliveries.length))) return null;
+  const pendingCount = pending.length + unresolved.length + grouped.filter(run => {
     const status = deliveryStatus(run);
     return status === 'review' || status === 'blocked' || status === 'interrupted' || pendingFor(run);
   }).length;

@@ -15,6 +15,7 @@ declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'octopus-local-result': {
       kind: 'octopus-local-result'; form: 'notice'; summary: string; runId: string; turn: number;
+      terminalResult?: true;
     };
   }
 }
@@ -146,6 +147,7 @@ export class LocalAgentTurnDriver {
         const message = cause instanceof Error ? cause.message : String(cause);
         const source = abort.signal.aborted ? 'host_cancel' : err instanceof LocalTurnFailure ? err.source : 'host';
         const saved = this.tracker.finish(runId, {
+          notify: entry.notify,
           source,
           ...(!abort.signal.aborted && (err instanceof LocalTurnFailure || err instanceof AccountModelUnsupportedError)
             && err.code && { code: err.code }),
@@ -164,6 +166,7 @@ export class LocalAgentTurnDriver {
       entry.settled = true;
       this.clearStallTimer(entry);
       const saved = this.tracker.finish(runId, {
+        notify: entry.notify,
         phase: 'completed', phaseDetail: `Turn ${turn} completed in ${formatRunDuration(payload.durationMs)}`,
         durationMs: payload.durationMs, response: payload.response,
         ...(payload.pendingQuestion ? { pendingQuestion: payload.pendingQuestion } : {}),
@@ -441,7 +444,8 @@ export class LocalAgentTurnDriver {
           ...(persistenceWarning ? { persistenceWarning } : {}),
         }),
       }],
-      source: { kind: 'octopus-local-result', form: 'notice', summary, runId, turn },
+      source: { kind: 'octopus-local-result', form: 'notice', summary, runId, turn,
+        ...(!result.pendingQuestion && status !== 'killed' && { terminalResult: true as const }) },
     });
     try {
       this.notify(entry.owner, message);

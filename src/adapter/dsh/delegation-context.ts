@@ -346,7 +346,7 @@ export function bindTurnDelegatedContext(
     }
   }
 
-  const sessionRuns = sessionId ? tracker.list(sessionId) : [];
+  const sessionRuns = sessionId ? tracker.listWorkingSet(sessionId) : [];
   const includeParent = sessionId && input.includeParentSession !== false;
   const messages = includeParent ? extractParentSessionMessages(input.owner) : [];
   const activeSiblingRuns: ActiveSiblingRunSummary[] = includeParent ? sessionRuns

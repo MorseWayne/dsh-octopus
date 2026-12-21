@@ -3,9 +3,9 @@ import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 import * as React from 'react';
 import {
   formatRunDuration, isMergeOid,
-  isLocalAgentRunLive,
-  summarizeRunTokens,
-  type LocalAgentRunSnapshot,
+  hasCheckoutBackups, isLocalAgentRunLive, pendingPublication,
+  summarizeRunTokens, truncateRunText,
+  type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo, type WorktreeAgentMerge,
 } from '../core/local-agent-runs.ts';
 import { formatLocalAgentLabel, isLocalAgentId } from '../core/local-agents.ts';
 import {
@@ -15,6 +15,8 @@ import {
 } from './local-agent-runs-client.ts';
 import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import { WorktreeHistory } from './WorktreeMergeNotice.tsx';
+import { historySummary } from './worktree-state.ts';
+import { pendingFor, pendingMerges, subscribePending } from './pending-merge.ts';
 import { classificationLabels } from './worktree-storage.ts';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
@@ -52,6 +54,10 @@ const TOOL_VIEW_STYLES = `
 .dtr-tv-toggle:hover {
   color: var(--dsw-alias-label-primary, inherit);
 }
+.dtr-tv-toggle:focus-visible, .dtr-tv-open-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #58a6ff);
+  outline-offset: 2px;
+}
 .dtr-tv-icon {
   display: inline-flex;
   align-items: center;
@@ -62,6 +68,10 @@ const TOOL_VIEW_STYLES = `
 }
 .dtr-tv-title {
   flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--dsw-alias-label-secondary, inherit);
   font-weight: 450;
 }
@@ -83,6 +93,17 @@ const TOOL_VIEW_STYLES = `
 .dtr-tv-summary[data-state="error"] {
   color: var(--dsw-alias-state-error-primary, #e5534b);
 }
+.dtr-tv-summary[data-state="warning"] {
+  color: var(--dsw-alias-state-warn-label, #d29922);
+}
+.dtr-tv-summary:is([data-state="warning"], [data-state="error"]) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.dtr-tv-rows { max-height: 360px; overflow: auto; }
+.dtr-tv-rows .dtr-tv-body { max-height: none; }
+.dtr-tv-rows > div + div { border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18)); }
+.dtr-tv-rows .dtr-tv-facts { border: 0; }
 .dtr-tv-meta {
   flex: none;
   font-size: 12px;
@@ -127,7 +148,7 @@ const TOOL_VIEW_STYLES = `
   overflow: hidden;
 }
 .dtr-tv-card .wt-actions { flex-wrap: wrap; }
-.dtr-tv-card > .dtr-tv-head { padding-inline: 12px; }
+.dtr-tv-card > .dtr-tv-head { padding-inline: 12px; flex-wrap: wrap; overflow-wrap: anywhere; }
 .dtr-tv-facts {
   display: flex;
   flex-wrap: wrap;
@@ -270,8 +291,8 @@ function readBlockArgs(props: ToolCallSlotProps): Record<string, unknown> {
 }
 
 function readResultText(props: ToolCallSlotProps): string | undefined {
-  if (props.phase !== 'result' || !Array.isArray(props.block.content)) return undefined;
-  const texts = props.block.content
+  if (props.phase !== 'result') return undefined;
+  const texts = (Array.isArray(props.block.content) ? props.block.content : [])
     .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string')
     .map(b => b.text);
   if (texts.length > 0) return texts.join('\n');
@@ -334,6 +355,56 @@ function ensureStyleTag(id: string, css: string): boolean {
   return true;
 }
 
+type ToolData = Record<string, unknown>;
+type Tone = ReturnType<typeof runDotState>;
+
+function ToolHeader({ title, summary, state, meta, expanded, toggle }: {
+  title: string; summary: string; state: Tone; meta?: string | undefined;
+} & ReturnType<ToolCallSlotProps['useDisclosure']>) {
+  return <div className="dtr-tv-head">
+    <button type="button" className="dtr-tv-toggle" aria-expanded={expanded} onClick={toggle}>
+      <span className="dtr-tv-icon"><TerminalGlyph /></span>
+      <span className="dtr-tv-dot" data-state={state} />
+      <span className="dtr-tv-title">{title}</span>
+      <span className="dtr-tv-sep" aria-hidden />
+      <span className="dtr-tv-summary" data-state={state}>{summary}</span>
+      {meta && <span className="dtr-tv-meta">{meta}</span>}
+      <ChevronSvg open={expanded} />
+    </button>
+  </div>;
+}
+
+function questionText(value: unknown) {
+  const question = (value as { question?: unknown } | undefined)?.question;
+  return typeof question === 'string' ? question : undefined;
+}
+
+function turnNotices(t: Translate, receipt: unknown, question: string | undefined, merge: unknown) {
+  const r = receipt as LocalAgentRunSnapshot['receipt'];
+  const review = merge as WorktreeAgentMerge | undefined;
+  const labels: string[] = [];
+  if (question) labels.push(t('language') === 'zh' ? '待回复' : 'Reply needed');
+  if (r?.policyDenials || r?.source === 'host_policy') labels.push(t('language') === 'zh' ? '策略拦截' : 'Policy denied');
+  if (review?.outcome === 'conflict') labels.push(t('wtConflict'));
+  else if (review?.status === 'needs_attention') labels.push(t('dlBlocked'));
+  if (!question && r?.delivery === 'answer' && r.acceptance === 'incomplete') labels.push(t('dlBlocked'));
+  if (!question && r?.delivery !== 'answer') {
+    const delivery = receiptLabel(r, t);
+    if (delivery) labels.push(delivery);
+  }
+  return labels;
+}
+
+function DelegateHistory({ run, worktree, expanded, t }: {
+  run: LocalAgentRunSnapshot | undefined; worktree: LocalAgentWorktreeInfo; expanded: boolean; t: Translate;
+}) {
+  // Recovery, pending confirmation and backups must stay accessible while collapsed.
+  React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
+  if (!expanded && !pendingPublication(worktree) && !pendingFor(run) && !hasCheckoutBackups(worktree)
+    && worktree.agentMerge?.cleanup !== 'partial' && worktree.agentMerge?.status !== 'needs_attention') return null;
+  return <WorktreeHistory worktree={worktree} t={t}/>;
+}
+
 export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const toolStylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
   const { t, sessionId, phase, block, useDisclosure, openFile } = props;
@@ -342,9 +413,10 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
   const args = readBlockArgs(props);
   const rawResult = readResultText(props);
-  const isError = phase === 'result' && block.isError === true;
+  const toolError = phase === 'result' && (block.isError === true || !!block.error);
   // DSH alpha.4 prefixes thrown tool messages in the text block.
-  const data = parseJsonObject(isError ? rawResult?.replace(/^Error: /, '') : rawResult);
+  const data = parseJsonObject(toolError ? rawResult?.replace(/^Error: /, '') : rawResult);
+  const isError = toolError || data?.ok === false || data?.status === 'failed';
 
   const description = typeof data?.description === 'string' && data.description.trim()
     ? data.description.trim()
@@ -423,55 +495,33 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
   const receipt = data?.receipt ?? (isError ? undefined : liveRun?.receipt);
   const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
-  const dotState = settledPhase === 'killed'
-    ? 'warning'
-    : isError || settledPhase === 'failed'
-      ? 'error'
-      : runDotState(settledPhase ?? (effectiveLive ? 'running' : 'completed'), receipt);
-
-  const summary = isError
-    ? (typeof data?.error === 'string' ? data.error : rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
-    : description || (category ?? t('localAgentsPanelSectionTitle'));
-  const trailingMeta = [
-    settledPhase === 'killed' ? phaseLabel(settledPhase, t) : receiptLabel(receipt, t),
-    model ? `${model}${effort ? ` · ${effort}` : ''}` : '',
-    durationMs !== undefined ? formatRunDuration(durationMs) : (effectiveLive ? t('localAgentsPhaseRunning') : ''),
-    isPaged ? t('localAgentsOutputPagedShort', { returned: pagedReturned, total: pagedTotal }) : '',
-  ].filter(Boolean).join(' · ');
-
-  const canOpen = Boolean(effectiveRunId && canOpenLocalAgentRunInSidebar());
+  const question = questionText(data?.pendingQuestion ?? (isError ? undefined : liveRun?.pendingQuestion));
+  const history = !supersededTurn && historySummary(worktree, t);
+  const notice = turnNotices(t, receipt, question, worktree?.agentMerge ?? data?.agentMerge).join(' · ');
+  const failed = isError || settledPhase === 'failed';
+  const baseState = runDotState(settledPhase ?? (effectiveLive ? 'running' : 'completed'), receipt);
+  const dotState = failed || (!question && baseState === 'error') ? 'error'
+    : notice || settledPhase === 'killed' ? 'warning' : baseState;
+  const mode = hasWorktree || savedBoundary === 'worktree' || (boundarySource === data && !savedBoundary && data?.worktreeRequested === true)
+    ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : t(readOnly ? 'localAgentsReadOnlyTag' : 'localAgentsWriteTag');
+  const errorText = typeof data?.error === 'string' ? data.error : toolError ? rawResult : undefined;
+  const task = description || category || effectiveRunId || t('localAgentsPanelSectionTitle');
+  const stateLabel = failed ? t('localAgentsPhaseFailed')
+    : settledPhase === 'killed' ? t('octopusStopped')
+    : status === 'queued' ? t('localAgentsQueueTitle', { count: Number(data?.queuedPromptsCount ?? 1) })
+    : status === 'steered' ? t('octopusLiveSteer')
+    : effectiveLive ? t('octopusRunning')
+    : !settledPhase && status === 'background' ? t('localAgentsBackgroundTag') : '';
+  const summary = [stateLabel, notice, task].filter(Boolean).join(' · ');
+  const trailingMeta = [mode, history && history.badge, isPaged && '…']
+    .filter(Boolean).join(' · ');
 
   return (
     <div className="dtr-tv">
       {!toolStylesMounted && <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>}
-      <div className="dtr-tv-head">
-        <button
-          type="button"
-          className="dtr-tv-toggle"
-          aria-expanded={expanded}
-          onClick={toggle}
-        >
-          <span className="dtr-tv-icon"><TerminalGlyph /></span>
-          <span className="dtr-tv-dot" data-state={dotState} />
-          <span className="dtr-tv-title">{agentLabel}</span>
-          {summary && <>
-            <span className="dtr-tv-sep" aria-hidden />
-            <span className="dtr-tv-summary" data-state={isError ? 'error' : undefined}>{summary}</span>
-          </>}
-          {trailingMeta && <span className="dtr-tv-meta">{trailingMeta}</span>}
-          <ChevronSvg open={expanded} />
-        </button>
-        {hasWorkbench() && effectiveRunId && <button type="button" className="dtr-tv-open-btn" onClick={() => openWorkbench('tasks', effectiveRunId, sessionId)}>{t('octopusJump')}</button>}
-        {canOpen && effectiveRunId && (
-          <button
-            type="button"
-            className="dtr-tv-open-btn"
-            onClick={() => openLocalAgentRunInSidebar(effectiveRunId)}
-          >
-            {effectiveLive ? t('localAgentsWatchLive') : t('localAgentsViewSession')}
-          </button>
-        )}
-      </div>
+      <ToolHeader title={agentLabel} summary={summary} state={dotState} meta={trailingMeta} expanded={expanded} toggle={toggle} />
+      {question && <div className="dtr-tv-facts"><span>{question}</span></div>}
+      {!expanded && errorText && <div className="dtr-tv-error">{truncateRunText(errorText, 180)}</div>}
 
       {!supersededTurn && liveRun && hasPendingWorktree(liveRun) && <div className="dtr-tv-card wt-card-status">
         <span className="wt-pill">{t('wtPending')}</span>
@@ -480,11 +530,12 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           : <WorktreeHistory worktree={liveRun.worktree} t={t} className="wt-feedback-agent"/>}
       </div>}
       {!supersededTurn && worktree && !(liveRun && hasPendingWorktree(liveRun)) &&
-        <WorktreeHistory worktree={worktree} t={t}/>}
+        <DelegateHistory run={liveRun} worktree={worktree} expanded={expanded} t={t}/>}
 
       {expanded && (
         <div className="dtr-tv-card">
           <div className="dtr-tv-facts">
+            {description && <span>{description}</span>}
             <span><span className="dtr-tv-fact-k">{t('localAgentsFactAgent')}</span>{agentLabel}</span>
             {model && (
               <span>
@@ -494,20 +545,27 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             )}
             {[liveRun?.accountId ?? data?.accountId, liveRun?.evidence?.approvalPolicy ?? (data?.evidence as { approvalPolicy?: unknown })?.approvalPolicy].map((item, i) => typeof item === 'string' && <span key={i}>{item}</span>)}
             {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
-             {(hasWorktree || readOnly !== undefined || isBackground) && <span>
-               <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
-               {hasWorktree || savedBoundary === 'worktree' ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
-               {isBackground ? ` · ${t('localAgentsBackgroundTag')}` : ''}
-             </span>}
+            {(mode || isBackground) && <span>
+              <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
+              {[mode, isBackground && t('localAgentsBackgroundTag')].filter(Boolean).join(' · ')}
+            </span>}
             {reviewVerdict && (
               <span>
                 <span className="dtr-tv-fact-k">{t('localAgentsFactReview')}</span>
                 {reviewVerdict}{reviewReviewer ? ` (${reviewReviewer})` : ''}
               </span>
             )}
+            {durationMs !== undefined && <span>{formatRunDuration(durationMs)}</span>}
+            {!question && !!receipt && <span>{receiptLabel(receipt, t)}</span>}
             {tokensText && <span><span className="dtr-tv-fact-k">Token</span>{tokensText}</span>}
             {effectiveRunId && <span><span className="dtr-tv-fact-k">{t('localAgentsFactRun')}</span><code>{effectiveRunId}</code></span>}
             {turn !== undefined && <span><span className="dtr-tv-fact-k">{t('localAgentsFactTurn')}</span>#{turn}</span>}
+            {hasWorkbench() && effectiveRunId && <button type="button" className="dtr-tv-open-btn"
+              onClick={() => openWorkbench('tasks', effectiveRunId, sessionId)}>{t('octopusJump')}</button>}
+            {effectiveRunId && canOpenLocalAgentRunInSidebar() && <button type="button" className="dtr-tv-open-btn"
+              onClick={() => openLocalAgentRunInSidebar(effectiveRunId)}>
+              {effectiveLive ? t('localAgentsWatchLive') : t('localAgentsViewSession')}
+            </button>}
             {isPaged && <span>{t('localAgentsOutputPagedShort', { returned: pagedReturned, total: pagedTotal })}</span>}
           </div>
 
@@ -559,43 +617,30 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
   const { expanded, toggle } = useDisclosure();
   const rawResult = readResultText(props);
   const data = parseJsonObject(rawResult);
-  const isError = phase === 'result' && block.isError === true;
-  const running = phase === 'preparing' || phase === 'start';
+  const running = phase !== 'result';
+  const isError = !running && (block.isError || !!block.error || data?.ok === false || !Array.isArray(data?.agents));
 
   const writePolicy = data?.writePolicy === 'worktree'
     ? 'worktree'
     : (data?.writePolicy === 'workspace-write' || data?.allowWrite === true ? 'workspace-write' : 'read-only');
   const agents = Array.isArray(data?.agents) ? data.agents as Record<string, unknown>[] : [];
-  const readyLabels = agents
-    .filter(a => a.enabled !== false && a.available === true)
-    .map(a => `${typeof a.label === 'string' ? a.label : String(a.id)} ✓`);
-  const summary = isError
-    ? t('localAgentsPhaseFailed')
-    : running
-      ? t('localAgentsChecking')
-      : readyLabels.join(' · ');
+  const enabled = agents.filter(a => a.enabled !== false);
+  const ready = enabled.filter(a => a.available === true).length;
+  const active = (data?.sessionRuns as { activeCount?: unknown } | undefined)?.activeCount;
+  const summary = isError ? t('localAgentsPhaseFailed') : running ? t('localAgentsChecking')
+    : [enabled.length ? t('localAgentsTabUsableCount', { usable: ready, total: enabled.length }) : t('localAgentsDisabled'),
+        ready < enabled.length && t('localAgentsUnavailable'),
+        typeof active === 'number' && t('localAgentsRunLiveCount', { count: active })].filter(Boolean).join(' · ');
+  const mode = t(writePolicy === 'workspace-write' ? 'localAgentsWriteTag'
+    : writePolicy === 'worktree' ? 'localAgentsWorktreeTag' : 'localAgentsReadOnlyTag');
 
   const statusStylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
   return (
     <div className="dtr-tv">
       {!statusStylesMounted && <style>{TOOL_VIEW_STYLES}</style>}
-      <div className="dtr-tv-head">
-        <button
-          type="button"
-          className="dtr-tv-toggle"
-          aria-expanded={expanded}
-          onClick={toggle}
-        >
-          <span className="dtr-tv-icon"><TerminalGlyph /></span>
-          <span className="dtr-tv-dot" data-state={isError ? 'error' : running ? 'ongoing' : 'done'} />
-          <span className="dtr-tv-title">{t('localAgentsStatusTitle')}</span>
-          {summary && <>
-            <span className="dtr-tv-sep" aria-hidden />
-            <span className="dtr-tv-summary" data-state={isError ? 'error' : undefined}>{summary}</span>
-          </>}
-          <ChevronSvg open={expanded} />
-        </button>
-      </div>
+      <ToolHeader title={t('localAgentsStatusTitle')} summary={summary} expanded={expanded} toggle={toggle}
+        state={isError ? 'error' : running ? 'ongoing' : !ready || ready < enabled.length ? 'warning' : 'done'}
+        meta={isError || running ? undefined : mode} />
 
       {expanded && (
         <div className="dtr-tv-card">
@@ -606,11 +651,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
               <div className="dtr-tv-facts">
                 <span>
                   <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
-                  {writePolicy === 'workspace-write'
-                    ? t('localAgentsWriteTag')
-                    : writePolicy === 'worktree'
-                      ? t('localAgentsWorktreeTag')
-                      : t('localAgentsReadOnlyTag')}
+                  {mode}
                 </span>
                 {typeof data.sessionRuns === 'object' && data.sessionRuns !== null &&
                   typeof (data.sessionRuns as { activeCount?: unknown }).activeCount === 'number' &&
@@ -676,7 +717,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
 }
 
 const worktreeActionLabels = {
-  pending: 'rootPendingAction', inspect: 'mmReview', diff: 'wtViewDiff', file_diff: 'wtViewDiff', status: 'wtWorktrees',
+  pending: 'rootPendingAction', inspect: 'mmReview', diff: 'wtViewDiff', file_diff: 'wtViewDiff', status: 'wtWorktrees', preflight: 'mmCheck',
   integrate: 'mmHistory', covered: 'mmHistory', retain: 'mmHistory', repair: 'mmPrevious',
   merge: 'wtMerge', mark_merged: 'wtMarkMerged', discard: 'wtDiscard', reconcile: 'wtReconcile',
 } as const;
@@ -693,11 +734,15 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
     ? worktreeActionLabels[action as keyof typeof worktreeActionLabels] : 'wtWorktrees';
   const wt = data?.worktree as { branch?: string; baseBranch?: string; mergeCommit?: string } | undefined;
   const rec = data?.reconcile as { state?: string; detail?: string } | undefined;
-  const error = data?.ok === false || block.isError || (phase === 'result' && data?.ok !== true);
+  const conflict = data?.conflict || data?.error === 'conflict' || data?.error === 'checkout_conflict';
+  const error = conflict || data?.ok === false || block.isError || (phase === 'result' && data?.ok !== true);
+  const confirming = action === 'discard' && data?.confirmationRequired === true;
   const totalFiles = typeof data?.totalFiles === 'number' ? data.totalFiles : undefined;
   const inlineCount = Array.isArray(data?.inlineDiffs) ? data.inlineDiffs.length : 0;
   const summary = phase !== 'result' ? t('localAgentsPhaseRunning') : error
-    ? t(data?.conflict ? 'wtConflict' : 'localAgentsPhaseFailed')
+    ? t(conflict ? 'wtConflict' : 'localAgentsPhaseFailed')
+    : confirming ? t('wtSmartConfirm')
+    : action === 'preflight' ? t(data?.ready ? 'dlReady' : 'dlBlocked')
     : action === 'pending' ? t('rootPendingCount', { count: Array.isArray(data?.items) ? data.items.length : 0 })
     : ['inspect', 'diff', 'file_diff', 'status'].includes(String(action)) ? t('mmReview') : action === 'repair' ? t('mmPrevious')
     : action === 'integrate' || action === 'merge' ? t(isMergeOid(data?.commit ?? wt?.mergeCommit) ? 'wtMergedAgent' : 'wtUnverified')
@@ -707,14 +752,23 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
   const detail = error ? (typeof data?.error === 'string' ? data.error : block.error?.message ?? raw)
     : typeof data?.reason === 'string' ? data.reason : typeof data?.commit === 'string' ? data.commit : rec?.detail ?? (data?.result as { message?: string } | undefined)?.message;
   const wtStylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
+  if (!error && (action === 'status' || action === 'pending') && Array.isArray(data?.items)) {
+    return <div className="dtr-tv">
+      {!wtStylesMounted && <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>}
+      <ResultList data={data} title={t(title)} props={props} />
+    </div>;
+  }
   return <div className="dtr-tv">
     {!wtStylesMounted && <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>}
     <div className="dtr-tv-card">
-      <div className="dtr-tv-head"><span className="dtr-tv-dot" data-state={phase !== 'result' ? 'ongoing' : error ? 'error' : 'done'}/>
+      <div className="dtr-tv-head"><span className="dtr-tv-dot" data-state={phase !== 'result' ? 'ongoing' : error ? 'error' : confirming ? 'warning' : 'done'}/>
         <strong>{t(title)}</strong><span>{summary}</span>
       </div>
       <div className="dtr-tv-facts">
         {typeof runId === 'string' && <span><span className="dtr-tv-fact-k">{t('localAgentsFactRun')}</span><code>{runId}</code></span>}
+        {members.slice(1).map((m, i) => typeof m.run_id === 'string' && <span key={i}><code>{m.run_id}</code></span>)}
+        {typeof data?.targetRef === 'string' && <span>{data.targetRef}</span>}
+        {Array.isArray(data?.conflictPaths) && data.conflictPaths.map((path, i) => typeof path === 'string' && <span key={i}>{path}</span>)}
         {totalFiles !== undefined && <span><code>{totalFiles}</code> files{inlineCount > 0 ? ` (${inlineCount} inline)` : ''}</span>}
         {wt?.branch && <code>{wt.branch}{wt.baseBranch && <> → {wt.baseBranch}</>}</code>}
         {wt?.mergeCommit && <code>{wt.mergeCommit.slice(0, 12)}</code>}
@@ -729,102 +783,155 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
   </div>;
 }
 
+function describeResult(row: ToolData, t: Translate) {
+  const status = row.status ?? row.phase;
+  const question = questionText(row.pendingQuestion);
+  const notices = turnNotices(t, row.receipt, question, row.agentMerge ?? row);
+  const receipt = row.receipt as LocalAgentRunSnapshot['receipt'];
+  const failed = row.ok === false || !!row.error || status === 'failed' || status === 'killed' || row.checksStatus === 'failed'
+    || (!question && (receipt?.delivery === 'invalid_report' || receipt?.delivery === 'missing'));
+  const live = status === 'running' || status === 'selecting' || status === 'reviewing' || status === 'processing';
+  const pending = !live && (row.worktreeStatus === 'active' || status === 'active');
+  if (pending) notices.push(t('wtPending'));
+  if (row.deferred) notices.push(t('language') === 'zh' ? '暂未读取' : 'Read deferred');
+  if (row.persistenceWarning) notices.push(t('dlBlocked'));
+  if (row.reason === 'publication_unconfirmed') notices.push(t('wtUnverified'));
+  const state: Tone = failed ? 'error' : notices.length ? 'warning' : live ? 'ongoing' : 'done';
+  const label = status === 'killed' ? t('octopusStopped')
+    : failed ? t('localAgentsPhaseFailed')
+    : live ? t('octopusRunning')
+    : status === 'merged' ? t('localAgentsWorktreeMerged')
+    : status === 'discarded' ? t('localAgentsWorktreeDiscarded')
+    : status === 'reverted' ? t('mmReverted')
+    : status === 'completed' ? t('localAgentsPhaseCompleted') : t('octopusUnknown');
+  return {
+    row, state, question, notices, stopped: status === 'killed',
+    label: notices.length ? [failed && label, ...notices].filter(Boolean).join(' · ') : label,
+    runId: typeof row.runId === 'string' ? row.runId : undefined,
+    turn: typeof row.turn === 'number' ? row.turn : undefined,
+  } as const;
+}
+
+type ResultRow = ReturnType<typeof describeResult>;
+
+function ResultDetail({ result, t, openFile }: {
+  result: ResultRow; t: Translate; openFile: ToolCallSlotProps['openFile'];
+}) {
+  const { row, state, label, runId, turn, question } = result;
+  const progress = row.progress as { phaseDetail?: unknown; silentSeconds?: unknown } | undefined;
+  const body = typeof row.response === 'string' ? row.response : typeof row.preview === 'string' ? row.preview : '';
+  const error = typeof row.error === 'string' ? row.error : '';
+  const returned = typeof row.returnedChars === 'number' ? row.returnedChars : body.length || error.length;
+  const total = typeof row.totalChars === 'number' ? row.totalChars : returned;
+  const paged = row.hasMore === true || returned < total;
+  const evidence = row.evidence as { approvalPolicy?: unknown; writeBoundary?: unknown } | undefined;
+  return <div>
+    <div className="dtr-tv-facts">
+      <span className="dtr-tv-dot" data-state={state} />
+      <span>{label}</span>
+      {runId && <span><code>{runId}</code>{turn && ` #${turn}`}</span>}
+      {typeof row.description === 'string' && <span>{row.description}</span>}
+      {typeof row.reason === 'string' && <span>{row.reason}</span>}
+      {typeof evidence?.writeBoundary === 'string' && <span>{evidence.writeBoundary}</span>}
+      {typeof evidence?.approvalPolicy === 'string' && <span>{evidence.approvalPolicy}</span>}
+      {typeof row.status === 'string' && typeof row.returnedChars === 'number' && <span>{t('language') === 'zh'
+        ? `${returned}/${total}${row.hasMore ? '…' : ''}`
+        : `${row.status} · ${returned}/${total} chars${row.hasMore ? '…' : ''}`}</span>}
+      {typeof progress?.phaseDetail === 'string' && <span>{progress.phaseDetail}
+        {typeof progress.silentSeconds === 'number' && ` (${progress.silentSeconds}s)`}</span>}
+      {runId && canOpenLocalAgentRunInSidebar() && <button type="button" className="dtr-tv-open-btn"
+        onClick={() => openLocalAgentRunInSidebar(runId)}>{t('wtInspect')}</button>}
+    </div>
+    {question && <div className="dtr-tv-facts"><span>{question}</span></div>}
+    {error && <div className="dtr-tv-error">{error}</div>}
+    {typeof row.persistenceWarning === 'string' && <div className="dtr-tv-error">{row.persistenceWarning}</div>}
+    {body && <div className="dtr-tv-body"><SimpleMarkdown text={body} onOpenFile={openFile} /></div>}
+    {paged && <div className="dtr-tv-paged">
+      {typeof row.nextOffset === 'number'
+        ? t('localAgentsOutputPaged', { returned, total, nextOffset: row.nextOffset })
+        : t('localAgentsOutputPagedShort', { returned, total })}
+    </div>}
+  </div>;
+}
+
+// DSH provides one disclosure per tool call. Only group rows in this result envelope.
+function ResultList({ data, title, props }: { data: ToolData; title: string; props: ToolCallSlotProps }) {
+  const { t, useDisclosure } = props;
+  const disclosure = useDisclosure();
+  const items = data.mode === 'batch' ? data.results : data.items;
+  const rows = Array.isArray(items) ? items.map(row => describeResult(data.action === 'pending'
+    ? { ...row, worktreeStatus: 'active' } : row ?? {}, t)) : [];
+  const stopped = rows.filter(r => r.stopped).length;
+  const failures = rows.filter(r => r.state === 'error' && !r.stopped).length;
+  const notices = new Map<string, number>();
+  for (const r of rows) {
+    for (const label of new Set(r.notices)) {
+      notices.set(label, (notices.get(label) ?? 0) + 1);
+    }
+  }
+  const active = typeof data.activeCount === 'number' ? data.activeCount : rows.filter(r => r.state === 'ongoing').length;
+  const summary = [
+    t('localAgentsRunTotalCount', { count: rows.length }),
+    failures > 0 && t('localAgentsProgressFailed', { count: failures }),
+    stopped > 0 && t('localAgentsProgressStopped', { count: stopped }),
+    ...Array.from(notices, ([label, count]) => count > 1 ? `${label} ×${count}` : label),
+    (active > 0 || data.mode === 'list') && t('localAgentsRunLiveCount', { count: active }),
+    data.hasMore === true && '…',
+  ].filter(Boolean).join(' · ');
+  return <>
+    <ToolHeader title={title} summary={summary} {...disclosure}
+      state={failures ? 'error' : notices.size || stopped ? 'warning' : active ? 'ongoing' : 'done'} />
+    {disclosure.expanded && <div className="dtr-tv-card">
+      <div className="dtr-tv-rows">
+        {rows.map((result, i) => <ResultDetail key={i} result={result} t={t} openFile={props.openFile} />)}
+        {!rows.length && <div className="dtr-tv-facts">{t('localAgentsRunTotalCount', { count: 0 })}</div>}
+      </div>
+      {(typeof data.maxConcurrent === 'number' || typeof data.nextOffset === 'number') && <div className="dtr-tv-facts">
+        {typeof data.maxConcurrent === 'number' && <span>{t('octopusRunning')} {active}/{data.maxConcurrent}</span>}
+        {typeof data.nextOffset === 'number' && <span>nextOffset {data.nextOffset}</span>}
+      </div>}
+    </div>}
+  </>;
+}
+
 export function LocalAgentResultToolView(props: ToolCallSlotProps) {
   const { block, t, phase } = props;
-  const args = readBlockArgs(props);
   const raw = readResultText(props);
   const data = parseJsonObject(raw);
-  const stylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES);
-  const toolError = block.isError === true || data?.ok === false;
+  const stylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
+  const toolError = block.isError || !!block.error || data?.ok === false || (phase === 'result' && !data);
+  const list = !toolError && (data?.mode === 'batch' || data?.mode === 'list');
+  return <div className="dtr-tv">
+    {!stylesMounted && <style>{TOOL_VIEW_STYLES}</style>}
+    {list ? <ResultList data={data} title="local_agent_result" props={props} />
+      : <SingleResult props={props} data={toolError
+        ? { ...data, ok: false, error: data?.error ?? block.error?.message ?? raw } : data ?? {}} />}
+  </div>;
+}
+
+function SingleResult({ props, data }: { props: ToolCallSlotProps; data: ToolData }) {
+  const { block, phase, t, useDisclosure } = props;
+  const disclosure = useDisclosure();
+  const args = readBlockArgs(props);
+  const result = describeResult({
+    runId: args.run_id ?? block.args?.text?.('run_id'), turn: args.turn, ...data,
+  }, t);
+  const { state, label, runId, turn, question } = result;
   const running = phase !== 'result';
-  const mode = typeof data?.mode === 'string' ? data.mode : undefined;
-  const runId = typeof data?.runId === 'string'
-    ? data.runId
-    : typeof args.run_id === 'string' ? args.run_id : block.args?.text?.('run_id');
-  const runsArg = Array.isArray(args.runs) ? args.runs : undefined;
-  const status = typeof data?.status === 'string' ? data.status : undefined;
-  const turnFailed = !toolError && !running && (status === 'failed' || status === 'killed');
-  const turn = typeof data?.turn === 'number' ? data.turn : typeof args.turn === 'number' ? args.turn : undefined;
-  const summary = running
-    ? t('localAgentsPhaseRunning')
-    : toolError
-      ? t('localAgentsPhaseFailed')
-      : mode === 'list'
-        ? `${String(data?.activeCount ?? 0)}/${String(data?.maxConcurrent ?? 0)} active · ${String(Array.isArray(data?.items) ? data.items.length : 0)} shown`
-        : mode === 'batch'
-          ? `${String(data?.count ?? 0)} runs`
-          : [status, typeof data?.returnedChars === 'number' && typeof data?.totalChars === 'number'
-              ? `${data.returnedChars}/${data.totalChars} chars${data.hasMore ? '…' : ''}` : undefined].filter(Boolean).join(' · ');
-  const label = runId
-    ? `local_agent_result · ${runId}${turn ? ` #${turn}` : ''}`
-    : runsArg?.length
-      ? `local_agent_result (${runsArg.length})`
-      : 'local_agent_result';
-  const progress = data?.progress && typeof data.progress === 'object'
-    ? data.progress as { phaseDetail?: unknown; silentSeconds?: unknown }
-    : undefined;
-  const progressText = !toolError && typeof progress?.phaseDetail === 'string' && progress.phaseDetail
-    ? `${progress.phaseDetail}${typeof progress.silentSeconds === 'number' ? ` (${progress.silentSeconds}s)` : ''}`
-    : undefined;
-  const rawBody = typeof data?.response === 'string'
-    ? data.response
-    : typeof data?.preview === 'string'
-      ? data.preview
-      : undefined;
-  const responseBody = !toolError && rawBody ? rawBody : undefined;
-  const savedTurnError = !toolError && typeof data?.error === 'string' && data.error
-    ? data.error
-    : undefined;
-  const hasMore = data?.hasMore === true;
-  const returnedChars = typeof data?.returnedChars === 'number' ? data.returnedChars : undefined;
-  const totalChars = typeof data?.totalChars === 'number' ? data.totalChars : undefined;
-  const nextOffset = typeof data?.nextOffset === 'number' ? data.nextOffset : undefined;
-  const isPaged = !toolError && (hasMore || (returnedChars !== undefined && totalChars !== undefined && returnedChars < totalChars));
-  const pagedReturned = returnedChars ?? responseBody?.length ?? savedTurnError?.length ?? 0;
-  const pagedTotal = totalChars ?? pagedReturned;
-  const errorDetail = toolError
-    ? (typeof data?.error === 'string' ? data.error : block.error?.message ?? raw)
-    : savedTurnError;
-  const dotState = toolError || turnFailed ? 'error' : running ? 'ongoing' : 'done';
-  return (
-    <div className="dtr-tv">
-      {!stylesMounted && <style>{TOOL_VIEW_STYLES}</style>}
-      <div className="dtr-tv-card">
-        <div className="dtr-tv-head">
-          <span className="dtr-tv-dot" data-state={dotState} />
-          <strong>{label}</strong>
-          {summary && <span>{summary}</span>}
-        </div>
-        {errorDetail && <div className="dtr-tv-error">{errorDetail}</div>}
-        {progressText && !responseBody && !errorDetail && <div className="dtr-tv-body">{progressText}</div>}
-        {progressText && (responseBody || errorDetail) && <div className="dtr-tv-facts"><span>{progressText}</span></div>}
-        {responseBody && (
-          <div className="dtr-tv-body">
-            <SimpleMarkdown text={responseBody} onOpenFile={props.openFile} />
-          </div>
-        )}
-        {isPaged && (
-          <div className="dtr-tv-paged">
-            {nextOffset !== undefined
-              ? t('localAgentsOutputPaged', {
-                  returned: pagedReturned,
-                  total: pagedTotal,
-                  nextOffset,
-                })
-              : t('localAgentsOutputPagedShort', {
-                  returned: pagedReturned,
-                  total: pagedTotal,
-                })}
-          </div>
-        )}
-        {typeof runId === 'string' && canOpenLocalAgentRunInSidebar() && (
-          <div className="wt-card-status wt-actions">
-            <button type="button" className="wt-view" onClick={() => openLocalAgentRunInSidebar(runId)}>{t('wtInspect')}</button>
-          </div>
-        )}
-      </div>
-    </div>
-  );
+  const summary = [
+    running ? t('localAgentsPhaseRunning') : label,
+    runId && `${runId}${turn ? ` #${turn}` : ''}`,
+    Array.isArray(args.runs) && t('localAgentsRunTotalCount', { count: args.runs.length }),
+    data.hasMore === true && '…',
+  ].filter(Boolean).join(' · ');
+  return <>
+    <ToolHeader title="local_agent_result" summary={summary} state={running ? 'ongoing' : state} {...disclosure} />
+    {!disclosure.expanded && question && <div className="dtr-tv-facts"><span>{question}</span></div>}
+    {!disclosure.expanded && typeof data.error === 'string' && <div className="dtr-tv-error">{truncateRunText(data.error, 180)}</div>}
+    {disclosure.expanded && <div className="dtr-tv-card">
+      <ResultDetail result={result} t={t} openFile={props.openFile} />
+    </div>}
+  </>;
 }
 
 export function LocalAgentCancelToolView(props: ToolCallSlotProps) {
@@ -832,29 +939,31 @@ export function LocalAgentCancelToolView(props: ToolCallSlotProps) {
   const args = readBlockArgs(props);
   const raw = readResultText(props);
   const data = parseJsonObject(raw);
-  const stylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES);
-  const isError = block.isError === true;
+  const stylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
+  const isError = block.isError || !!block.error || data?.ok === false || (phase === 'result' && !data);
   const running = phase !== 'result';
   const runId = typeof data?.runId === 'string'
     ? data.runId
     : typeof args.run_id === 'string' ? args.run_id : block.args?.text?.('run_id');
   const results = Array.isArray(data?.results) ? data.results as Record<string, unknown>[] : undefined;
-  const summary = running
-    ? t('localAgentsPhaseRunning')
-    : isError
-      ? t('localAgentsPhaseFailed')
-      : results
-        ? `${results.length} runs`
-        : typeof data?.status === 'string' ? data.status : '';
+  const rows = results ?? (data ? [data] : []);
+  const failed = rows.filter(row => row.status !== 'requested' && row.status !== 'already-finished');
+  const summary = running ? t('localAgentsPhaseRunning') : isError ? t('localAgentsPhaseFailed')
+    : results ? [t('localAgentsRunTotalCount', { count: results.length }),
+      failed.length && t('localAgentsProgressFailed', { count: failed.length })].filter(Boolean).join(' · ')
+    : data?.status === 'requested' ? t('localAgentsStopping') : String(data?.status ?? '');
   return (
     <div className="dtr-tv">
       {!stylesMounted && <style>{TOOL_VIEW_STYLES}</style>}
       <div className="dtr-tv-card">
         <div className="dtr-tv-head">
-          <span className="dtr-tv-dot" data-state={isError ? 'error' : running ? 'ongoing' : 'warning'} />
+          <span className="dtr-tv-dot" data-state={isError || failed.length ? 'error' : running ? 'ongoing' : 'warning'} />
           <strong>{runId ? `local_agent_cancel · ${runId}` : 'local_agent_cancel'}</strong>
           {summary && <span>{summary}</span>}
         </div>
+        {results && <div className="dtr-tv-facts">{results.map((row, i) =>
+          <span key={i}><code>{String(row.runId)}</code> · {String(row.status ?? row.error)}</span>)}</div>}
+        {rows.some(row => row.queuePaused) && <div className="dtr-tv-facts">{t('localAgentsQueuePaused')}</div>}
         {isError && (block.error?.message || raw) && (
           <div className="dtr-tv-error">{block.error?.message ?? raw}</div>
         )}

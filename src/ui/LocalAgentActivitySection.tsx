@@ -1,6 +1,7 @@
 import * as React from 'react';
 import {
   formatRunDuration,
+  isLocalAgentRunInWorkingSet,
   isLocalAgentRunLive,
   summarizeRunTokens,
   type LocalAgentRunSnapshot,
@@ -197,7 +198,7 @@ export function observeLocalAgentActivity(sessionId: string, t: Translate) {
       if (runs !== next || unread !== unreadIds) {
         runs = next;
         unread = unreadIds;
-        items = next.filter(run => run.sessionId === sessionId)
+        items = next.filter(run => run.sessionId === sessionId && isLocalAgentRunInWorkingSet(run))
           .map(run => activityItem(run, unreadIds.has(run.runId), t));
       }
       return items;
@@ -259,7 +260,7 @@ function formatProgressText(
 
 export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessionId?: string }) {
   const { runs: rawRuns } = useLocalAgentRuns(sessionId);
-  const runs = sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns;
+  const runs = rawRuns.filter(isLocalAgentRunInWorkingSet);
   const { unreadIds } = useLocalAgentUnread();
   const text = formatProgressText(runs, unreadIds, t);
   if (!text) return null;
@@ -293,7 +294,9 @@ const LiveRunElapsed = React.memo(function LiveRunElapsed({
 
 export function LocalAgentRunsCard({ t }: { t: Translate }) {
   const { runs: recent, loading, refresh, cancelRun } = useLocalAgentRuns(undefined);
-  const runs = recent.filter(run => !run.sessionArchived);
+  const [includeHistory, setIncludeHistory] = React.useState(false);
+  const all = recent.filter(run => !run.sessionArchived);
+  const runs = includeHistory ? all : all.filter(isLocalAgentRunInWorkingSet);
   const { unreadIds, soundEnabled, setSoundEnabled, markRead } = useLocalAgentUnread();
   const canOpen = canOpenLocalAgentRunInSidebar();
 
@@ -304,6 +307,10 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
         <div>
           <strong style={{ fontSize: 13 }}>{t('localAgentsRunsTitle')}</strong>
           <p className="dtr-muted" style={{ margin: '2px 0 0', fontSize: 12 }}>{t('localAgentsRunsHint')}</p>
+          {(includeHistory || runs.length < all.length) && <label style={{ fontSize: 12 }}>
+            <input type="checkbox" checked={includeHistory} onChange={event => setIncludeHistory(event.currentTarget.checked)}/>
+            {t('localAgentsIncludeHistory')}
+          </label>}
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <button

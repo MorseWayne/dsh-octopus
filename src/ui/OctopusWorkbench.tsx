@@ -7,6 +7,7 @@ import { effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, 
   localTurnWriteBoundary, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
 import { localModelOptions } from './route-models.ts';
 import {
+  isLocalAgentRunInWorkingSet,
   isLocalAgentRunLive,
   type LocalAgentPreviewSelection,
   type LocalAgentPreviewRequest,
@@ -55,8 +56,15 @@ const launchLabels = {
   agents: 'octopusLaunchAgents',
   routing: 'octopusLaunchRouting',
 } as const;
-const filterLabels = { all: 'octopusAll', live: 'octopusLive', changes: 'octopusPending' } as const;
+const filterLabels = { current: 'octopusCurrent', live: 'octopusLive', changes: 'octopusReview', all: 'octopusAll' } as const;
+type TaskFilter = keyof typeof filterLabels;
+const taskFilters = Object.keys(filterLabels) as TaskFilter[];
 const tabs = { sessions: 'sessionTab', worktrees: 'wtWorktrees', tasks: 'octopusTasks', basics: 'octopusBasics', agents: 'octopusAgents', routing: 'octopusRouting' } as const;
+
+function activeRunCount(runs: readonly LocalAgentRunSnapshot[]) {
+  return runs.filter(run => isLocalAgentRunLive(run.phase) && isLocalAgentRunInWorkingSet(run)).length;
+}
+
 type Props = {
   t: Translate;
   config: RoutingConfig;
@@ -93,7 +101,7 @@ export function OctopusIcon() {
 }
 export function ActiveRunsBadge({ t }: { t: Translate }) {
   const { runs } = useLocalAgentRuns();
-  const count = runs.filter(r => isLocalAgentRunLive(r.phase)).length;
+  const count = activeRunCount(runs);
   const summary = count ? t('octopusActive', { count }) : '';
   return count > 0 ? (
     <span
@@ -135,7 +143,7 @@ export function WorkbenchLauncher({ t, config, editor, agyGuardRef, draftDirtySe
               })
             : t('localAgentsRefreshing'))}
         {' · '}
-        {runs.error ?? t('octopusActive', { count: runs.runs.filter((r) => isLocalAgentRunLive(r.phase)).length })}
+        {runs.error ?? t('octopusActive', { count: activeRunCount(runs.runs) })}
       </p>
       <nav>
         {tabOrder.map((tab, index) => (
@@ -575,11 +583,12 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
   sessionsById?: WorkbenchSessions | undefined;
 }) {
   const [storageView] = React.useState(createWorktreeStorageView);
-  const { activeTab, selectedRunId, sessionId } = React.useSyncExternalStore(workbenchNavigation.subscribe, workbenchNavigation.snapshot, workbenchNavigation.snapshot);
+  const navigation = React.useSyncExternalStore(workbenchNavigation.subscribe, workbenchNavigation.snapshot, workbenchNavigation.snapshot);
+  const { activeTab, selectedRunId, sessionId } = navigation;
   const list = useLocalAgentRuns();
   const unread = useLocalAgentUnread();
   const adapters = useAdapters(config);
-  const [filter, setFilter] = React.useState<'all' | 'live' | 'changes'>('all');
+  const [filter, setFilter] = React.useState<TaskFilter>('current');
   const [query, setQuery] = React.useState('');
   const [startSource, setStartSource] = React.useState<StartSource>();
   const newTaskOpen = !!startSource;
@@ -669,23 +678,23 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     setFullDiffFocusFile(null);
   }, []);
   const locale = t('language');
-  const currentRuns = React.useMemo(() => list.runs.filter(run => !run.sessionArchived), [list.runs]);
-  const counts = React.useMemo(() => ({
-    all: currentRuns.length,
-    live: currentRuns.filter(r => isLocalAgentRunLive(r.phase)).length,
-    changes: currentRuns.filter(r => isRunPendingMerge(r)).length,
-  }), [currentRuns]);
-  const filteredRuns = React.useMemo(
-    () => currentRuns.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : isRunPendingMerge(r))),
-    [currentRuns, filter],
-  );
+  const scopes = React.useMemo(() => {
+    const all = list.runs.filter(run => !run.sessionArchived);
+    const current = all.filter(isLocalAgentRunInWorkingSet);
+    return { current, live: current.filter(r => isLocalAgentRunLive(r.phase)), changes: current.filter(isRunPendingMerge), all };
+  }, [list.runs]);
+  // A direct result has no coordinator inbox. Signal it on All without
+  // bringing completed tasks back into the shared working set.
+  const unreadResults = unread.unreadIds.size > 0 && scopes.all.some(run => unread.unreadIds.has(run.runId) &&
+    run.routeDecision?.source === 'workbench' && !run.turnCallId && !isLocalAgentRunInWorkingSet(run));
+  const filteredRuns: LocalAgentRunSnapshot[] = scopes[filter];
   const allGroups = React.useMemo(
-    () => groupWorkbenchRuns(currentRuns, sessionsById, { locale, unreadIds: unread.unreadIds }),
-    [currentRuns, sessionsById, locale, unread.unreadIds],
+    () => groupWorkbenchRuns(filteredRuns, sessionsById, { locale, unreadIds: unread.unreadIds }),
+    [filteredRuns, sessionsById, locale, unread.unreadIds],
   );
   const groups = React.useMemo(
-    () => groupWorkbenchRuns(filteredRuns, sessionsById, { locale, unreadIds: unread.unreadIds, query }),
-    [filteredRuns, sessionsById, locale, unread.unreadIds, query],
+    () => query.trim() ? groupWorkbenchRuns(filteredRuns, sessionsById, { locale, unreadIds: unread.unreadIds, query }) : allGroups,
+    [filteredRuns, sessionsById, locale, unread.unreadIds, query, allGroups],
   );
   const recentGroups = React.useMemo(
     () => new Set([...allGroups].sort((a, b) => b.latestActivityAt - a.latestActivityAt).slice(0, 3).map(group => group.key)),
@@ -693,12 +702,48 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
   );
   const currentSessions = Object.entries(sessionsById ?? {}).filter(([, session]) => (session.retainedBy?.mainView ?? 0) > 0);
   const currentSession = currentSessions.length === 1 ? currentSessions[0]![0] : undefined;
-  const selected = selectedRunId ?? (currentSession && currentRuns.find(run => run.sessionId === currentSession)?.runId) ?? currentRuns[0]?.runId;
+  const fallback = (currentSession ? filteredRuns.find(run => run.sessionId === currentSession) : undefined) ?? filteredRuns[0];
+  // An automatically opened direct task is already marked read. Keep its
+  // detail mounted when it finishes, without changing the next task's owner.
+  const [directDetail, setDirectDetail] = React.useState<string>();
+  const viewed = directDetail ? scopes.all.find(r => r.runId === directDetail) : undefined;
+  const selected = selectedRunId ?? (viewed ?? fallback)?.runId;
+  React.useEffect(() => {
+    if (selectedRunId || activeTab !== 'tasks') setDirectDetail(undefined);
+    else if (!viewed) {
+      const direct = fallback?.routeDecision?.source === 'workbench' && !fallback.turnCallId;
+      setDirectDetail(direct && isLocalAgentRunLive(fallback.phase) ? fallback.runId : undefined);
+    }
+  }, [activeTab, selectedRunId, viewed, fallback]);
+
+  // Reveal an explicit jump once, including when its first list snapshot
+  // arrives late. A later completion should leave the open detail intact.
+  const located = React.useRef<typeof navigation | undefined>(undefined);
+  React.useEffect(() => {
+    if (activeTab !== 'tasks' || !selectedRunId || located.current === navigation) return;
+    const run = scopes.all.find(r => r.runId === selectedRunId);
+    if (!run) return;
+    located.current = navigation;
+    if (!filteredRuns.includes(run)) setFilter(scopes.current.includes(run) ? 'current' : 'all');
+    if (query && !groups.some(group => group.runs.includes(run))) setQuery('');
+    const key = run.sessionId || '__direct__';
+    if (collapsed[key]) setCollapsed(prev => ({ ...prev, [key]: false }));
+  }, [navigation, activeTab, selectedRunId, scopes, filteredRuns, query, groups, collapsed]);
+  const changeFilter = (next: TaskFilter) => {
+    if (selectedRunId && !scopes[next].some(r => r.runId === selectedRunId)) selectWorkbenchRun();
+    setDirectDetail(undefined);
+    setFilter(next);
+  };
   React.useEffect(() => {
     setFullDiffOpen(false);
     setFullDiffFocusFile(null);
   }, [selected]);
-  const selectedGroup = allGroups.find(group => group.runs.some(run => run.runId === selected));
+  const selectedGroup = React.useMemo(() => {
+    const group = allGroups.find(g => g.runs.some(run => run.runId === selected));
+    if (group || !selected) return group;
+    const run = scopes.all.find(r => r.runId === selected);
+    return run && groupWorkbenchRuns([run], sessionsById, { locale })[0];
+  }, [allGroups, selected, scopes.all, sessionsById, locale]);
   const targetRun = target?.kind === 'run' ? list.runs.find(run => run.runId === target.run.runId) ?? target.run : undefined;
   const discard = useDiscardConfirmation(targetRun);
   const confirmDelete = async () => {
@@ -761,7 +806,14 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
                : currentSession ? { sessionId: currentSession } : {});
           }}>+ {t('octopusNew')}</button>
         </div>
-        <div className="oct-filters">{(['all', 'live', 'changes'] as const).map(key => <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>{t(filterLabels[key])} <span>{(list.loading || list.error) && !currentRuns.length ? '—' : counts[key]}</span></button>)}</div>
+        <div className="oct-filters">{taskFilters.map(key => {
+          const label = t(key === 'changes' ? 'octopusPending' : filterLabels[key]);
+          const hint = key === 'all' && unreadResults ? label + ' · ' + t('octopusUnreadResults') : label;
+          return <button key={key} type="button" title={hint} aria-pressed={filter === key} onClick={() => changeFilter(key)}>
+            {t(filterLabels[key])} {key === 'all' ? unreadResults && <span role="img" aria-label={t('octopusUnreadResults')}>●</span>
+              : <span>{(list.loading || list.error) && !scopes.all.length ? '—' : scopes[key].length}</span>}
+          </button>;
+        })}</div>
         {list.error && <p role="alert">{list.error}</p>}{adapters.error && <p role="alert">{adapters.error}</p>}
         {!list.loading && !list.error && !groups.length && query && <p className="oct-no-matches">{t('octopusNoMatches')}</p>}
         {groups.map(group => {
@@ -841,7 +893,8 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
           onFullDiffFocusHandled={clearFullDiffFocus}
         />
       ) : (
-        <p className="oct-empty">{t(list.error ? 'dispatchError' : list.loading ? 'hostToolsLoading' : 'octopusEmpty')}</p>
+        <p className="oct-empty">{t(list.error ? 'dispatchError' : list.loading ? 'hostToolsLoading' :
+          !scopes.all.length ? 'octopusEmpty' : filter === 'current' ? 'octopusCurrentEmpty' : 'octopusNoMatches')}</p>
       )}
     </div> : null}
     {activeTab === 'sessions' && <div className="oct-page"><div className="oct-page-inner oct-page-wide">

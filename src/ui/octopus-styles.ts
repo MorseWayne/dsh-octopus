@@ -400,6 +400,11 @@ export const workbenchStyles = `
   font-weight: 480;
   color: var(--dsw-alias-label-secondary, GrayText);
 }
+.oct-rail .oct-filters { flex-wrap: wrap; container-type: inline-size; }
+.oct-rail .oct-filters button { flex: auto; }
+@container (max-width: 226px) {
+  .oct-rail .oct-filters button { flex-basis: 40%; }
+}
 .oct-filters button:hover:not([aria-pressed="true"]) {
   color: var(--dsw-alias-label-primary, CanvasText);
 }

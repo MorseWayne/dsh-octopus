@@ -541,6 +541,10 @@ test('end-to-end briefs, Plan auto-archive, progressive disclosure directory, co
     mcp.budgeted.finalEstimatedBytes < DEFAULT_MAX_EAGER_SCHEMA_BYTES,
     `Coordinator eager MCP bytes (${mcp.budgeted.finalEstimatedBytes}) must stay below ${DEFAULT_MAX_EAGER_SCHEMA_BYTES}`,
   );
+  const resultSchema = mcp.budgeted.tools.find(tool => tool.name === 'local_agent_result')!.inputSchema;
+  const { properties } = JSON.parse(JSON.stringify(resultSchema));
+  assert.equal(properties.include_history.type, 'boolean');
+  assert.equal(properties.include_archived.type, 'boolean');
   assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_brief'));
   assert.ok(mcp.eager.some(tool => tool.name === 'glob'));
   assert.ok(mcp.eager.some(tool => tool.name === 'grep'));
@@ -757,6 +761,58 @@ test('checkpoints retain provenance and cannot displace the original user reques
   assert.deepEqual(messages.at(-3), { role: 'assistant', text: 'answer' });
 });
 
+test('delegation discovers only working set runs and attaches historical results on explicit request', async t => {
+  const { h, router, owner, other, captured, waitTurn } = await createContextFixture(t);
+  const { tracker, sessionContext } = router.localAgents;
+  const start = (description: string, sessionId = owner.id) => tracker.start({
+    sessionId, category: 'scout', description, background: false, readOnly: true,
+  });
+  const historical = start('old discovery');
+  tracker.finish(historical, { phase: 'completed', response: 'OLD_EVIDENCE' });
+  const archived = start('archived discovery');
+  tracker.finish(archived, { phase: 'completed', response: 'ARCHIVED_EVIDENCE' });
+  await tracker.editSession(archived, 1, async () => ({ archived: true, result: undefined }));
+  const history = t.mock.method(tracker, 'listSessionRuns');
+  const read = t.mock.method(tracker, 'turnResult');
+  assert.equal(sessionContext.buildDirectory(owner.id, tracker), undefined);
+  assert.equal(read.mock.callCount(), 0);
+  const pending = start('unanswered question');
+  tracker.finish(pending, { phase: 'completed', response: 'PENDING_BODY',
+    pendingQuestion: { question: 'Which API?', source: 'ask_coordinator', askedAt: Date.now() } });
+  const sibling = start('parallel work');
+  const foreign = start('foreign work', other.id);
+  sessionContext.writeBrief(owner.id, 'api.md', '# API spec\nBRIEF_BODY');
+  const listed = await h.tool<{ completedRuns: { runId: string }[] }>(owner, 'local_agent_brief', { action: 'list' });
+  assert.deepEqual(listed.completedRuns.map(row => row.runId), [pending]);
+  const supplied = sessionContext.buildDirectory(owner.id, tracker, { sessionRuns: tracker.list() });
+  assert.deepEqual(supplied?.runs.map(row => row.runId), [pending]);
+  const task = { prompt: 'review API', worktree: false };
+  const first = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', task);
+  await waitTurn(first.runId, 1);
+  const prompt = captured[0]!.prompt;
+  assert.ok(prompt.includes('Prior run `' + pending + '`'));
+  assert.ok(prompt.includes('Active sibling run `' + sibling + '`'));
+  assert.match(prompt, /api\.md/);
+  assert.doesNotMatch(prompt, /old discovery|archived discovery|foreign work|OLD_EVIDENCE|ARCHIVED_EVIDENCE|PENDING_BODY|BRIEF_BODY/);
+  for (const id of [historical, archived, foreign]) assert.ok(!prompt.includes(id));
+  assert.ok(read.mock.calls.every(call => ![historical, archived].includes(call.arguments[0])));
+  tracker.finish(sibling, { phase: 'killed' });
+  tracker.finish(foreign, { phase: 'killed' });
+  const second = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', {
+    ...task, context_from_runs: [historical, archived + ':1', pending], briefs: ['api.md'],
+  });
+  await waitTurn(second.runId, 1);
+  const attached = captured[1]!.prompt;
+  for (const evidence of ['OLD_EVIDENCE', 'ARCHIVED_EVIDENCE', 'PENDING_BODY', 'BRIEF_BODY']) {
+    assert.ok(attached.includes(evidence), evidence);
+  }
+  assert.ok(!attached.includes('Prior run `' + pending + '`'));
+  assert.equal(history.mock.callCount(), 0);
+  await assert.rejects(h.tool(other, 'local_agent_delegate', {
+    ...task, context_from_runs: [archived],
+  }), /not found in this session/);
+});
+
 test('list and preflight leave projections intact and never substitute later evidence for a completed turn', async t => {
   const { h, router, owner, waitTurn } = await createContextFixture(t);
   const { tracker, sessionContext } = router.localAgents;
@@ -773,7 +829,7 @@ test('list and preflight leave projections intact and never substitute later evi
     assert.doesNotMatch(markdown, /LATER.ts/);
     await h.tool(owner, 'local_agent_brief', { action: 'list' });
     assert.equal(readFileSync(file, 'utf8'), markdown);
-    const source = { list: () => [later], getForSession: () => ({ snapshot: later, archived: false }),
+    const source = { listWorkingSet: () => [{ ...later, resultPendingTurn: 1 }], getForSession: () => ({ snapshot: later, archived: false }),
       turnResult: () => result, turnResultForSession: () => ({ result, archived: false }) };
     const bound = bindTurnDelegatedContext(session, source as never, sessionContext, { contextFromRuns: [{ runId }] });
     assert.deepEqual(bound.runs![0]!.changedFiles, changedFiles);
@@ -893,7 +949,7 @@ test('bound turn survives later edits and completion, excludes private files and
   const source = {
     getForSession: () => ({ snapshot: { ...snap, turns: 2 }, archived: false }),
     turnResultForSession: t.mock.fn((_session: string, _id: string, turn: number) => turn === 1 ? { result } : undefined),
-    list: () => [snap],
+    listWorkingSet: () => [{ ...snap, resultPendingTurn: 1 }],
     turnResult: () => assert.fail('directory re-read the attached run'),
   };
   store.writeBrief(session, 'spec.md', 'ORIGINAL_BRIEF');

@@ -668,6 +668,8 @@ export interface LocalAgentRunSnapshot {
   deliveryGroup?: string;
   verification?: { group: string; targetRef: string; head: string; tree: string; sources: string[]; sourceTurns?: number[]; repoId?: string; candidateCommit?: string };
   notifyCoordinator?: boolean;
+  /** Latest terminal result awaiting a coordinator response. Independent of UI reads and review. */
+  resultPendingTurn?: number;
   inspectsRunId?: string;
   /** A successor could have edited the tree after this run's last receipt. */
   returnedFromRunId?: string;
@@ -694,6 +696,26 @@ export interface LocalAgentTurnResultResponse {
 
 export function isLocalAgentRunLive(phase: LocalAgentRunPhase): boolean {
   return phase === 'selecting' || phase === 'reviewing' || phase === 'running';
+}
+
+export function isLocalAgentRunInWorkingSet(run: LocalAgentRunSnapshot): boolean {
+  if (run.sessionArchived) return false;
+  if (isLocalAgentRunLive(run.phase) || run.queuedPrompts?.length) return true;
+  const tree = run.worktree;
+  if (tree) {
+    if (tree.status === 'active' || pendingPublication(tree)) return true;
+    // Automatic cleanup of an empty checkout says nothing about the answer.
+    if (!isEmptyCleanedWorktree(tree)) return false;
+  }
+  if (run.pendingQuestion) return true;
+  if (run.phase !== 'killed' && run.resultPendingTurn === (run.turns ?? 1)) return true;
+  if (tree) return false;
+  // A failed delivery member may never have acquired its checkout. Direct
+  // workspace edits also still need review after the coordinator has replied.
+  if (run.deliveryGroup && !run.verification && run.phase !== 'completed') return true;
+  if (run.readOnly) return false;
+  return !!(run.evidence?.changedFiles?.length || run.evidence?.changedFilesTruncated) ||
+    (run.phase === 'completed' && (run.receipt?.acceptance === 'pending_review' || run.receipt?.acceptance === 'incomplete'));
 }
 
 export function isEmptyCleanedWorktree(worktree: LocalAgentWorktreeInfo): boolean {

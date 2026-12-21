@@ -165,6 +165,9 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.doesNotMatch(guidance, /host bash or pwsh|Never modify code|Shell commands are disabled in plan mode|local_agent_wait/);
   assert.match(guidance, /local_agent_delegate.*Parallelize independent tasks/);
   assert.match(guidance, /Do independent work first.*end your turn instead of polling.*completion and stall notices arrive automatically/);
+  assert.match(guidance, /Rely on background notifications.*Skip run queries.*Do not poll/);
+  assert.match(guidance, /local_agent_result by run_id or batch runs.*only the working set/);
+  assert.match(guidance, /include_history or include_archived only when explicitly asked/);
   assert.doesNotMatch(guidance, /\bscout\b/);
   assert.match(guidance, /Only prompt is required to delegate.*automatic routing/);
   const worktreeActions = ['pending', 'inspect', 'diff', 'file_diff', 'status', 'preflight', 'merge', 'discard'];
@@ -194,6 +197,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.match(disabledTextWithTools, /No local agents or task categories are enabled/);
   assert.match(disabledTextWithTools, /merge, or discard settled worktree runs/);
   assert.match(disabledTextWithTools, /end your turn instead of polling.*completion and stall notices arrive automatically/);
+  assert.match(disabledTextWithTools, /local_agent_result by run_id or batch runs.*only the working set/);
   assert.doesNotMatch(disabledTextWithTools, /host bash or pwsh|Never modify code|local_agent_wait/);
   // Once visibility refreshes with no retained runs, hidden worktree/result tools drop their guidance too.
   router.localAgents.refresh(owner, false);

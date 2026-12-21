@@ -165,6 +165,7 @@ for (const mode of ['clean','retain','ignored','edited','committed','incomplete'
     if (mode === 'clean') {
       assert.equal(restored.get(id)?.canResume,false);
       const rows = restored.list(f.owner.id);
+      assert.deepEqual(restored.listWorkingSet(f.owner.id), []);
       const batches = deliveryBatches(rows);
       assert.equal(batches.length,1);
       assert.equal(batches[0]?.removed,2);

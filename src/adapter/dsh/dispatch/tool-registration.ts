@@ -275,9 +275,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   host.registry.register(defineTool({
     name: LOCAL_AGENT_RESULT_TOOL,
-    description: 'Read-only local status/output inspection (makes zero file or system changes): read retained local agent turn results, live progress, or list this session’s runs (omit run_id and runs). Supports optional turn, batch runs, views (full/summary/content/tail), and pagination.',
+    description: 'Read-only. Rely on background notifications. Do not poll. Use run_id or batch runs for missing evidence. Empty arguments list only active or unresolved runs in this session. List history only on explicit request.',
     parameters: {
-      run_id: { type: 'string', description: 'Local run ID. Omit both run_id and runs to list runs in this session.' },
+      run_id: { type: 'string', description: 'Read a specific run, including archived or cold-stored results.' },
       turn: { type: 'integer', description: 'Optional positive turn number (defaults to the run’s latest turn).' },
       runs: {
         type: 'array',
@@ -297,13 +297,14 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       view: { type: 'string', enum: [...RESULT_VIEWS], description: 'Result view mode (default full). Use summary for metadata+preview, content for body-only, tail for the end of long output.' },
       offset: { type: 'integer', description: 'Pass nextOffset from the previous page for a long answer or run list.' },
       limit: { type: 'integer', description: 'Optional maximum characters to return in this page.' },
-      include_archived: { type: 'boolean', description: 'Include cold-archived runs when listing session runs (direct run_id lookups always check cold storage).' },
+      include_history: { type: 'boolean', description: 'List all retained runs except manually archived ones, including cold storage.' },
+      include_archived: { type: 'boolean', description: 'List all retained runs including manual archives and cold storage. Overrides include_history.' },
     },
     output: jsonOutput,
     isConcurrencySafe: () => true,
     presentCall: presentLocalAgentResultCall,
     presentResult: presentLocalAgentResultResult,
-    execute: async ({ run_id, turn, runs, view, offset, limit, include_archived }, exec) => {
+    execute: async ({ run_id, turn, runs, view, offset, limit, include_history, include_archived }, exec) => {
       const owner = requireRoot(exec.agent);
       const sessionId = String(owner.id);
       const budgetBytes = resultBudgetBytes(owner);
@@ -312,9 +313,17 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         throw new PreparationRefused('Specify either run_id or runs, not both.');
       }
 
-      // List mode: omit both run_id and runs to inspect all runs in this session.
       if (run_id === undefined && runs === undefined) {
-        const { hot, archived, archivedCount } = host.tracker.listSessionRuns(sessionId, include_archived === true);
+        // Only explicit history requests may enumerate the cold index. Storage tier
+        // and manual archive state are independent for both hot and cold records.
+        const includeArchived = include_archived === true;
+        const history = includeArchived || include_history === true
+          ? host.tracker.listSessionRuns(sessionId, true)
+          : undefined;
+        const hot = history
+          ? history.hot.filter(run => includeArchived || !run.sessionArchived)
+          : host.tracker.listWorkingSet(sessionId);
+        const cold = history?.archived.filter(row => includeArchived || !row.archived) ?? [];
         const activeCount = hot.filter(run => isLocalAgentRunLive(run.phase)).length;
         const rows: Record<string, unknown>[] = [
           ...hot.map(run => {
@@ -324,6 +333,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
               turn: run.turns ?? 1,
               phase: run.phase,
               live,
+              ...(run.sessionArchived && { archived: true, sessionArchived: true }),
               background: run.background,
               category: run.category,
               description: run.description,
@@ -340,12 +350,14 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
               ...(live ? { progress: localTurnProgress(run) } : (run.receipt ? { receipt: run.receipt } : {})),
             };
           }),
-          ...archived.map(row => ({
+          ...cold.map(row => ({
             runId: row.runId,
             turn: row.turns,
             phase: row.phase,
             live: false,
+            // Keep the legacy cold lookup flag separate from manual archiving.
             archived: true,
+            sessionArchived: row.archived,
             description: row.title,
             ...(row.agent ? { agent: row.agent } : {}),
             ...(row.model ? { model: row.model } : {}),
@@ -357,8 +369,8 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           mode: 'list',
           activeCount,
           maxConcurrent: host.driver.maxConcurrentPerSession,
-          totalRuns: hot.length,
-          archivedCount,
+          totalRuns: rows.length,
+          ...(includeArchived && { archivedCount: cold.length + hot.filter(run => run.sessionArchived).length }),
         };
         const listOverhead = Buffer.byteLength(JSON.stringify(listBase), 'utf8');
         const itemsBudget = Math.max(0, budgetBytes - listOverhead);
@@ -686,7 +698,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
 
   const statusTool = (coordinator = false) => defineTool({
     name: LOCAL_AGENT_STATUS_TOOL,
-    description: 'Read-only local inspection (zero workspace or system mutations): inspect local CLI agents, active session runs, routing categories, write policy, and (on demand) model catalogs.',
+    description: 'Read-only. Use only for routing or availability questions. Reports agents, working set counts, live runs, categories, write policy and optional models. Do not poll.',
     parameters: {
       refresh: { type: 'boolean', description: 'Bypass cache and re-probe.' },
       include_models: {
@@ -723,8 +735,8 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const activeCategories = registry.entries
         .filter(entry => !scenarioRule(routing.scenarioRoutes, entry.id)?.needsLocalTarget)
         .map(entry => entry.id);
-      const sessionHot = host.tracker.list(String(agent.id));
-      const activeRuns = sessionHot
+      const workingSet = host.tracker.listWorkingSet(String(agent.id));
+      const activeRuns = workingSet
         .filter(run => isLocalAgentRunLive(run.phase))
         .map(run => ({
           runId: run.runId,
@@ -737,7 +749,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const sessionRuns = {
         activeCount: activeRuns.length,
         maxConcurrent: host.driver.maxConcurrentPerSession,
-        totalCount: sessionHot.length,
+        totalCount: workingSet.length,
         active: activeRuns,
       };
       const { writePolicy } = localCfg;

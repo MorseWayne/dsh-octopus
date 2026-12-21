@@ -388,7 +388,7 @@ test('reconcile handles missing worktree directories cleanly across branch state
   assert.equal(tracker.get(noRepoId)?.worktree?.status, 'discarded');
 });
 
-test('zero-change runs without a selected agent auto-clean asynchronously and prune evicts only safe worktrees', async t => {
+test('zero-change runs auto-clean and cache pressure preserves owned worktrees until reconciliation', async t => {
   const { repo, stateDir, baseDir } = makeFixture(t);
   const tools = makeTools(stateDir);
   const { tracker } = tools;
@@ -411,7 +411,7 @@ test('zero-change runs without a selected agent auto-clean asynchronously and pr
   assert.equal(existsSync(emptyFailed.path), false);
   assert.equal(branchExists(repo, emptyFailed.branch), false);
 
-  // Test tracker eviction hook when capacity (>40) is exceeded.
+  // Cache pressure must not remove a checkout that still needs review.
   const evictedEmpty = await createLocalAgentWorktree(repo, 'evict-empty', baseDir);
   const evictedDirty = await createLocalAgentWorktree(repo, 'evict-dirty', baseDir);
   writeFileSync(join(evictedDirty.path, 'unsaved.ts'), 'export const keep = 1;\n', 'utf8');
@@ -433,8 +433,10 @@ test('zero-change runs without a selected agent auto-clean asynchronously and pr
     const id = tracker.start({ ...baseRunInput, description: `filler-${i}` });
     tracker.finish(id, { phase: 'completed' });
   }
-  assert.equal(tracker.get(evictedEmptyId), undefined);
-  assert.equal(tracker.get(evictedDirtyId), undefined);
+  const pending = () => tracker.listWorkingSet(baseRunInput.sessionId).map(run => run.runId).sort();
+  assert.deepEqual(pending(), [evictedEmptyId, evictedDirtyId].sort());
+  await tools.reconcileSingleRun(evictedEmptyId, { autoClean: true });
+  assert.deepEqual(pending(), [evictedDirtyId]);
 
   await waitFor(() => !existsSync(evictedEmpty.path) && !branchExists(repo, evictedEmpty.branch));
   assert.equal(branchExists(repo, evictedEmpty.branch), false);

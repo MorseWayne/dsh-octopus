@@ -322,7 +322,8 @@ export function presentLocalAgentCancelResult(_args: unknown, result: ToolResult
   if (Array.isArray(data.results)) {
     const rows = data.results as Record<string, unknown>[];
     const lines = rows.map(row => `- \`${String(row.runId ?? '')}\`: ${String(row.status ?? '')}`);
-    return { card: 'generic', title: `Stopped ${rows.length} local agents`, content: [{ type: 'text', text: lines.join('\n') }] };
+    const requested = rows.filter(row => row.status === 'requested').length;
+    return { card: 'generic', title: `Stop requested for ${requested}/${rows.length} local agents`, content: [{ type: 'text', text: lines.join('\n') }] };
   }
   const runId = typeof data.runId === 'string' ? data.runId : '';
   const status = typeof data.status === 'string' ? data.status : '';
@@ -358,7 +359,7 @@ export function presentLocalAgentWorktreeResult(_args: unknown, result: ToolResu
   if (typeof data.error === 'string') lines.push(`- **Error:** \`${data.error}\``);
   return {
     card: 'generic',
-    title: `Worktree review · ${action}`,
+    title: `Worktree review · ${action}${data.confirmationRequired ? ' · confirmation required' : data.ok === false ? ' · failed' : ''}`,
     content: [{ type: 'text', text: lines.join('\n') }],
   };
 }

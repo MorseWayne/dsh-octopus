@@ -25,6 +25,19 @@ test('groups sessions and directs, uses live titles and fallback paths, orders b
   assert.equal(groupWorkbenchRuns([run('prefixed', { sessionId: 'session-1b2ad232-32b9', cwd: '/home/dsh-octopus' })], undefined, { locale: 'zh' })[0]!.title, 'dsh-octopus · 1b2ad2');
 });
 
+test('settled cleanup excludes working-set and archived tasks even in a mixed group', () => {
+  const [group] = groupWorkbenchRuns([
+    run('settled'),
+    run('new-result', { turns: 2, resultPendingTurn: 2 }),
+    run('question', { pendingQuestion: { question: 'Proceed?', source: 'ask_coordinator', askedAt: 2 } }),
+    run('queued', { queuedPrompts: [{ id: 'q', prompt: 'Continue', createdAt: 2 }] }),
+    run('archived', { sessionArchived: true }),
+    run('archived-live', { sessionArchived: true, phase: 'running' }),
+    run('archived-tree', { sessionArchived: true, worktree: wt }),
+  ]);
+  assert.deepEqual(group!.settledDeletableIds, ['settled']);
+});
+
 test('search finds task fields and parent title without mutating runs', () => {
   const a = run('a', { sessionId: 's', agentLabel: 'Codex', model: 'Model-X', worktree: wt });
   const b = run('b', { sessionId: 's', description: 'Another' });

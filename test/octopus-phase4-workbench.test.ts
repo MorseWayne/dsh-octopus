@@ -526,6 +526,9 @@ test('shipped client registers native slots, navigates the global layout and ret
     const cleanup: Array<() => void> = [];
     const requests: Array<{ url: string; body: unknown }> = [];
     let submit: (event: unknown) => Promise<void>;
+    let selectedDetail: string | undefined;
+    let openTask: () => void;
+    let showCurrent: () => void;
     let taskForm: React.ComponentType<any>;
     let taskFormProps: Record<string, unknown>;
     let copy: Record<string, string> = {};
@@ -588,6 +591,9 @@ test('shipped client registers native slots, navigates the global layout and ret
         assert.equal(key, undefined, 'snapshot changes must not remount the dock disclosure');
         assert.equal(props.open, undefined, 'the browser owns the user’s open or closed choice');
       }
+      if (props?.workbench && props.runId) selectedDetail = props.runId;
+      if (type === 'button' && props.className === 'oct-run-main') openTask = props.onClick;
+      if (type === 'button' && props.title === 'Current') showCurrent = props.onClick;
       if (type === 'form') submit = props.onSubmit;
       if (typeof type === 'function' && props?.simulator && props?.config && props?.agents) { taskForm = type as React.ComponentType<any>; taskFormProps = props; }
       if (type === 'button' && typeof props.children === 'string') buttons.set(props.children, props.onClick);
@@ -657,6 +663,10 @@ test('shipped client registers native slots, navigates the global layout and ret
       t: (key: string, params?: Record<string, string | number>) =>
         (dict[key] ?? key).replace(/\{(\w+)\}/g, (match, name) => String(params?.[name] ?? match)),
     }));
+    const activity = slots.get('conversation.session.panel.section/local-agent-review')!;
+    const renderReview = () => renderToStaticMarkup(React.createElement(activity, { sessionId, t }));
+    const badge = slots.get('conversation.session.panel.section.actions/local-agents')!;
+    const renderBadge = () => renderToStaticMarkup(React.createElement(badge, { sessionId, t })).split('</style>').pop()!;
     const dockHeader = (html: string) => {
       const header = html.match(/<details class="wt-task-panel wt-dock-panel"><summary>(.*?)<\/summary><div class="wt-tray">/);
       assert.ok(header, 'the dock starts closed with its summary outside the scrolling tray');
@@ -692,17 +702,72 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.match(dockHeader(renderDock(zh)), />任务与交付<.*>1 项待处理</);
       assert.match(single, /<div\b[^>]*class="wt-task wt-task-single"[^>]*\bdata-run-id="first"/);
       await publish({ ...run, worktree: { ...run.worktree, status: 'merged' } });
-      const history = renderDock();
-      assert.match(history, /Merge history/);
-      assert.doesNotMatch(dockHeader(history), /wt-dock-status/);
+      assert.equal(renderDock(), '');
+      assert.match(renderReview(), /Merge history/);
+      assert.equal(activityList.getSnapshot().length, 0);
+      assert.equal(renderBadge(), '');
+      await publish({ ...run, worktree: { ...run.worktree, status: 'merged', agentMerge: {
+        status: 'merged', stage: 'syncing_checkout', plannedCommit: 'a'.repeat(40),
+      } } });
+      assert.match(dockHeader(renderDock()), />1 pending</);
+      assert.match(renderDock(), /data-pending="true"/);
+
+      if (hasLayout) await context.test('only current tasks surface by default and UI reads leave coordinator results pending', async () => {
+        const main = slots.get('main/octopus')!;
+        const renderTasks = () => {
+          selectedDetail = undefined;
+          return renderToStaticMarkup(React.createElement(main, { t }));
+        };
+        const answer = { ...run, worktree: undefined, receipt: undefined, runId: 'answer', description: 'Review answer',
+          routeDecision: { source: 'coordinator' } };
+        const archived = { ...live, runId: 'hidden', description: 'Archived task', sessionArchived: true };
+        const history = { ...answer, runId: 'old', description: 'Past answer' };
+        await publish({ ...answer, phase: 'running' });
+        await publish(history, archived, { ...answer, resultPendingTurn: 1 });
+        const row = activityList.getSnapshot()[0];
+        assert.equal(activityList.getSnapshot().length, 1);
+        assert.match(row.text, /New/);
+        assert.match(renderBadge(), /unread/);
+        row.action.onClick();
+        assert.equal(activityList.getSnapshot()[0].text, answer.description);
+        assert.doesNotMatch(renderBadge(), /unread/);
+        assert.match(renderBadge(), /done/);
+        const current = renderTasks();
+        assert.match(current, /aria-pressed="true">Current/);
+        assert.match(current, />Review answer</);
+        assert.doesNotMatch(current, /Past answer|Archived task/);
+        assert.equal(selectedDetail, answer.runId);
+        const direct = { ...answer, runId: 'direct', description: 'Direct answer', routeDecision: { source: 'workbench' } };
+        await publish({ ...direct, phase: 'running' }, { ...answer, phase: 'running', turns: 2 });
+        await publish(direct, { ...answer, turns: 2, finishedAt: 2 }, archived, history);
+        assert.equal(activityList.getSnapshot().length, 0);
+        assert.equal(renderBadge(), '');
+        const empty = renderTasks();
+        assert.match(empty, /No current tasks. Select All/);
+        assert.match(empty, /aria-label="Unread workbench results"/);
+        assert.doesNotMatch(empty, />Direct answer<|>Review answer<|Past answer|Archived task/);
+        assert.equal(selectedDetail, undefined);
+        await publish({ ...answer, turns: 2, finishedAt: 2 });
+        assert.doesNotMatch(renderTasks(), /Unread workbench results/);
+
+        await publish({ ...direct, phase: 'running' });
+        assert.match(renderTasks(), />Direct answer</);
+        openTask!();
+        assert.equal(panels.pop(), 'octopus');
+        await publish(direct);
+        assert.doesNotMatch(renderTasks(), />Direct answer</);
+        assert.equal(selectedDetail, direct.runId, 'a direct result stays open after leaving the task rail');
+        showCurrent!();
+        renderTasks();
+        assert.equal(selectedDetail, undefined);
+      });
       const grouped = { ...live, deliveryGroup: 'Release' };
       await publish(grouped);
       assert.doesNotMatch(dockHeader(renderDock()), /wt-dock-status/);
       await publish(grouped, { ...run, deliveryGroup: 'Release', phase: 'failed' });
       assert.match(dockHeader(renderDock()), />1 pending</);
       await publish(run, foreignRun);
-      const activity = slots.get('conversation.session.panel.section/local-agent-review')!;
-      const sidebar = renderToStaticMarkup(React.createElement(activity, { sessionId, t }));
+      const sidebar = renderReview();
       assert.doesNotMatch(sidebar, /Foreign leak/);
       assert.doesNotMatch(sidebar, /<details class="wt-task-panel wt-dock-panel"/);
       assert.match(sidebar, /<details class="wt-task-panel" open=""/);
@@ -733,10 +798,11 @@ test('shipped client registers native slots, navigates the global layout and ret
       if (hasLayout) await context.test('only recorded merge times appear in dock history, even after cleanup', async () => {
         const merged = { ...run, startedAt: today(10, 0), finishedAt: today(10, 5), updatedAt: today(12, 0),
           worktree: { ...run.worktree, status: 'merged', mergedAt: today(11, 0), directoryRemovedAt: today(11, 45) } };
-        await publish(merged);
+        const pending = { ...run, runId: 'pending', finishedAt: undefined };
+        await publish(pending, merged);
         assert.deepEqual(times(renderDock()), ['Started 10:00', 'Ended 10:05', 'Merged 11:00']);
         for (const fields of [{ mergedAt: undefined }, { acknowledgedWithoutProof: true }]) {
-          await publish({ ...merged, worktree: { ...merged.worktree, ...fields } });
+          await publish(pending, { ...merged, worktree: { ...merged.worktree, ...fields } });
           assert.deepEqual(times(renderDock()), ['Started 10:00', 'Ended 10:05']);
         }
         const commit = 'c'.repeat(40);
@@ -749,13 +815,16 @@ test('shipped client registers native slots, navigates the global layout and ret
           },
         } });
         await publish(member('a', today(11, 1)), member('b', today(11, 2)));
+        assert.equal(renderDock(), '');
+        assert.match(renderReview(), /data-batch-id="batch"/);
+        await publish(pending, member('a', today(11, 1)), member('b', today(11, 2)));
         const batch = renderDock();
         assert.match(batch, /data-batch-id="batch"/);
         const tasks = ['Started 10:00', 'Ended 10:05', 'Started 10:00', 'Ended 10:05'];
         assert.deepEqual(times(batch), ['Merged 11:02', ...tasks]);
-        await publish(member('a'), member('b', today(11, 1)));
+        await publish(pending, member('a'), member('b', today(11, 1)));
         assert.deepEqual(times(renderDock()), ['Merged 11:01', ...tasks]);
-        await publish(member('a'), member('b', 0));
+        await publish(pending, member('a'), member('b', 0));
         assert.deepEqual(times(renderDock()), tasks);
         await publish(run, { ...merged, runId: 'legacy' }, member('a', today(11, 1)), member('b', today(11, 2)));
         assert.deepEqual(times(renderToStaticMarkup(React.createElement(activity, { sessionId, t }))), []);
@@ -778,7 +847,8 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.match(renderDelegate(), />Pending merge</);
       for (const [via, expected] of [['external', 'Merged externally'], ['agent', 'Merged by assistant'], ['ui', 'Merged']]) {
         await publish({ ...run, worktree: { ...run.worktree, status: 'merged', mergedVia: via } });
-        assert.match(renderDock(), /Merge history/);
+        assert.equal(renderDock(), '');
+        assert.match(renderReview(), /Merge history/);
         assert.match(renderDelegate(), new RegExp(expected));
       }
     } finally {

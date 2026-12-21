@@ -52,6 +52,11 @@ export { Config } from './config.ts';
 export const name = 'octopus';
 export const inject = ['agents', 'tools', 'llm'];
 
+const RESULT_GUIDANCE =
+  'Rely on background notifications. Skip run queries when nothing needs attention. Do not poll. ' +
+  'For missing evidence use local_agent_result by run_id or batch runs. Empty arguments list only the working set (active or unresolved runs). ' +
+  'Use include_history or include_archived only when explicitly asked to revisit history.';
+
 function agyHealthFingerprint(status: StatusSnapshot): string {
   return JSON.stringify({
     enabled: status.enabled,
@@ -369,7 +374,7 @@ export class OctopusRouter {
               lines.push(COORDINATOR_ASYNC_GUIDANCE);
             }
             if (visibleTools?.has('local_agent_result')) {
-              lines.push('Use background notifications and local_agent_result (by run_id, batch runs, or empty args to list session runs) to inspect retained runs.');
+              lines.push(RESULT_GUIDANCE);
             }
             if (visibleTools?.has('local_agent_cancel')) {
               lines.push('Use local_agent_cancel to stop specific active run(s).');
@@ -400,13 +405,13 @@ export class OctopusRouter {
             lines.push(COORDINATOR_ASYNC_GUIDANCE);
           }
           if (visibleTools?.has('local_agent_result')) {
-            lines.push('Use background notifications and local_agent_result (by run_id, batch runs, or empty args to list session runs) for evidence.');
+            lines.push(RESULT_GUIDANCE);
           }
           if (visibleTools?.has('local_agent_cancel')) {
             lines.push('Use local_agent_cancel to stop specific active run(s).');
           }
           if (visibleTools?.has('local_agent_status')) {
-            lines.push('Use local_agent_status for routing or availability questions. Avoid polling.');
+            lines.push('Use local_agent_status only for routing or availability questions.');
           }
           lines.push(categories);
           if (active.length < registry.entries.length) {
@@ -422,7 +427,7 @@ export class OctopusRouter {
               (broad
                 ? 'For new delegations provide prompt and cwd. Choose a verified physical subproject under the session directory. Do not use the whole home directory. '
                 : 'Only prompt is required to delegate in a project. ') +
-              'Omit agent, model, effort, and constraints for automatic routing. Pass agent or model only when the user names one. Resume via resume_run_id. Do not poll.',
+              'Omit agent, model, effort, and constraints for automatic routing. Pass agent or model only when the user names one. Resume via resume_run_id.',
             );
           }
           return lines.join('\n');

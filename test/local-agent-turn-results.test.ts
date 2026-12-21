@@ -125,13 +125,14 @@ test('interrupted resumes reconcile once without ever attributing an old answer 
 
 test('a committed turn survives a crash between the result and index renames', t => {
   const { tracker, storagePath } = fixture(t);
-  const runId = tracker.start(task);
+  const runId = tracker.start({ ...task, notifyCoordinator: true });
   const inFlightShard = readFileSync(runDetailPath(storagePath, runId));
   tracker.finish(runId, { phase: 'completed', response: 'already committed' }, 1);
   writeFileSync(runDetailPath(storagePath, runId), inFlightShard);
   for (let i = 0; i < 2; i++) {
     const restored = new LocalAgentRunTracker({ storagePath });
     assert.equal(restored.get(runId)?.phase, 'completed');
+    assert.equal(restored.listWorkingSet(task.sessionId)[0]?.resultPendingTurn, 1);
     assert.equal(restored.turnResult(runId, 1)?.response, 'already committed');
   }
 });

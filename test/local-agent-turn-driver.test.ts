@@ -16,6 +16,8 @@ test('route one attributed background result to a live owner without turning it 
     const record = (mode: string, message: UserMessage) => {
       notices.push(mode);
       assert.equal(message.source.kind, 'octopus-local-result');
+      assert.equal(message.source.terminalResult, true);
+      assert.equal(tracker.get(runId)?.resultPendingTurn, 1);
       assert.equal(tracker.turnResult(runId, 1)?.response, 'answer', 'result is available before notification');
       assert.deepEqual(JSON.parse((message.content[0] as {text: string}).text), { type: 'result', runId, turn: 1, status: 'completed', receipt: { source: 'worker', delivery: 'answer', acceptance: 'not_requested', sideEffects: 'unknown' }, body: 'answer' });
     };
@@ -105,6 +107,7 @@ test('waitOrDetach promotes slow foreground turns without cancelling when the fo
   assert.equal(notices.length, 1);
   assert.equal(notices[0]?.type, 'result');
   assert.equal(notices[0]?.body, 'done after detach');
+  assert.equal(tracker.get(runId)?.resultPendingTurn, 1);
   await driver.dispose();
 });
 
@@ -112,11 +115,17 @@ test('stall watchdog emits non-destructive waiting/tool-quiet notices once per s
   const tracker = new LocalAgentRunTracker();
   const runId = tracker.start({ sessionId: 'lead', category: 'code-review', description: 'stall test', background: true, readOnly: true });
   const notices: Record<string, unknown>[] = [];
+  const record = (m: UserMessage) => {
+    const payload = JSON.parse((m.content[0] as { text: string }).text);
+    assert.equal(m.source.kind, 'octopus-local-result');
+    assert.equal(m.source.terminalResult, payload.type === 'result' ? true : undefined);
+    notices.push(payload);
+  };
   const owner = {
     id: 'lead',
     status: 'idle',
-    followup: (m: UserMessage) => notices.push(JSON.parse((m.content[0] as { text: string }).text)),
-    inject: (m: UserMessage) => notices.push(JSON.parse((m.content[0] as { text: string }).text)),
+    followup: record,
+    inject: record,
   } as unknown as Agent;
   const driver = new LocalAgentTurnDriver(
     tracker,
@@ -185,6 +194,7 @@ test('direct foreground cap measures serialized JSON payload including metadata 
   }));
 
   assert.ok(Buffer.byteLength(JSON.stringify(out), 'utf8') <= DIRECT_RESULT_PAGE_BYTES);
+  assert.deepEqual(tracker.listWorkingSet('lead'), []);
   assert.equal(out.agent, 'codex');
   assert.equal(out.agentLabel, 'Codex');
   assert.equal(out.model, 'gpt-5.4');

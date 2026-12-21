@@ -126,15 +126,15 @@ async function fixture(t: TestContext, opts: { coordinator?: boolean; isAgy?: bo
 test('local_agent_result supports optional turn, list mode, batch mode, views, rich live progress, and cold-storage lookup', async t => {
   const { h, router, owner, other, gates, waitTurn } = await fixture(t);
 
-  // 1) Create two settled runs and one live run.
+  // 1) Create a multi-turn foreground run and a live run.
   const r1 = await h.tool<{ runId: string; turn: number }>(owner, 'local_agent_delegate', {
-    category: 'code-review', description: 'first task', prompt: 'alpha', worktree: false,
+    category: 'code-review', description: 'first task', prompt: 'alpha', worktree: false, run_in_background: false,
   });
   await waitTurn(r1.runId, 1);
 
   // Resume r1 WITHOUT passing category or description (optional on resume_run_id!).
   const r1t2 = await h.tool<{ runId: string; turn: number }>(owner, 'local_agent_delegate', {
-    resume_run_id: r1.runId, prompt: 'alpha-turn-2 ' + 'X'.repeat(2500),
+    resume_run_id: r1.runId, prompt: 'alpha-turn-2 ' + 'X'.repeat(2500), run_in_background: false,
   });
   assert.equal(r1t2.turn, 2);
   await waitTurn(r1.runId, 2);
@@ -185,14 +185,16 @@ test('local_agent_result supports optional turn, list mode, batch mode, views, r
   assert.equal(typeof liveRes.progress.startedAt, 'number');
   assert.doesNotMatch(JSON.stringify(liveRes), /SECRET_DETAIL/);
 
-  // 5) List mode (omit run_id and runs).
+  // 5) A delivered foreground answer remains available only on explicit lookup.
+  const history = t.mock.method(router.localAgents.tracker, 'listSessionRuns');
   const listRes = await h.tool<{ mode: string; activeCount: number; maxConcurrent: number; items: { runId: string }[] }>(
     owner, 'local_agent_result', {},
   );
   assert.equal(listRes.mode, 'list');
   assert.equal(listRes.activeCount, 1);
   assert.equal(listRes.maxConcurrent, 4);
-  assert.equal(listRes.items.some(item => item.runId === r1.runId), true);
+  assert.equal(listRes.items.some(item => item.runId === r1.runId), false);
+  assert.equal('archivedCount' in listRes, false);
   assert.equal(listRes.items.some(item => item.runId === rLive.runId), true);
   assert.equal(listRes.items.some(item => item.runId === rForeign.runId), false);
 
@@ -211,9 +213,15 @@ test('local_agent_result supports optional turn, list mode, batch mode, views, r
   assert.equal(batch.results[2]?.ok, false);
   assert.match(String(batch.results[2]?.error), /not found in this session/);
 
+  assert.equal(history.mock.callCount(), 0);
+  const retained = await h.tool<typeof listRes>(owner, 'local_agent_result', { include_history: true });
+  assert.equal(retained.activeCount, 1);
+  assert.deepEqual(retained.items.map(item => item.runId), [rLive.runId, r1.runId]);
+  assert.equal(history.mock.callCount(), 1);
+
   // 7) Cold-storage read-only lookup: evict r1 past the 40-run hot cache and verify local_agent_result still reads it!
   for (let i = 0; i < 42; i++) {
-    const id = router.localAgents.tracker.start({ sessionId: owner.id, category: 'code-review', description: `fill-${i}`, background: true, readOnly: true });
+    const id = router.localAgents.tracker.start({ sessionId: owner.id, category: 'code-review', description: `fill-${i}`, background: false, readOnly: true });
     router.localAgents.tracker.finish(id, { phase: 'completed', response: `fill-body-${i}` });
   }
   router.localAgents.tracker.flushToDisk();
@@ -223,14 +231,106 @@ test('local_agent_result supports optional turn, list mode, batch mode, views, r
   assert.match(String(coldRead.response), /^reply\(1\):[\s\S]*\balpha$/);
   assert.equal(router.localAgents.tracker.get(r1.runId, false), undefined, 'cold read must NOT mutate hot cache');
 
+  const coldHistory = await h.tool<typeof listRes>(owner, 'local_agent_result', { include_history: true });
+  assert.ok(coldHistory.items.some(item => item.runId === r1.runId));
+  assert.ok(coldHistory.items.every(item => item.runId !== rForeign.runId));
   const listWithArchived = await h.tool<{ archivedCount: number; items: { runId: string; archived?: boolean }[] }>(
     owner, 'local_agent_result', { include_archived: true },
   );
   assert.ok(listWithArchived.archivedCount >= 1);
   assert.equal(listWithArchived.items.some(item => item.runId === r1.runId && item.archived === true), true);
 
+  assert.equal(router.localAgents.tracker.get(r1.runId, false), undefined);
   gates.get('live1')!.resolve('live-done');
   await waitTurn(rLive.runId, 1);
+});
+
+test('working set is quiet without pending work and explicit history pages respect archives and session ownership', async t => {
+  const { h, router, owner, other } = await fixture(t, { coordinator: true, isAgy: true });
+  const { tracker } = router.localAgents;
+  const start = (description: string, sessionId = owner.id) => tracker.start({
+    sessionId, category: 'code-review', description, background: false, readOnly: true,
+  });
+  const archive = (id: string) => tracker.editSession(id, 1, async () => ({ archived: true, result: undefined }));
+  const cold = start('cold archive');
+  tracker.finish(cold, { phase: 'completed', response: 'old answer' });
+  await archive(cold);
+  const retained = new Set<string>();
+  for (let i = 0; i < 42; i++) {
+    const id = start(`review-${i}-` + '进度'.repeat(80));
+    tracker.updateMeta(id, { agent: 'codex', threadId: 'thread-' + i });
+    tracker.finish(id, { phase: 'completed', response: 'done' });
+    retained.add(id);
+  }
+  const hot = start('hot archive');
+  tracker.finish(hot, { phase: 'completed', response: 'recent answer' });
+  await archive(hot);
+  tracker.flushToDisk();
+  assert.equal(tracker.get(cold, false), undefined);
+  assert.ok(tracker.get(hot, false)?.sessionArchived);
+  const foreign = start('foreign', other.id);
+  const history = t.mock.method(tracker, 'listSessionRuns');
+  type Page = {
+    items: { runId: string; archived?: boolean; sessionArchived?: boolean }[];
+    activeCount: number; totalRuns: number; totalItems: number; hasMore: boolean; nextOffset?: number;
+  };
+  const list = (args: Record<string, unknown> = {}) => h.tool<Page>(owner, 'local_agent_result', args);
+  const empty = await list();
+  assert.equal(empty.totalRuns, 0);
+  assert.equal(empty.totalItems, 0);
+  assert.deepEqual(empty.items, []);
+  assert.equal('archivedCount' in empty, false);
+  await assert.rejects(list({ offset: 1 }), /Invalid item offset/);
+  const question = start('awaiting reply');
+  tracker.finish(question, { phase: 'completed', response: 'question',
+    pendingQuestion: { question: 'Which branch?', askedAt: Date.now(), source: 'ask_coordinator' } });
+  const live = start('live');
+  const pending = await list({ include_archived: false, include_history: false });
+  assert.equal(pending.totalRuns, 2);
+  assert.equal(pending.activeCount, 1);
+  assert.deepEqual(pending.items.map(row => row.runId), [live, question]);
+  const status = await h.tool<{ sessionRuns: { totalCount: number; activeCount: number } }>(owner, 'local_agent_status', {});
+  assert.equal(status.sessionRuns.totalCount, 2);
+  assert.equal(status.sessionRuns.activeCount, 1);
+  const batch = await h.tool<{ results: { archived?: boolean; response?: string }[] }>(owner, 'local_agent_result', {
+    runs: [{ run_id: hot }, { run_id: cold }],
+  });
+  assert.deepEqual(batch.results.map(row => [row.archived, row.response]), [[true, 'recent answer'], [true, 'old answer']]);
+  await assert.rejects(h.tool(other, 'local_agent_result', { run_id: cold }), /not found in this session/);
+  assert.equal(history.mock.callCount(), 0);
+  retained.add(question);
+  retained.add(live);
+  for (const include_archived of [false, true]) {
+    const expected = new Set(retained);
+    if (include_archived) { expected.add(hot); expected.add(cold); }
+    const seen = new Set<string>();
+    let offset = 0;
+    do {
+      const page = await list({ include_history: true, include_archived, offset });
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= AGY_RESULT_PAGE_BYTES);
+      assert.equal(page.totalRuns, expected.size);
+      assert.equal(page.totalItems, expected.size);
+      assert.equal(page.activeCount, 1);
+      if (offset === 0) assert.ok(page.hasMore);
+      for (const row of page.items) {
+        assert.ok(!seen.has(row.runId));
+        seen.add(row.runId);
+        if (row.runId === hot || row.runId === cold) {
+          assert.equal(row.archived, true);
+          assert.equal(row.sessionArchived, true);
+        } else if (row.archived) {
+          assert.equal(row.sessionArchived, false, 'cold storage alone is not a manual archive');
+        } else assert.ok(!row.sessionArchived);
+      }
+      if (!page.hasMore) break;
+      assert.ok(page.nextOffset && page.nextOffset > offset);
+      offset = page.nextOffset;
+    } while (offset < expected.size);
+    assert.deepEqual(seen, expected);
+  }
+  assert.equal(tracker.get(cold, false), undefined);
+  assert.ok(tracker.get(hot, false)?.sessionArchived);
+  for (const id of [live, foreign]) tracker.finish(id, { phase: 'killed' });
 });
 
 test('local_agent_delegate supports delivery steer/queue on active runs with automatic completion notices and rejects retired fields', async t => {
