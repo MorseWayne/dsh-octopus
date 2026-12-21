@@ -1,4 +1,4 @@
-import type { AgentAccountStatus, LocalAgentStatus } from '../core/local-agents.ts';
+import { availableModelEfforts, type AgentAccountStatus, type LocalAgentStatus } from '../core/local-agents.ts';
 import type { ScenarioRouteRule } from '../core/scenario-routing.ts';
 
 export function isNamed(account: AgentAccountStatus) {
@@ -24,13 +24,17 @@ export function displayAccount(accountId: string, accounts: readonly AgentAccoun
 
 export function namedOptions(status: LocalAgentStatus, zh: boolean, modelId?: string) {
   if (!status.enabled || !status.available) return [];
+  const model = modelId ? status.models.find(m => m.id === modelId) : undefined;
+  if (modelId && !model) return [];
   const rows = status.accounts?.filter(account => {
     if (!isNamed(account)) return false;
     if (account.signedIn !== true && !(account.explicitOnly && account.signedIn === undefined)) return false;
     if ((account.quotaState ?? account.quota?.status) === 'exhausted' && status.manifest?.quotaGranularity !== 'model-group') return false;
-    if (!modelId) return true;
-    return status.models.some(m => m.id === modelId) && !account.unsupportedModels?.includes(modelId) &&
-      (!account.modelsComplete || account.models?.includes(modelId));
+    if (!model) return true;
+    if (status.manifest?.quotaGranularity === 'model-group') {
+      return availableModelEfforts(status, model, account.accountId) !== undefined;
+    }
+    return !account.unsupportedModels?.includes(model.id) && (!account.modelsComplete || account.models?.includes(model.id));
   }) ?? [];
   const labels = rows.map(row => displayAccount(row.accountId, rows, zh ? '账号' : 'Account'));
   return rows.map((row, index) => {

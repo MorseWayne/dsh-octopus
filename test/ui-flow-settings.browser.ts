@@ -568,6 +568,12 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
       page.querySelector<HTMLElement>('[data-account-toggle=agy][aria-expanded=false]')?.click();
     }
     await until(() => page.querySelector('.oct-ds-segmented'), 'AGY console sections');
+    if (!page.matches('[role=dialog]')) {
+      await until(() => renderedText(page).includes('有可用更新'), 'AGY version comparison');
+      check(renderedText(page).includes('当前 1.9.0') && renderedText(page).includes('官方最新 1.10.0'), 'Show both CLI versions');
+      button('检查版本', page).click();
+      await until(() => renderedText(page).includes('已是最新版'), 'Manual CLI version check');
+    }
     button('桥接与引擎', page).click();
     await until(() => page.querySelector('form.oct-ds-root input[type=checkbox]'), 'Bridge settings');
     check(bridge(page).checked && renderedText(page).includes('担任总控必需'), 'Bridge state and scope');
@@ -680,6 +686,12 @@ export async function run(scenario: string) {
       if (accountResponse) return accountResponse;
       if (String(url).endsWith('/plugins/agy-acp/status') && !init?.method) {
         return layout ? Response.json(agy.snapshot) : Response.json({}, { status: 503 });
+      }
+      if (String(url).endsWith('/plugins/agy-acp/env/versions') && init?.method === 'POST') {
+        const { force } = JSON.parse(String(init.body));
+        return Response.json({ ok: true, versions: {
+          current: force ? '1.10.0' : '1.9.0', latest: '1.10.0', state: force ? 'current' : 'update', checkedAt: Date.now(),
+        } });
       }
       if (scenario === 'guard' && String(url).endsWith('/plugins/agy-acp/config') && init?.method === 'POST') {
         agy.writes.push(JSON.parse(String(init.body)));

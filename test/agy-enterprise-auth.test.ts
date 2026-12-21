@@ -285,6 +285,10 @@ test('menu merges selectors and effort evidence by ID without promoting variants
   assert.deepEqual(pool.getAccountCatalogSnapshot('personal')?.advertisedEfforts?.other, ['max'])
   provider.setModelRouting({ models: { base: { accountId: 'work', fallback: 'strict' } } })
   assert.deepEqual(pool.getStatus().models.find(m => m.value === 'base'), { value: 'base', name: 'base', efforts: ['medium', 'max'], nativeEffort: 'max' })
+  // A real base-high selector is independent, but a compatibility alias cannot bypass the base pin.
+  assert.ok(pool.getStatus().models.some(m => m.value === 'base-high'))
+  publish('work', 'max', ['other-low'])
+  assert.ok(!(await pool.readModelMenu()).some(m => m.value === 'base-high'))
   provider.reportFailure('work', 'base', new Error('429 RESOURCE_EXHAUSTED'))
   assert.deepEqual(pool.getStatus().models.map(m => m.value), ['other'])
 })

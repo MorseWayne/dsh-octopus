@@ -465,6 +465,10 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
   }
 
   isAccountEligible(accountId: string, model?: string): boolean {
+    // A named delegation can outlive its discovery snapshot. Recheck hard pins
+    // here as well as in acquire(); preferences never restrict eligibility.
+    const route = model === undefined ? undefined : resolveModelAccountRoute(this.modelRouting, model)?.rule
+    if (route?.fallback === 'strict' && route.accountId !== accountId) return false
     const family = model === undefined ? undefined : classifyModelFamily(model)
     return !this.accountBlock(this.accounts.get(accountId), family, this.now())
   }

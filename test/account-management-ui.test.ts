@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { deriveExecutorDiagnostics } from '../src/core/executor-diagnostics.ts';
+import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
 import { createDefaultLocalAgentsConfig, type LocalAgentStatus } from '../src/core/local-agents.ts';
 import {
   AccountRequestError, accountURL, codexActiveLogin, codexCompleteCallback,
@@ -147,6 +148,20 @@ test('explicit-only keys can be named without asserting login, implicit IDs and 
   const multi = deriveExecutorDiagnostics({ id: 'codex', status: mixed, savedConfig: cfg });
   assert.equal(multi.accountMode, 'multi-account');
   assert.equal(multi.accountSummary.quotaStatus, 'unknown');
+});
+
+test('AGY account picker only offers accounts usable for the selected model in the union', () => {
+  const agy: LocalAgentStatus = {
+    ...status, id: 'agy', manifest: BUILTIN_AGENT_MANIFESTS.agy,
+    models: [{ id: 'gemini-pro', label: 'Gemini', efforts: ['high'], quotaGroup: 'gemini-pro' }],
+    accounts: [
+      { accountId: 'preferred', signedIn: true, preferred: true, modelGroupQuotas: { 'gemini-pro': 'exhausted' } },
+      { accountId: 'other', signedIn: true, modelsComplete: true, models: ['gemini-flash'] },
+      { accountId: 'low', signedIn: true, modelEfforts: { 'gemini-pro': ['low'] } },
+      { accountId: 'work', signedIn: true, modelEfforts: { 'gemini-pro': ['high'] } },
+    ],
+  };
+  assert.deepEqual(namedOptions(agy, true, 'gemini-pro').map(o => o.value), ['work']);
 });
 
 test('destructive confirmation considers saved and draft primary and fallback bindings by executor', () => {

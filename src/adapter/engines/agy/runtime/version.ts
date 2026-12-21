@@ -20,7 +20,7 @@ function parseVersion(value: unknown) {
   const core = parseSemver(match[1])
   if (!core || !Object.values(core).every(Number.isSafeInteger)) return null
   const prerelease = match[2]?.split('.') ?? []
-  if (prerelease.some(id => !id || /^0\d/.test(id)) || match[3]?.split('.').includes('')) return null
+  if (prerelease.some(id => !id || /^0\d+$/.test(id)) || match[3]?.split('.').includes('')) return null
   return { text: value.replace(/^v/, ''), core, prerelease }
 }
 

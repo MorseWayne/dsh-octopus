@@ -544,7 +544,7 @@ export class AcpAdapter extends LlmAdapter {
       if (session.currentMode !== targetMode) throw new Error(`Antigravity did not accept permission mode ${targetMode}`)
       // The bridge or step can be withdrawn during option sync or attachment I/O.
       checkCoordinator(session)
-      const launch = { client, session, policy, targetModel, targetMode,
+      const launch = { client, session, policy, targetModel, targetMode, targetEffort: options.reasoningEffort,
         ...(bridgePlan && { catalog: { signature: bridgePlan.signature, names: lazyNames, text: lazyToolCatalog ?? '' } }),
       }
       const { rec, turn } = this.startRecording(launch, promptBlocks, driveMode, options.signal, pendingSystemHash,
@@ -607,7 +607,8 @@ export class AcpAdapter extends LlmAdapter {
       const sessionKey = session.dshSessionKey
       const usageMeta = { accountId: session.accountId, model: session.routingModel || targetModel }
       const cfg = this.deps.getConfig()
-      const turn = this.deps.pool.beginPrompt(session, signal)
+      // Attachments and mid-turn messages can outlive the selection handshake.
+      const turn = this.deps.pool.beginPrompt(session, signal, launch)
       const outcomeWatcher = createTurnOutcomeWatcher(
         session.acpSessionId,
         this.deps.pool.accountEnvFor(session),
@@ -1524,5 +1525,6 @@ interface PromptSession {
   readonly session: ManagedAcpSession
   readonly policy: ReturnType<AcpSessionPool['policy']>
   readonly targetModel: string
+  readonly targetEffort?: string | undefined
   readonly targetMode: string
 }

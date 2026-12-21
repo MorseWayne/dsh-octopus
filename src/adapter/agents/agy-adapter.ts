@@ -82,7 +82,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const routing = engine.accounts.getModelRouting?.();
       const accounts = engine.pool.getAccountHealthSnapshots().map(a => {
         const catalog = engine.pool.getAccountCatalogSnapshot(a.id);
-        const { modelEfforts, advertisedEfforts }: Pick<AgentAccountStatus, 'modelEfforts' | 'advertisedEfforts'> = catalog ?? {};
+        const { modelEfforts, advertisedEfforts } = catalog ?? {};
         const unsupported = new Set(catalog?.unsupportedModels);
         const preferredModels: string[] = [];
         for (const id of new Set([...models.map(m => m.id), ...(catalog?.models ?? [])])) {

@@ -880,7 +880,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
         const validIds = new Set([...hostAccountIds, ...accountStore.listManaged().map(a => a.id)])
         accountStore.setPreferredAccount(accountId, validIds)
         pool.switchActiveAccount(accountId)
-        if (cfg.enabled) void pool.refreshModels().catch(() => {})
       },
       updateAccount: async (body) => {
         const targetId = typeof body.accountId === 'string' ? body.accountId.trim().toLowerCase() : ''

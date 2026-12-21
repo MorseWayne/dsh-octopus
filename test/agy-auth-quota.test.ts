@@ -26,6 +26,20 @@ import { makeAgySnapshot } from './native-ui-helpers.ts';
 
 const peer = fileURLToPath(new URL('./fixtures/octopus-agy-peer.mjs', import.meta.url));
 
+test('named AGY leases respect a live strict binding, not an account preference', async t => {
+  const pool = new MultiAccountPool({ accounts: [{ id: 'a' }, { id: 'b' }], preferredAccountId: 'a' });
+  t.after(() => pool.dispose());
+  assert.equal(pool.isAccountEligible('b', 'gemini-pro'), true);
+  pool.setModelRouting({ families: { 'gemini-pro': { accountId: 'b', fallback: 'strict' } } });
+  assert.equal(pool.isAccountEligible('a'), true, 'model-independent discovery is not pinned');
+  assert.equal(pool.isAccountEligible('a', 'gemini-pro'), false);
+  assert.equal(pool.isAccountEligible('b', 'gemini-pro'), true);
+  assert.equal(pool.isAccountEligible('a', 'claude-opus'), true);
+  await assert.rejects(pool.leaseAccount('a', 'gemini-pro', new AbortController().signal), /unavailable/);
+  pool.setModelRouting({ families: { 'gemini-pro': { accountId: 'b', fallback: 'auto' } } });
+  assert.equal(pool.isAccountEligible('a', 'gemini-pro'), true);
+});
+
 test('MultiAccountPool unifies observedAuthVerification, clears lastError on markAuthVerified, and refuses to mask not_logged_in', () => {
   let inspectedStatus: AccountAuthStatus = 'unknown';
   const observed: Array<[string, 'verified' | 'failed']> = [];
@@ -232,6 +246,23 @@ test('OctopusRouter invalidates AGY discovery cache only on substantive AGY heal
 
   // Auth failure changes authVerification to unverified -> invalidates AGY again.
   runtime.agyEngine.accounts.reportFailure('host-a', 'gemini-3', new Error('401 unauthorized'));
+  assert.deepEqual(invalidated, ['agy', 'agy']);
+
+  // Neither preference nor routing need change the union's model IDs.
+  invalidated.length = 0;
+  runtime.agyEngine.accounts.setPreferredAccount('host-a');
+  await runtime.agyEngine.pool.updateConfig({ modelAccountRouting: { models: { 'gemini-3': { accountId: 'host-a', fallback: 'strict' } } } });
+  assert.deepEqual(invalidated, ['agy', 'agy']);
+  invalidated.length = 0;
+  let effort = 'low';
+  t.mock.method(runtime.agyEngine.pool, 'getAccountCatalogSnapshot', () => ({
+    complete: true, models: ['gemini-3'], modelEfforts: { 'gemini-3': [effort] }, unsupportedModels: [],
+  }));
+  runtime.agyEngine.pool.notifyStatusChange();
+  runtime.agyEngine.pool.notifyStatusChange();
+  assert.deepEqual(invalidated, ['agy']);
+  effort = 'high';
+  runtime.agyEngine.pool.notifyStatusChange();
   assert.deepEqual(invalidated, ['agy', 'agy']);
 
   // After stop(), listener must be detached and no further invalidations occur.

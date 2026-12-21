@@ -15,7 +15,7 @@ export function AgyCliVersions({ status, locale, children }: Props) {
   const [report, setReport] = React.useState<AgyVersionReport | null>(null);
   const [checking, setChecking] = React.useState(true);
   const sequence = React.useRef(0);
-  const configured = status.config.agyBin;
+  const configured = status.config?.agyBin ?? '';
   const resolved = status.environment?.agyBinPath;
   const install = status.environment?.installTask;
   const installedAt = install?.state === 'succeeded' ? install.finishedAt ?? install.startedAt ?? 0 : null;
@@ -44,7 +44,7 @@ export function AgyCliVersions({ status, locale, children }: Props) {
 
   React.useEffect(() => {
     // Starting another install clears the previous success timestamp. Wait for its result.
-    const sameBin = previous.current?.configured === configured && previous.current.resolved === resolved;
+    const sameBin = previous.current !== null && previous.current.configured === configured && previous.current.resolved === resolved;
     previous.current = { configured, resolved };
     if (sameBin && installedAt === null) return;
     void check(false);
@@ -79,7 +79,7 @@ export function AgyCliVersions({ status, locale, children }: Props) {
     <div className="oct-ds-row">
       <div className="oct-ds-inline oct-ds-num" role="status" aria-busy={checking} style={{ overflowWrap: 'anywhere' }}>
         <strong>AGY CLI</strong>
-        <span>{t('当前', 'Current')} {report?.current || missing}</span>
+        <span title={resolved || undefined}>{t('当前', 'Current')} {report?.current || missing}</span>
         <span>{t('官方最新', 'Official latest')} {report?.latest || missing}</span>
         <span className="oct-ds-inline"><StatusDot tone={tone} />{label}</span>
         {report ? <span className="oct-ds-hint">{t('检查于', 'Checked')} {formatShortTime(report.checkedAt)}</span> : null}

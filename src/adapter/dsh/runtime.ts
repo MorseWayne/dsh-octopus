@@ -5,7 +5,7 @@ import { readUsage, registerUsage, recordPublication } from './tool-usage.ts';
 import type { ExposureSettings } from './coordinator-exposure.ts';
 import { installOctopusCommand } from './octopus-command.ts';
 import { coordinatorChildRoot, coordinatorView, isLiveRoot, sessionMode } from './coordinator-preset.ts';
-import { PROVIDER_ID as AGY_PROVIDER_ID, type StatusSnapshot } from '../../core/agy-types.ts';
+import { PROVIDER_ID as AGY_PROVIDER_ID } from '../../core/agy-types.ts';
 import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-migration.ts';
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
@@ -57,14 +57,23 @@ const RESULT_GUIDANCE =
   'For missing evidence use local_agent_result by run_id or batch runs. Empty arguments list only the working set (active or unresolved runs). ' +
   'Use include_history or include_archived only when explicitly asked to revisit history.';
 
-function agyHealthFingerprint(status: StatusSnapshot): string {
+function agyHealthFingerprint(pool: Extract<AgyAcpEngine, { active: true }>['pool']): string {
+  // The union can stay identical while a different account becomes the only
+  // eligible provider of a model or effort. Ignore observation/usage timestamps.
+  const status = pool.getStatus();
   return JSON.stringify({
     enabled: status.enabled,
     lastError: status.lastError,
-    models: status.models.map(m => m.value),
+    preferred: status.preferredAccountId,
+    routing: status.config.modelAccountRouting,
+    models: status.models,
     accounts: status.accounts.map(a => ({
       id: a.id,
       enabled: a.enabled,
+      catalog: pool.getAccountCatalogSnapshot(a.id),
+      quota: a.quota?.groups,
+      cooldowns: Object.entries(a.families).filter(([, state]) => state.cooldownUntil !== undefined)
+        .map(([family, state]) => [family, state.cooldownUntil]),
       authStatus: a.authStatus ?? null,
       authVerification: a.authVerification ?? null,
       tosBlocked: Boolean(a.tosBlocked),
@@ -166,7 +175,7 @@ export class OctopusRouter {
       inheritHostConfig: inheritHostConfig('codex'),
     });
     let probingAgy = 0;
-    let lastAgyHealth = this.agyEngine.active ? agyHealthFingerprint(this.agyEngine.pool.getStatus()) : '';
+    let lastAgyHealth = this.agyEngine.active ? agyHealthFingerprint(this.agyEngine.pool) : '';
     const baseAgyAdapter = createEmbeddedAgyAdapter(this.agyEngine);
     const agyAdapter: AgentAdapter = this.agyEngine.active
       ? {
@@ -178,12 +187,12 @@ export class OctopusRouter {
             try {
               const result = await baseAgyAdapter.probe(entry, options);
               if (this.agyEngine.active) {
-                lastAgyHealth = agyHealthFingerprint(this.agyEngine.pool.getStatus());
+                lastAgyHealth = agyHealthFingerprint(this.agyEngine.pool);
               }
               return result;
             } catch (err) {
               if (probingAgy === 1 && this.agyEngine.active && !this.stopped) {
-                const next = agyHealthFingerprint(this.agyEngine.pool.getStatus());
+                const next = agyHealthFingerprint(this.agyEngine.pool);
                 if (next !== lastAgyHealth) {
                   lastAgyHealth = next;
                   this.localAgents?.discovery.invalidateAgent('agy');
@@ -245,10 +254,10 @@ export class OctopusRouter {
     });
     if (this.agyEngine.active) {
       const agyPool = this.agyEngine.pool;
-      lastAgyHealth = agyHealthFingerprint(agyPool.getStatus());
+      lastAgyHealth = agyHealthFingerprint(agyPool);
       const onAgyStatusDirty = () => {
         if (this.stopped || probingAgy > 0) return;
-        const next = agyHealthFingerprint(agyPool.getStatus());
+        const next = agyHealthFingerprint(agyPool);
         if (next === lastAgyHealth) return;
         lastAgyHealth = next;
         this.localAgents?.discovery.invalidateAgent('agy');

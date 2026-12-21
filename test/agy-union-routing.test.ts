@@ -62,7 +62,7 @@ function fixture(t: TestContext, { ignoreEffort = false } = {}) {
     }))
     assert.ok(chunks.some(c => c.type === 'finish' && c.reason.kind === 'stop'), JSON.stringify(chunks))
   }
-  return { accounts, menu, efforts, chat, prompts: () => readFileSync(log, 'utf8').split('\n').filter(Boolean) }
+  return { accounts, pool, menu, efforts, chat, prompts: () => readFileSync(log, 'utf8').split('\n').filter(Boolean) }
 }
 
 test('AGY main menu and call preparation expose the union despite a preferred account', async t => {
@@ -84,6 +84,29 @@ test('AGY main turns prefer a capable account and switch for an exclusive effort
   assert.deepEqual(prompts(), ['acct-a/gemini-pro/high', 'acct-b/gemini-pro/low', 'acct-b/gpt-exclusive/high'])
 })
 
+test('AGY cooldown drops only the affected contribution and recovers without changing preference', async t => {
+  const { accounts, menu, efforts, chat, prompts } = fixture(t)
+  await menu()
+  accounts.reportFailure('acct-a', 'gemini-pro', new Error('429 RESOURCE_EXHAUSTED'))
+  assert.deepEqual((await efforts('gemini-pro')).prepared, ['low', 'high'])
+  await chat('gemini-pro', 'high')
+  accounts.clearCooldown('acct-a')
+  assert.deepEqual((await efforts('gemini-pro')).prepared, ['low', 'medium', 'high'])
+  await chat('gemini-pro', 'high')
+  assert.deepEqual(prompts(), ['acct-b/gemini-pro/high', 'acct-a/gemini-pro/high'])
+})
+
+test('AGY rechecks a strict binding changed after selection and before submission', async t => {
+  const { accounts, pool, chat, prompts } = fixture(t)
+  const sync = pool.syncSessionOptions.bind(pool)
+  t.mock.method(pool, 'syncSessionOptions', async (...args: Parameters<typeof sync>) => {
+    await sync(...args)
+    accounts.setModelRouting({ models: { 'gemini-pro': { accountId: 'acct-b', fallback: 'strict' } } })
+  })
+  await assert.rejects(chat('gemini-pro', 'high'), /not eligible/)
+  assert.deepEqual(prompts(), [])
+})
+
 test('AGY main rejects an unavailable effort or model before sending a prompt', async t => {
   const { chat, prompts } = fixture(t)
   await assert.rejects(chat('gemini-pro', 'max'), /max/)
@@ -100,6 +123,14 @@ test('AGY main never sends a prompt when the peer silently ignores explicit low 
   } finally {
     assert.deepEqual(prompts(), [])
   }
+})
+
+test('AGY rejects a missing effort echo on a reused conversation too', async t => {
+  const { accounts, chat, prompts } = fixture(t, { ignoreEffort: true })
+  accounts.setModelRouting({ models: { 'gemini-pro': { accountId: 'acct-b', fallback: 'strict' } } })
+  await chat('gemini-pro', 'high')
+  await assert.rejects(chat('gemini-pro', 'low'), /low|effort/i)
+  assert.deepEqual(prompts(), ['acct-b/gemini-pro/high'])
 })
 
 test('AGY strict binding limits advertised efforts and forbids fallback to a capable account', async t => {

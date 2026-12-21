@@ -324,17 +324,28 @@ export class AcpSessionPool extends EventEmitter {
   private excludeUnsupportedAccounts(model: string | undefined, exclude?: ReadonlySet<string>, effort?: string): ReadonlySet<string> | undefined {
     if (!model?.trim() || this.isStrictModelRoute(model)) return exclude
     const merged = new Set(exclude)
-    const unknown: string[] = []
-    let hasSupport = false
+    const unknownModels: string[] = []
+    const unknownEfforts: string[] = []
+    let hasModel = false
+    let hasEffort = false
     for (const { id, enabled } of this.accountStates()) {
       if (!enabled || exclude?.has(id)) continue
-      const support = effort ? this.accountEffortSupport(id, model, effort)
-        : this.accountCatalogs.get(id)?.catalog.routes.has(model) || undefined
-      if (this.isAccountModelKnownUnsupported(id, model) || support === false) merged.add(id)
-      else if (support === undefined) unknown.push(id)
-      else if (this.accountEligible(id, model)) hasSupport = true
+      const support = effort ? this.accountEffortSupport(id, model, effort) : undefined
+      if (this.isAccountModelKnownUnsupported(id, model) || support === false) {
+        merged.add(id)
+        continue
+      }
+      if (!this.accountCatalogs.get(id)?.catalog.routes.has(model)) unknownModels.push(id)
+      else if (this.accountEligible(id, model)) {
+        hasModel = true
+        if (support) hasEffort = true
+        else if (effort) unknownEfforts.push(id)
+      }
     }
-    if (hasSupport) for (const id of unknown) merged.add(id)
+    // Some peers reveal effort choices only once a model is selected. Prefer a
+    // matching selector to a completely unknown account even in that case.
+    if (hasModel) for (const id of unknownModels) merged.add(id)
+    if (hasEffort) for (const id of unknownEfforts) merged.add(id)
     return merged.size === (exclude?.size ?? 0) ? exclude : merged
   }
 
@@ -997,13 +1008,22 @@ export class AcpSessionPool extends EventEmitter {
     return client.pauseSessionTimer(session.acpSessionId)
   }
 
-  beginPrompt(session: ManagedAcpSession, signal?: AbortSignal) {
+  beginPrompt(session: ManagedAcpSession, signal?: AbortSignal, selection?: { targetModel: string; targetEffort?: string | undefined }) {
     const key = session.dshSessionKey
     const launchPolicy = this.policy(key)
     this.assertAccountEnabled(session.accountId)
     if (launchPolicy.coordinator && session.currentMode !== 'default') throw new Error('AGY coordinator requires confirmed default mode')
     if (this.sessions.get(key) !== session || this.active.has(key) || this.opening.has(key) || this.policies.get(key) !== policyKey(launchPolicy)) {
       throw new Error('ACP session policy changed or session is busy; retry the turn')
+    }
+    if (selection) {
+      const { targetModel, targetEffort } = selection
+      const route = session.modelRoutes.get(targetModel)
+      const effort = targetEffort ?? route?.effort
+      if (session.currentModel !== (route?.value ?? targetModel) || (effort && effort !== session.currentEffort)) {
+        throw new Error(`AGY selection changed before prompt: ${targetModel}${effort ? ` / ${effort}` : ''}`)
+      }
+      this.assertSelectionEligible(session.accountId, targetModel, session.currentModel)
     }
     signal?.throwIfAborted()
     const ac = new AbortController()
@@ -1614,6 +1634,15 @@ export class AcpSessionPool extends EventEmitter {
     }
   }
 
+  private assertSelectionEligible(accountId: string, requested: string, selected: string) {
+    // Only the peer's selector can establish that an ID is an alias. Do not strip
+    // suffixes: the same spelling can be an independent model on another account.
+    if (this.signedOutAccounts.has(accountId) || !this.accountEligible(accountId, requested) ||
+        (selected !== requested && !this.accountEligible(accountId, selected))) {
+      throw new UnsupportedModelError(accountId, requested, `AGY account ${accountId} is not eligible for ${requested}`)
+    }
+  }
+
   /** Select the requested identity on the actual peer; a stale echo is not evidence of missing entitlement. */
   private async selectAdvertisedModel(client: AcpClient, setup: SessionNewResult, accountId: string, model: string,
     configOptions = setup.configOptions ?? [], effort?: string, requireEcho = false) {
@@ -1628,14 +1657,12 @@ export class AcpSessionPool extends EventEmitter {
       }
       const result = await this.setSelection(client, { sessionId: setup.sessionId, configId: selector?.id ?? 'model', value: target })
       if (requireEcho && findCurrentOption(result.configOptions ?? [], 'model') !== target) throw new Error('Unconfirmed delegated model')
-      currentModel = findCurrentOption(result.configOptions ?? [], 'model') ?? target
+      currentModel = findCurrentOption(result.configOptions ?? [], 'model') ?? ''
       if (currentModel !== target) {
         throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not select model ${model}`)
       }
-      // An unreturned thought selector belonged to the previous model. Never carry it over.
-      const oldThought = selectOption(configOptions, 'thought_level')
-      configOptions = withModelSelector(result.configOptions ?? configOptions.filter(option => option !== oldThought && option !== selector),
-        selector, currentModel)
+      // Never carry over a thought selector belonging to the previous model.
+      configOptions = withModelSelector(result.configOptions ?? [], selector, currentModel)
     }
     const fixedEffort = route?.effort
     if (effort && fixedEffort && effort !== fixedEffort) {
@@ -1650,17 +1677,14 @@ export class AcpSessionPool extends EventEmitter {
         }
         const res = await this.setSelection(client, { sessionId: setup.sessionId, configId: thought.id, value: targetEffort })
         if (requireEcho && findCurrentOption(res.configOptions ?? [], 'model') !== currentModel) throw new Error('Unconfirmed delegated model after effort selection')
-        if (res.configOptions) {
-          if (findCurrentOption(res.configOptions, 'thought_level') !== targetEffort ||
-              (findCurrentOption(res.configOptions, 'model') ?? currentModel) !== currentModel) {
-            throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not select reasoning effort ${targetEffort} for ${model}`)
-          }
-          configOptions = withModelSelector(res.configOptions, selectOption(configOptions, 'model'), currentModel)
-        } else {
-          configOptions = configOptions.map(option => option === thought ? { ...option, currentValue: targetEffort } : option)
+        if (!res.configOptions || findCurrentOption(res.configOptions, 'thought_level') !== targetEffort ||
+            (findCurrentOption(res.configOptions, 'model') ?? currentModel) !== currentModel) {
+          throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not select reasoning effort ${targetEffort} for ${model}`)
         }
+        configOptions = withModelSelector(res.configOptions, selectOption(configOptions, 'model'), currentModel)
       }
     }
+    this.assertSelectionEligible(accountId, model, currentModel)
     if (route && this.isAccountModelKnownUnsupported(accountId, model)) {
       // A fresh positive invalidates the hint, including an older complete inventory. Do not publish this helper's menu.
       this.captureCatalogFromSession(setup, { accountId, fromProbe: 'target' })
@@ -1831,6 +1855,7 @@ export class AcpSessionPool extends EventEmitter {
       throw new Error('AGY coordinator requires confirmed default mode')
     const route = desired.model ? session.modelRoutes.get(desired.model) : undefined
     const model = route?.value ?? desired.model
+    if (desired.model && model) this.assertSelectionEligible(session.accountId, desired.model, model)
     if (desired.verifySelection && model && model !== session.currentModel && !route &&
         !values(selectOption(session.configOptions, 'model')).some(e => e.value === model)) {
       this.recordUnsupportedModel(session.accountId, desired.model!)
@@ -1841,15 +1866,14 @@ export class AcpSessionPool extends EventEmitter {
         `ACP account ${session.accountId} did not advertise reasoning effort ${desired.effort} for ${desired.model}`)
     }
     if (model && model !== session.currentModel) {
-      let catalogOptions: AcpConfigOption[] | undefined
       const modelOption = selectOption(session.configOptions, 'model')
       const res = await this.setSelection(client, {
         sessionId: session.acpSessionId,
         configId: modelOption?.id ?? 'model', value: model,
       }, session)
-      if (res.configOptions) session.configOptions = res.configOptions
-      session.currentModel = res.configOptions ? findCurrentOption(res.configOptions, 'model') ?? model : model
-      session.currentEffort = findCurrentOption(res.configOptions ?? [], 'thought_level') ?? ''
+      session.configOptions = res.configOptions ?? []
+      session.currentModel = findCurrentOption(session.configOptions, 'model') ?? ''
+      session.currentEffort = findCurrentOption(session.configOptions, 'thought_level') ?? ''
       if (session.currentModel !== model) {
         const requested = desired.model ?? model
         if (!route && !values(selectOption(session.configOptions, 'model')).some(e => e.value === model)) {
@@ -1857,15 +1881,9 @@ export class AcpSessionPool extends EventEmitter {
         }
         throw new UnsupportedModelError(session.accountId, requested, `agy did not select model ${model}`)
       }
-      if (res.configOptions) {
-        // Some peers advertise levels only after switching. Use the new thought selector, never the old model's.
-        catalogOptions = modelOption && !selectOption(res.configOptions, 'model')
-          ? [...res.configOptions, { ...modelOption, currentValue: model }]
-          : res.configOptions
-      }
       session.contextUsed = null
       session.contextSize = 0
-      if (catalogOptions && this.owns(session)) this.captureCatalogFromSession({ configOptions: catalogOptions }, { accountId: session.accountId, session })
+      if (this.owns(session)) this.captureCatalogFromSession({ configOptions: session.configOptions }, { accountId: session.accountId, session })
     }
     const fixedEffort = route?.effort
     const effort = fixedEffort ?? desired.effort
@@ -1875,7 +1893,7 @@ export class AcpSessionPool extends EventEmitter {
       if (option && values(option).some(o => o.value === effort)) {
         const res = await this.setSelection(client, { sessionId: session.acpSessionId, configId: option.id, value: effort }, session)
         if (res.configOptions) session.configOptions = res.configOptions
-        session.currentEffort = res.configOptions ? findCurrentOption(res.configOptions, 'thought_level') ?? '' : effort
+        session.currentEffort = findCurrentOption(res.configOptions ?? [], 'thought_level') ?? ''
         const retained = findCurrentOption(res.configOptions ?? [], 'model')
         if (retained && retained !== session.currentModel) {
           session.currentModel = retained
@@ -1946,6 +1964,7 @@ export class AcpSessionPool extends EventEmitter {
       const unsupported = this.accountCatalogs.get(accountId)?.unsupportedModels
       for (const model of catalog.models) {
         if (!this.accountEligible(accountId, model.value) || unsupported?.has(model.value)) continue
+        if (model.variantOf && (!this.accountEligible(accountId, model.variantOf) || unsupported?.has(model.variantOf))) continue
         const rule = resolveModelAccountRoute(routing, model.value)?.rule
         if (rule?.fallback === 'strict' && rule.accountId !== accountId) continue
         const existing = result.get(model.value)

@@ -311,10 +311,16 @@ export const UNIFIED_DESIGN_CSS = `
 
 .oct-agy-models {
   min-width: 0;
+  gap: 4px;
   overflow-wrap: anywhere;
+}
+.oct-agy-models strong .oct-ds-num {
+  margin-inline-start: 6px;
+  font-weight: 500;
 }
 .oct-agy-models .oct-agy-models-scroll {
   container-type: inline-size;
+  margin-block-start: 4px;
   overflow-x: auto;
 }
 .oct-agy-models .oct-agy-models-table {
@@ -337,7 +343,7 @@ export const UNIFIED_DESIGN_CSS = `
 }
 .oct-agy-models thead th {
   padding-block: 6px;
-  background: var(--oct-surface-raised);
+  background: color-mix(in srgb, var(--oct-text) 5%, transparent);
   font-size: var(--oct-text-sm);
   color: var(--oct-text-muted);
 }
@@ -361,6 +367,7 @@ export const UNIFIED_DESIGN_CSS = `
 }
 .oct-agy-models th code {
   display: block;
+  user-select: all;
   font-size: var(--oct-text-sm);
   font-weight: 400;
   color: var(--oct-text-muted);

@@ -907,7 +907,7 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                       } else {
                         setNotice({
                           tone: 'danger',
-                          text: t('请确认已在终端登录，再检测该账号的模型。', 'Complete terminal sign-in, then check models for this account.'),
+                          text: t('企业认证未通过，请检查终端登录和网络后再刷新认证状态。', 'Enterprise verification failed. Check terminal sign-in and your network, then refresh auth status.'),
                         });
                       }
                     }}
@@ -951,8 +951,8 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
       <SectionHeader
         title={t('AGY 托管账号与额度', 'Managed AGY Accounts & Quotas')}
         description={t(
-          '检测模型只查询所选账号，不切换首选账号，也不发送推理请求。',
-          'Checking models only queries the selected account. It does not change your preferred account or run inference.',
+          '仅检测所选账号的模型，不切换首选账号，不发起推理。',
+          'Check models for one account without changing your preferred account or running inference.',
         )}
         actions={
           <div className="oct-ds-inline">
@@ -1052,7 +1052,7 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
             return (
               <Surface key={acc.id}>
                 <div className="oct-ds-row">
-                  <div className="oct-ds-inline">
+                  <div className="oct-ds-inline" style={{ overflowWrap: 'anywhere' }}>
                     <StatusDot tone={tone} />
                     <strong>{acc.label}</strong>
                     {enterprise ? <span className="oct-ds-hint">{t('企业', 'Enterprise')}</span> : null}
@@ -1061,7 +1061,7 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                   <span className="oct-ds-hint">{accountStateText(acc, zh)}</span>
                 </div>
 
-                {acc.email ? <div className="oct-ds-hint oct-ds-mono">{acc.email}</div> : null}
+                {acc.email && acc.email !== acc.label ? <div className="oct-ds-hint oct-ds-mono" style={{ overflowWrap: 'anywhere' }}>{acc.email}</div> : null}
 
                 <AgyAccountModels
                   account={acc}

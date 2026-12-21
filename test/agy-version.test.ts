@@ -20,6 +20,7 @@ test('AGY compares numeric releases, prerelease identifiers and build metadata',
     assert.equal(agyVersionReport(ordered[i], ordered[i - 1]).state, 'ahead')
   }
   assert.equal(agyVersionReport('1.2.3+build-1', 'v1.2.3+build-2').state, 'current')
+  assert.equal(agyVersionReport('1.2.3-01dev', '1.2.3').state, 'update')
   for (const invalid of ['1.2', '01.2.3', '1.2.3-001', '1.2.3+build..1', '1.2.3_bad', '1.2.9007199254740992']) {
     const report = agyVersionReport(invalid, '1.2.3')
     assert.equal(report.current, null)
