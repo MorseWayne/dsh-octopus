@@ -602,6 +602,9 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
       const work = accountStore.createLoginWorkspace()
       try { return await pool.verifyPendingEnterprise(bin, work.cwd, pendingLoginEnv(pendingId, home, proxyUrl), signal) }
       finally { work.cleanup() }
+    }).catch(err => {
+      if (err instanceof AccountStoreError) throw err
+      throw new AccountLoginError('企业登录核验失败，账号未保存。请检查隔离终端登录状态、agy 版本和网络后重试', 502)
     })
     syncManagedAccounts()
     pool.publishVerifiedEnterprise(account.id, catalog)

@@ -102,7 +102,8 @@ export {
 } from './session-pool-helpers.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { readAgyEnv } from '../../../shared/agy-env.ts'
-import { inspectAccountAuthStatus } from './account-store.ts'
+import { accountCredentialLayout, inspectAccountAuthStatus } from './account-store.ts'
+import { assertIndependentAccountHome } from './account-installation-id.ts'
 import { UsageStore } from './usage-store.ts'
 import {
   AccountQuotaError,
@@ -127,6 +128,16 @@ import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalo
 // Types and helper classes are re-exported from ./session-pool-helpers.ts above.
 
 const AGY_DISABLED_MESSAGE = 'Octopus 内置 AGY 未启用'
+
+function hasIsolatedOAuthEnv(env: NodeJS.ProcessEnv): boolean {
+  const home = env.HOME
+  if (!home || resolve(home) !== home || (env.USERPROFILE && env.USERPROFILE !== home)) return false
+  if (!env.SSH_CONNECTION?.trim() || env.AGY_ACP_FORCE_FILE_STORAGE !== '1' ||
+      env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== '1') return false
+  if (env.GEMINI_HOME && env.GEMINI_HOME !== join(home, '.gemini')) return false
+  return !env.GEMINI_CLI_HOME && !env.ANTIGRAVITY_GEMINI_DIR && !env.ANTIGRAVITY_APP_DATA_DIR &&
+    !env.GOOGLE_APPLICATION_CREDENTIALS && !env.GEMINI_API_KEY && !env.GOOGLE_API_KEY
+}
 
 // Never inject DSH's host system prompt via `_meta.antigravity.systemPrompt.append`:
 // upstream returns HTTP 429 RESOURCE_EXHAUSTED for third-party harness identity.
@@ -1082,7 +1093,29 @@ export class AcpSessionPool extends EventEmitter {
       try { client.start() } catch (err) { closed.resolve(); temp.cleanup(); throw err }
       this.deps.log?.(`ACP started for "${policy.sessionId}" (pid=${client.pid}, executable=${argv[0]})${source ? ` source=${source}` : ''}`)
       const initResult = await client.initialize()
-      if (business) await client.authenticate('oauth-business')
+      if (business) {
+        // Older peers may omit the list. Only a well-formed declaration can
+        // rule out explicit business auth. Never retry a failed authenticate.
+        const methods = initResult.authMethods
+        const requireAuth = !Array.isArray(methods) || methods.some(m =>
+          typeof m?.id !== 'string' || !m.id || m.id !== m.id.trim() || m.id === 'oauth-business')
+        if (requireAuth) {
+          await client.authenticate('oauth-business')
+        } else {
+          // The coordinator bind-mounts the selected credential read-only into
+          // a private HOME. Check its source, which is visible outside bwrap.
+          const credentialHome = isolated ? profile?.homeDir : childEnv.HOME
+          if (!credentialHome || !hasIsolatedOAuthEnv(childEnv)) throw new Error('企业登录核验必须使用隔离 HOME')
+          if (typeof account === 'string' && (profile?.source !== 'managed' || profile.id !== account ||
+              profile.homeDir !== credentialHome || profile.authMethod !== 'oauth-business')) {
+            throw new Error('企业登录账号与隔离 HOME 不匹配')
+          }
+          assertIndependentAccountHome(credentialHome)
+          if (!accountCredentialLayout(credentialHome, profile ?? 'oauth-business')) {
+            throw new Error('无法确认隔离企业登录身份')
+          }
+        }
+      }
       signal.throwIfAborted()
       return { client, initResult, closed: closed.promise, ...(isolated && { isolated }) }
     } catch (err) {
