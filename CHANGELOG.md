@@ -4,6 +4,16 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.1] - 2026-12-21
+
+### Added
+- **AGY account diagnostics** show each account’s models and reasoning levels in a compact table. Check one account without changing the preferred account, closing active sessions, or sending an inference request. Failed checks flag stale results and suggest next steps.
+- **AGY CLI version checks** compare the configured executable with the official release for the host platform. Checking does not install an update.
+
+### Fixed
+- **AGY model discovery** now combines models and reasoning levels from eligible accounts. The preferred account affects routing, not which models appear in the menu. The model refresh button now calls the correct endpoint.
+- **Main chat and delegated tasks** use account-specific capabilities and respect strict bindings. An explicit model or reasoning level must be confirmed before a prompt is sent.
+
 ## [3.8.0] - 2026-12-21
 
 ### Breaking / Tool Contract Changes
@@ -153,6 +163,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.8.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.8.0...v3.8.1
 [3.8.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.2...v3.8.0
 [3.7.2]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.0...v3.7.1
