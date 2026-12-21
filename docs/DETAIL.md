@@ -10,6 +10,7 @@
 
 ## Table of Contents
 
+- [Release Highlights (v3.7.2)](#release-highlights-v372)
 - [Release Highlights (v3.7.1)](#release-highlights-v371)
 - [Release Highlights (v3.7.0)](#release-highlights-v370)
 - [Release Highlights (v3.5.0)](#release-highlights-v350)
@@ -22,6 +23,16 @@
 - [Tool Reference & Async Coordinator Semantics](#tool-reference--async-coordinator-semantics)
 - [Troubleshooting](#troubleshooting)
 - [Installation, Upgrades & Development](#installation-upgrades--development)
+
+---
+
+## Release Highlights (v3.7.2)
+
+- **Restricted DSH child sessions.** Plugin sessions that inherit the Coordinator preset keep their own persona and can use permitted tools registered or explicitly granted to them. Only the root session acts as Coordinator. Children cannot delegate, manage worktrees, run host shell commands or edit host files.
+- **Coordinator safeguards.** Octopus rejects child sessions before calling the model if the root session cannot be verified, the presets do not match or the child uses `antigravity-acp`.
+- **AGY enterprise sign-in.** Octopus checks which OAuth methods ACP advertises. Native session restoration requires verified enterprise credentials in the isolated account home.
+- **AGY quota.** CLI probes use non-interactive `agy usage` from version 1.5.22 and retain `/usage` for older versions. A terminal quota warning fails the turn. Quoting that warning in a reply does not.
+- **Codex dispatch.** Codex checks required MCP bridges before submitting prompts on new and resumed threads. Managed accounts report sign-out, quota, bridge, transport and timeout errors separately. Codex can switch accounts automatically only before the first submission on a new thread with no pinned account.
 
 ---
 
@@ -247,7 +258,7 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 2. **npm CLI / Web UI:** Run `dsh plugin --profile web add dsh-octopus` (or enter `dsh-octopus` in **Plugins → Add plugin**). Check available versions on [npm](https://www.npmjs.com/package/dsh-octopus).
 3. **Git Source (`link:$PWD`):** Useful for unreleased tags or local development:
    ```bash
-   git clone --depth 1 --branch v3.7.1 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.7.2 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

@@ -4,6 +4,15 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.2] - 2026-12-21
+
+### Fixed
+- **DSH plugin child sessions** can inherit the Coordinator preset while keeping their own persona and restricted tools. Coordinator authority stays with the root session. Children using `antigravity-acp` are rejected before model invocation.
+- **AGY enterprise OAuth** follows the authentication methods advertised by ACP and verifies isolated account credentials before native session restoration.
+- **AGY quota checks** prefer non-interactive `agy usage` on supported CLI versions. Terminal quota warnings now fail the turn, while quoted warnings remain ordinary text.
+- **Codex dispatch** checks that the required MCP bridge is ready before submitting a prompt, including on resumed threads.
+- **Managed Codex** distinguishes sign-out, quota exhaustion, bridge failures, transport errors and timeouts without exposing raw diagnostics or replaying submitted prompts.
+
 ## [3.7.1] - 2026-12-20
 
 ### Changed
@@ -131,6 +140,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For earlier releases (`v3.1.0` and prior), see the [GitHub tags](https://github.com/MorseWayne/dsh-octopus/tags).
 
+[3.7.2]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/MorseWayne/dsh-octopus/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.6.0...v3.7.0
 [3.6.0]: https://github.com/MorseWayne/dsh-octopus/compare/v3.5.1...v3.6.0

@@ -10,6 +10,7 @@
 
 ## 目录
 
+- [v3.7.2 核心变化](#v372-核心变化)
 - [v3.7.1 核心变化](#v371-核心变化)
 - [v3.7.0 核心变化](#v370-核心变化)
 - [v3.5.0 核心变化](#v350-核心变化)
@@ -22,6 +23,16 @@
 - [工具参数规范与异步协同机制](#工具参数规范与异步协同机制)
 - [常见问题排查](#常见问题排查)
 - [安装方式、升级迁移与开发测试](#安装方式升级迁移与开发测试)
+
+---
+
+## v3.7.2 核心变化
+
+- **受限 DSH 子会话**。插件子会话继承 Coordinator 预设后仍保留自身角色，只能在策略允许的范围内使用单独注册或显式授权的工具。只有根会话担任总控。子会话不能派单、管理工作树、执行宿主 Shell 命令或编辑宿主文件。
+- **总控权限校验**。若根会话归属无法核实、预设不匹配或子会话使用 `antigravity-acp`，Octopus 会在调用模型前拒绝该子会话的请求。
+- **AGY 企业登录**。Octopus 根据 ACP 声明的认证方式协商企业 OAuth。恢复原生会话前，须先核验隔离账号目录中的企业凭据。
+- **AGY 额度**。CLI 1.5.22 起，额度探测使用非交互式 `agy usage`，旧版沿用 `/usage`。回合结束时收到额度耗尽警告会判定本轮失败，回复中引用该警告不会触发误判。
+- **Codex 派单**。新建或恢复线程时，提交提示词前须确认所需的 MCP 桥接已就绪。托管账号会分别报告登录失效、额度耗尽、桥接故障、传输错误和超时。仅在新线程未指定账号且首轮提示词尚未提交时，才允许自动切换账号。
 
 ---
 
@@ -247,7 +258,7 @@ AGY 在收到上游地区限制错误时，默认暂停受影响账号 **60 秒*
 2. **npm CLI / Web 插件页**：运行 `dsh plugin --profile web add dsh-octopus`（或在 **插件 → 添加插件** 输入 `dsh-octopus`），可在 [npm](https://www.npmjs.com/package/dsh-octopus) 查看发布版本。
 3. **Git 源码链接安装（贡献者 / 未发布标签）**：
    ```bash
-   git clone --depth 1 --branch v3.7.1 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.7.2 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build
