@@ -271,7 +271,7 @@ test('working set is quiet without pending work and explicit history pages respe
   const foreign = start('foreign', other.id);
   const history = t.mock.method(tracker, 'listSessionRuns');
   type Page = {
-    items: { runId: string; archived?: boolean; sessionArchived?: boolean }[];
+    items: { runId: string; archived?: boolean; sessionArchived?: boolean; needsCoordinatorReply?: boolean }[];
     activeCount: number; totalRuns: number; totalItems: number; hasMore: boolean; nextOffset?: number;
   };
   const list = (args: Record<string, unknown> = {}) => h.tool<Page>(owner, 'local_agent_result', args);
@@ -289,6 +289,8 @@ test('working set is quiet without pending work and explicit history pages respe
   assert.equal(pending.totalRuns, 2);
   assert.equal(pending.activeCount, 1);
   assert.deepEqual(pending.items.map(row => row.runId), [live, question]);
+  assert.equal(pending.items[1]?.needsCoordinatorReply, true);
+  assert.doesNotMatch(JSON.stringify(pending), /Which branch/);
   const status = await h.tool<{ sessionRuns: { totalCount: number; activeCount: number } }>(owner, 'local_agent_status', {});
   assert.equal(status.sessionRuns.totalCount, 2);
   assert.equal(status.sessionRuns.activeCount, 1);

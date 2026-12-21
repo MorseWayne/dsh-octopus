@@ -63,6 +63,10 @@ test('each list keeps one header, including an empty list and repeated live stat
   const h = await cards('zh');
   const list = { mode: 'list', activeCount: 0, maxConcurrent: 4, items: [] };
   assert.match(h.render('Result', list), /0 条记录/);
+  const pending = h.render('Result', { ...list, items: [{ phase: 'completed', needsCoordinatorReply: true,
+    receipt: { delivery: 'missing' } }] });
+  assert.match(pending, /子任务结果.*待回复/);
+  assert.doesNotMatch(pending, /失败/);
   const items = Array.from({ length: 8 }, (_, i) => ({
     runId: 'lar-' + i, turn: 2, phase: 'running', description: '重复进度', progress: { phaseDetail: '读取项目', silentSeconds: 4 },
   }));

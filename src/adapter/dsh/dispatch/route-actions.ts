@@ -1,4 +1,5 @@
 import {
+  canClearSettledRun,
   isLocalAgentRunLive,
   pendingPublication,
   type LocalAgentPreviewRequest,
@@ -99,8 +100,8 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
     delete: async (runId, options) => {
       let run = host.tracker.get(runId, false);
       if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
-      if (options?.onlySettled && (isLocalAgentRunLive(run.phase) || run.worktree?.status === 'active'))
-        return { ok: false as const, status: 409, error: 'Run is active or has an unmerged worktree' };
+      if (options?.onlySettled && !canClearSettledRun(run))
+        return { ok: false as const, status: 409, error: 'Run is archived or still needs attention' };
       if (isLocalAgentRunLive(run.phase)) {
         const stopped = await cancelAndWait(host.tracker, runId, run.turns);
         if (!stopped) return { ok: false as const, status: 409, error: 'Could not stop the running agent; the task was preserved' };
@@ -112,7 +113,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
       return host.withWorktreeWrite(runId, async () => {
         const current = host.tracker.get(runId, false);
         if (!current || current.turns !== expectedTurn || isLocalAgentRunLive(current.phase) ||
-            (options?.onlySettled && current.worktree?.status === 'active'))
+            (options?.onlySettled && !canClearSettledRun(current)))
           return { ok: false as const, status: 409, error: 'The task changed before deletion' };
         if (current.worktree && pendingPublication(current.worktree)) return { ok: false as const, status: 409, error: 'publication_pending' };
         if (options?.discardWorktree) {

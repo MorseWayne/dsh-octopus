@@ -347,6 +347,8 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
               ...(run.worktree ? { worktreeStatus: run.worktree.status, canResume: run.canResume,
                 ...(run.worktree.handedOffToRunId && { ownerRunId: run.worktree.handedOffToRunId }) } : {}),
               ...(run.queuedPrompts?.length ? { queuedPromptsCount: run.queuedPrompts.length } : {}),
+              ...(run.pendingQuestion && { needsCoordinatorReply: true }),
+              ...(run.resultPendingTurn === (run.turns ?? 1) && { resultPending: true }),
               ...(live ? { progress: localTurnProgress(run) } : (run.receipt ? { receipt: run.receipt } : {})),
             };
           }),

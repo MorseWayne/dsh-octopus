@@ -174,9 +174,7 @@ export async function installDeliveryContext(ctx: Context, tracker: LocalAgentRu
     const decision = await next();
     if (decision.kind !== 'enter' || signal.aborted || !decision.messages.length || (step === 1 && !messages.length) ||
         agent.session.id !== agent.id || !isRoot(agent)) return decision;
-    // Closed worktrees still carry new merge/discard/handoff versions.
-    const rows = tracker.list(String(agent.id)).filter(r => r.sessionId === agent.id &&
-      (!agent.session.header.createdAt || r.startedAt >= agent.session.header.createdAt));
+    const rows = tracker.listDeliveryRuns(String(agent.id), agent.session.header.createdAt);
     if (!rows.length) return decision;
     const update = deliveryNotice(rows, projection.stateOf(agent.session).seen);
     return update ? { ...decision, messages: [...decision.messages, update] } : decision;

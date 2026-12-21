@@ -16,6 +16,7 @@ import {
   canResumeLocalAgentRun,
   isWorktreeClosedForResume, pendingPublication, hasPublicationJournal, hasCheckoutBackups,
   isEmptyCleanedWorktree,
+  hasOutstandingLocalAgentWork,
   isLocalAgentRunInWorkingSet,
   isLocalAgentRunLive,
   validateLocalAgentImages,
@@ -1942,6 +1943,12 @@ export class LocalAgentRunTracker {
     return this.listMatching(run => run.sessionId === sessionId && isLocalAgentRunInWorkingSet(run));
   }
 
+  /** Retain closed delivery records for versioned notices, but skip ordinary history before cloning. */
+  listDeliveryRuns(sessionId: string, createdAt: number): LocalAgentRunSnapshot[] {
+    return this.listMatching(run => run.sessionId === sessionId && !run.sessionArchived &&
+      (!createdAt || run.startedAt >= createdAt) && !!(run.worktree || run.deliveryGroup || run.verification));
+  }
+
   private listMatching(matches: (run: LocalAgentRunSnapshot) => boolean): LocalAgentRunSnapshot[] {
     const items: LocalAgentRunSnapshot[] = [];
     for (const rec of this.records.values()) {
@@ -1975,7 +1982,7 @@ export class LocalAgentRunTracker {
     if (!run.sessionId && run.readOnly && tree?.status === 'active' && !tree.agentMerge &&
         !tree.reconcileState && !this.keepSession(run))
       return isLocalAgentRunLive(run.phase) || !!run.queuedPrompts?.length || !!run.pendingQuestion;
-    return isLocalAgentRunInWorkingSet(run.sessionArchived ? { ...run, sessionArchived: false } : run);
+    return hasOutstandingLocalAgentWork(run);
   }
 
   private prune(protectId?: string): void {

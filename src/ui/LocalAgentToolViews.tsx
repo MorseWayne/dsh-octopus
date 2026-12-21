@@ -105,7 +105,10 @@ const TOOL_VIEW_STYLES = `
 .dtr-tv-rows > div + div { border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18)); }
 .dtr-tv-rows .dtr-tv-facts { border: 0; }
 .dtr-tv-meta {
-  flex: none;
+  flex: 0 1 auto;
+  max-width: 38%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 12px;
   color: var(--dsw-alias-label-tertiary, #888);
   font-variant-numeric: tabular-nums;
@@ -379,16 +382,16 @@ function questionText(value: unknown) {
   return typeof question === 'string' ? question : undefined;
 }
 
-function turnNotices(t: Translate, receipt: unknown, question: string | undefined, merge: unknown) {
+function turnNotices(t: Translate, receipt: unknown, needsReply: boolean, merge: unknown) {
   const r = receipt as LocalAgentRunSnapshot['receipt'];
   const review = merge as WorktreeAgentMerge | undefined;
   const labels: string[] = [];
-  if (question) labels.push(t('language') === 'zh' ? '待回复' : 'Reply needed');
-  if (r?.policyDenials || r?.source === 'host_policy') labels.push(t('language') === 'zh' ? '策略拦截' : 'Policy denied');
+  if (needsReply) labels.push(t('localAgentsReplyNeeded'));
+  if (r?.policyDenials || r?.source === 'host_policy') labels.push(t('localAgentsPolicyDenied'));
   if (review?.outcome === 'conflict') labels.push(t('wtConflict'));
   else if (review?.status === 'needs_attention') labels.push(t('dlBlocked'));
-  if (!question && r?.delivery === 'answer' && r.acceptance === 'incomplete') labels.push(t('dlBlocked'));
-  if (!question && r?.delivery !== 'answer') {
+  if (!needsReply && r?.delivery === 'answer' && r.acceptance === 'incomplete') labels.push(t('dlBlocked'));
+  if (!needsReply && r?.delivery !== 'answer') {
     const delivery = receiptLabel(r, t);
     if (delivery) labels.push(delivery);
   }
@@ -497,7 +500,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
   const question = questionText(data?.pendingQuestion ?? (isError ? undefined : liveRun?.pendingQuestion));
   const history = !supersededTurn && historySummary(worktree, t);
-  const notice = turnNotices(t, receipt, question, worktree?.agentMerge ?? data?.agentMerge).join(' · ');
+  const notice = turnNotices(t, receipt, !!question || data?.needsCoordinatorReply === true, worktree?.agentMerge ?? data?.agentMerge).join(' · ');
   const failed = isError || settledPhase === 'failed';
   const baseState = runDotState(settledPhase ?? (effectiveLive ? 'running' : 'completed'), receipt);
   const dotState = failed || (!question && baseState === 'error') ? 'error'
@@ -786,14 +789,15 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
 function describeResult(row: ToolData, t: Translate) {
   const status = row.status ?? row.phase;
   const question = questionText(row.pendingQuestion);
-  const notices = turnNotices(t, row.receipt, question, row.agentMerge ?? row);
+  const needsReply = !!question || row.needsCoordinatorReply === true;
+  const notices = turnNotices(t, row.receipt, needsReply, row.agentMerge ?? row);
   const receipt = row.receipt as LocalAgentRunSnapshot['receipt'];
   const failed = row.ok === false || !!row.error || status === 'failed' || status === 'killed' || row.checksStatus === 'failed'
-    || (!question && (receipt?.delivery === 'invalid_report' || receipt?.delivery === 'missing'));
+    || (!needsReply && (receipt?.delivery === 'invalid_report' || receipt?.delivery === 'missing'));
   const live = status === 'running' || status === 'selecting' || status === 'reviewing' || status === 'processing';
   const pending = !live && (row.worktreeStatus === 'active' || status === 'active');
   if (pending) notices.push(t('wtPending'));
-  if (row.deferred) notices.push(t('language') === 'zh' ? '暂未读取' : 'Read deferred');
+  if (row.deferred) notices.push(t('localAgentsReadDeferred'));
   if (row.persistenceWarning) notices.push(t('dlBlocked'));
   if (row.reason === 'publication_unconfirmed') notices.push(t('wtUnverified'));
   const state: Tone = failed ? 'error' : notices.length ? 'warning' : live ? 'ongoing' : 'done';
@@ -903,7 +907,7 @@ export function LocalAgentResultToolView(props: ToolCallSlotProps) {
   const list = !toolError && (data?.mode === 'batch' || data?.mode === 'list');
   return <div className="dtr-tv">
     {!stylesMounted && <style>{TOOL_VIEW_STYLES}</style>}
-    {list ? <ResultList data={data} title="local_agent_result" props={props} />
+    {list ? <ResultList data={data} title={t('localAgentsResultTitle')} props={props} />
       : <SingleResult props={props} data={toolError
         ? { ...data, ok: false, error: data?.error ?? block.error?.message ?? raw } : data ?? {}} />}
   </div>;
@@ -925,7 +929,7 @@ function SingleResult({ props, data }: { props: ToolCallSlotProps; data: ToolDat
     data.hasMore === true && '…',
   ].filter(Boolean).join(' · ');
   return <>
-    <ToolHeader title="local_agent_result" summary={summary} state={running ? 'ongoing' : state} {...disclosure} />
+    <ToolHeader title={t('localAgentsResultTitle')} summary={summary} state={running ? 'ongoing' : state} {...disclosure} />
     {!disclosure.expanded && question && <div className="dtr-tv-facts"><span>{question}</span></div>}
     {!disclosure.expanded && typeof data.error === 'string' && <div className="dtr-tv-error">{truncateRunText(data.error, 180)}</div>}
     {disclosure.expanded && <div className="dtr-tv-card">

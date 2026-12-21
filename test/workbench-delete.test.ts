@@ -60,6 +60,24 @@ test('delete route validates, authenticates, and propagates errors', async () =>
   assert.equal(reason, 'Deleted from UI'); assert.equal(tracker.get(id), undefined);
 });
 
+test('bulk cleanup rechecks outstanding work and archive state on the server', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const ops = actions(tracker);
+  const clear = (id: string) => ops.delete!(id, { onlySettled: true });
+  const answer = tracker.start(input), question = tracker.start(input), archived = tracker.start(input);
+  tracker.finish(answer, { phase: 'completed', notify: true, response: 'unseen' });
+  tracker.finish(question, { phase: 'completed', pendingQuestion: { source: 'ask_coordinator', question: 'Which target?', askedAt: 1 } });
+  tracker.finish(archived, { phase: 'completed' });
+  await tracker.editSession(archived, 1, async () => ({ archived: true, result: undefined }));
+  for (const id of [answer, question, archived]) {
+    const result = await clear(id);
+    assert.ok(!result.ok && result.status === 409);
+    assert.ok(tracker.get(id));
+  }
+  tracker.acknowledgeResults(input.sessionId, 0, [{ runId: answer, turn: 1 }]);
+  assert.equal((await clear(answer)).ok, true);
+});
+
 test('deletion preserves worktrees by default, discards on request, and keeps records on failure', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'oct-wt-delete-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, 'repo'); mkdirSync(repo);

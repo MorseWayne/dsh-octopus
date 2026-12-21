@@ -699,7 +699,11 @@ export function isLocalAgentRunLive(phase: LocalAgentRunPhase): boolean {
 }
 
 export function isLocalAgentRunInWorkingSet(run: LocalAgentRunSnapshot): boolean {
-  if (run.sessionArchived) return false;
+  return !run.sessionArchived && hasOutstandingLocalAgentWork(run);
+}
+
+/** An archive is a visibility choice, not evidence that the task was resolved. */
+export function hasOutstandingLocalAgentWork(run: LocalAgentRunSnapshot): boolean {
   if (isLocalAgentRunLive(run.phase) || run.queuedPrompts?.length) return true;
   const tree = run.worktree;
   if (tree) {
@@ -716,6 +720,11 @@ export function isLocalAgentRunInWorkingSet(run: LocalAgentRunSnapshot): boolean
   if (run.readOnly) return false;
   return !!(run.evidence?.changedFiles?.length || run.evidence?.changedFilesTruncated) ||
     (run.phase === 'completed' && (run.receipt?.acceptance === 'pending_review' || run.receipt?.acceptance === 'incomplete'));
+}
+
+/** The workbench's bulk clear only acts on closed, non-archived tasks. */
+export function canClearSettledRun(run: LocalAgentRunSnapshot): boolean {
+  return !run.sessionArchived && !hasOutstandingLocalAgentWork(run);
 }
 
 export function isEmptyCleanedWorktree(worktree: LocalAgentWorktreeInfo): boolean {
