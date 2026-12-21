@@ -1,5 +1,12 @@
 // Real browser scenario, bundled and invoked by scripts/test-ui-settings.mjs.
 // Only synthetic account data and mocked transports are used.
+import {
+  buildAnalyticsSnapshot,
+  type AnalyticsRange,
+  type AnalyticsRunRecord,
+  type AnalyticsWorkspaceHealth,
+} from '../src/core/analytics.ts';
+import type { AccountUsageSnapshot } from '../src/core/agy-types.ts';
 import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 import type { RoutingMutation } from '../src/ui/routing-editor.ts';
@@ -669,11 +676,13 @@ export async function run(scenario: string) {
   };
   const first = scenario === 'accounts-first';
   const accounts = scenario.startsWith('accounts') ? accountService() : undefined;
+  const analyticsPreview = scenario === 'analytics-preview' || scenario === 'analytics-dark-preview' || scenario === 'analytics-mobile-preview';
+  const analyticsMock = analyticsPreview ? analyticsService() : undefined;
   const toolsPreview = scenario === 'tools-preview' || scenario === 'tools-mobile-preview';
   const unified = scenario.startsWith('unified-');
   const catalog = scenario === 'unified-catalog';
   const presetPreview = unified || toolsPreview || scenario === 'work-style-preview' || scenario === 'work-style-mobile-preview';
-  const layout = scenario === 'shared' || presetPreview || scenario === 'guard' || !!accounts;
+  const layout = scenario === 'shared' || presetPreview || scenario === 'guard' || !!accounts || analyticsPreview;
   let probes = 0;
   Object.assign(window, {
     fetch: async (url: URL | string, init?: RequestInit) => {
@@ -699,6 +708,9 @@ export async function run(scenario: string) {
       }
       const origin = (window as unknown as { dtrOrigin: string }).dtrOrigin;
       const requestUrl = new URL(String(url), origin);
+      if (requestUrl.origin === origin && init?.method === 'GET' && requestUrl.pathname === '/api/octopus/analytics' && analyticsMock) {
+        return analyticsMock.handle(requestUrl);
+      }
       if (requestUrl.origin === origin && init?.method === 'GET' && requestUrl.pathname === '/api/octopus/runs/stream') return new Response(null, { status: 503 });
       if (requestUrl.origin === origin && init?.method === 'GET' && requestUrl.pathname === '/api/octopus/runs') return Response.json({ runs: [] });
       if (requestUrl.origin === origin && init?.method === 'POST' && requestUrl.pathname === '/api/octopus/sessions') {
@@ -761,7 +773,7 @@ export async function run(scenario: string) {
     XMLHttpRequest:deny('XHR'), WebSocket:deny('WebSocket'), EventSource:undefined,
   });
   const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '' };
-  const capture = presetPreview ? 'presets' : scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker'
+  const capture = analyticsPreview ? 'analytics' : presetPreview ? 'presets' : scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker'
     : accounts && scenario.endsWith('preview') ? 'accounts' : undefined;
   try {
     const locale = scenario === 'narrow' || scenario === 'medium' || scenario === 'guard' || scenario === 'accounts-narrow' ||
@@ -769,6 +781,10 @@ export async function run(scenario: string) {
     const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts, first,
       scenario === 'shared' || (presetPreview && !catalog), catalog);
     try {
+      if (analyticsPreview && analyticsMock) {
+        await analyticsFlow(fixture, scenario, analyticsMock);
+        steps.push('Analytics dashboard KPIs, SVG trend chart, breakdowns, filters, and responsive layout verified.');
+      } else {
       if (layout) {
         await until(() => document.querySelector('.oct-launch > details > summary'), 'settings launcher');
         get('.oct-launch > details > summary').click();
@@ -919,6 +935,7 @@ export async function run(scenario: string) {
         }
         if (capture === 'picker') get<HTMLButtonElement>('.dtr-scenario-row button',page).click();
         steps.push('Seven editable routes, category overrides, staged fill and the paused legacy group verified.');
+      }
       }
     } finally { if (!capture) fixture.dispose(); }
     equal(errors, [], 'Unexpected browser console/transport errors');
@@ -1185,4 +1202,301 @@ async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: Re
   const pinned = fixture.saved().scenarioRoutes?.['frontend-visual']?.primary;
   check(pinned?.channel === 'local' && pinned.agent === 'codex' && pinned.accountId === 'cx-' + '4'.repeat(32), 'Persisted named account');
   check(!JSON.stringify(fixture.writes).includes(fakeKey), 'No key in settings writes');
+}
+
+function analyticsService() {
+  const now = new Date('2026-12-21T18:30:00+08:00').getTime();
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+  const requests: Array<{ range: string; agent?: string; project?: string }> = [];
+
+  const records: AnalyticsRunRecord[] = [];
+  const projects = [
+    { project: '/workspace/dsh-octopus', projectName: 'dsh-octopus' },
+    { project: '/workspace/orca-core', projectName: 'orca-core' },
+    { project: '/workspace/web-console', projectName: 'web-console' },
+  ];
+  const agents = [
+    { agent: 'codex', agentLabel: 'Codex', model: 'gpt-5.4' },
+    { agent: 'codex', agentLabel: 'Codex', model: 'gpt-5.3-codex' },
+    { agent: 'agy', agentLabel: 'AGY', model: 'gemini-3-pro' },
+    { agent: 'agy', agentLabel: 'AGY', model: 'claude-sonnet-4-6' },
+    { agent: 'opencode', agentLabel: 'OpenCode', model: 'kimi-k2.5' },
+  ];
+  const categories = ['frontend-engineering', 'backend-data', 'code-review', 'scout', 'debugging', 'deep'] as const;
+
+  let seq = 1;
+  // Populate 14 days of realistic multi-agent activity (plus a couple older records for 30d window).
+  const dayCounts = [2, 3, 2, 4, 3, 2, 4, 5, 7, 6, 9, 8, 11, 10];
+  for (let d = 13; d >= 0; d--) {
+    const count = dayCounts[13 - d]!;
+    const dayBase = now - d * DAY - 6 * HOUR;
+    for (let i = 0; i < count; i++) {
+      const id = seq++;
+      const a = agents[id % agents.length]!;
+      const p = projects[id % projects.length]!;
+      const cat = categories[id % categories.length]!;
+      // Overlap pairs of runs on recent days so parallelSavedMs is realistically > 0.
+      const offsetMs = i % 2 === 1 ? (i - 1) * 35 * 60_000 + 8 * 60_000 : i * 35 * 60_000;
+      const startedAt = Math.min(now - 90_000, dayBase + offsetMs);
+      const durationMs = 45_000 + ((id * 37_000) % 210_000);
+      const isLive = d === 0 && i === count - 1;
+      const phase = isLive
+        ? 'running'
+        : id % 13 === 0
+          ? 'failed'
+          : id % 17 === 0
+            ? 'killed'
+            : 'completed';
+      const readOnly = cat === 'scout' || cat === 'code-review';
+      const worktreeOutcome = readOnly
+        ? 'none'
+        : isLive || (d === 0 && i === count - 2)
+          ? 'active'
+          : phase === 'failed'
+            ? 'failed'
+            : id % 9 === 0
+              ? 'cleaned_empty'
+              : id % 11 === 0
+                ? 'discarded'
+                : id % 14 === 0
+                  ? 'handed_off'
+                  : 'merged';
+      const input = 9_500 + (id * 3_100) % 24_000;
+      const cachedRead = 26_000 + (id * 7_300) % 62_000;
+      const cachedWrite = 2_400 + (id * 900) % 6_000;
+      const output = 3_800 + (id * 1_450) % 11_000;
+      const reasoning = a.agent === 'codex' ? 1_200 + (id * 600) % 4_500 : 0;
+      records.push({
+        runId: `run-fixture-${id}`,
+        startedAt,
+        ...(isLive ? {} : { finishedAt: startedAt + durationMs }),
+        updatedAt: isLive ? now : startedAt + durationMs,
+        durationMs,
+        turns: 1 + (id % 4),
+        phase,
+        agent: a.agent,
+        agentLabel: a.agentLabel,
+        model: a.model,
+        category: cat,
+        project: p.project,
+        projectName: p.projectName,
+        readOnly,
+        worktreeOutcome,
+        tokens: {
+          input,
+          cachedRead,
+          cachedWrite,
+          output,
+          reasoning,
+          total: input + cachedRead + cachedWrite + output + reasoning,
+          reported: true,
+        },
+      });
+    }
+  }
+  // Extra older records for 30d window contrast.
+  for (let extra = 0; extra < 8; extra++) {
+    const startedAt = now - (18 + extra) * DAY;
+    records.push({
+      runId: `run-old-${extra}`,
+      startedAt,
+      finishedAt: startedAt + 95_000,
+      updatedAt: startedAt + 95_000,
+      durationMs: 95_000,
+      turns: 2,
+      phase: 'completed',
+      agent: 'codex',
+      agentLabel: 'Codex',
+      model: 'gpt-5.4',
+      category: 'deep',
+      project: '/workspace/dsh-octopus',
+      projectName: 'dsh-octopus',
+      readOnly: false,
+      worktreeOutcome: 'merged',
+      tokens: {
+        input: 14_000,
+        cachedRead: 38_000,
+        cachedWrite: 3_000,
+        output: 6_200,
+        reasoning: 2_100,
+        total: 63_300,
+        reported: true,
+      },
+    });
+  }
+
+  const agyAccounts = [
+    {
+      accountId: 'agy-work-main',
+      accountLabel: 'Work Primary (Pro)',
+      totals: {
+        requests: 84,
+        rateLimited: 1,
+        failed: 1,
+        inputTokens: 420_000,
+        cachedReadTokens: 1_580_000,
+        cachedWriteTokens: 110_000,
+        outputTokens: 295_000,
+        reasoningTokens: 0,
+        totalTokens: 2_405_000,
+      },
+      families: {},
+      lastUsedAt: now - 14 * 60_000,
+    },
+    {
+      accountId: 'agy-studio-backup',
+      accountLabel: 'Studio Pool #2',
+      totals: {
+        requests: 41,
+        rateLimited: 3,
+        failed: 2,
+        inputTokens: 235_000,
+        cachedReadTokens: 710_000,
+        cachedWriteTokens: 54_000,
+        outputTokens: 148_000,
+        reasoningTokens: 0,
+        totalTokens: 1_147_000,
+      },
+      families: {},
+      lastUsedAt: now - 2 * HOUR,
+    },
+    {
+      accountId: 'agy-personal',
+      accountLabel: 'Personal Sandbox',
+      totals: {
+        requests: 19,
+        rateLimited: 0,
+        failed: 0,
+        inputTokens: 98_000,
+        cachedReadTokens: 320_000,
+        cachedWriteTokens: 18_000,
+        outputTokens: 66_000,
+        reasoningTokens: 0,
+        totalTokens: 502_000,
+      },
+      families: {},
+      lastUsedAt: now - 19 * HOUR,
+    },
+  ];
+  const sumCounter = {
+    requests: 144,
+    rateLimited: 4,
+    failed: 3,
+    inputTokens: 753_000,
+    cachedReadTokens: 2_610_000,
+    cachedWriteTokens: 182_000,
+    outputTokens: 509_000,
+    reasoningTokens: 0,
+    totalTokens: 4_054_000,
+  };
+  const accountUsage: AccountUsageSnapshot = {
+    retentionDays: 90,
+    updatedAt: now,
+    today: { totals: { ...sumCounter, requests: 28, rateLimited: 1, failed: 0, totalTokens: 820_000 }, accounts: agyAccounts.slice(0, 2) },
+    last7Days: { totals: sumCounter, accounts: agyAccounts },
+    allTime: { totals: { ...sumCounter, requests: 312, totalTokens: 8_940_000 }, accounts: agyAccounts },
+  };
+  const workspace: AnalyticsWorkspaceHealth = {
+    worktreesAvailable: true,
+    worktreeCount: 7,
+    worktreeBytes: 42_800_000,
+    pendingCount: 2,
+    orphanCount: 1,
+    safeCleanBytes: 12_400_000,
+    sessionCount: 26,
+    sessionBytes: 6_450_000,
+  };
+
+  return {
+    requests,
+    handle(url: URL) {
+      const range = (url.searchParams.get('range') || '7d') as AnalyticsRange;
+      const agent = url.searchParams.get('agent') || undefined;
+      const project = url.searchParams.get('project') || undefined;
+      requests.push({ range, ...(agent ? { agent } : {}), ...(project ? { project } : {}) });
+      const snapshot = buildAnalyticsSnapshot({
+        query: { range, ...(agent ? { agent } : {}), ...(project ? { project } : {}) },
+        records,
+        now,
+        accountUsage,
+        workspace,
+      });
+      return Response.json(snapshot);
+    },
+  };
+}
+
+async function analyticsFlow(fixture: Fixture, scenario: string, mock: ReturnType<typeof analyticsService>) {
+  const { t } = fixture;
+  await until(() => document.querySelector('.oct-launch nav button'), 'launcher ready');
+  button(t('octopusLaunchAnalytics'), get('#fixture')).click();
+  fixture.unmount('fixture');
+  const host = fixture.mount('fixture', 'main');
+  await until(() => host.querySelector('[data-analytics-dashboard=true] [data-analytics-kpis=true]'), 'analytics KPIs rendered');
+
+  const root = get('[data-analytics-dashboard=true]', host);
+  check(root.querySelectorAll('.oct-an-kpi').length === 5, 'Five KPI cards rendered');
+  check(!!root.querySelector('[data-analytics-trend=true] svg'), 'SVG trend chart rendered');
+  check(!!root.querySelector('[data-analytics-breakdown=agents-models]'), 'Agents & models breakdown rendered');
+  check(!!root.querySelector('[data-analytics-breakdown=categories]'), 'Routing categories breakdown rendered');
+  check(!!root.querySelector('[data-analytics-insights=projects-worktrees]'), 'Projects & worktree funnel rendered');
+  check(!!root.querySelector('[data-analytics-insights=agy-health]'), 'AGY account health rendered');
+  check(renderedText(root).includes('429 × 3'), 'AGY rate-limit highlight visible');
+
+  if (scenario === 'analytics-preview') {
+    // 1. Switch range 7d -> 30d -> 7d
+    get<HTMLButtonElement>('[data-range="30d"]', root).click();
+    await until(() => mock.requests.some(r => r.range === '30d') && !root.hasAttribute('data-refreshing'), '30d snapshot loaded');
+    get<HTMLButtonElement>('[data-range="7d"]', root).click();
+    await until(() => mock.requests.at(-1)?.range === '7d' && !root.hasAttribute('data-refreshing'), '7d snapshot restored');
+
+    // 2. Switch trend metrics: Runs -> Tokens -> Duration -> Runs
+    get<HTMLButtonElement>('[data-trend-metric="tokens"]', root).click();
+    await until(() => get('[data-trend-metric="tokens"]', root).getAttribute('aria-selected') === 'true', 'tokens trend active');
+    get<HTMLButtonElement>('[data-trend-metric="duration"]', root).click();
+    await until(() => get('[data-trend-metric="duration"]', root).getAttribute('aria-selected') === 'true', 'duration trend active');
+    get<HTMLButtonElement>('[data-trend-metric="runs"]', root).click();
+    await until(() => get('[data-trend-metric="runs"]', root).getAttribute('aria-selected') === 'true', 'runs trend active');
+
+    // 3. Keyboard focus on a chart bucket hit target shows live readout
+    const hits = root.querySelectorAll<SVGRectElement>('.oct-an-chart-hit');
+    check(hits.length >= 7, 'Chart bucket hit targets present');
+    hits[hits.length - 1]!.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+    await until(() => !!root.querySelector('.oct-an-readout-active'), 'bucket focus readout visible');
+    hits[hits.length - 1]!.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+
+    // 4. Toggle By Agent <-> By Model
+    get<HTMLButtonElement>('[data-breakdown-mode="model"]', root).click();
+    await until(() => !!root.querySelector('[data-model-row="gpt-5.4"]'), 'model breakdown rendered');
+    get<HTMLButtonElement>('[data-breakdown-mode="agent"]', root).click();
+    await until(() => !!root.querySelector('[data-agent-row="codex"]'), 'agent breakdown restored');
+
+    // 5. Click an agent row to filter, then clear via filter chip
+    get<HTMLButtonElement>('[data-agent-row="codex"]', root).click();
+    await until(() => !!root.querySelector('[data-filter-chip="agent"]') && mock.requests.some(r => r.agent === 'codex') && !root.hasAttribute('data-refreshing'),
+      'agent filter applied');
+    get<HTMLButtonElement>('[data-filter-chip="agent"]', root).click();
+    await until(() => !root.querySelector('[data-filter-chip="agent"]') && !root.hasAttribute('data-refreshing'), 'agent filter cleared');
+  }
+
+  if (scenario === 'analytics-dark-preview') {
+    check(document.body.hasAttribute('data-ds-dark-theme'), 'Dark theme active');
+  }
+
+  if (scenario === 'analytics-mobile-preview') {
+    equal(innerWidth, 360, 'Genuine 360px mobile viewport');
+  }
+
+  // Zero horizontal overflow check across workbench, scroll container, dashboard root, and all cards
+  const boxes = [
+    get('.oct-workbench', host),
+    get('.oct-page', host),
+    root,
+    ...Array.from(root.querySelectorAll<HTMLElement>('.oct-an-card')),
+  ];
+  for (const box of boxes) {
+    check(box.scrollWidth <= box.clientWidth + 1,
+      `Horizontal overflow detected in ${box.className}: scrollWidth=${box.scrollWidth} > clientWidth=${box.clientWidth}`);
+  }
 }

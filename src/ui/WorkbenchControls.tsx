@@ -14,6 +14,7 @@ const paths = {
   expand: <path d="m4 6 4-4 4 4M4 10l4 4 4-4"/>,
   collapse: <path d="m4 2 4 4 4-4M4 14l4-4 4 4"/>,
   sidebar: <><rect x="2" y="2.75" width="12" height="10.5" rx="1.8"/><path d="M6 2.75v10.5"/></>,
+  chart: <><path d="M2.5 13.5h11"/><path d="M4.5 11V8M8 11V4.5M11.5 11V6.5"/></>,
 };
 
 export function WorkbenchIcon({ name }: { name: keyof typeof paths }) {

@@ -205,7 +205,7 @@ export function apply(ctx: Context): void {
     const hostDisabled = awaitingRevision || state.saving || host.status !== 'ready' || !host.writable;
     const disabled = hostDisabled || state.stale;
     if (!draft) return <p role="status">{state.error?.detail || t(host.status === 'loading' ? 'loading' : 'unavailable')}</p>;
-    if (view === 'tasks' || view === 'worktrees') return null;
+    if (view === 'tasks' || view === 'sessions' || view === 'worktrees' || view === 'analytics') return null;
     const profile: NonNullable<typeof draft.effortProfile> = draft.effortProfile ?? DEFAULT_EFFORT_PROFILE;
     const effortControl = (
       <section className="dtr-section" aria-label={t('effortProfile')}>

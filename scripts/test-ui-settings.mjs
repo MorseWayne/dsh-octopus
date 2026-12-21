@@ -99,9 +99,9 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
 <style>
   html { font-size: 16px; }
   body { margin: 0; font: 14px var(--dsw-font-family); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
-  #fixture { max-width: ${scenario === 'medium' ? 619 : ['wide', 'atlas-preview'].includes(scenario) ? 1080 : 780}px; margin-inline: auto; padding: 12px; }
+  #fixture { ${scenario.startsWith('analytics-') ? 'max-width: none; padding: 0; height: 100vh;' : `max-width: ${scenario === 'medium' ? 619 : ['wide', 'atlas-preview'].includes(scenario) ? 1080 : 780}px; margin-inline: auto; padding: 12px;`} }
   #result { display: none; }
-</style></head><body${['narrow', 'work-style-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
+</style></head><body${['narrow', 'work-style-preview', 'analytics-dark-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
 <script>${inline(react)}</script>
 <script>${inline(fixture)}</script>
 <script>window.__ModuleLoader__ = { load(entry) { window.dtrTestClient = entry; } };</script>
@@ -145,6 +145,9 @@ try {
     { scenario: 'unified-catalog', window: '960,900' },
     { scenario: 'tools-preview', window: '1100,1080', png: previews && join(previews, 'tools.png') },
     { scenario: 'tools-mobile-preview', window: '960,920', png: previews && join(previews, 'tools-mobile.png') },
+    { scenario: 'analytics-preview', window: '1180,1480', png: previews && join(previews, 'analytics-preview.png') },
+    { scenario: 'analytics-dark-preview', window: '1180,1480', png: previews && join(previews, 'analytics-dark-preview.png') },
+    { scenario: 'analytics-mobile-preview', window: '960,920', png: previews && join(previews, 'analytics-mobile-preview.png') },
     { scenario: 'guard', window: '960,850' },
     { scenario: 'accounts-first', window: '1100,940' },
     { scenario: 'accounts', window: '1100,940' },

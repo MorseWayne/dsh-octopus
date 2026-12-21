@@ -24,6 +24,7 @@ import { WorkbenchIcon, WorkbenchModal } from './WorkbenchControls.tsx';
 import { nativeCleanupHint } from './NativeCleanupSelect.tsx';
 import { AgentSessions } from './AgentSessions.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
+import { AnalyticsDashboard } from './features/analytics/AnalyticsDashboard.tsx';
 import {
   historySummary,
   isRunPendingMerge,
@@ -49,9 +50,9 @@ import {
 } from './workbench-layout.ts';
 import { useLocalAgentUnread } from './local-agent-unread.ts';
 
-const tabOrder = ['tasks', 'sessions', 'worktrees', 'basics', 'agents', 'routing'] as const;
+const tabOrder = ['tasks', 'sessions', 'worktrees', 'analytics', 'basics', 'agents', 'routing'] as const;
 const launchLabels = {
-  tasks: 'octopusLaunchTasks', sessions: 'sessionTab', worktrees: 'wtWorktrees',
+  tasks: 'octopusLaunchTasks', sessions: 'sessionTab', worktrees: 'wtWorktrees', analytics: 'octopusLaunchAnalytics',
   basics: 'octopusLaunchBasics',
   agents: 'octopusLaunchAgents',
   routing: 'octopusLaunchRouting',
@@ -59,7 +60,7 @@ const launchLabels = {
 const filterLabels = { current: 'octopusCurrent', live: 'octopusLive', changes: 'octopusReview', all: 'octopusAll' } as const;
 type TaskFilter = keyof typeof filterLabels;
 const taskFilters = Object.keys(filterLabels) as TaskFilter[];
-const tabs = { sessions: 'sessionTab', worktrees: 'wtWorktrees', tasks: 'octopusTasks', basics: 'octopusBasics', agents: 'octopusAgents', routing: 'octopusRouting' } as const;
+const tabs = { sessions: 'sessionTab', worktrees: 'wtWorktrees', analytics: 'octopusAnalytics', tasks: 'octopusTasks', basics: 'octopusBasics', agents: 'octopusAgents', routing: 'octopusRouting' } as const;
 
 function activeRunCount(runs: readonly LocalAgentRunSnapshot[]) {
   return runs.filter(run => isLocalAgentRunLive(run.phase) && isLocalAgentRunInWorkingSet(run)).length;
@@ -901,7 +902,8 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
       <AgentSessions t={t} localAgentsConfig={config?.localAgents} runs={list.runs} refresh={list.refresh} sessionsById={sessionsById} storageView={storageView}/>
     </div></div>}
     {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel runs={list.runs} disconnected={!!list.error} refreshRuns={list.refresh} view={storageView} t={t} sessionsById={sessionsById}/></div></div>}
-    <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'sessions' || activeTab === 'worktrees'}>
+    {activeTab === 'analytics' && <div className="oct-page"><div className="oct-page-inner oct-page-wide"><AnalyticsDashboard t={t} /></div></div>}
+    <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'sessions' || activeTab === 'worktrees' || activeTab === 'analytics'}>
       <div className="oct-page-inner">
         {renderEditor(activeTab, <TaskForm simulator sessionsById={sessionsById} dirtySectionLabels={draftDirtySections}
           config={config} agents={adapters.agents ?? []} accountsReady={!adapters.error && !adapters.busy && adapters.fresh !== false} t={t} />)}
