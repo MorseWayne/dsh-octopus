@@ -221,9 +221,7 @@ test('the shipped preset mounts only the platform shell and read-only file tools
     const names = plugins.map(row => row.name);
     assert.deepEqual(names.filter(name => /dsh-tool-(bash|pwsh|jobs)$/.test(name)),
       ['@deepseek-ai/dsh-tool-' + (platform === 'win32' ? 'pwsh' : 'bash')]);
-    const personaPrefix = String(plugins.find(row => row.name === '@deepseek-ai/dsh-persona')?.config?.prefix ?? '');
-    assert.match(personaPrefix, /Delegate multi-file implementation, parallel work, and broad research to local agents/);
-    assert.match(personaPrefix, /Shell commands and file edits are disabled in plan mode/);
+    assert.ok(!names.includes('@deepseek-ai/dsh-persona'), 'the shared preset must not inject a static coordinator persona');
     const shellPlugin = plugins.find(row => /dsh-tool-(bash|pwsh)$/.test(row.name));
     assert.ok(shellPlugin?.config);
     assert.equal(shellPlugin.config.enableRunInBackground, false);
@@ -339,10 +337,153 @@ test('shell guards reject child sessions, nested executions and remote hosts bef
         calls: [{ type: 'tool-call', id: input.callId, name, arguments: JSON.stringify(input.arguments) }] });
       const result = batch.results[0]!.result;
       assert.ok(result.isError);
-      assert.match(result.error.message, state.remote ? /use a local agent/ : /require a root session/);
+      assert.match(result.error.message, state.remote ? /use a local agent/ : /unknown tool/);
+      if (agent === child) assert.equal(ctx.tools.get(name, child), undefined);
     }
   }
   assert.deepEqual(executed, []);
+});
+
+test('child grants require a live owner and survive neither a policy change nor revocation', async t => {
+  const { ctx, owner, create, signal, presets } = await shellFixture(t);
+  const child = await create(owner);
+  let live = true, pending = false;
+  ctx.provide('subagents', { rootOf: (agent: object) => agent === child && live ? owner : agent });
+  presets.serviceFor = agent => ({ get: () => ({ active: false, pending: agent === owner && pending }) });
+  const calls: string[] = [];
+  const tool = (name: string) => defineTool({
+    name, description: name, parameters: {},
+    output: { schema: { type: 'boolean' }, render: () => [] },
+    execute: async () => { calls.push(name); return true; },
+  });
+  const name = 'plugin_lookup';
+  ctx.tools.register(tool(name));
+  ctx.tools.register(tool('plugin_other'));
+  const names = () => ToolStep.capture(ctx.tools, child).declarations.map(t => t.name);
+  child.ctx.tools.restrict({ deny: ['plugin_other'] });
+  for (const blocked of ['local_agent_delegate', 'local_agent_worktree', 'subagent', 'edit',
+    'octopus_agy_tool', 'agy_read_history', 'dsh_call_tool']) {
+    child.ctx.tools.register(tool(blocked));
+    assert.equal(ctx.tools.get(blocked, child), undefined);
+  }
+  assert.deepEqual(names(), []);
+  const local = child.ctx.tools.register(tool('private_result'));
+  assert.deepEqual(names(), ['private_result']);
+  const revoke = child.ctx.tools.restrict({ allow: [name, 'plugin_other'] });
+  assert.deepEqual(names(), [name, 'private_result']);
+  const deny = child.ctx.tools.guard(exec => exec.name === 'private_result' ? 'private guard' : undefined);
+  const denied = await ctx.tools.execute({ agent: child, signal, toolStep: ToolStep.capture(ctx.tools, child),
+    calls: [{ type: 'tool-call', id: ToolCallId('private'), name: 'private_result', arguments: '{}' }] });
+  assert.match(denied.results[0]!.result.error.message, /private guard/);
+  deny();
+  local();
+  assert.deepEqual(names(), [name]);
+  const toolStep = ToolStep.capture(ctx.tools, child);
+  const call = async () => (await ctx.tools.execute({ agent: child, signal, toolStep,
+    calls: [{ type: 'tool-call', id: ToolCallId(name), name, arguments: '{}' }] })).results[0]!.result;
+  assert.equal((await call()).value, true);
+  pending = true;
+  assert.deepEqual(names(), []);
+  assert.ok((await call()).isError);
+  pending = false;
+  live = false;
+  assert.ok((await call()).isError);
+  live = true;
+  ctx.on('tools/pre-execute', (_exec, next) => { revoke(); return next(); });
+  assert.ok((await call()).isError);
+  assert.deepEqual(names(), []);
+  assert.deepEqual(calls, [name]);
+  assert.ok(ctx.tools.get(name, owner));
+});
+
+test('incompatible child tool layers grant nothing during capture or lookup', async t => {
+  const { ctx, owner, create } = await shellFixture(t);
+  const child = await create(owner);
+  ctx.provide('subagents', { rootOf: () => owner });
+  const name = 'plugin_read';
+  ctx.tools.register(defineTool({ name, description: name, parameters: {}, execute: async () => true,
+    output: { schema: { type: 'boolean' }, render: () => [] } }));
+  child.ctx.tools.restrict({ allow: [name] });
+  assert.ok(ctx.tools.get(name, child));
+  const layers = (ctx.tools as unknown as { layers: { peek(scope: object): object } }).layers;
+  const peek = layers.peek.bind(layers);
+  const layer = peek(child);
+  const fail = () => { throw new Error('incompatible host'); };
+  for (const change of [
+    { restrictions: {} }, { restrictions: { values: fail } }, { restrictions: { values: () => [{ allow: true }] } },
+    { restrictions: { values: () => [{ allow: new Set() }] }, admits: () => true },
+    { candidate: undefined }, { candidate: fail }, { candidate: () => ({ name }) },
+    { admits: undefined }, { admits: fail }, { admits: () => 'yes' },
+  ]) {
+    const broken = Object.assign(Object.create(layer), change);
+    const mock = t.mock.method(layers, 'peek', scope => scope === child ? broken : peek(scope));
+    try {
+      assert.deepEqual(ToolStep.capture(ctx.tools, child).declarations, []);
+      assert.equal(ctx.tools.get(name, child), undefined);
+    } finally { mock.mock.restore(); }
+  }
+  assert.ok(ctx.tools.get(name, child));
+});
+
+test('a renamed DSH delegation tool stays hidden while the child submits its own structured result', { timeout: 5000 }, async t => {
+  const { SubagentRuntime, STRUCTURED_OUTPUT_TOOL } = await import('@deepseek-ai/dsh-subagent');
+  const spawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process');
+  const native = await import('@deepseek-ai/dsh-tool-subagent');
+  const { bindScopeParent, createScope, scopeOf } = await import('@deepseek-ai/dsh-scope');
+  const h = await NativeHarness.create();
+  t.after(() => h.close());
+  const { ctx } = h;
+  h.fibers.push(await ctx.plugin(SubagentRuntime).await());
+  h.fibers.push(await ctx.plugin(spawn).await());
+  const alias = 'dispatch_review';
+  // Leave recursion budget available so the host depth cap cannot mask a leak.
+  h.fibers.push(await ctx.plugin(native, { provider: 'spawn', toolName: alias, maxDepth: 2 }).await());
+  const delegation = ctx.tools.get(alias)!;
+  assert.equal(delegation.guidance?.section, 'tool:subagent');
+  const key = {};
+  const preset = createScope(ctx, key);
+  t.after(() => preset.dispose());
+  ctx.provide('agentPresets', {
+    composedPreset: () => COORDINATOR_PRESET,
+    presetForSession: () => COORDINATOR_PRESET,
+    composeFrom: view => bindScopeParent(scopeOf(view)!, key),
+  });
+  await preset.ctx.plugin(coordinatorPreset);
+  const parent = await h.lead();
+  bindScopeParent(parent, key);
+  ctx.on('agent/created', ({ agent }) => {
+    if (agent.session.header.origin !== 'subagent') return;
+    agent.ctx.tools.restrict({ allow: [alias] });
+    const { guidance, ...base } = delegation;
+    const wrapper = { ...base, name: 'wrapper', origin: delegation };
+    agent.ctx.tools.register({ ...wrapper, name: 'nested_wrapper', origin: wrapper });
+    const cycle = { ...wrapper, name: 'cycle' };
+    cycle.origin = cycle;
+    agent.ctx.tools.register(cycle);
+    h.adapter.callToolOnNextRequest(agent.id, STRUCTURED_OUTPUT_TOOL, { ok: true });
+  });
+  const gate = h.adapter.holdNextRequest();
+  const activation = await ctx.subagents.startActivation({
+    parent, provider: 'spawn', name: 'review', label: 'review', delivery: 'caller',
+    prompt: [{ type: 'text', text: 'Report the result' }], signal: h.signals.signal,
+    outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+  });
+  try {
+    const request = await gate.started;
+    assert.deepEqual(request.tools?.map(tool => tool.name), [STRUCTURED_OUTPUT_TOOL]);
+    assert.doesNotMatch(JSON.stringify(request.messages), /dispatch_review/);
+    const child = ctx.agents.get(activation.childId)!;
+    const denied = await ctx.tools.execute({ agent: child, signal: h.signals.signal,
+      calls: [{ type: 'tool-call', id: ToolCallId(alias), name: alias, arguments: '{}' }] });
+    assert.match(denied.results[0]!.result.error.message, /unknown tool/);
+    gate.release();
+    const result = await activation.result;
+    assert.equal(result.stopReason, 'completed');
+    assert.deepEqual(result.structured, { ok: true });
+  } finally {
+    gate.release();
+    await activation.dispose();
+  }
 });
 
 test('coordinator delegates read and search boundaries to host DSH file tools without custom path rejections', async t => {

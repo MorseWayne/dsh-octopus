@@ -14,15 +14,6 @@
         plugins:
           - id: coordinator-tools
             name: dsh-octopus/coordinator
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: >-
-                Plan, delegate, and verify. Delegate multi-file implementation, parallel work, and broad research to local agents; use read, glob, grep, and edit/write/apply_patch directly for targeted workspace lookup, quick fixes, or integration polish, and local_agent_brief for shared task specs.
-                Use local_agent_worktree to inspect diffs and merge or discard completed worktrees. Never start native subagents.
-                When available, use host bash or pwsh in the main workspace for checks, Git operations, builds, and releases.
-                Shell commands and file edits are disabled in plan mode.
-                Keep routine decisions within granted authority, batch essential questions, and answer from available evidence.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:

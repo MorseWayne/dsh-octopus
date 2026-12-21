@@ -5,13 +5,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition, ToolExecution, ToolStep } from '@deepseek-ai/dsh-tools';
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
-import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME } from '../../core/agy-types.ts';
-import { COORDINATOR_DENIED_INHERITED_TOOLS, COORDINATOR_PRESET, isCoordinatorPlanningTool, isCoordinatorTool } from '../../core/coordinator.ts';
+import { MIRROR_TOOL_NAME, PROVIDER_ID as AGY_PROVIDER_ID, READ_HISTORY_TOOL_NAME } from '../../core/agy-types.ts';
+import { COORDINATOR_DENIED_INHERITED_TOOLS, COORDINATOR_PERSONA, COORDINATOR_PRESET, isCoordinatorPlanningTool, isCoordinatorTool } from '../../core/coordinator.ts';
 import type { ProtectedRootOptions } from '../sandbox/paths.ts';
 import { classifyWorkspaceRoot, resolveRealPath } from '../sandbox/path-policy.ts';
 import { installCoordinatorPromptGovernance } from './coordinator-prompt-governance.ts';
 import { DSH_CALL_TOOL_NAME, DSH_DISCOVER_TOOLS_NAME } from '../../core/lazy-tool-policy.ts';
-import { resolvePermittedBridgeToolNames, SHOW_TOOLS_NAME } from '../../core/host-tool-policy.ts';
+import { isKnownDshBuiltinTool, isPresetHostTool, resolvePermittedBridgeToolNames, SHOW_TOOLS_NAME } from '../../core/host-tool-policy.ts';
 import { CoordinatorExposure, type ExposureSettings, type ToolPresentation } from './coordinator-exposure.ts';
 import { sessionAccess } from './session-access.ts';
 
@@ -32,6 +32,7 @@ type Presets = {
   presetForSession(session: Agent['session']): string | null;
   serviceFor?(agent: Agent, name: 'planMode'): { get?(agent: Agent): { active: boolean; pending?: boolean } } | undefined;
 };
+type Subagents = { rootOf(agent: Agent): Agent };
 
 export function sessionMode(ctx: Context, agent: Agent) {
   const presets = ctx.get('agentPresets') as Presets | undefined;
@@ -45,9 +46,22 @@ export function sessionMode(ctx: Context, agent: Agent) {
 export function isLiveRoot(ctx: Context, agent: Agent): boolean {
   if (ctx.agents.get(agent.id) !== agent || agent.session.header.origin === 'subagent') return false;
   // When available, use the host's live ownership check for resumed children.
-  const owner = ctx.get('subagents') as { rootOf(agent: Agent): Agent } | undefined;
+  const owner = ctx.get('subagents') as Subagents | undefined;
   if (!owner) return agent.session.id === agent.id && !agent.session.header.delegationDepth;
   try { return owner.rootOf(agent) === agent; } catch { return false; }
+}
+
+/** The creating agent can already have left. DSH tracks the resident child
+ * and its exact live tree owner independently of the recorded parent ID. */
+export function coordinatorChildRoot(ctx: Context, agent: Agent): Agent | undefined {
+  if (agent.session.header.origin !== 'subagent' || agent.session.id !== agent.id
+    || ctx.agents.get(agent.id) !== agent || sessionMode(ctx, agent) !== 'coordinator') return;
+  const owner = ctx.get('subagents') as Subagents | undefined;
+  try {
+    const root = owner?.rootOf(agent);
+    if (root && root !== agent && root.id === root.session.id && isLiveRoot(ctx, root)
+      && sessionMode(ctx, root) === 'coordinator' && coordinatorView(ctx, agent)) return root;
+  } catch { /* Unowned or disposed child. */ }
 }
 
 function coordinatorPlan(ctx: Context, agent: Agent) {
@@ -97,6 +111,31 @@ function coordinatorShellRefusal(ctx: Context, agent: Agent, opts?: ProtectedRoo
 
 const isShell = (name: string) => name === 'bash' || name === 'pwsh';
 const isEdit = (name: string) => name === 'write' || name === 'edit' || name === 'apply_patch';
+const rootTools = new Set(['read', 'glob', 'grep', 'ask_user_question', 'exit_plan_mode', 'todo_write']);
+
+// rc.4's public registry returns the filtered definitions, but cannot distinguish
+// an unrestricted inherited tool from one explicitly granted to this child.
+// Read only the exact child layer. A missing layer grants no tools.
+type ChildToolLayer = {
+  restrictions: { values(): Iterable<{ allow?: ReadonlySet<string>; deny?: ReadonlySet<string> }> };
+  admits(name: string): boolean;
+  candidate(name: string, scope: Agent): unknown;
+};
+
+function childToolAllowed(tool: ToolDefinition, planning: boolean): boolean {
+  const seen = new Set<ToolDefinition>();
+  for (let entry: ToolDefinition | undefined = tool; entry; entry = entry.origin) {
+    // Native delegation has a configurable name but shares this guidance.
+    const { name, guidance } = entry;
+    if (seen.has(entry) || guidance?.section === 'tool:subagent' || guidance?.order === 'TOOL_SUBAGENT'
+      || !isCoordinatorTool(name) || name.startsWith('local_agent_') || rootTools.has(name)
+      || isKnownDshBuiltinTool(name) || isPresetHostTool(name) || isShell(name) || isEdit(name)
+      || (planning && !isCoordinatorPlanningTool(name))) return false;
+    seen.add(entry);
+  }
+  return true;
+}
+
 // Provider plumbing and the local selector never enter the AGY reverse bridge.
 export const coordinatorEntry = (tool: string) => isCoordinatorTool(tool) || tool === SHOW_TOOLS_NAME || tool === MIRROR_TOOL_NAME || tool === READ_HISTORY_TOOL_NAME;
 
@@ -113,12 +152,41 @@ export class CoordinatorRegistry extends NativeToolRegistry {
     this.ctx = ctx;
   }
 
+  private childTools(agent: Agent, name?: string): readonly ToolDefinition[] {
+    const root = coordinatorChildRoot(this.ctx, agent);
+    if (!root || agent.model.current()?.provider === AGY_PROVIDER_ID) return [];
+    const planning = coordinatorPlanActive(this.ctx, agent) || coordinatorPlanActive(this.ctx, root);
+    try {
+      const tools = this.ctx.tools as unknown as { layers: { peek(scope: Agent): ChildToolLayer | undefined } };
+      const layer = tools.layers.peek(agent);
+      if (!layer || typeof layer.candidate !== 'function' || typeof layer.admits !== 'function') return [];
+      const filters = [...layer.restrictions.values()];
+      if (filters.some(({ allow, deny }) => (allow !== undefined && !(allow instanceof Set))
+        || (deny !== undefined && !(deny instanceof Set)) || (!allow && !deny))) return [];
+      const allowed = (tool: ToolDefinition) => {
+        if (!childToolAllowed(tool, planning)) return false;
+        // DSH restrictions mask inherited entries only. The selected host
+        // registry must still offer the exact child-owned definition.
+        const own = layer.candidate(tool.name, agent);
+        if (own !== undefined) return own === tool;
+        return filters.some(({ allow }) => allow?.has(tool.name)) && layer.admits(tool.name) === true;
+      };
+      if (name === undefined) return super.getAll(agent).filter(allowed);
+      const tool = super.get(name, agent);
+      return tool && allowed(tool) ? [tool] : [];
+    } catch {
+      // Incompatible rc.4 internals must not strand a turn during ToolStep.capture.
+      return [];
+    }
+  }
+
   override get(tool: string, scope?: object) {
     if (!coordinatorEntry(tool)) return undefined;
+    const agent = scope && 'session' in scope ? scope as Agent : undefined;
+    if (agent && !isLiveRoot(this.ctx, agent)) return this.childTools(agent, tool)[0];
     const def = super.get(tool, scope);
     if (!def) return undefined;
-    if (!scope || !('session' in scope)) return tool === SHOW_TOOLS_NAME ? undefined : def;
-    const agent = scope as Agent;
+    if (!agent) return tool === SHOW_TOOLS_NAME ? undefined : def;
     // Already-declared shell/edit calls must reach their specific guard denials.
     if (!isShell(tool) && !isEdit(tool) && !isCoordinatorPlanningTool(tool) && coordinatorPlanActive(this.ctx, agent))
       return undefined;
@@ -157,6 +225,10 @@ export class CoordinatorRegistry extends NativeToolRegistry {
   }
 
   presentation(agent: Agent): ToolPresentation {
+    if (!isLiveRoot(this.ctx, agent)) {
+      return { direct: this.childTools(agent),
+        deferred: [], rows: [], selectorBytes: 0, reason: 'unsupported' };
+    }
     const entries = super.getAll(agent);
     const planning = coordinatorPlanActive(this.ctx, agent);
     const tools = entries.filter(({ name }) => coordinatorEntry(name) && (!planning || isCoordinatorPlanningTool(name))
@@ -171,6 +243,13 @@ export class CoordinatorRegistry extends NativeToolRegistry {
 
 export function guardCoordinatorTool(ctx: Context, exec: ToolExecution, protectedOptsOverride?: ProtectedRootOptions) {
   if (!exec.agent || exec.parent || exec.host || !coordinatorEntry(exec.name)) return 'Octopus coordinator: use a local agent for execution.';
+  if (exec.agent.session.header.origin === 'subagent') {
+    // Policy and approval can yield. Recheck ownership, restrictions and
+    // definition identity against the live host view before dispatch.
+    if (exec.definition && coordinatorView(ctx, exec.agent)?.get(exec.name, exec.agent) === exec.definition
+      && (!exec.toolStep || (exec.toolStep.agent === exec.agent && exec.toolStep.declares(exec.definition)))) return;
+    return 'Octopus coordinator: tool unavailable to this child session.';
+  }
   if (!isLiveRoot(ctx, exec.agent)) return 'Octopus coordinator: tools require a root session.';
   if (ctx.get('agentPresets') && sessionMode(ctx, exec.agent) !== 'coordinator')
     return 'Octopus coordinator: session mode changed.';
@@ -209,12 +288,23 @@ export function apply(ctx: Context) {
     : guardCoordinatorTool(ctx, exec));
   ctx.tools.setHosts(view);
   ctx.inject(['systemPrompt', 'agents', 'tools', 'workingDirectory'], scopedCtx => {
+    scopedCtx.systemPrompt.section({
+      name: 'deployment:persona-prefix',
+      order: scopedCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+      text: ({ agent, scope }) => agent && scope === agent && isLiveRoot(ctx, agent)
+        && sessionMode(ctx, agent) === 'coordinator' ? COORDINATOR_PERSONA : '',
+    });
+    scopedCtx.systemPrompt.section({
+      name: 'deployment:persona-suffix',
+      order: scopedCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX'),
+      text: '',
+    });
     scopedCtx.systemPrompt.tools(({ agent, scope, toolStep }) => {
       if (agent && scope === agent && toolStep && isLiveRoot(ctx, agent)
         && sessionMode(ctx, agent) === 'coordinator' && coordinatorView(ctx, agent) === view)
         view.bindWorkers(agent, toolStep);
       return { schemas: [] };
     });
-    installCoordinatorPromptGovernance(scopedCtx, { isLiveRoot, sessionMode });
+    installCoordinatorPromptGovernance(scopedCtx, { isLiveRoot, coordinatorChildRoot, sessionMode });
   });
 }

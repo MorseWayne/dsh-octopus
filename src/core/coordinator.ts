@@ -7,6 +7,14 @@ export const COORDINATOR_PRESET = 'octopus-coordinator';
 /** Concise deterministic identity text replacing `harness:identity` for live root coordinator sessions. */
 export const COORDINATOR_IDENTITY_TEXT = 'You are the Octopus Coordinator running on DeepSeek Harness.';
 
+export const COORDINATOR_PERSONA = [
+  'Plan, delegate, and verify. Delegate multi-file implementation, parallel work, and broad research to local agents; use read, glob, grep, and edit/write/apply_patch directly for targeted workspace lookup, quick fixes, or integration polish, and local_agent_brief for shared task specs.',
+  'Use local_agent_worktree to inspect diffs and merge or discard completed worktrees. Never start native subagents.',
+  'When available, use host bash or pwsh in the main workspace for checks, Git operations, builds, and releases.',
+  'Shell commands and file edits are disabled in plan mode.',
+  'Keep routine decisions within granted authority, batch essential questions, and answer from available evidence.',
+].join(' ');
+
 export const COORDINATOR_ASYNC_GUIDANCE =
   'Do independent work first. When only waiting for background local agents remains, end your turn instead of polling; ' +
   'completion and stall notices arrive automatically and resume the session. ' +

@@ -8,7 +8,7 @@ import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include';
 import { interpolate } from '@deepseek-ai/cordis-plugin-loader';
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
-import { PERSONA_PREFIX_SECTION, renderContextSections } from '@deepseek-ai/dsh-system-prompt';
+import { PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION, renderContextSections } from '@deepseek-ai/dsh-system-prompt';
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import * as coordinatorPreset from '../src/adapter/dsh/coordinator-preset.ts';
@@ -67,6 +67,8 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
   t.after(() => h.close());
   const { ctx } = h;
 
+  ctx.systemPrompt.section({ name: PERSONA_SUFFIX_SECTION,
+    order: ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX'), text: 'Deployment suffix' });
   const presetKey = {};
   const presetScope = createScope(ctx, presetKey);
   t.after(() => presetScope.dispose());
@@ -135,6 +137,8 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
   const turn1Step = ToolStep.capture(ctx.tools, coordRoot);
   assert.equal(turn1Step.declarations.some(tool => tool.name === 'cua' || tool.name === 'cua_run_code'), false);
   const turn1Asm = await ctx.systemPrompt.assemble({ scope: coordRoot, agent: coordRoot, session: coordRoot.session, toolStep: turn1Step });
+  assert.match(turn1Asm.sections.find(s => s.name === PERSONA_PREFIX_SECTION)?.text ?? '', /Plan, delegate, and verify/);
+  assert.equal(turn1Asm.sections.find(s => s.name === PERSONA_SUFFIX_SECTION)?.text, '');
   const identity = turn1Asm.sections.find(s => s.name === 'harness:identity');
   assert.equal(identity?.text, COORDINATOR_IDENTITY_TEXT);
   assert.equal(identity?.order, ctx.systemPrompt.getSectionOrder('HARNESS_IDENTITY'));
@@ -179,6 +183,8 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
   // Standard root, native subagent, and preset-mismatch sessions pass through completely untouched.
   for (const untouched of [standardRoot, subagent, mismatch]) {
     const asm = await ctx.systemPrompt.assemble({ scope: untouched, agent: untouched, session: untouched.session });
+    assert.equal(asm.sections.find(s => s.name === PERSONA_SUFFIX_SECTION)?.text, untouched === standardRoot ? 'Deployment suffix' : '');
+    assert.doesNotMatch(asm.sections.find(s => s.name === PERSONA_PREFIX_SECTION)?.text ?? '', /Plan, delegate, and verify/);
     assert.equal(asm.sections.find(s => s.name === 'harness:identity')?.text, 'You are an AI agent powered by DeepSeek Harness.');
     assert.match(asm.sections.find(s => s.name === 'tool:jobs')?.text ?? '', /job_output/);
     assert.match(asm.sections.find(s => s.name === 'tool:pty')?.text ?? '', /terminal_open/);
@@ -186,6 +192,16 @@ test('Invariant 1 & 2: scope isolation, tool-visibility alignment, and multi-tur
     assert.match(asm.sections.find(s => s.name === 'team:policy')?.text ?? '', /team_task_create/);
     assert.match(asm.sections.find(s => s.name === 'computer-use:dsh-cua')?.text ?? '', /cua_run_code/);
   }
+
+  // With a live owner, independently registered tool guidance must also
+  // follow the child's actual declarations, even without an allow filter.
+  ctx.provide('subagents', { rootOf: (agent: object) => agent === subagent ? coordRoot : agent });
+  subagent.ctx.systemPrompt.section({ name: PERSONA_PREFIX_SECTION, order: 0, text: 'Private task' });
+  const child = await ctx.systemPrompt.assemble({ scope: subagent, agent: subagent });
+  assert.equal(child.sections.find(s => s.name === PERSONA_PREFIX_SECTION)?.text, 'Private task');
+  assert.equal(child.sections.find(s => s.name === 'tool:bash')?.text, '');
+  assert.equal(child.sections.find(s => s.name === 'tool:write')?.text, '');
+  assert.equal(child.sections.find(s => s.name === 'harness:identity')?.text, 'You are an AI agent powered by DeepSeek Harness.');
 });
 
 test('Invariant 3: dual-channel DSH source/Web-GUI suppression, prefix-collision safety, and refreshContext() stability', async t => {
@@ -263,15 +279,7 @@ test('Invariant 3: dual-channel DSH source/Web-GUI suppression, prefix-collision
     .some(c => c.name === 'harness:source' || c.name === 'app:web-surface'), false);
 });
 
-test('Invariant 4: single-source-of-truth rule count === 1 across real DSH assembly + cordis.patch.yml persona + AGY bridge', async t => {
-  const patch = parseEntryYaml(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'));
-  const [layer] = interpolate({ process: { platform: process.platform } }, patch);
-  const preset = layer.insert.find((row: { id: string }) => row.id === 'preset-octopus-coordinator');
-  const personaPrefix = String(
-    preset.config.plugins.find((row: { name: string }) => row.name === '@deepseek-ai/dsh-persona')?.config?.prefix ?? '',
-  );
-  assert.ok(personaPrefix.length > 0);
-
+test('Invariant 4: coordinator rules appear exactly once across real DSH assembly and AGY bridge', async t => {
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { ctx } = h;
@@ -281,11 +289,6 @@ test('Invariant 4: single-source-of-truth rule count === 1 across real DSH assem
   t.after(() => presetScope.dispose());
   await presetScope.ctx.plugin(coordinatorPreset);
   presetScope.ctx.inject(['systemPrompt', 'tools'], scoped => {
-    scoped.systemPrompt.section({
-      name: PERSONA_PREFIX_SECTION,
-      order: scoped.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
-      text: personaPrefix,
-    });
     for (const name of ['bash', 'read', 'ask_user_question']) {
       scoped.tools.register(dummyTool(name));
     }

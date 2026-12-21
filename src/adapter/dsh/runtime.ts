@@ -4,7 +4,7 @@ import { coordinatorPreferences, managementReport } from './tool-management.ts';
 import { readUsage, registerUsage, recordPublication } from './tool-usage.ts';
 import type { ExposureSettings } from './coordinator-exposure.ts';
 import { installOctopusCommand } from './octopus-command.ts';
-import { coordinatorView, isLiveRoot, sessionMode } from './coordinator-preset.ts';
+import { coordinatorChildRoot, coordinatorView, isLiveRoot, sessionMode } from './coordinator-preset.ts';
 import { PROVIDER_ID as AGY_PROVIDER_ID, type StatusSnapshot } from '../../core/agy-types.ts';
 import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-migration.ts';
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
@@ -329,8 +329,15 @@ export class OctopusRouter {
     // restricted role. Refuse before invoking it, not after its first action.
     this.ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
       const mode = sessionMode(this.ctx, agent);
-      if (mode === 'unavailable') throw new Error('Octopus preset mismatch. Start a new coordinator session.');
       if (mode === 'standard') return next();
+      // A throw returns the claimed input to the inbox and can strand a
+      // caller-delivered activation. Reject denied children as a blocked turn.
+      if (agent.session.header.origin === 'subagent') {
+        if (this.stopped || modelSelection.provider === AGY_PROVIDER_ID || !coordinatorChildRoot(this.ctx, agent))
+          return { kind: 'reject' };
+        return next();
+      }
+      if (mode === 'unavailable') throw new Error('Octopus preset mismatch. Start a new coordinator session.');
       if (!this.isLiveRoot(agent) || !coordinatorView(this.ctx, agent))
         throw new Error('Octopus Coordinator requires a live root session with a compatible tool registry. Check the preset and execution host.');
       if (modelSelection.provider === AGY_PROVIDER_ID && !agyReady())

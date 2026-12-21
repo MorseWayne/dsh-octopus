@@ -202,6 +202,22 @@ function governToolSection(
   return visibleToolSections.has(section.name) ? section : withdrawSection(section);
 }
 
+function toolSectionFilter(visibleTools: readonly ToolDefinition[]) {
+  const visibleToolNames = new Set<string>();
+  const visibleToolSections = new Set<string>();
+  for (const tool of visibleTools) {
+    visibleToolNames.add(tool.name);
+    visibleToolSections.add(tool.guidance?.section ?? `tool:${tool.name}`);
+    if (tool.origin?.guidance?.section) {
+      visibleToolSections.add(tool.origin.guidance.section);
+    }
+  }
+
+  return (section: AssembledSection) =>
+    section.name.startsWith('tool:') || Object.hasOwn(BUILTIN_TOOL_SECTION_OWNERS, section.name)
+      ? governToolSection(section, visibleToolNames, visibleToolSections) : section;
+}
+
 export interface CoordinatorGovernanceOptions {
   /** Visible tools for this assembly step (`toolStep.declarations` or `ctx.tools.getAll(scope)`). */
   readonly visibleTools: readonly ToolDefinition[];
@@ -222,16 +238,7 @@ export function governCoordinatorPresentation(
   presentation: PromptPresentation,
   options: CoordinatorGovernanceOptions,
 ): PromptPresentation {
-  const visibleToolNames = new Set<string>();
-  const visibleToolSections = new Set<string>();
-  for (const tool of options.visibleTools) {
-    visibleToolNames.add(tool.name);
-    visibleToolSections.add(tool.guidance?.section ?? `tool:${tool.name}`);
-    if (tool.origin?.guidance?.section) {
-      visibleToolSections.add(tool.origin.guidance.section);
-    }
-  }
-
+  const filterToolSection = toolSectionFilter(options.visibleTools);
   const checkoutRoot = options.dshCheckoutRoot ?? extractDshCheckoutRoot(presentation);
   const workingInDshCheckout = Boolean(options.cwd && checkoutRoot && isPathInsideRoot(options.cwd, checkoutRoot));
 
@@ -242,15 +249,11 @@ export function governCoordinatorPresentation(
       return { ...section, text: COORDINATOR_IDENTITY_TEXT };
     }
 
-    if (section.name.startsWith('tool:') || Object.hasOwn(BUILTIN_TOOL_SECTION_OWNERS, section.name)) {
-      return governToolSection(section, visibleToolNames, visibleToolSections);
-    }
-
     if (!workingInDshCheckout && DSH_DEV_SUPPRESSIBLE_NAMES.has(section.name)) {
       return withdrawSection(section);
     }
 
-    return section;
+    return filterToolSection(section);
   });
 
   const contexts = workingInDshCheckout
@@ -266,6 +269,7 @@ export function governCoordinatorPresentation(
 
 export interface CoordinatorGovernanceGuard {
   isLiveRoot(ctx: Context, agent: Agent): boolean;
+  coordinatorChildRoot(ctx: Context, agent: Agent): Agent | undefined;
   sessionMode(ctx: Context, agent: Agent): 'standard' | 'unavailable' | 'coordinator';
 }
 
@@ -279,20 +283,19 @@ export function installCoordinatorPromptGovernance(
 ): () => void {
   return ctx.on('system-prompt/assemble', async (_assembly, context: AssembleContext, next) => {
     const agent = context.agent;
-    if (
-      !agent ||
-      context.scope !== agent ||
-      !guards.isLiveRoot(ctx, agent) ||
-      guards.sessionMode(ctx, agent) !== 'coordinator'
-    ) {
-      return next();
-    }
+    if (!agent || context.scope !== agent || guards.sessionMode(ctx, agent) !== 'coordinator') return next();
+    const root = guards.isLiveRoot(ctx, agent);
+    if (!root && !guards.coordinatorChildRoot(ctx, agent)) return next();
 
     const presentation = await next();
     const visibleTools =
       context.toolStep !== undefined && context.toolStep.agent === context.scope
         ? context.toolStep.declarations
         : ctx.tools.getAll(context.scope);
+
+    // DSH renders guidance from registrations even for tools hidden by the
+    // selected registry. Keep the child's own identity, persona and contexts.
+    if (!root) return { ...presentation, sections: presentation.sections.map(toolSectionFilter(visibleTools)) };
 
     const wd = ctx.get('workingDirectory');
     const isRemoteHost = wd?.host(agent.session) !== undefined;
