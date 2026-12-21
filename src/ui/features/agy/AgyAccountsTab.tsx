@@ -23,6 +23,7 @@ import {
   AUTO_QUOTA_TTL_MS,
   bucketDisplay,
   formatBucketResetAt,
+  isBusinessAccount,
   lowQuotaWarnings,
   nextAccountExpiry,
   requestAccountAction,
@@ -36,6 +37,7 @@ import {
   fetchActiveAccountLogin,
   prepareManualEnterpriseLogin,
   refreshAccountAuth,
+  refreshModels,
   removeManagedAccount,
   resetAccountUsage,
   runEnvironmentCheck,
@@ -45,6 +47,8 @@ import {
   submitAccountLoginCode,
   updateManagedAccount,
 } from '../../store/agy/panel-actions.ts';
+import { AgyAccountModels } from './AgyAccountModels.tsx';
+import { AgyCliVersions } from './AgyCliVersions.tsx';
 
 export interface AgyAccountsTabProps {
   status: StatusSnapshot | null;
@@ -57,6 +61,7 @@ export interface AgyAccountsTabProps {
 function accountTone(acc: AccountHealthSnapshot, now: number): Tone {
   if (!acc.enabled) return 'neutral';
   if (acc.tosBlocked || acc.verificationRequired || acc.authStatus === 'not_logged_in') return 'danger';
+  if (acc.authVerification === 'local_only' || acc.authVerification === 'unverified' || acc.modelCatalog?.failure) return 'warn';
   if (lowQuotaWarnings(acc.quota, now).length > 0) return 'warn';
   return isAgyAccountAuthenticated(acc) ? 'ok' : 'neutral';
 }
@@ -65,8 +70,11 @@ function accountStateText(acc: AccountHealthSnapshot, zh: boolean): string {
   if (!acc.enabled) return zh ? '已停用' : 'Disabled';
   if (acc.tosBlocked) return zh ? '风控隔离' : 'TOS blocked';
   if (acc.verificationRequired) return zh ? '需验证' : 'Verification required';
-  if (isAgyAccountAuthenticated(acc)) return zh ? '已登录' : 'Signed in';
   if (acc.authStatus === 'not_logged_in') return zh ? '未登录' : 'Signed out';
+  if (acc.authVerification === 'local_only') return zh ? '本地凭据已保存 · 待在线验证' : 'Local credentials · Verification pending';
+  if (acc.authVerification === 'verified') return zh ? '已登录 · 已在线验证' : 'Signed in · Verified online';
+  if (acc.authVerification === 'unverified') return zh ? '未通过在线验证' : 'Not verified online';
+  if (isAgyAccountAuthenticated(acc)) return zh ? '已登录' : 'Signed in';
   return zh ? '状态未知' : 'Unknown';
 }
 
@@ -283,7 +291,7 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
     } else if (focusHint === 'install') {
       installBtnRef.current?.focus({ preventScroll: true });
     }
-  }, [focusHint]);
+  }, [focusHint, Boolean(status)]);
 
   const accounts = React.useMemo(() => status?.accounts ?? [], [status?.accounts]);
   const publicActiveLogin = status?.activeLogin ?? null;
@@ -683,6 +691,16 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
     }
   }
 
+  async function handleCheckModels(accountId: string) {
+    setBusyId(`models:${accountId}`);
+    setNotice(null);
+    const res = await refreshModels(accountId);
+    if (!mountedRef.current) return false;
+    setBusyId(null);
+    if (res.status) onStatusUpdateRef.current(res.status);
+    return res.ok;
+  }
+
   async function handleEnvCheck() {
     setBusyId('env-check');
     const res = await runEnvironmentCheck();
@@ -708,31 +726,38 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
 
   return (
     <div className="oct-ds-root">
-      {(!binFound || status?.lastError) ? (
+      {status ? (
+        <AgyCliVersions status={status} locale={locale}>
+          <ActionButton ref={envCheckBtnRef} size="sm" disabled={busyId !== null} onClick={handleEnvCheck}>
+            {t('环境自检', 'Check environment')}
+          </ActionButton>
+        </AgyCliVersions>
+      ) : null}
+
+      {status && (!binFound || status.lastError) ? (
         <NoticeBanner
           tone={binFound ? 'warn' : 'danger'}
           action={
-            <div className="oct-ds-inline">
-              <ActionButton ref={envCheckBtnRef} size="sm" disabled={busyId !== null} onClick={handleEnvCheck}>
-                {t('环境自检', 'Check environment')}
+            !binFound ? (
+              <ActionButton
+                ref={installBtnRef}
+                size="sm"
+                tone="primary"
+                disabled={busyId !== null || installing}
+                onClick={handleInstall}
+              >
+                {installing ? t('安装中…', 'Installing…') : t('一键安装 AGY', 'Install AGY')}
               </ActionButton>
-              {!binFound ? (
-                <ActionButton
-                  ref={installBtnRef}
-                  size="sm"
-                  tone="primary"
-                  disabled={busyId !== null || installing}
-                  onClick={handleInstall}
-                >
-                  {installing ? t('安装中…', 'Installing…') : t('一键安装 AGY', 'Install AGY')}
-                </ActionButton>
-              ) : null}
-            </div>
+            ) : null
           }
         >
           <div>
             <strong>{binFound ? t('AGY 运行状态提示', 'AGY runtime notice') : t('未检测到 agy 可执行文件', 'agy executable not detected')}</strong>
-            {status?.lastError ? <div className="oct-ds-hint">{status.lastError}</div> : null}
+            {status.lastError ? (
+              <div className="oct-ds-hint">
+                {t('请运行环境自检，或在下方检测对应账号的模型。', 'Check the environment or check models for the affected account below.')}
+              </div>
+            ) : null}
           </div>
         </NoticeBanner>
       ) : null}
@@ -861,7 +886,7 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                         setNow(Date.now());
                         onAccountsChangedRef.current?.();
                         const updated = res.status?.accounts.find(a => a.id === manualEnterprise.accountId);
-                        if (updated && isAgyAccountAuthenticated(updated)) {
+                        if (updated?.authVerification === 'verified' && isAgyAccountAuthenticated(updated)) {
                           setManualEnterprise(null);
                           setNotice({
                             tone: 'ok',
@@ -882,7 +907,7 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                       } else {
                         setNotice({
                           tone: 'danger',
-                          text: res.error ?? t('刷新企业账号认证状态失败，请先在终端完成登录。', 'Failed to refresh enterprise auth status.'),
+                          text: t('请确认已在终端登录，再检测该账号的模型。', 'Complete terminal sign-in, then check models for this account.'),
                         });
                       }
                     }}
@@ -926,8 +951,8 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
       <SectionHeader
         title={t('AGY 托管账号与额度', 'Managed AGY Accounts & Quotas')}
         description={t(
-          '统一管理个人与企业账号、实时查看 5h / 7d 分组额度并由路由器自动择优调度。',
-          'Manage personal and enterprise accounts, track 5h / 7d model-group quotas, and let Octopus route automatically.',
+          '检测模型只查询所选账号，不切换首选账号，也不发送推理请求。',
+          'Checking models only queries the selected account. It does not change your preferred account or run inference.',
         )}
         actions={
           <div className="oct-ds-inline">
@@ -946,9 +971,6 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
               onClick={() => setAddingKind(k => (k === 'enterprise' ? null : 'enterprise'))}
             >
               {t('添加企业账号', 'Add enterprise account')}
-            </ActionButton>
-            <ActionButton size="sm" disabled={busyId !== null} onClick={handleEnvCheck}>
-              {t('刷新环境', 'Check env')}
             </ActionButton>
           </div>
         }
@@ -1025,19 +1047,29 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
             const bars = extractQuotaBars(acc, now, locale);
             const tone = accountTone(acc, now);
             const isRemoving = confirmRemoveId === acc.id;
-            const errSummary = summarizeAccountLastError(acc);
+            const enterprise = isBusinessAccount(acc);
+            const errSummary = acc.modelCatalog?.failure ? null : summarizeAccountLastError(acc, locale);
             return (
               <Surface key={acc.id}>
                 <div className="oct-ds-row">
                   <div className="oct-ds-inline">
                     <StatusDot tone={tone} />
                     <strong>{acc.label}</strong>
+                    {enterprise ? <span className="oct-ds-hint">{t('企业', 'Enterprise')}</span> : null}
                     {acc.isPreferred ? <span className="oct-ds-hint">· {t('首选', 'Preferred')}</span> : null}
                   </div>
                   <span className="oct-ds-hint">{accountStateText(acc, zh)}</span>
                 </div>
 
                 {acc.email ? <div className="oct-ds-hint oct-ds-mono">{acc.email}</div> : null}
+
+                <AgyAccountModels
+                  account={acc}
+                  locale={locale}
+                  checking={busyId === `models:${acc.id}`}
+                  disabled={busyId !== null || !acc.enabled || !status?.enabled}
+                  onCheck={() => handleCheckModels(acc.id)}
+                />
 
                 {bars.length > 0 ? (
                   <div className="oct-ds-stack" style={{ gap: 6 }}>
@@ -1057,6 +1089,8 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                       </div>
                     ) : null}
                   </div>
+                ) : enterprise ? (
+                  <div className="oct-ds-hint">{t('企业账号不支持查询额度', 'Quota lookup is unavailable for enterprise accounts.')}</div>
                 ) : (
                   <div className="oct-ds-stack" style={{ gap: 4 }}>
                     <div className="oct-ds-hint">{t('暂未采样到模型组额度', 'Quota not sampled yet')}</div>
@@ -1106,39 +1140,41 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                   >
                     {isAgyAccountAuthenticated(acc) ? t('重新登录', 'Re-login') : t('登录', 'Sign in')}
                   </ActionButton>
-                  <ActionButton
-                    size="sm"
-                    disabled={busyId !== null || !acc.enabled || Boolean(acc.quotaRefreshUnavailable)}
-                    title={acc.quotaRefreshUnavailable || undefined}
-                    onClick={async () => {
-                      setBusyId(`quota:${acc.id}`);
-                      setNotice(null);
-                      try {
-                        const next = await requestAccountAction('refresh', acc.id);
-                        autoQuotaCooldownRef.current.delete(acc.id);
-                        if (mountedRef.current) {
-                          setNow(Date.now());
+                  {!enterprise ? (
+                    <ActionButton
+                      size="sm"
+                      disabled={busyId !== null || !acc.enabled || Boolean(acc.quotaRefreshUnavailable)}
+                      title={acc.quotaRefreshUnavailable || undefined}
+                      onClick={async () => {
+                        setBusyId(`quota:${acc.id}`);
+                        setNotice(null);
+                        try {
+                          const next = await requestAccountAction('refresh', acc.id);
+                          autoQuotaCooldownRef.current.delete(acc.id);
+                          if (mountedRef.current) {
+                            setNow(Date.now());
+                          }
+                          onStatusUpdateRef.current(next);
+                          onAccountsChangedRef.current?.();
+                        } catch (err) {
+                          const errStatus = (err as { status?: StatusSnapshot | undefined } | null)?.status;
+                          if (errStatus) onStatusUpdateRef.current(errStatus);
+                          if (mountedRef.current) {
+                            setNotice({
+                              tone: 'danger',
+                              text: err instanceof Error && err.message ? err.message : t('配额刷新失败，请稍后重试。', 'Failed to refresh quota. Please try again.'),
+                            });
+                          }
+                        } finally {
+                          if (mountedRef.current) {
+                            setBusyId(null);
+                          }
                         }
-                        onStatusUpdateRef.current(next);
-                        onAccountsChangedRef.current?.();
-                      } catch (err) {
-                        const errStatus = (err as { status?: StatusSnapshot | undefined } | null)?.status;
-                        if (errStatus) onStatusUpdateRef.current(errStatus);
-                        if (mountedRef.current) {
-                          setNotice({
-                            tone: 'danger',
-                            text: err instanceof Error && err.message ? err.message : t('配额刷新失败，请稍后重试。', 'Failed to refresh quota. Please try again.'),
-                          });
-                        }
-                      } finally {
-                        if (mountedRef.current) {
-                          setBusyId(null);
-                        }
-                      }
-                    }}
-                  >
-                    {busyId === `quota:${acc.id}` ? t('刷新配额中…', 'Refreshing quota…') : t('刷新配额', 'Refresh quota')}
-                  </ActionButton>
+                      }}
+                    >
+                      {busyId === `quota:${acc.id}` ? t('刷新配额中…', 'Refreshing quota…') : t('刷新配额', 'Refresh quota')}
+                    </ActionButton>
+                  ) : null}
                   <ActionButton
                     size="sm"
                     disabled={busyId !== null || !acc.enabled}
@@ -1155,7 +1191,7 @@ export function AgyAccountsTab({ status, locale, focusHint, onStatusUpdate, onAc
                       } else if (mountedRef.current) {
                         setNotice({
                           tone: 'danger',
-                          text: res.error ?? t('刷新认证状态失败，请稍后重试。', 'Failed to refresh account auth status.'),
+                          text: t('认证刷新失败，请检查登录状态并检测模型。', 'Could not verify sign-in. Check your login and retry model discovery.'),
                         });
                       }
                       if (mountedRef.current) {

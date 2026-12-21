@@ -20,7 +20,7 @@ import {
   type Tone,
 } from '../../design/primitives.tsx';
 import { sessionAccountLabel } from '../../store/agy/account-display.ts';
-import { postJson, resetSessions, saveModelAccountRouting } from '../../store/agy/panel-actions.ts';
+import { postJson, refreshModels, resetSessions, saveModelAccountRouting } from '../../store/agy/panel-actions.ts';
 
 const MODEL_FAMILIES: readonly ModelFamily[] = ['gemini-pro', 'gemini-flash', 'claude', 'gpt', 'other'];
 
@@ -132,12 +132,12 @@ export function AgyConfigTab({
   async function handleRefreshModels() {
     setBusy(true);
     setNotice(null);
-    const res = await postJson('/plugins/agy-acp/refresh-models', {});
+    const res = await refreshModels();
     setBusy(false);
     if (res.status) onStatusUpdate(res.status);
     setNotice({
       tone: res.ok ? 'ok' : 'danger',
-      text: res.ok ? t('模型目录已刷新', 'Model catalog refreshed') : (res.error ?? t('刷新失败', 'Refresh failed')),
+      text: res.ok ? t('模型目录已刷新', 'Model catalog refreshed') : t('未能刷新模型目录，请在「账号与额度」中检测模型。', 'Could not refresh the catalog. Check models under Accounts.'),
     });
   }
 

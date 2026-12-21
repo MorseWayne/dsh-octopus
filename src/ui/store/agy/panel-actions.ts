@@ -94,6 +94,14 @@ export async function resetAccountUsage(request = fetch): Promise<{ ok: boolean;
   return { ok: true, status: res.status }
 }
 
+export async function refreshModels(accountId?: string) {
+  const res = await postJson<{ ok?: boolean }>('/plugins/agy-acp/models/refresh', accountId === undefined ? {} : { accountId })
+  const catalog = res.status?.accounts.find(account => account.id === accountId)?.modelCatalog
+  const models = accountId === undefined ? res.status?.models : catalog?.models
+  const ok = res.ok && res.data?.ok === true && !res.error && Array.isArray(models) && models.length > 0 && !catalog?.failure
+  return { ok, status: res.status }
+}
+
 export async function saveModelAccountRouting(
   routing: ModelAccountRoutingConfig,
   request = fetch,

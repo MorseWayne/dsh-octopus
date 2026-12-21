@@ -10,6 +10,7 @@ import { realpathSync, mkdtempSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { addAbortListener, EventEmitter } from 'node:events'
+import { isDeepStrictEqual } from 'node:util'
 import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../../../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
 import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../../../acp/prompt-diagnostics.ts'
@@ -47,6 +48,7 @@ import {
   type AccountEgressSnapshot,
   type AccountFailureOptions,
   type AccountHealthSnapshot,
+  type AccountModelCatalogSnapshot,
   type AccountLease,
   type AccountLoginSessionSnapshot,
   type AccountProvider,
@@ -129,6 +131,32 @@ import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalo
 
 const AGY_DISABLED_MESSAGE = 'Octopus 内置 AGY 未启用'
 
+type CatalogFailure = NonNullable<AccountModelCatalogSnapshot['failure']>
+type CatalogEntry = AccountModelCatalog & Pick<AccountModelCatalogSnapshot, 'checkedAt' | 'failure'>
+
+class EmptyCatalogError extends Error {
+  readonly reason: 'empty' | 'unselectable'
+  constructor(hasModels: boolean) {
+    super('agy returned an empty ACP model catalog')
+    this.reason = hasModels ? 'unselectable' : 'empty'
+  }
+}
+
+interface CatalogProbe {
+  source: CatalogProbeSource | 'account-diagnostic'
+  stage: CatalogFailure['stage']
+  reason?: CatalogFailure['reason']
+  checkAccount?: () => void
+}
+
+function catalogFailureReason(probe: CatalogProbe, error: unknown): CatalogFailure['reason'] {
+  if (probe.reason) return probe.reason
+  if (error instanceof EmptyCatalogError) return error.reason
+  if (error instanceof AcpTimeoutError || (error instanceof Error && error.name === 'TimeoutError')) return 'timeout'
+  if (isTosViolationError(error) || isAccountVerificationError(error) || isGeoUnsupportedError(error)) return 'blocked'
+  return probe.stage === 'auth' || isAuthFailureError(error) ? 'auth' : 'unavailable'
+}
+
 function hasIsolatedOAuthEnv(env: NodeJS.ProcessEnv): boolean {
   const home = env.HOME
   if (!home || resolve(home) !== home || (env.USERPROFILE && env.USERPROFILE !== home)) return false
@@ -200,7 +228,7 @@ export class AcpSessionPool extends EventEmitter {
   private readonly accountProvider: AccountProvider
   private readonly geoRejections = new Map<string, AccountEgressSnapshot>()
   private readonly menuObservations = new Map<string, MenuObservation>()
-  private readonly accountCatalogs = new Map<string, AccountModelCatalog>()
+  private readonly accountCatalogs = new Map<string, CatalogEntry>()
   // Freshness of a successful targeted handshake, not proof of model or effort support.
   private readonly targetProbeExpiry = new Map<string, number>()
   private readonly targetProbes = new Map<string, { done: Promise<void>; controller: AbortController; waiters: number }>()
@@ -238,15 +266,20 @@ export class AcpSessionPool extends EventEmitter {
     return this.accountProvider.getHealthSnapshots?.().find(a => a.id === accountId)?.label ?? accountId
   }
 
+  private catalogEntry(accountId: string): CatalogEntry {
+    let account = this.accountCatalogs.get(accountId)
+    if (!account) {
+      account = { catalog: { models: [], routes: new Map() }, windows: new Map() }
+      this.accountCatalogs.set(accountId, account)
+    }
+    return account
+  }
+
   private recordUnsupportedModel(accountId: string, model: string): void {
     if (!model.trim() || this.disposed || !this.accountStates().some(a => a.enabled && a.id === accountId)) return
-    const account: AccountModelCatalog = this.accountCatalogs.get(accountId) ?? {
-      catalog: { models: [], routes: new Map() },
-      windows: new Map(),
-    }
+    const account = this.catalogEntry(accountId)
     account.unsupportedModels ??= new Set()
     account.unsupportedModels.add(model)
-    this.accountCatalogs.set(accountId, account)
   }
 
   private isAccountModelKnownUnsupported(accountId: string, model: string): boolean {
@@ -259,7 +292,8 @@ export class AcpSessionPool extends EventEmitter {
 
   getAccountCatalogSnapshot(accountId: string) {
     const entry = this.accountCatalogs.get(accountId)
-    if (!entry) return undefined
+    // A failed first diagnostic provides no routing evidence.
+    if (!entry || (entry.failure && entry.checkedAt === undefined && !entry.unsupportedModels && entry.image === undefined)) return undefined
     const models = entry.catalog.models.map(m => m.value)
     const modelEfforts: Record<string, string[]> = Object.create(null)
     for (const model of models) {
@@ -417,8 +451,19 @@ export class AcpSessionPool extends EventEmitter {
       const cachedGeo = this.geoRejections.get(account.id)
       if (cachedGeo && cachedGeo.expiresAt <= now) this.geoRejections.delete(account.id)
       const egress = account.enabled && cachedGeo && cachedGeo.expiresAt > now ? cachedGeo : undefined
+      const entry = this.accountCatalogs.get(account.id)
+      const modelCatalog: AccountModelCatalogSnapshot | undefined = entry && (entry.checkedAt !== undefined || entry.failure)
+        ? {
+            models: entry.catalog.models.filter(m => !m.variantOf && !entry.unsupportedModels?.has(m.value))
+              .map(({ value, name, efforts }) => ({ value, name, efforts: [...efforts] })),
+            complete: Boolean(entry.complete),
+            ...(entry.checkedAt !== undefined && { checkedAt: entry.checkedAt }),
+            ...(entry.failure && { failure: { ...entry.failure } }),
+          }
+        : undefined
       return {
         ...account,
+        ...(modelCatalog && { modelCatalog }),
         ...(egress ? { egress } : {}),
         quota: this.quotaSamples.get(account.id),
         quotaRefreshUnavailable: !this.deps.getConfig().enabled ? AGY_DISABLED_MESSAGE : account.quotaRefreshUnavailable,
@@ -996,7 +1041,7 @@ export class AcpSessionPool extends EventEmitter {
     signal: AbortSignal,
     onPermission?: (r: RequestPermissionParams) => Promise<RequestPermissionResult>,
     onExit?: (code: number | null, signal: NodeJS.Signals | null, client: AcpClient) => void,
-    source?: CatalogProbeSource,
+    probe?: CatalogProbe,
     delegation?: {
       validate(): void
       bin: string
@@ -1012,7 +1057,7 @@ export class AcpSessionPool extends EventEmitter {
     const inheritHost = this.deps.inheritHostConfig?.() ?? true
     const home = typeof account === 'string' ? this.accountProvider.getProfile?.(account)?.homeDir : undefined
     const accountHomeDir = home ?? env?.HOME
-    if (accountHomeDir) {
+    if (accountHomeDir && probe?.source !== 'account-diagnostic') {
       try { syncAgyHostConfig(accountHomeDir, inheritHost) } catch { /* best-effort host config inheritance */ }
     }
     // The host owns the writable roots. Never implicitly grant the credential or executable directory.
@@ -1057,14 +1102,17 @@ export class AcpSessionPool extends EventEmitter {
     }
     delegation?.validate()
     signal.throwIfAborted()
+    probe?.checkAccount?.()
     if (!argv[0] || this.disposed) throw new Error('ACP launch unavailable')
     if (typeof account === 'string') this.assertAccountEnabled(account)
     const profile = typeof account === 'string' ? this.accountProvider.getProfile?.(account) : undefined
     // Coordinator checks the same identity while resolving its mounts. For
     // ordinary ACP, check just the leased HOME after asynchronous sandbox setup.
     if (!coordinator && profile?.source === 'managed' && profile.homeDir &&
-        (env?.HOME !== resolve(profile.homeDir) || inspectAccountAuthStatus(profile) !== 'logged_in'))
+        (env?.HOME !== resolve(profile.homeDir) || inspectAccountAuthStatus(profile) !== 'logged_in')) {
+      if (probe) probe.stage = 'auth'
       throw new Error('无法确认托管账号登录身份，请重新登录或接管当前凭据')
+    }
     const isolated = coordinator
       ? prepareCoordinator(coordinator, argv, policy.workspaceRoot, profile, env, {
           stateDir: this.deps.stateDir,
@@ -1096,9 +1144,11 @@ export class AcpSessionPool extends EventEmitter {
     signal.addEventListener('abort', stop, { once: true })
     try {
       try { client.start() } catch (err) { closed.resolve(); temp.cleanup(); throw err }
-      this.deps.log?.(`ACP started for "${policy.sessionId}" (pid=${client.pid}, executable=${argv[0]})${source ? ` source=${source}` : ''}`)
+      this.deps.log?.(`ACP started for "${policy.sessionId}" (pid=${client.pid}, executable=${argv[0]})${probe ? ` source=${probe.source}` : ''}`)
       const initResult = await client.initialize()
+      probe?.checkAccount?.()
       if (business) {
+        if (probe) probe.stage = 'auth'
         // Older peers may omit the list. Only a well-formed declaration can
         // rule out explicit business auth. Never retry a failed authenticate.
         const methods = initResult.authMethods
@@ -1128,7 +1178,10 @@ export class AcpSessionPool extends EventEmitter {
       if (delegation || coordinator) await closed.promise
       signal.throwIfAborted()
       if (coordinator) throw new Error('AGY coordinator unavailable: isolated ACP startup failed', { cause: err })
-      if (business) throw new Error('企业 ACP 身份核验未通过，请检查 CLI 版本、登录状态和网络')
+      if (business) {
+        if (probe) probe.reason = catalogFailureReason(probe, err)
+        throw new Error('企业 ACP 身份核验未通过，请检查 CLI 版本、登录状态和网络')
+      }
       throw err
     } finally { signal.removeEventListener('abort', stop) }
   }
@@ -1956,7 +2009,9 @@ export class AcpSessionPool extends EventEmitter {
           this.catalogRetry = undefined
           this.catalogRetryCount = 0
         } else {
-          this.lastError = formatCatalogProbeError(tosError ?? errors[0])
+          this.lastError = source === 'manual' && !tosError && !isAccountVerificationError(errors[0])
+            ? '模型目录刷新失败，请查看账号检测结果'
+            : formatCatalogProbeError(tosError ?? errors[0])
           // TOS terminates this round and cancels even an earlier transient retry.
           if (tosError) {
             clearTimeout(this.catalogRetry)
@@ -2072,18 +2127,25 @@ export class AcpSessionPool extends EventEmitter {
 
   /** Run the same confined, prompt-free native handshake for menu and staged-login probes.
    * The staged form is deliberately not associated with a scheduler account or a live catalog. */
-  private async readNativeCatalog(account: string | { pendingEnterpriseBin: string }, root: string, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal, source: CatalogProbeSource) {
+  private async readNativeCatalog(account: string | { pendingEnterpriseBin: string }, root: string, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal, probe: CatalogProbe) {
     signal.throwIfAborted()
     const policy: FilePolicy = { sessionId: '__catalog__', workspaceRoot: root, mode: 'read-only' }
-    const { client, initResult } = await this.newClient(account, policy, env, signal, undefined, undefined, source)
+    probe.stage = 'startup'
+    const { client, initResult } = await this.newClient(account, policy, env, signal, undefined, undefined, probe)
     let sessionId: string | undefined
     const stop = () => client.dispose(signal.reason)
     signal.addEventListener('abort', stop, { once: true })
     try {
       signal.throwIfAborted()
+      probe.checkAccount?.()
+      probe.stage = 'session'
       const res = await client.sessionNew({ cwd: root, mcpServers: [] })
       sessionId = res.sessionId
       signal.throwIfAborted()
+      if (!sessionId?.trim()) {
+        probe.reason = 'empty'
+        throw new Error('Empty ACP session ID')
+      }
       return { res, initResult }
     } finally {
       try { if (!signal.aborted) await this.finishHelperSession(client, initResult, sessionId) }
@@ -2099,9 +2161,9 @@ export class AcpSessionPool extends EventEmitter {
     const aborted = Promise.withResolvers<never>()
     const listener = addAbortListener(deadline, () => aborted.reject(deadline.reason))
     const probe = async () => {
-      const result = await this.readNativeCatalog({ pendingEnterpriseBin: bin }, cwd, env, deadline, 'enterprise-login')
+      const result = await this.readNativeCatalog({ pendingEnterpriseBin: bin }, cwd, env, deadline, { source: 'enterprise-login', stage: 'startup' })
       deadline.throwIfAborted()
-      if (!result.res.sessionId?.trim() || !modelCatalog(result.res).models.length) throw new Error('Empty ACP session or catalog')
+      if (!modelCatalog(result.res).models.length) throw new Error('Empty ACP catalog')
       return result
     }
     try { return await Promise.race([probe(), aborted.promise]) }
@@ -2114,10 +2176,9 @@ export class AcpSessionPool extends EventEmitter {
   publishVerifiedEnterprise(accountId: string, { res, initResult }: { res: SessionNewResult; initResult: InitializeResult }): void {
     if (!this.accountStates().some(a => a.enabled && a.id === accountId)) return
     this.evictSessionsForAccount(accountId)
-    const preferred = this.accountProvider.getPreferredAccountId?.()
-    const publish = preferred === accountId || (!preferred && this.enabledAccountCount() === 1)
-    this.captureCatalogFromSession(res, { accountId, fromProbe: publish ? 'menu' : 'target', initResult,
+    this.captureCatalogFromSession(res, { accountId, fromProbe: 'menu', initResult,
       image: initResult.agentCapabilities?.promptCapabilities?.image === true })
+    this.accountProvider.markAuthVerified?.(accountId)
   }
 
   private async probeMenuCatalog(cwd: string | undefined, expectedGen: number, signal: AbortSignal, source: CatalogProbeSource) {
@@ -2145,43 +2206,86 @@ export class AcpSessionPool extends EventEmitter {
     return { errors, succeeded }
   }
 
+  /** A diagnostic observes only the named profile. It cannot authenticate a blocked
+   * account back into rotation or retire any of its live sessions. */
+  async refreshAccountModels(accountId: string): Promise<void> {
+    this.assertAccountEnabled(accountId)
+    try {
+      await this.probeCatalog(undefined, undefined, { accountId }, 'account-diagnostic')
+    } catch {
+      throw new Error('账号模型目录检测失败')
+    } finally {
+      if (!this.disposed) this.emitStatus()
+    }
+  }
+
   private async probeCatalog(
     cwd: string | undefined,
     expectedGen: number | undefined,
-    target: { accountId: string; model?: string | undefined; menu?: boolean; verification?: boolean },
-    source: CatalogProbeSource,
+    target: { accountId: string; model?: string | undefined; menu?: boolean },
+    source: CatalogProbe['source'],
     baseSignal = this.lifetime.signal,
   ): Promise<AcpModelOption[]> {
     const { accountId } = target
+    const diagnostic = source === 'account-diagnostic'
+    const named = diagnostic || source === 'account-verification'
     const generation = this.generation(accountId)
-    const signal = AbortSignal.any([baseSignal, generation.controller.signal])
-    signal.throwIfAborted()
-    const exclude = new Set(this.accountStates().filter(a => a.id !== accountId).map(a => a.id))
-    const lease = target.verification ? await this.acquireVerificationLease(accountId)
-      : await this.acquireAccountLease('__catalog__', target.model, exclude)
+    const signal = AbortSignal.any([baseSignal, generation.controller.signal, ...(named ? [AbortSignal.timeout(30_000)] : [])])
+    const probe: CatalogProbe = { source, stage: 'account' }
+    const manual = diagnostic || source === 'manual'
+    const profile = named || manual ? this.accountProvider.getProfile?.(accountId) : undefined
+    const current = () => isDeepStrictEqual(profile, this.accountProvider.getProfile?.(accountId))
+    if (named || manual) {
+      probe.checkAccount = () => {
+        if (!current()) throw new Error('Account profile changed')
+        this.assertAccountEnabled(accountId)
+        if (manual && (!this.deps.getConfig().enabled || !this.accountEligible(accountId))) {
+          probe.stage = 'account'
+          probe.reason = 'blocked'
+          throw new Error('Account unavailable')
+        }
+      }
+    }
+    let lease: AccountLease | undefined
     try {
       signal.throwIfAborted()
+      // Global discovery uses scheduler eligibility and its existing blocked-account diagnostics.
+      if (named) probe.checkAccount?.()
+      lease = named ? await this.acquireVerificationLease(accountId, signal)
+        : await this.acquireAccountLease('__catalog__', target.model, new Set(this.accountStates().filter(a => a.id !== accountId).map(a => a.id)))
+      signal.throwIfAborted()
+      probe.checkAccount?.()
       if (lease.accountId !== accountId) throw new Error('ACP catalog account changed during preparation; retry the turn')
       const root = cwd || this.deps.getConfig().workspaceRoot || process.cwd()
-      const { res, initResult } = await this.readNativeCatalog(accountId, root, lease.env, signal, source)
+      const { res, initResult } = await this.readNativeCatalog(accountId, root, lease.env, signal, probe)
       signal.throwIfAborted()
+      probe.checkAccount?.()
       if (expectedGen !== undefined && expectedGen !== this.catalogGeneration) throw new Error('ACP catalog scope changed; retry discovery')
       this.assertAccountEnabled(accountId)
-      const publish = target.menu || (target.verification && this.accountProvider.getPreferredAccountId?.() === accountId)
+      if (named && profile?.source === 'managed' && inspectAccountAuthStatus(profile) !== 'logged_in') {
+        probe.stage = 'auth'
+        throw new Error('Account identity changed')
+      }
+      probe.stage = 'catalog'
       const live = this.captureCatalogFromSession(res, {
-        accountId, fromProbe: publish ? 'menu' : 'target', deferPublish: target.menu,
+        accountId, fromProbe: target.menu || named ? 'menu' : 'target', deferPublish: target.menu,
         initResult, image: initResult.agentCapabilities?.promptCapabilities?.image === true,
       })
-      this.accountProvider.markAuthVerified?.(accountId)
+      if (!diagnostic) this.accountProvider.markAuthVerified?.(accountId)
       return live.models
     } catch (err) {
-      signal.throwIfAborted()
-      if (target.verification || lease.accountId !== accountId) throw err
+      baseSignal.throwIfAborted()
+      generation.controller.signal.throwIfAborted()
+      if ((named || manual) && current()) {
+        const reason = catalogFailureReason(probe, signal.aborted ? signal.reason : err)
+        this.catalogEntry(accountId).failure = { stage: probe.stage, reason, at: Date.now() }
+      }
+      if (named || lease?.accountId !== accountId) throw err
       if (isTosViolationError(err) || isAccountVerificationError(err) || isAuthFailureError(err)) this.reportAccountFailure(accountId, '', err)
       if (isGeoUnsupportedError(err)) this.recordGeoRejection(accountId, lease.env, false)
       throw err
     } finally {
-      lease.release()
+      lease?.release()
     }
   }
 
@@ -2275,10 +2379,10 @@ export class AcpSessionPool extends EventEmitter {
     }
   }
 
-  private async acquireVerificationLease(id:string): Promise<AccountLease> {
+  private async acquireVerificationLease(id: string, signal?: AbortSignal): Promise<AccountLease> {
     // This API leases precisely one named isolated environment (not a scheduler fallback).
     if (!this.accountProvider.acquireQuotaLease) throw new Error('Named account lease unavailable')
-    return this.accountProvider.acquireQuotaLease(id)
+    return this.accountProvider.acquireQuotaLease(id, signal)
   }
 
   async verifyAccountAuthAndRefreshCatalog(accountId:string): Promise<'verified' | 'local_only'> {
@@ -2287,7 +2391,7 @@ export class AcpSessionPool extends EventEmitter {
     const generation = this.generation(accountId)
     let status: 'verified' | 'local_only' = 'local_only'
     try {
-      const models = await this.probeCatalog(undefined, undefined, {accountId, model:'', verification:true}, 'account-verification', AbortSignal.any([this.lifetime.signal, generation.controller.signal]))
+      const models = await this.probeCatalog(undefined, undefined, { accountId }, 'account-verification')
       if (models.length) status = 'verified'
     } catch { /* Local credentials remain intact even when an older CLI rejects authenticate. */ }
     if (this.disposed || generation !== this.generation(accountId) || !this.accountStates().some(a => a.enabled && a.id === accountId)) return 'local_only'
@@ -2392,12 +2496,13 @@ export class AcpSessionPool extends EventEmitter {
     },
   ): ModelCatalog {
     const snapshot = modelCatalog(res)
-    if (fromProbe && !snapshot.models.length) throw new Error('agy returned an empty ACP model catalog')
+    if (fromProbe && !snapshot.models.length) throw new EmptyCatalogError(Boolean(res.models?.availableModels?.length))
     if (this.disposed || !this.accountStates().some(a => a.enabled && a.id === accountId)) return snapshot
-    const account: AccountModelCatalog = this.accountCatalogs.get(accountId) ?? { catalog: { models: [], routes: new Map() }, windows: new Map() }
+    const account = this.catalogEntry(accountId)
     if (image !== undefined) account.image = image
-    this.accountCatalogs.set(accountId, account)
     if (!snapshot.models.length) return account.catalog
+    account.checkedAt = Date.now()
+    delete account.failure
     if (session) {
       const local = mergeModelCatalog({ models: session.models, routes: session.modelRoutes }, snapshot)
       session.models = local.models

@@ -356,6 +356,7 @@ test('AgyAccountsTab opens popup on personal OAuth start, renders auth links, su
         },
       },
       fetch: async (url: string, init?: RequestInit) => {
+        if (url === '/plugins/agy-acp/env/versions') return Response.json({ ok: false }, { status: 503 });
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
         requests.push({ url, method: init?.method ?? 'GET', body });
         if (url === '/plugins/agy-acp/accounts/login/start') {
@@ -555,6 +556,7 @@ test('AgyAccountsTab restores active OAuth session after page reload and renders
     {
       window: {},
       fetch: async (url: string, init?: RequestInit) => {
+        if (url === '/plugins/agy-acp/env/versions') return Response.json({ ok: false }, { status: 503 });
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
         requests.push({ url, method: init?.method ?? 'GET', body });
         if (url === '/plugins/agy-acp/accounts/login/active') {
@@ -641,6 +643,7 @@ test('AgyAccountsTab allows fallback cancel and retry when GET /accounts/login/a
     {
       window: {},
       fetch: async (url: string, init?: RequestInit) => {
+        if (url === '/plugins/agy-acp/env/versions') return Response.json({ ok: false }, { status: 503 });
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
         requests.push({ url, body });
         if (url === '/plugins/agy-acp/accounts/login/active') {

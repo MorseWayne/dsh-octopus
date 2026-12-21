@@ -66,6 +66,7 @@ import { AcpSessionPool } from './runtime/session-pool.ts'
 import type { AgentConfinement } from '../../sandbox/types.ts'
 import { registerDelegation } from './runtime/delegation.ts'
 import { UsageStore } from './runtime/usage-store.ts'
+import { createAgyVersionChecker } from './runtime/version.ts'
 import { ENTERPRISE_WEB_LOGIN_DISABLED, registerAcpRoutes, type WebServerLike } from './transport/sse.ts'
 
 export type { AgyAcpDelegation, ReadOnlyRequest, ReadOnlyReceipt } from './runtime/delegation.ts'
@@ -390,9 +391,16 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     }
   }
 
+  const versions = createAgyVersionChecker({
+    resolveBin: () => resolveAgyBin(cfg.agyBin),
+    workspaceRoot: () => cfg.workspaceRoot,
+    prepareArgv: permissions.prepareArgv,
+  })
+
   const installer = new AgyInstaller({
     resolveBin: () => resolveAgyBin(cfg.agyBin),
     onInstalled: async () => {
+      versions.invalidate()
       pool.invalidateCatalog()
       pool.notifyStatusChange()
       void pool.refreshModels().catch(() => {})
@@ -861,6 +869,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
         pool.notifyStatusChange()
         return outcome.report
       },
+      checkVersions: versions.check,
       startAgyInstall: (input) => installer.start(input),
       addAccount: async (body) => {
         const created = accountStore.addAccount(body, hostAccountIds)

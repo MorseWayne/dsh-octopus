@@ -227,24 +227,26 @@ export function formatAccountAuthOutcome(
  */
 export function summarizeAccountLastError(
   account: Pick<AccountHealthSnapshot, 'enabled' | 'tosBlocked' | 'verificationRequired' | 'lastError'>,
+  locale: 'zh' | 'en' = 'zh',
 ): string | null {
+  const zh = locale === 'zh'
   if (!account.enabled || account.tosBlocked || account.verificationRequired || !account.lastError) {
     return null
   }
   const msg = account.lastError
   if (/\b(?:unauthenticated|not\s+logged\s+in|login\s+required|invalid_grant|401|authentication\s+(?:required|failed|expired))\b/i.test(msg)) {
-    return '最近请求失败：账号登录状态已失效或未授权，请点击「重新登录」。'
+    return zh ? '最近请求失败：账号登录状态已失效或未授权，请点击「重新登录」。' : 'Sign-in expired or unauthorized. Sign in again.'
   }
   if (/\b(?:429|resource_exhausted|quota|rate\s*limit|too\s+many\s+requests|overloaded)\b/i.test(msg)) {
-    return '最近请求失败：上游配额不足或触发限流，请稍后重试或等待冷却结束。'
+    return zh ? '最近请求失败：上游配额不足或触发限流，请稍后重试或等待冷却结束。' : 'Quota or rate limit reached. Try again later.'
   }
   if (/\b(?:timeout|timed\s*out)\b|超时/i.test(msg)) {
-    return '最近请求失败：上游响应超时，请检查网络连接或代理状态。'
+    return zh ? '最近请求失败：上游响应超时，请检查网络连接或代理状态。' : 'Request timed out. Check your network or proxy.'
   }
   if (/\b(?:econnrefused|enotfound|etimedout|econnreset|socket|proxy|407|fetch\s+failed)\b/i.test(msg)) {
-    return '最近请求失败：网络或代理连接异常，请检查代理配置或点击「检测出口」。'
+    return zh ? '最近请求失败：请检查网络或代理配置。' : 'Connection failed. Check your network or proxy.'
   }
-  return '最近请求失败：请点击「刷新配额」或检查账号登录与网络状态。'
+  return zh ? '最近请求失败：请检查账号登录与网络状态。' : 'Request failed. Check your sign-in and network connection.'
 }
 
 export const AUTO_QUOTA_TTL_MS = 3 * 60_000

@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test'
 import { createAgyAcpEngine, type AgyAcpEngine } from '../src/adapter/engines/agy/engine.ts'
 import { buildAccountEnv, MultiAccountPool } from '../src/adapter/engines/agy/runtime/account-pool.ts'
 import { AcpSessionPool } from '../src/adapter/engines/agy/runtime/session-pool.ts'
-import type { ExactRouteSpec } from '../src/adapter/engines/agy/transport/sse.ts'
+import { registerAcpRoutes, type ExactRouteSpec } from '../src/adapter/engines/agy/transport/sse.ts'
 import { resolveConfig } from '../src/core/agy-config.ts'
 import { NativeHarness } from './helpers.ts'
 
@@ -26,12 +26,13 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 if (process.argv.includes('--version')) { console.log('agy 1.6.1'); process.exit(0) }
 const { authMethods, fail, swap } = JSON.parse(readFileSync(import.meta.dirname + '/config'))
+const model = process.env.HOME.endsWith('/personal') || fail === 'flash-only' ? 'gemini-flash' : 'gemini-pro'
 const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }))
 const select = (id, value) => ({ id, name: id, type: 'select', currentValue: value, options: [{ value, name: value }] })
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line)
   appendFileSync(import.meta.dirname + '/calls', (params?.methodId ?? method) + '\\n')
-  if (method === fail) {
+  if (method === fail || (method === 'session/new' && params.mcpServers?.length)) {
     send({ id, error: { code: -32602, message: 'Unsupported /private/path token=secret' } })
     continue
   }
@@ -39,7 +40,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (method === 'initialize') send({ id, result: { protocolVersion: 1, authMethods, agentCapabilities: {} } })
   else if (method === 'session/new') send({ id, result: {
     sessionId: fail === 'id' ? '' : 'offline-session',
-    configOptions: fail === 'models' ? [] : [select('model', 'gemini-pro'), select('mode', 'default')],
+    configOptions: ['models', 'unselectable'].includes(fail) ? [] : [select('model', model), select('mode', 'default')],
+    ...(['full', 'unselectable'].includes(fail) && { models: { currentModelId: model,
+      availableModels: [model, model + '-high'].map(modelId => ({ modelId, name: modelId })) } }),
   } })
   else if (method === 'session/prompt') {
     send({ method: 'session/update', params: { sessionId: params.sessionId, update: {
@@ -67,15 +70,16 @@ function fixture(t: TestContext) {
   const profile = { id: 'work', source: 'managed', authMethod: 'oauth-business', homeDir: home,
     email: business.id_token_email, gcpProjectId: business.project_id, env: { SSH_CONNECTION: 'offline' } } as const
   const policy = () => ({ sessionId: 'main', workspaceRoot: cwd, mode: 'read-only', approval: 'never', preset: 'custom' } as const)
+  const provider = new MultiAccountPool({ accounts: [profile] })
   const pool = new AcpSessionPool({
-    accountProvider: new MultiAccountPool({ accounts: [profile] }),
+    accountProvider: provider,
     getConfig: () => resolveConfig({ enabled: true, geoFenceMode: 'off', workspaceRoot: cwd }),
     inheritHostConfig: () => false, resolveBin: () => mock.bin, readPolicy: policy, prepareArgv: async argv => argv,
     confinement: { canConfine: () => true, prepare: async argv => ({ argv: [...argv], cwd, enforcement: 'full', backend: 'landlock' }) },
   })
   t.after(() => { pool.dispose(); rmSync(root, { recursive: true, force: true }) })
   const verify = (env = buildAccountEnv(profile)!) => pool.verifyPendingEnterprise(mock.bin, cwd, env, signal)
-  return { ...mock, home, cwd, pool, policy, verify, profile }
+  return { ...mock, home, cwd, pool, policy, verify, profile, provider }
 }
 
 test('explicit, missing and malformed method declarations retain mandatory business authentication', async t => {
@@ -191,4 +195,168 @@ test('manual refresh returns a stable safe error, retains pending credentials an
   assert.equal(accountStore.hasManualPendingLogin(accountId), false)
   assert.equal(accountStore.listManaged()[0]?.authVerification, 'verified')
   assert.deepEqual(pool.getAccountCatalogSnapshot(accountId)?.models, ['gemini-pro'])
+  assert.deepEqual(pool.getStatus().models.map(m => m.value), ['gemini-pro'])
+})
+
+function catalogFixture(t: TestContext) {
+  const f = fixture(t)
+  writeFileSync(tokenFile(f.home), JSON.stringify(business))
+  const personal = { id: 'personal', homeDir: join(f.cwd, 'personal'), authMethod: 'oauth-personal',
+    env: { SSH_CONNECTION: 'offline' } } as const
+  mkdirSync(personal.homeDir)
+  const routes = new Map<string, ExactRouteSpec>()
+  t.after(registerAcpRoutes({ register(spec) { routes.set(spec.path, spec) } }, f.pool))
+  const route = routes.get('/plugins/agy-acp/models/refresh')!
+  const refresh = (body: object = { accountId: 'work' }) => post(route, body)
+  const catalog = () => f.pool.getStatus().accounts.find(a => a.id === 'work')?.modelCatalog
+  const menu = () => f.pool.getStatus().models.map(m => m.value)
+  return { ...f, personal, refresh, catalog, menu }
+}
+
+test('preferred personal menu stays scoped while verified enterprise selectors are observable and refreshable', async t => {
+  const { provider, personal, profile, pool, verify, configure, calls, refresh, menu, catalog } = catalogFixture(t)
+  provider.syncProfiles([personal, profile])
+  provider.setPreferredAccount('personal')
+  assert.equal(catalog(), undefined)
+  assert.equal((await refresh({})).status, 200)
+  assert.deepEqual(menu(), ['gemini-flash'])
+  assert.equal(catalog(), undefined)
+
+  configure(methods, 'full')
+  pool.publishVerifiedEnterprise('work', await verify())
+  assert.deepEqual(menu(), ['gemini-flash'])
+  assert.equal(catalog()?.complete, true)
+  assert.deepEqual(catalog()?.models, [{ name: 'gemini-pro', value: 'gemini-pro', efforts: ['high'] }])
+  assert.ok(pool.getAccountCatalogSnapshot('work')?.models.includes('gemini-pro-high'))
+
+  configure(methods, 'full')
+  const result = await refresh()
+  assert.equal(result.status, 200)
+  assert.equal(result.json.ok, true)
+  assert.deepEqual(result.json.status.accounts[1].modelCatalog, catalog())
+  assert.deepEqual(calls(), ['initialize', 'session/new', 'session/close'])
+  assert.equal(provider.getPreferredAccountId(), 'personal')
+  assert.deepEqual(menu(), ['gemini-flash'])
+  provider.setPreferredAccount(null)
+  assert.deepEqual(menu(), ['gemini-flash'])
+  pool.publishVerifiedEnterprise('work', await verify())
+  assert.deepEqual(menu(), ['gemini-flash', 'gemini-pro'])
+  assert.equal(await pool.verifyAccountAuthAndRefreshCatalog('work'), 'verified')
+  assert.deepEqual(menu(), ['gemini-flash', 'gemini-pro'])
+})
+
+test('strict target preparation in auto mode does not establish a menu, named discovery does', async t => {
+  const { provider, personal, profile, pool, configure, menu, catalog, refresh } = catalogFixture(t)
+  provider.syncProfiles([personal, profile])
+  provider.setModelRouting({ models: { 'gemini-pro': { accountId: 'work', fallback: 'strict' } } })
+  configure(methods, 'full')
+  const call = await pool.resolveCallModelCapabilities('gemini-pro')
+  assert.deepEqual(call?.capabilities?.model.efforts, ['high'])
+  assert.deepEqual(catalog()?.models.map(m => m.value), ['gemini-pro'])
+  assert.deepEqual(menu(), [])
+  assert.equal((await refresh()).status, 200)
+  assert.deepEqual(menu(), ['gemini-pro'])
+})
+
+test('live selection rejection hides an unsupported base from the account snapshot', async t => {
+  const { pool, cwd, configure, catalog, refresh } = catalogFixture(t)
+  configure(methods, 'flash-only')
+  const { client, session } = await pool.getOrCreateSession('main', cwd, 'gemini-flash')
+  configure(methods)
+  assert.equal((await refresh()).status, 200)
+  assert.equal(catalog()?.models.length, 2)
+  await assert.rejects(pool.syncSessionOptions(client, session, { model: 'gemini-pro', verifySelection: true }))
+  assert.deepEqual(catalog()?.models.map(m => m.value), ['gemini-flash'])
+})
+
+test('global manual failure and changed credentials cannot publish a successful catalog', async t => {
+  const { pool, home, configure, refresh, catalog, menu } = catalogFixture(t)
+  configure(methods, 'session/new')
+  const failed = await refresh({})
+  assert.equal(failed.status, 502)
+  assert.doesNotMatch(JSON.stringify(failed.json), /private\/path|secret/)
+  assert.equal(catalog()?.failure?.stage, 'session')
+  configure(methods, undefined, { method: 'session/new', file: tokenFile(home) })
+  assert.equal((await refresh()).status, 502)
+  assert.equal(catalog()?.failure?.reason, 'auth')
+  assert.equal(pool.getAccountCatalogSnapshot('work'), undefined)
+  assert.deepEqual(menu(), [])
+})
+
+test('named failures keep dated results and live session, never exposing peer diagnostics or claiming success', async t => {
+  const { pool, cwd, configure, calls, refresh, catalog, menu, provider } = catalogFixture(t)
+  const { session } = await pool.getOrCreateSession('main', cwd, 'gemini-pro')
+  const prior = catalog()!
+  assert.ok(prior.checkedAt)
+  assert.equal(prior.complete, false)
+  provider.reportFailure('work', 'gemini-pro', new Error('429 RESOURCE_EXHAUSTED'))
+  const health = provider.getHealthSnapshots()
+  assert.ok(health[0]?.families['gemini-pro']?.cooldownUntil)
+  for (const [failure, stage, reason] of [
+    ['initialize', 'startup', 'unavailable'], ['authenticate', 'auth', 'auth'],
+    ['session/new', 'session', 'unavailable'], ['id', 'session', 'empty'],
+    ['models', 'catalog', 'empty'], ['unselectable', 'catalog', 'unselectable'],
+  ] as const) {
+    configure(failure === 'authenticate' ? undefined : methods, failure)
+    const result = await refresh()
+    assert.equal(result.status, 502)
+    assert.doesNotMatch(JSON.stringify(result.json), /private\/path|secret|offline-only/)
+    const observed = result.json.status.accounts[0].modelCatalog
+    assert.ok(observed.failure.at >= prior.checkedAt)
+    assert.deepEqual(observed, { ...prior, failure: { stage, reason, at: observed.failure.at } })
+    assert.equal(pool.owns(session), true)
+  }
+  configure(methods)
+  assert.equal((await refresh()).status, 200)
+  assert.deepEqual(calls(), ['initialize', 'session/new']) // the peer reused the live ID, so no close/delete
+  assert.equal(pool.owns(session), true)
+  assert.deepEqual(provider.getHealthSnapshots(), health)
+  assert.equal(catalog()?.failure, undefined)
+  assert.deepEqual(menu(), []) // family cooldown still applies
+
+  configure(methods, 'unselectable')
+  assert.equal(await pool.verifyAccountAuthAndRefreshCatalog('work'), 'local_only')
+  assert.equal(catalog()?.failure?.reason, 'unselectable')
+  assert.equal(catalog()?.checkedAt, undefined)
+  configure(methods)
+  assert.equal(await pool.verifyAccountAuthAndRefreshCatalog('work'), 'verified')
+  assert.equal(catalog()?.failure, undefined)
+})
+
+test('invalid or blocked account never falls back to an eligible preferred peer', async t => {
+  const { provider, personal, profile, refresh, calls, catalog } = catalogFixture(t)
+  provider.syncProfiles([personal, profile])
+  provider.setPreferredAccount('personal')
+  for (const accountId of [null, '', '  ', 1]) assert.equal((await refresh({ accountId })).status, 400)
+  assert.equal((await refresh({ accountId: 'missing' })).status, 404)
+  provider.reportFailure('work', '', new Error('TOS_VIOLATION'))
+  const before = provider.getHealthSnapshots()
+  assert.equal((await refresh()).status, 409)
+  assert.equal(catalog()?.failure?.stage, 'account')
+  assert.equal(catalog()?.failure?.reason, 'blocked')
+  assert.deepEqual(provider.getHealthSnapshots(), before)
+  provider.syncProfiles([personal, { ...profile, enabled: false }])
+  assert.equal((await refresh()).status, 409)
+  assert.deepEqual(calls(), [])
+})
+
+test('profile replacement or eviction during lease acquisition discards both results and failures', async t => {
+  const { provider, profile, pool, refresh, calls, catalog } = catalogFixture(t)
+  const acquire = provider.acquireQuotaLease.bind(provider)
+  let replace = () => provider.syncProfiles([{ ...profile, email: 'new@example.test' }])
+  t.mock.method(provider, 'acquireQuotaLease', async (id: string) => {
+    const lease = await acquire(id)
+    replace()
+    return lease
+  })
+  assert.equal((await refresh()).status, 502)
+  assert.equal(catalog(), undefined)
+  provider.syncProfiles([profile])
+  replace = () => { pool.evictSessionsForAccount('work') }
+  assert.equal((await refresh()).status, 502)
+  assert.equal(catalog(), undefined)
+  replace = () => { provider.markGeoBlocked('work', Date.now() + 60_000) }
+  assert.equal((await refresh()).status, 409)
+  assert.equal(catalog()?.failure?.reason, 'blocked')
+  assert.deepEqual(calls(), [])
 })

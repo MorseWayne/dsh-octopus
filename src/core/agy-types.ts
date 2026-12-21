@@ -125,7 +125,21 @@ export interface AccountEgressSnapshot {
   reason?: string
 }
 
+/** Base selectors observed on this account. Discovery does not guarantee an inference will succeed. */
+export interface AccountModelCatalogSnapshot {
+  models: AcpModelOption[]
+  complete: boolean
+  /** Last successful observation, in epoch milliseconds. */
+  checkedAt?: number
+  failure?: {
+    stage: 'startup' | 'auth' | 'session' | 'catalog' | 'account'
+    reason: 'timeout' | 'auth' | 'blocked' | 'empty' | 'unselectable' | 'unavailable'
+    at: number
+  }
+}
+
 export interface AccountHealthSnapshot extends AccountAuthMetadata {
+  modelCatalog?: AccountModelCatalogSnapshot
   /** Email supplied by the account profile, when available. */
   email?: string | undefined
   isPreferred?: boolean

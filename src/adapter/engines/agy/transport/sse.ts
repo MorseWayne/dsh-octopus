@@ -10,6 +10,7 @@ import {
   type ManagedAccountRecord,
   type StatusSnapshot,
 } from '../../../../core/agy-types.ts'
+import type { AgyVersionReport } from '../../../../core/agy-version.ts'
 import { AccountLoginError } from '../runtime/account-login.ts'
 import { AccountQuotaError } from '../runtime/account-quota.ts'
 import { AccountStoreError } from '../runtime/account-store.ts'
@@ -41,6 +42,7 @@ export interface AcpRoutesOptions {
   /** Coalesce bursty SSE status broadcasts within this window (ms). Defaults to 180ms; 0 disables throttling. */
   sseThrottleMs?: number
   runEnvCheck?: () => Promise<EnvironmentCheckReport>
+  checkVersions?: (force: boolean) => Promise<AgyVersionReport>
   startAgyInstall?: (input: { action?: 'install' | 'update'; proxyUrl?: string | undefined }) => AgyInstallTaskSnapshot
   addAccount?: (body: Record<string, unknown>) => Promise<ManagedAccountRecord>
   updateAccount?: (body: Record<string, unknown>) => Promise<unknown>
@@ -413,19 +415,29 @@ export function registerAcpRoutes(
 
   addRoute('POST', '/models/refresh', async (req, res) => {
     if (!requireJsonContentType(req, res)) return
+    let accountId: string | undefined
     try {
-      await readJsonBody(req)
+      const body = await readJsonBody(req)
+      if (Object.hasOwn(body, 'accountId')) {
+        if (typeof body.accountId !== 'string' || !body.accountId.trim()) throw new HttpInputError(400, '请指定账号 ID')
+        accountId = body.accountId.trim()
+        const account = pool.getStatus().accounts.find(a => a.id === accountId)
+        if (!account) throw new HttpInputError(404, '未找到该账号')
+        if (!account.enabled) throw new HttpInputError(409, '账号已停用')
+      }
     } catch (err) {
       const status = err instanceof HttpInputError ? err.status : 400
-      sendJson(res, status, { error: err instanceof Error ? err.message : '无效的 JSON 请求' })
+      sendJson(res, status, { error: err instanceof HttpInputError ? err.message : '无效的 JSON 请求', status: pool.getStatus() })
       return
     }
     try {
-      await pool.forceRefreshModels()
+      if (accountId) await pool.refreshAccountModels(accountId)
+      else await pool.forceRefreshModels()
       sendJson(res, 200, { ok: true, status: pool.getStatus() })
     } catch {
       const status = pool.getStatus()
-      sendJson(res, 502, { error: status.lastError || '模型目录刷新失败', status })
+      const blocked = status.accounts.find(a => a.id === accountId)?.modelCatalog?.failure?.reason === 'blocked'
+      sendJson(res, blocked ? 409 : 502, { error: accountId ? '账号模型目录检测失败' : '模型目录刷新失败', status })
     }
   })
 
@@ -512,6 +524,23 @@ export function registerAcpRoutes(
       sendJson(res, 200, { ok: true, report, status: pool.getStatus() })
     } catch {
       sendJson(res, 500, { error: '环境检查未能完成，请稍后重试' })
+    }
+  })
+
+  addRoute('POST', '/env/versions', async (req, res) => {
+    if (!requireJsonContentType(req, res)) return
+    try {
+      const { force = false } = await readJsonBody(req)
+      if (typeof force !== 'boolean') throw new HttpInputError(400, 'force 必须为布尔值')
+      if (!opts?.checkVersions) {
+        sendJson(res, 501, { error: '当前运行环境不支持版本检查' })
+        return
+      }
+      const versions = await opts.checkVersions(force)
+      sendJson(res, 200, { ok: true, versions })
+    } catch (err) {
+      if (err instanceof HttpInputError) sendJson(res, err.status, { error: err.message })
+      else sendJson(res, 500, { error: '版本检查未能完成，请稍后重试' })
     }
   })
 

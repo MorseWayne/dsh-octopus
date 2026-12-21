@@ -371,6 +371,7 @@ test('AgyAccountsTab expiry timer only re-renders locally without triggering ups
       window: {},
       fetch: async (url: string) => {
         fetchCalls.push(url);
+        if (url === '/plugins/agy-acp/env/versions') return Response.json({ ok: false }, { status: 503 });
         if (manualGate) return manualGate.promise;
         return Response.json({ ok: false, error: 'unexpected fetch' }, { status: 500 });
       },
@@ -412,7 +413,9 @@ test('AgyAccountsTab expiry timer only re-renders locally without triggering ups
   // Initial render: fresh quota -> no auto-fetch, shows 80% + reset time.
   const initial = renderTab();
   assert.match(initial.html, /80% · <span title="[^"]+">\d{2}:\d{2} 重置<\/span>/);
-  assert.deepEqual(fetchCalls, []);
+  await Promise.resolve();
+  assert.deepEqual(fetchCalls, ['/plugins/agy-acp/env/versions']);
+  fetchCalls.length = 0;
 
   // Wait for expiry timer (80ms + 50ms cushion) to fire setNow; re-render shows expired state and ZERO upstream fetches.
   await new Promise(resolve => setTimeout(resolve, 200));
