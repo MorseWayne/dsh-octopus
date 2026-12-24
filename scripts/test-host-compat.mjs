@@ -111,7 +111,7 @@ try {
   try { await import(pathToFileURL(localRequire.resolve(`${pkg}/client`)).href); }
   finally { delete globalThis.window; }
   const slots = new Map(), stops = [], requestedForms = [], optionalServices = [];
-  assert.ok(!client.inject.includes('remote.models'));
+  assert.ok(!client.inject.includes('remote.models') && !client.inject.includes('remote:models'));
   client.apply({
     on: () => () => {}, effect: fn => stops.push(fn()), locale: { register: () => () => {}, bind: () => key => key },
     // A Host without the optional diagnostic remotes must still mount both editor slots.
@@ -124,12 +124,12 @@ try {
   // Verify each optional injection as a group, including the new preset controls.
   assert.deepEqual(optionalServices.sort(), [
     'connection',
-    'remote.agentPresets,remote.settings',
-    'remote.settings',
+    'remote:agentPresets,remote:settings',
+    'remote:settings',
     'resources,sidebarRight,sidebarRightTabs',
     'sessionPanelActivities',
     'sessions',
-    'sessions,remote.agentPresets',
+    'sessions,remote:agentPresets',
     'uiWorkspace,workspaces',
   ]);
   const detail = slots.get('plugins.bundle.config/' + pkg), settings = slots.get('settings.section/octopus');
