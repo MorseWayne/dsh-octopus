@@ -90,10 +90,12 @@ test('cleanup skips ignored files but rechecks the batch, working tree and index
   assert.equal((await clean()).items[1].reason, 'source_changed');
   f.git(b.wt.path, 'restore', '--staged', 'two');
   const restarted = f.build();
+  assert.equal(restarted.tracker.turnResult(b.id, 1)?.agentMerge?.cleanupReason, 'source_changed');
   const retried = await f.request({ action: 'cleanup', members, commit, batchId }, restarted);
   assert.deepEqual(retried.items.map(i => i.status), ['removed', 'removed'], JSON.stringify(retried));
   assert.ok(!existsSync(b.wt.path));
   assert.equal(restarted.tracker.turnResult(b.id, 1)?.agentMerge?.commit, commit);
+  assert.equal(restarted.tracker.turnResult(b.id, 1)?.agentMerge?.cleanupReason, undefined);
   assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), commit);
 });
 
@@ -119,6 +121,8 @@ test('automatic cleanup after restart retains late files and removes ignored bui
   assert.equal(failed.ok, true);
   assert.equal(failed.items[0].status, 'retained');
   assert.equal(failed.items[0].reason, 'source_changed');
+  assert.equal(host.tracker.get(a.id)?.worktree?.agentMerge?.cleanupReason, 'source_changed');
+  assert.ok(f.warnings.some(w => w.includes('auto-cleanup') && w.includes(a.id) && w.includes('source_changed')));
   assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), failed.commit);
   assert.equal(readFileSync(join(a.wt.path, 'after'), 'utf8'), 'keep');
   const other = await f.publish([b.member], 'main', host);
@@ -128,6 +132,7 @@ test('automatic cleanup after restart retains late files and removes ignored bui
   unlinkSync(join(a.wt.path, 'after'));
   const clean = (batchId: string) => f.request({ action: 'cleanup', members: [a.member], commit: failed.commit, batchId }, host);
   assert.equal((await clean(other.batchId)).items[0].reason, 'invalid_receipt');
+  assert.equal(host.tracker.get(a.id)?.worktree?.agentMerge?.cleanupReason, 'source_changed');
   assert.equal((await clean(failed.batchId)).items[0].reason, 'target_changed');
   assert.ok(existsSync(a.wt.path));
 });
@@ -139,7 +144,14 @@ test('a reverted target, changed worker head or lost permission always retains t
   const { commit, batchId } = await f.publish([member]);
   const clean = () => f.request({ action: 'cleanup', members: [member], commit, batchId });
   f.mock.writable = false;
+  await f.request({ action: 'cleanup', members: [member], commit: f.base, batchId });
+  assert.equal(f.tools.tracker.get(id)?.worktree?.agentMerge?.cleanupReason, undefined);
+  f.warnings.length = 0;
   assert.equal((await clean()).items[0].reason, 'target_write_denied');
+  assert.ok(f.warnings.some(w => w.includes(id) && w.includes('target_write_denied')));
+  const restored = f.build().tracker;
+  assert.equal(restored.get(id)?.worktree?.agentMerge?.cleanupReason, 'target_write_denied');
+  assert.equal(restored.turnResult(id, 1)?.agentMerge?.cleanupReason, 'target_write_denied');
   f.mock.writable = true;
   f.git(wt.path, 'commit', '--allow-empty', '-qm', 'new head');
   assert.equal((await clean()).items[0].reason, 'source_changed');

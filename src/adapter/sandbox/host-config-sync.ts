@@ -54,6 +54,8 @@ export interface HostConfigProjectionOptions {
   readonly copyFiles?: ReadonlyArray<{ readonly src: string; readonly relPath: string }> | undefined;
   /** Host subdirectories to project recursively (e.g. `skills`, `rules`, `prompts`). */
   readonly copyDirs?: ReadonlyArray<{ readonly src: string; readonly relPath: string }> | undefined;
+  /** Optional guard called before removing a previously owned path (e.g. when migrating ownership away). */
+  readonly canRemove?: ((relPath: string, destPath: string) => boolean) | undefined;
   readonly maxFiles?: number | undefined;
   readonly maxBytes?: number | undefined;
 }
@@ -227,13 +229,16 @@ export function syncHostConfigProjection(options: HostConfigProjectionOptions): 
     if (prevManifest) {
       for (const relPath of prevManifest.files) {
         const dest = join(targetRoot, relPath);
+        if (options.canRemove && !options.canRemove(relPath, dest)) continue;
         try { rmSync(dest, { force: true }); } catch { /* ignore */ }
         removeEmptyParents(dest, targetRoot);
       }
       try { rmSync(manifestPath, { force: true }); } catch { /* ignore */ }
     } else if (hadLegacyMarker && options.legacyEntries?.length) {
       for (const rel of options.legacyEntries) {
-        try { rmSync(join(targetRoot, rel), { recursive: true, force: true }); } catch { /* ignore */ }
+        const dest = join(targetRoot, rel);
+        if (options.canRemove && !options.canRemove(rel, dest)) continue;
+        try { rmSync(dest, { recursive: true, force: true }); } catch { /* ignore */ }
       }
     }
     if (legacyMarkerPath && existsSync(legacyMarkerPath)) {
@@ -321,6 +326,7 @@ export function syncHostConfigProjection(options: HostConfigProjectionOptions): 
   for (const oldRel of prevOwnedSet) {
     if (!writtenSet.has(oldRel)) {
       const stale = join(targetRoot, oldRel);
+      if (options.canRemove && !options.canRemove(oldRel, stale)) continue;
       try { rmSync(stale, { force: true }); } catch { /* ignore */ }
       removeEmptyParents(stale, targetRoot);
     }

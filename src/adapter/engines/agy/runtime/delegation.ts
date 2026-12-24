@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { lstatSync, realpathSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
+import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import type { ProtectedRootOptions } from '../../../sandbox/paths.ts'
 import { classifyWorkspaceRoot, hasSensitiveTargetInRoots } from '../../../sandbox/path-policy.ts'
@@ -146,22 +148,35 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
       }
       const childId = randomUUID() as Agent['session']['id']
       checkParent()
-      const handle = await ctx.agents.create({
-        sessionId: childId, meta: { parentSession: parentId, origin: 'subagent', cwd,
-          delegationDepth: (parent.session.header.delegationDepth ?? 0) + 1 },
-        signal: scoped,
-        setup(childCtx, child) {
-          checkParent()
-          if (child === parent || child.session === parent.session || child.session.id !== childId ||
-              child.session.header.parentSession !== parentId) throw new Error('Invalid delegation child')
-          childCtx.tools.restrict({ allow: [] })
-          // Sandbox event types are contributed by host plugins outside this bundle's peer dependencies.
-          const session: { append(type: string, data: object): unknown } = child.session
-          session.append('sandbox/mode', { mode, source: 'delegation' })
-          session.append('approval/policy', { policy: 'never', source: 'delegation' })
-          return { commit: checkParent }
-        },
-      })
+      const childMeta = {
+        parentSession: parentId,
+        origin: 'subagent' as const,
+        cwd,
+        delegationDepth: (parent.session.header.delegationDepth ?? 0) + 1,
+      }
+      const setup = (childCtx: Context, child: Agent) => {
+        checkParent()
+        if (child === parent || child.session === parent.session || child.session.id !== childId ||
+            child.session.header.parentSession !== parentId) throw new Error('Invalid delegation child')
+        childCtx.tools.restrict({ allow: [] })
+        // Sandbox event types are contributed by host plugins outside this bundle's peer dependencies.
+        const session: { append(type: string, data: object): unknown } = child.session
+        session.append('sandbox/mode', { mode, source: 'delegation' })
+        session.append('approval/policy', { policy: 'never', source: 'delegation' })
+        return { commit: checkParent }
+      }
+      // Prefer DSH's standard in-memory ArraySessionData so ephemeral policy-probe child agents
+      // pass the full host setup pipeline without polluting ~/.dsh/sessions/ on disk.
+      const sessionData = ctx.get('sessionData')
+      const handle = sessionData && typeof ctx.agents.createFromData === 'function'
+        ? await ctx.agents.createFromData(
+            new ArraySessionData(
+              checkSessionLog(childId, buildSessionHeader(childId, childMeta), undefined, undefined, 'snapshot'),
+              sessionData,
+            ),
+            { signal: scoped, setup },
+          )
+        : await ctx.agents.create({ sessionId: childId, meta: childMeta, signal: scoped, setup })
       let receipt: Awaited<ReturnType<AcpSessionPool['runDelegatedPrompt']>>
       try {
         const child = handle.agent

@@ -270,6 +270,7 @@ export function WorktreeHistory({ run, worktree: w, t, className = '' }: {
       {pending && <p className="wt-history-note">{r?.recoveryError && mergeError(r.recoveryError, t)} {t('mmRecover')}</p>}
       {pending && !Array.isArray(sync?.files) && <p className="wt-history-note">{t('mmCommitOnly')}</p>}
       {r?.cleanup === 'partial' && <p className="wt-history-note">{mergeError(r.cleanupReason ?? 'cleanup_unconfirmed', t)}</p>}
+      {r?.cleanup === 'retained' && r.cleanupReason && <p className="wt-history-note">{mergeError(r.cleanupReason, t)}</p>}
       {r?.backupsRestored && <p className="wt-history-note">{t('mmRestored')}</p>}
       {hasCheckoutBackups(w) && !pending && <div className="wt-history-backups">
         <ul>{r?.checkoutSync?.files.filter(f => f.result === 'merged').map(f => <li key={f.path}><code>{f.path}</code></li>)}</ul>

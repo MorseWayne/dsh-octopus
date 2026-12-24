@@ -1,12 +1,12 @@
 import { verifyPublishedPlan, assertResolverGitConfig, checkoutFields } from "../checkout-sync.ts";
 import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
-import { closeSync, fstatSync, constants, openSync, readSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync } from "node:fs";
+import { closeSync, fstatSync, constants, openSync, readSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, unlinkSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { isLocalAgentRunLive, isMergeOid, pendingPublication, hasCheckoutBackups, currentStorageOwner, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo, type WorktreeCleanupResult, type WorktreeStorageClassification, type WorktreeStorageItem, type WorktreeStorageSnapshot } from "../../../core/local-agent-runs.ts";
 import { RECONCILE_GIT_TIMEOUT_MS, MAX_COPY_TOTAL_ENTRIES, MAX_ABSORPTION_FILE_BYTES, MAX_DIR_SCAN_DEPTH, MAX_DIR_SCAN_ENTRIES, MAX_STORAGE_HASH_BYTES, WORKTREE_BRANCH_PREFIX, type WorktreeReconcileOutcome, type WorktreeStorageScanOptions, type WorktreeCleanupEntryInput, type WorktreeCleanupOptions, runGit, runGitBuffer, runGitOk, sanitizeWorktreeId, isWithinRoot, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
-import { workspaceGitFlags, assertCleanupAllowed, withWorktreePathLock, assertSoleBranchCheckout, type CleanupCheck, inspectIntegratedWorktree, checkManualSource, removeIntegratedWorktree } from "./manual-ops.ts";
+import { workspaceGitFlags, assertCleanupAllowed, coverageRetentionPath, withWorktreePathLock, assertSoleBranchCheckout, type CleanupCheck, inspectIntegratedWorktree, checkManualSource, removeIntegratedWorktree } from "./manual-ops.ts";
 import { resolveBaseBranchRef, areCommitsPatchEquivalent, summarizeDiffFiles, collectChangedFilesAgainst, reconcileLocalAgentWorktree } from "./reconcile.ts";
 
 export function computeDirectorySizeBytes(dirPath: string): number {
@@ -861,4 +861,98 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
     freedBytes,
     snapshot,
   };
+}
+
+const ORPHAN_ARTIFACT_GRACE_MS = 60 * 60_000;
+const MARKER_HASH_RE = /^[a-f0-9]{64}$/;
+const OPENCODE_SEAL_RE = /^\.opencode-owned-([a-zA-Z0-9._-]+)$/;
+
+/**
+ * Reclaims provably orphaned worktree retention marker directories (`ai-covered-worktrees/`,
+ * `manual-merge-retained/`) and legacy `.opencode-owned-*` seals whose backing worktrees no
+ * longer exist on disk or in tracked runs, after a grace window.
+ * Uses strict physical checks (`realpathSync.native` + `lstatSync`) and atomic `rmdirSync`
+ * for marker directories so symlinks or unexpected non-empty directories are never touched.
+ */
+export function reclaimOrphanWorktreeArtifacts(
+  baseDir: string,
+  runs: readonly LocalAgentRunSnapshot[],
+  now = Date.now(),
+  graceMs = ORPHAN_ARTIFACT_GRACE_MS,
+): { markersRemoved: number; sealsRemoved: number } {
+  const result = { markersRemoved: 0, sealsRemoved: 0 };
+  if (!baseDir || !Number.isFinite(now) || !Number.isFinite(graceMs) || graceMs < 0) return result;
+  const resolvedBase = resolve(baseDir);
+  const stateDir = dirname(resolvedBase);
+  const activeMarkerKeys = new Set<string>();
+  const activeWorktreeIds = new Set<string>();
+  function protect(path: string, identity: string) {
+    activeMarkerKeys.add(basename(coverageRetentionPath(resolvedBase, path, identity)));
+  }
+
+  for (const { worktree } of runs) {
+    if (!worktree) continue;
+    activeWorktreeIds.add(basename(worktree.path));
+    if (worktree.directoryIdentity) protect(worktree.path, worktree.directoryIdentity);
+  }
+
+  let baseEntries: import('node:fs').Dirent<string>[];
+  try {
+    if (!lstatSync(resolvedBase).isDirectory() || realpathSync.native(resolvedBase) !== resolvedBase) return result;
+    baseEntries = readdirSync(resolvedBase, { withFileTypes: true });
+    for (const entry of baseEntries) {
+      activeWorktreeIds.add(entry.name);
+      if (!entry.isDirectory()) continue;
+      const full = join(resolvedBase, entry.name);
+      protect(full, directoryIdentity(full));
+      if (!entry.name.startsWith('.manual-cleanup-') && !entry.name.startsWith('.opencode-publish-')) continue;
+      for (const inner of readdirSync(full, { withFileTypes: true })) {
+        if (!inner.isDirectory()) continue;
+        activeWorktreeIds.add(inner.name);
+        const moved = join(full, inner.name);
+        const identity = directoryIdentity(moved);
+        protect(join(resolvedBase, inner.name), identity);
+        protect(moved, identity);
+      }
+    }
+  } catch {
+    // An incomplete inventory cannot establish that a retention marker is orphaned.
+    return result;
+  }
+
+  const cutoff = now - graceMs;
+  for (const markerRootName of ['ai-covered-worktrees', 'manual-merge-retained'] as const) {
+    const markerRoot = join(stateDir, markerRootName);
+    try {
+      if (!lstatSync(markerRoot).isDirectory() || realpathSync.native(markerRoot) !== markerRoot) continue;
+      for (const entry of readdirSync(markerRoot, { withFileTypes: true, encoding: 'utf8' })) {
+        if (!MARKER_HASH_RE.test(entry.name) || activeMarkerKeys.has(entry.name)) continue;
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        const full = join(markerRoot, entry.name);
+        try {
+          const st = lstatSync(full);
+          if (st.isSymbolicLink() || !st.isDirectory() || st.mtimeMs >= cutoff) continue;
+          if (realpathSync.native(full) !== full) continue;
+          rmdirSync(full);
+          result.markersRemoved++;
+        } catch { /* non-empty or concurrent mutation: leave intact */ }
+      }
+    } catch { /* ignore unreadable marker root */ }
+  }
+
+  for (const entry of baseEntries) {
+    const match = OPENCODE_SEAL_RE.exec(entry.name);
+    if (!match?.[1] || activeWorktreeIds.has(match[1])) continue;
+    if (entry.isSymbolicLink() || !entry.isFile()) continue;
+    const full = join(resolvedBase, entry.name);
+    try {
+      const st = lstatSync(full);
+      if (st.isSymbolicLink() || !st.isFile() || st.mtimeMs >= cutoff) continue;
+      if (realpathSync.native(full) !== full || lstatSync(join(resolvedBase, match[1]), { throwIfNoEntry: false })) continue;
+      unlinkSync(full);
+      result.sealsRemoved++;
+    } catch { /* ignore concurrent removal */ }
+  }
+
+  return result;
 }

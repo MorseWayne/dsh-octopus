@@ -5,4 +5,4 @@ export { InvalidDiffPath, getLocalAgentWorktreeDiff, getLocalAgentWorktreeFileDi
 export { readCombinedPatch, removeVerificationCheckout, MergeDecisionRequired, inspectRootMerge, rootReviewDiff, withRootReviewBatch, type RootReviewBatch, recheckRootMerge, markManualRetention, withManualCandidate, CleanupIncomplete, discardLocalAgentWorktree, checkManualSource, removeManualWorktree, removeIntegratedWorktree } from "./worktree/manual-ops.ts";
 export { parseWorktreeIncludeFile, createLocalAgentWorktree } from "./worktree/env-setup.ts";
 export { reconcileLocalAgentWorktree } from "./worktree/reconcile.ts";
-export { computeDirectorySizeBytes, computeDirectorySizeBytesAsync, scanWorktreeStorage, removeSafeStorageItem, cleanupWorktreeEntry, cleanupWorktrees } from "./worktree/storage.ts";
+export { computeDirectorySizeBytes, computeDirectorySizeBytesAsync, scanWorktreeStorage, removeSafeStorageItem, cleanupWorktreeEntry, cleanupWorktrees, reclaimOrphanWorktreeArtifacts } from "./worktree/storage.ts";

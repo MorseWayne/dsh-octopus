@@ -446,8 +446,9 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   // Broken session history is a failed turn, but must not affect the account scheduler.
+  // Skip account-level probes with an empty model ID so background auth/quota retries never pollute `other`.
   recordAccountFailureUsage(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void {
-    if (this.disposed || (error instanceof Error && (error.name === 'AbortError' ||
+    if (this.disposed || !model.trim() || (error instanceof Error && (error.name === 'AbortError' ||
       ('code' in error && error.code === 'ABORT_ERR')))) return
     this.usageStore.recordFailure({ accountId, accountLabel: this.accountLabel(accountId), model,
       rateLimited: options?.code === 'QUOTA_EXHAUSTED' || isQuotaOrRateLimitError(error) })
@@ -1722,6 +1723,7 @@ export class AcpSessionPool extends EventEmitter {
       recordTurnUsage: (usage, meta) => this.recordTurnUsage(usage, meta),
       reportAccountSuccess: (id, m) => this.reportAccountSuccess(id, m),
       reportAccountFailure: (id, m, err, opts) => this.reportAccountFailure(id, m, err, opts),
+      recordAccountFailureUsage: (id, m, err, opts) => this.recordAccountFailureUsage(id, m, err, opts),
     }, accountId, model, prompt, authority, ownerSignal, {
       ...options,
       hostFullAccess: resolvedHostFullAccess,

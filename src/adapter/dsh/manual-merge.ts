@@ -21,6 +21,7 @@ export interface ManualHost {
   signal: AbortSignal;
   authorize(member: ManualMember, tree: LocalAgentWorktreeInfo): Promise<{ createdAt: number | undefined; check(paths: string[]): void }>;
   lock<T>(keys: string[], task: () => Promise<T>): Promise<T>;
+  logWarn?: ((message: string) => void) | undefined;
 }
 
 type Host = ManualHost;
@@ -189,6 +190,7 @@ function verifyProof(entry: Bound, proof: ManualProof) {
 
 async function cleanup(host: Host, member: ManualMember, batchId: string, commit: string, automatic: boolean): Promise<ManualCleanupItem> {
   let removed = false;
+  let selected: LocalAgentWorktreeInfo | undefined;
   let authorized: LocalAgentWorktreeInfo | undefined;
   try {
     const tree = select(host, member, 'cleanup');
@@ -206,6 +208,7 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
       return { ...member, status: 'removed' };
     }
     if (r.cleanup === 'partial') return { ...member, status: 'partial', reason: r.cleanupReason ?? 'cleanup_unconfirmed' };
+    selected = tree;
     const entry = await bind(host, member, 'cleanup');
     verifyProof(entry, r.manual);
     if (tree.mergedSourceCommit !== r.manual.head || !isDeepStrictEqual(tree, entry.wt)) throw new Error('source_changed');
@@ -221,12 +224,14 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
     authorized = tree;
     await removeManualWorktree(tree, host.baseDir, r.manual, commit, check, authorize, () => {
       removed = true;
-      save(host, [entry.change({ ...tree, directoryRemovedAt: Date.now(), agentMerge: { ...r, cleanup: 'removed' } })]);
+      const { cleanupReason: _cleared, ...cleanReceipt } = r;
+      save(host, [entry.change({ ...tree, directoryRemovedAt: Date.now(), agentMerge: { ...cleanReceipt, cleanup: 'removed' } })]);
     });
     return { ...member, status: 'removed' };
   } catch (error) {
     const result = cleanupFailure(host, member, error, removed);
-    if (authorized && result.status === 'partial' && isDeepStrictEqual(host.tracker.get(member.runId, false)?.worktree, authorized)) {
+    const live = host.tracker.get(member.runId, false)?.worktree;
+    if (authorized && result.status === 'partial' && isDeepStrictEqual(live, authorized)) {
       const next: LocalAgentWorktreeInfo = { ...authorized,
         ...((removed || result.reason === 'cleanup_branch_pending') && { directoryRemovedAt: Date.now() }),
         agentMerge: { ...authorized.agentMerge!,
@@ -235,8 +240,26 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
       try { save(host, [{ runId: member.runId, worktree: next }]); }
       catch { /* The durable removal journal remains available for inspection. */ }
     }
-    return result;
+    return recordCleanupFailure(host, result, selected, batchId, commit, automatic);
   }
+}
+
+// Authorization and repository lock acquisition can fail before cleanup starts.
+// Only annotate the exact selected receipt, even if an await allowed another edit.
+function recordCleanupFailure(host: Host, result: ManualCleanupItem, selected: LocalAgentWorktreeInfo | undefined,
+  batchId: string, commit: string, automatic: boolean): ManualCleanupItem {
+  const { runId, sessionId, turn, reason } = result;
+  const run = host.tracker.get(runId, false);
+  const receipt = selected?.agentMerge;
+  if (reason && result.status === 'retained' && run?.sessionId === sessionId && run.turns === turn &&
+      selected?.mergedVia === 'ui' && selected.status === 'merged' && selected.mergeCommit === commit &&
+      receipt?.manual && receipt.turn === turn && receipt.batchId === batchId && receipt.commit === commit &&
+      receipt.cleanup === 'retained' && receipt.cleanupReason !== reason && isDeepStrictEqual(run.worktree, selected)) {
+    try { save(host, [{ runId, worktree: { ...selected, agentMerge: { ...receipt, cleanupReason: reason } } }]); }
+    catch { /* Keep the cleanup outcome available even if persistence failed. */ }
+  }
+  if (reason) host.logWarn?.(`Manual merge ${automatic ? 'auto-cleanup' : 'cleanup'} ${result.status} for ${runId}: ${reason}`);
+  return result;
 }
 
 function cleanupFailure(host: Host, member: ManualMember, error: unknown, removed = false): ManualCleanupItem {
@@ -441,12 +464,15 @@ export async function manualMerge(host: Host, request: ManualMergeRequest): Prom
     if (request.action === 'cleanup') {
       const items: ManualCleanupItem[] = [];
       for (const m of members) {
+        let wt: LocalAgentWorktreeInfo | undefined;
         try {
-          const wt = select(host, m, 'cleanup');
+          wt = select(host, m, 'cleanup');
           (await host.authorize(m, wt)).check([wt.repoRoot]);
           const common = await commonGitDirectory(wt.repoRoot);
           items.push(await host.lock([wt.repoRoot, 'git:' + common], () => cleanup(host, m, request.batchId, request.commit, false)));
-        } catch (error) { items.push(cleanupFailure(host, m, error)); }
+        } catch (error) {
+          items.push(recordCleanupFailure(host, cleanupFailure(host, m, error), wt, request.batchId, request.commit, false));
+        }
       }
       const first = members[0]!;
       const w = host.tracker.get(first.runId, false)?.worktree;

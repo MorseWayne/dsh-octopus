@@ -44,7 +44,23 @@ const GRPC_STATUS_NAMES = [
 ].join('|')
 const STATUS_ERROR_RE = new RegExp(`(${GRPC_STATUS_NAMES}) \\(code (\\d{3})\\): ([^\\u0000-\\u001f\\u007f]+)`, 'u')
 const FALLBACK_STATUS_ERROR_RE = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): ([^\u0000-\u001f\u007f]+)/u
-const INLINE_WARNING_RE = /^⚠\s+((?:[A-Z_]+ \(code \d{3}\):|Error \d{3}, Message:)[\s\S]+)$/
+// Aligned with Orca's antigravity-executor-error patterns for HTTP/HTML upstream errors that lack gRPC status lines.
+const REQUEST_FAILED_RE =
+  /\brequest failed (?:\(code ([45]\d{2})\)|with status ([45]\d{2})): ([^\u0000-\u001f\u007f]+)|\brequest failed with empty body \(code ([45]\d{2})\)/i
+const HTTP_STATUS_NAMES: Readonly<Record<string, string>> = {
+  '400': 'INVALID_ARGUMENT',
+  '401': 'UNAUTHENTICATED',
+  '403': 'PERMISSION_DENIED',
+  '404': 'NOT_FOUND',
+  '408': 'DEADLINE_EXCEEDED',
+  '429': 'RESOURCE_EXHAUSTED',
+  '500': 'INTERNAL',
+  '502': 'UNAVAILABLE',
+  '503': 'UNAVAILABLE',
+  '504': 'DEADLINE_EXCEEDED',
+}
+const INLINE_WARNING_RE =
+  /^⚠\s+((?:[A-Z_]+ \(code \d{3}\):|Error \d{3}, Message:|(?:agent executor error:\s*)?(?:generating and executing:\s*)?request failed (?:with (?:status [45]\d{2}:|empty body \(code [45]\d{2}\))|\(code [45]\d{2}\):))[\s\S]*)$/
 const QUOTA_EXHAUSTED_RE = /\breason:QUOTA_EXHAUSTED\b/i
 const INVALID_THINKING_SIGNATURE_RE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/
@@ -199,6 +215,17 @@ function matchStatusError(text: string): readonly [string, string, string, strin
   return m ? ([m[0], m[2]!, m[3]!, m[1]!] as const) : null
 }
 
+function matchRequestFailedError(text: string): readonly [string, string, string, string] | null {
+  const m = REQUEST_FAILED_RE.exec(text)
+  if (!m) return null
+  const httpStatus = m[1] ?? m[2] ?? m[4]
+  if (!httpStatus) return null
+  const statusName = HTTP_STATUS_NAMES[httpStatus] ?? `HTTP_${httpStatus}`
+  const detail = (m[3] ?? '').trim()
+  const message = detail ? `HTTP ${httpStatus}: ${detail}` : `HTTP ${httpStatus}: empty response body`
+  return [m[0], httpStatus, message, statusName] as const
+}
+
 /**
  * Evaluates a completed `session/prompt` result together with the latest SQLite trajectory step
  * (if any) added during that prompt.
@@ -215,7 +242,7 @@ export function evaluateTurnOutcome(
   if (errorText === undefined && stopReason !== 'refusal') return undefined
 
   const text = errorText ?? ''
-  const apiError = API_ERROR_RE.exec(text) ?? matchStatusError(text)
+  const apiError = API_ERROR_RE.exec(text) ?? matchStatusError(text) ?? matchRequestFailedError(text)
   const resetAt = extractResetAtMs(text, nowMs)
 
   const verificationKind = classifyAccountVerificationError(text)
@@ -440,7 +467,7 @@ export function evaluateInlineWarningFallback(
   }
   const status = evaluateInlineStatusFallback(stopReason, inlineText, false, usage, nowMs)
   if (status || !isAgyProviderFailureNotice(inlineText)) return status
-  if (message && API_ERROR_RE.test(message)) {
+  if (message && (API_ERROR_RE.test(message) || STATUS_ERROR_RE.test(message) || FALLBACK_STATUS_ERROR_RE.test(message) || REQUEST_FAILED_RE.test(message))) {
     return evaluateTurnOutcome(stopReason, {
       type: ERROR_STEP_TYPE, payload: Buffer.from(message), reachedModel: false,
     }, nowMs)

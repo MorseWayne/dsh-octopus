@@ -37,6 +37,7 @@ export function fixture(t: TestContext) {
   const cfg = createDefaultRoutingConfig();
   const local = cfg.localAgents = createDefaultLocalAgentsConfig();
 
+  const warnings: string[] = [];
   const notices: { source: { kind: string }; content: unknown }[] = [];
   let wakes = 0;
   const owner = {
@@ -69,7 +70,7 @@ export function fixture(t: TestContext) {
       resolve: ({ session }: { session?: unknown }) => ({ mode: mock.writable ? 'workspace-write' : 'read-only',
         workspaceRoot: repo, additionalWritableRoots: session ? mock.additionalWritableRoots : [] }),
     } : undefined,
-    llm: { prepareCall() { calls++; throw new Error('unexpected background review'); } }, logger: { warn() {} },
+    llm: { prepareCall() { calls++; throw new Error('unexpected background review'); } }, logger: { warn(message: string) { warnings.push(message); } },
   };
   const build = () => new LocalAgentTools(ctx as never, { config: () => cfg, root: () => mock.authorized }, {
     stateDir,
@@ -100,7 +101,7 @@ export function fixture(t: TestContext) {
     assert.equal(preview.ok, true, JSON.stringify(preview));
     return request({ action: 'commit', ...preview.plan }, host);
   }
-  return { owner, notices, wakes: () => wakes, sessionData, repo, stateDir, git, base, local, mock, tools, route, build, calls: () => calls,
+  return { owner, notices, warnings, wakes: () => wakes, sessionData, repo, stateDir, git, base, local, mock, tools, route, build, calls: () => calls,
     start, finish, request, preflight, publish };
 }
 

@@ -36,6 +36,7 @@ import {
   commonGitDirectory,
   inspectRootMerge,
   isStrictPhysicalChild,
+  reclaimOrphanWorktreeArtifacts,
   reconcileLocalAgentWorktree,
   removeIntegratedWorktree,
   removeSafeStorageItem,
@@ -268,6 +269,7 @@ export class LocalAgentWorktreeMaintenance {
       tracker: this.deps.tracker,
       baseDir,
       signal: lifetime,
+      logWarn: (message: string) => this.deps.ctx.logger.warn(message),
       authorize: async ({ runId, sessionId }: ManualMember, tree: LocalAgentWorktreeInfo) => {
         const scope = await mergeScope(this.deps.ctx, sessionId, lifetime, owner => this.deps.isRoot(owner));
         return {
@@ -779,6 +781,14 @@ export class LocalAgentWorktreeMaintenance {
           );
           cleaned.push(item.id);
         } catch { /* ignore individual orphan cleanup error during background sweep */ }
+      }
+    }
+    if (this.deps.worktreeBaseDir && !this.deps.lifetime.signal.aborted) {
+      const reclaimed = reclaimOrphanWorktreeArtifacts(this.deps.worktreeBaseDir, this.deps.tracker.list(), now);
+      if (reclaimed.markersRemoved > 0 || reclaimed.sealsRemoved > 0) {
+        this.deps.ctx.logger.info(
+          `[dsh-octopus] reclaimed ${reclaimed.markersRemoved} orphan worktree retention marker(s) and ${reclaimed.sealsRemoved} legacy seal(s)`,
+        );
       }
     }
     return { reconciled: result.reconciled, cleaned };

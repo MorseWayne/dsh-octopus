@@ -15,7 +15,7 @@ export function isAgyAccountAuthenticated(
 export const AUTO_ACCOUNT_ID = 'auto'
 export const MODEL_FAMILY_ORDER: readonly ModelFamily[] = ['gemini-pro', 'gemini-flash', 'claude', 'gpt', 'other']
 export const MODEL_FAMILY_META: Readonly<Record<ModelFamily, { label: string; description: string }>> = {
-  'gemini-pro': { label: 'Gemini 专业版', description: 'Gemini Pro、Neon、Carbon、Hydrogen 等非 Flash 模型' },
+  'gemini-pro': { label: 'Gemini 专业版', description: 'Gemini Pro、Neon、Carbon、Hydrogen、Helium 等非 Flash 模型' },
   'gemini-flash': { label: 'Gemini 快速版', description: '名称中包含 Flash 的 Gemini 模型' },
   claude: { label: 'Claude 系列', description: 'Claude、Opus、Sonnet 和 Haiku 模型' },
   gpt: { label: 'GPT 系列', description: '名称中含有独立 GPT 标识的模型' },
@@ -32,7 +32,7 @@ export function classifyModelFamily(model: string): ModelFamily {
   if (m.includes('flash')) {
     return 'gemini-flash'
   }
-  if (m.includes('gemini') || m.includes('neon') || m.includes('carbon') || m.includes('hydrogen') || m.includes('pro')) {
+  if (m.includes('gemini') || m.includes('neon') || m.includes('carbon') || m.includes('hydrogen') || m.includes('helium') || m.includes('pro')) {
     return 'gemini-pro'
   }
   return 'other'

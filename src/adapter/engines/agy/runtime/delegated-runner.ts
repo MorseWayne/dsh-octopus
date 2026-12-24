@@ -70,6 +70,7 @@ export interface DelegatedRunnerHost {
   recordTurnUsage(usage: AcpUsage | undefined, meta?: { accountId?: string | undefined; model?: string | undefined; countRequest?: boolean }): void
   reportAccountSuccess(accountId: string, model: string): void
   reportAccountFailure(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void
+  recordAccountFailureUsage?(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void
 }
 
 /** One named lease for the entire delegated turn, including native resume or load. */
@@ -378,9 +379,13 @@ export async function runAgyDelegatedPrompt(
       ...(usage ? { usage } : {}),
     }
   } catch (err) {
-    if (!signal.aborted && lease.accountId === accountId && classifyAccountError(err) !== 'other') {
-      const resetAt = err instanceof LocalTurnFailure && 'resetAt' in err && typeof err.resetAt === 'number' ? err.resetAt : undefined
-      host.reportAccountFailure(accountId, model, err, { resetAt })
+    if (!signal.aborted && lease.accountId === accountId) {
+      if (classifyAccountError(err) !== 'other') {
+        const resetAt = err instanceof LocalTurnFailure && 'resetAt' in err && typeof err.resetAt === 'number' ? err.resetAt : undefined
+        host.reportAccountFailure(accountId, model, err, { resetAt })
+      } else if (err instanceof LocalTurnFailure && err.source === 'upstream') {
+        host.recordAccountFailureUsage?.(accountId, model, err)
+      }
     }
     if (signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
     const detail = sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 240)

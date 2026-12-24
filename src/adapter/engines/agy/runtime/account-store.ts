@@ -9,6 +9,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import os from 'node:os'
@@ -41,7 +42,9 @@ const MAX_MANAGED_ACCOUNTS = 32
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const PENDING_ID_RE = /^[a-z0-9][a-z0-9_-]{0,48}$/
 const PENDING_DIR_PREFIX = '.pending-'
+const BACKUP_DIR_RE = /^\.backup-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const STALE_PENDING_MS = 60 * 60_000
+const STALE_BACKUP_MS = 7 * 24 * 60 * 60_000
 const EMAIL_CANDIDATE_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g
 const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v2/userinfo'
 /** Sentinel value that instructs `agy` >= 1.5 to use isolated file-backed OAuth tokens instead of the shared OS keyring. */
@@ -58,6 +61,7 @@ export class AccountStoreError extends Error {
 export interface AccountStoreOptions {
   filePath?: string
   accountsRootDir?: string
+  backupRetentionMs?: number | undefined
   log?: ((msg: string) => void) | undefined
 }
 
@@ -319,10 +323,15 @@ export class AccountStore {
   private accounts: ManagedAccountRecord[] = []
   private preferredAccountId: string | null = null
   private loaded = false
+  private readonly backupRetentionMs: number
   private readonly log?: ((msg: string) => void) | undefined
 
   constructor(opts: AccountStoreOptions = {}) {
     this.log = opts.log
+    this.backupRetentionMs =
+      typeof opts.backupRetentionMs === 'number' && Number.isFinite(opts.backupRetentionMs) && opts.backupRetentionMs >= 0
+        ? opts.backupRetentionMs
+        : STALE_BACKUP_MS
     let resolvedFile: string
     try {
       resolvedFile = resolveAccountStorePath(opts.filePath)
@@ -338,7 +347,6 @@ export class AccountStore {
     this.loaded = true
     this.preferredAccountId = null
     this.accounts = []
-    this.cleanupStalePendingHomes()
     let stat: ReturnType<typeof statSync>
     try {
       stat = statSync(this.filePath)
@@ -346,6 +354,8 @@ export class AccountStore {
       const code = (err as NodeJS.ErrnoException | undefined)?.code
       if (code !== 'ENOENT') {
         this.log?.(`account store stat warning: ${sanitizeDiagnosticText(String(err), 160)}`)
+      } else {
+        this.cleanupStaleHomes(new Set())
       }
       return { accounts: [] }
     }
@@ -390,6 +400,7 @@ export class AccountStore {
         (preferred !== DEFAULT_ACCOUNT_ID || hostAccountIds.has(preferred))) {
         this.preferredAccountId = preferred
       }
+      if (Array.isArray(root.accounts) && rawList.length === valid.length) this.cleanupStaleHomes(seen)
       return { accounts: this.listManaged() }
     } catch (err) {
       this.log?.(`account store parse warning: ${sanitizeDiagnosticText(String(err), 160)}`)
@@ -533,26 +544,36 @@ export class AccountStore {
     }
   }
 
-  private cleanupStalePendingHomes(): void {
+  private cleanupStaleHomes(liveAccountIds: ReadonlySet<string>): void {
+    const now = Date.now()
+    const manualPrefix = `${PENDING_DIR_PREFIX}manual-`
     try {
-      const realRoot = realpathSync(this.accountsRootDir)
-      const cutoff = Date.now() - STALE_PENDING_MS
-      for (const entry of readdirSync(realRoot)) {
-        // Manual login belongs to a user-owned terminal; it may outlive a plugin restart.
-        if (!entry.startsWith(PENDING_DIR_PREFIX) || entry.startsWith(`${PENDING_DIR_PREFIX}manual-`)) continue
-        const full = path.join(realRoot, entry)
-        try {
-          const info = lstatSync(full)
-          if (!info.isSymbolicLink() && info.isDirectory() && info.mtimeMs < cutoff) {
+      assertIndependentAccountHome(this.accountsRootDir)
+      withManagedDirectory(this.accountsRootDir, this.accountsRootDir, false, root => {
+        let backups = 0
+        let manual = 0
+        for (const entry of readdirSync(root)) {
+          const isBackup = BACKUP_DIR_RE.test(entry)
+          const isManual = entry.startsWith(manualPrefix)
+          if (isManual) {
+            // Manual login belongs to a user-owned terminal and can outlive a restart.
+            const id = entry.slice(manualPrefix.length)
+            if (!ACCOUNT_ID_RE.test(id) || liveAccountIds.has(id)) continue
+          } else if (!isBackup && (!entry.startsWith(PENDING_DIR_PREFIX) || !PENDING_ID_RE.test(entry.slice(PENDING_DIR_PREFIX.length)))) continue
+          const full = path.join(root, entry)
+          const retention = isBackup || isManual ? this.backupRetentionMs : STALE_PENDING_MS
+          try {
+            const info = lstatSync(full)
+            if (!info.isDirectory() || info.mtimeMs >= now - retention) continue
             rmSync(full, { recursive: true, force: true })
-          }
-        } catch {
-          // ignore individual entry errors
+            if (isBackup) backups++
+            if (isManual) manual++
+          } catch { /* Leave unreadable or concurrently moved entries alone. */ }
         }
-      }
-    } catch {
-      // ignore when root dir does not exist yet
-    }
+        if (backups) this.log?.(`reclaimed ${backups} expired AGY account backup(s)`)
+        if (manual) this.log?.(`reclaimed ${manual} orphaned manual-login staging area(s)`)
+      })
+    } catch { /* Never follow a redirected or unsafe account root during maintenance. */ }
   }
 
   /**
@@ -709,7 +730,12 @@ export class AccountStore {
           if (current?.dev !== retainedHome?.dev || current?.ino !== retainedHome?.ino)
             throw new AccountStoreError('目标账号目录已更改，请重试', 409)
           const backup = retainedHome && path.join(root, `.backup-${randomUUID()}`)
-          if (backup) renameSync(target, backup)
+          if (backup) {
+            if (!current?.isDirectory()) throw new AccountStoreError('目标账号目录已更改，请重试', 409)
+            const now = new Date()
+            utimesSync(target, now, now)
+            renameSync(target, backup)
+          }
           let installed = false
           try {
             renameSync(source, target)

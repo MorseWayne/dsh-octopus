@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { syncHostConfigProjection } from '../../../sandbox/host-config-sync.ts'
 import { resolveRealPath } from '../../../sandbox/path-policy.ts'
 
@@ -10,7 +10,37 @@ const SAFE_FILES = ['GEMINI.md', 'antigravity.md', 'AGENTS.md'] as const
 const SAFE_DIRS = ['skills', 'rules', 'commands', 'workflows', 'policies', 'agents'] as const
 const SECRET_KEY_RE =
   /(?:auth|token|secret|credential|apikey|api_key|x-api-key|oauth|account|cookie|password|passwd|bearer|private_key|^pat$)/i
-const STRIPPED_EXECUTION_KEYS = new Set(['mcpServers', 'mcp', 'plugins', 'hooks'])
+// Strip execution hooks, sandbox/permission overrides, and account/project-bound fields so
+// isolated accounts never inherit host shell hooks (e.g. `title.command`) or enterprise GCP config.
+const STRIPPED_EXECUTION_KEYS = new Set([
+  'mcpServers',
+  'mcp',
+  'plugins',
+  'hooks',
+  'title',
+  'gcp',
+  'trustedWorkspaces',
+  'toolPermission',
+  'agentMode',
+  'sandbox',
+  'command',
+  'shell',
+  'exec',
+])
+const ACCOUNT_OWNED_CLI_SETTINGS = 'antigravity-cli/settings.json'
+
+function hasAccountOwnedCliSettings(settingsPath: string): boolean {
+  try {
+    if (!lstatSync(dirname(settingsPath)).isDirectory()) return true
+    const st = lstatSync(settingsPath)
+    if (!st.isFile() || st.size > MAX_SETTINGS_BYTES) return true
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as unknown
+    return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.hasOwn(parsed, 'auth'))
+  } catch {
+    // Fail closed: never delete an unreadable account-owned settings file.
+    return true
+  }
+}
 
 function sanitizeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -67,10 +97,8 @@ export function syncAgyHostConfig(accountHome: string, inheritHostConfig: boolea
     if (rootSettings !== undefined) {
       extraFiles.push({ relPath: 'settings.json', content: rootSettings, mode: 0o600 })
     }
-    const cliSettings = readSanitizedSettings(join(hostGemini, 'antigravity-cli', 'settings.json'))
-    if (cliSettings !== undefined) {
-      extraFiles.push({ relPath: 'antigravity-cli/settings.json', content: cliSettings, mode: 0o600 })
-    }
+    // Never project host `antigravity-cli/settings.json` into isolated accounts: account-store.ts
+    // owns per-account `auth`/`gcp` there, while session-pool.ts passes execution flags via CLI.
   }
 
   syncHostConfigProjection({
@@ -78,9 +106,12 @@ export function syncAgyHostConfig(accountHome: string, inheritHostConfig: boolea
     inheritHostConfig,
     hostExists,
     legacyMarker: LEGACY_SYNC_MARKER,
-    legacyEntries: ['settings.json', 'antigravity-cli/settings.json', ...SAFE_FILES, ...SAFE_DIRS],
+    legacyEntries: ['settings.json', ACCOUNT_OWNED_CLI_SETTINGS, ...SAFE_FILES, ...SAFE_DIRS],
     extraFiles,
     copyFiles: hostGemini ? SAFE_FILES.map(name => ({ src: join(hostGemini, name), relPath: name })) : [],
     copyDirs: hostGemini ? SAFE_DIRS.map(dir => ({ src: join(hostGemini, dir), relPath: dir })) : [],
+    // Drop legacy host-projected `antigravity-cli/settings.json` only when it carries no account `auth`.
+    canRemove: (relPath, destPath) =>
+      relPath !== ACCOUNT_OWNED_CLI_SETTINGS || !hasAccountOwnedCliSettings(destPath),
   })
 }

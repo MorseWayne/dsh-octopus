@@ -45,6 +45,12 @@ const MAX_TRANSCRIPT_ITEMS = 240;
 const MAX_PROMPT_CHARS = 64 * 1024;
 const MAX_RESPONSE_CHARS = 16 * 1024; // UI detail only; never used for turn results.
 const MAX_RESPONSE_PREVIEW_CHARS = 1200;
+const MAX_THINKING_CHARS = 4 * 1024;
+const MAX_TOOL_TITLE_CHARS = 240;
+const MAX_TOOL_SUMMARY_CHARS = 512;
+const MAX_TOOL_COMMAND_CHARS = 2 * 1024;
+const MAX_TOOL_INPUT_CHARS = 2 * 1024;
+const MAX_TOOL_OUTPUT_CHARS = 3 * 1024;
 const MAX_EVENT_SUMMARY_CHARS = 180;
 const MAX_EVENT_DETAIL_CHARS = 500;
 const PERSIST_DEBOUNCE_MS = 750;
@@ -1144,6 +1150,21 @@ export class LocalAgentRunTracker {
         ...(isTruncated
           ? { truncated: true, totalChars: Math.max(item.totalChars ?? 0, normLen) }
           : {}),
+      };
+    } else if (item.kind === 'thinking') {
+      normalizedItem = {
+        ...item,
+        ...(item.title !== undefined ? { title: clipBounded(item.title, MAX_TOOL_TITLE_CHARS) } : {}),
+        text: clipBounded(item.text, MAX_THINKING_CHARS),
+      };
+    } else if (item.kind === 'tool') {
+      normalizedItem = {
+        ...item,
+        title: clipBounded(item.title, MAX_TOOL_TITLE_CHARS),
+        ...(item.summary !== undefined ? { summary: clipBounded(item.summary, MAX_TOOL_SUMMARY_CHARS) } : {}),
+        ...(item.command !== undefined ? { command: clipBounded(item.command, MAX_TOOL_COMMAND_CHARS) } : {}),
+        ...(item.input !== undefined ? { input: clipBounded(item.input, MAX_TOOL_INPUT_CHARS) } : {}),
+        ...(item.output !== undefined ? { output: clipBounded(item.output, MAX_TOOL_OUTPUT_CHARS) } : {}),
       };
     } else if (item.kind === 'user' && item.images?.length) {
       normalizedItem = { ...item, images: this.storeImages(runId, item.images) };

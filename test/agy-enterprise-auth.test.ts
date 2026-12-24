@@ -84,7 +84,7 @@ function fixture(t: TestContext) {
 
 test('explicit, missing and malformed method declarations retain mandatory business authentication', async t => {
   const { home, configure, calls, verify } = fixture(t)
-  writeFileSync(tokenFile(home), JSON.stringify(business))
+  writeFileSync(tokenFile(home), JSON.stringify(business), { mode: 0o600 })
   for (const declaration of [[...methods, { id: 'oauth-business' }], undefined, null, [{}], ['oauth-business']]) {
     configure(declaration)
     await verify()
@@ -104,15 +104,15 @@ test('native restore requires safe selected business credentials in the isolated
     assert.deepEqual(calls(), ['initialize'])
   }
   await blocked()
-  writeFileSync(file, JSON.stringify({ ...business, auth_method: 'consumer' }))
+  writeFileSync(file, JSON.stringify({ ...business, auth_method: 'consumer' }), { mode: 0o600 })
   await blocked()
   rmSync(file)
   const other = join(home, 'other')
-  writeFileSync(other, JSON.stringify(business))
+  writeFileSync(other, JSON.stringify(business), { mode: 0o600 })
   symlinkSync(other, file)
   await blocked()
   rmSync(file)
-  writeFileSync(file, JSON.stringify(business))
+  writeFileSync(file, JSON.stringify(business), { mode: 0o600 })
   await blocked({ ...buildAccountEnv(profile), GEMINI_HOME: join(home, 'another-store') })
   await blocked({ ...buildAccountEnv(profile), GOOGLE_APPLICATION_CREDENTIALS: other })
   configure([])
@@ -130,12 +130,12 @@ test('managed main and delegated sessions recheck identity after initialize and 
   const main = () => pool.getOrCreateSession('main', cwd, 'gemini-pro')
   const delegated = () => pool.runDelegatedPrompt('work', 'gemini-pro', 'offline', policy, policy, signal)
   for (const launch of [main, delegated]) {
-    writeFileSync(tokenFile(home), JSON.stringify(business))
+    writeFileSync(tokenFile(home), JSON.stringify(business), { mode: 0o600 })
     configure(methods, undefined, { method: 'initialize', file: tokenFile(home) })
     await assert.rejects(launch(), /企业 ACP 身份核验未通过/)
     assert.deepEqual(calls(), ['initialize'])
   }
-  writeFileSync(tokenFile(home), JSON.stringify(business))
+  writeFileSync(tokenFile(home), JSON.stringify(business), { mode: 0o600 })
   configure(methods)
   assert.equal((await main()).session.accountId, 'work')
   assert.deepEqual(calls(), ['initialize', 'session/new'])
@@ -175,7 +175,7 @@ test('manual refresh returns a stable safe error, retains pending credentials an
   const refresh = () => post(routes.get('/plugins/agy-acp/accounts/refresh-auth')!, { accountId })
   const file = tokenFile(accountStore.resolvePendingAccountHome('manual-' + accountId))
   assert.equal((await refresh()).status, 409)
-  writeFileSync(file, JSON.stringify(business))
+  writeFileSync(file, JSON.stringify(business), { mode: 0o600 })
   for (const failure of ['session/new', 'models']) {
     configure(methods, failure)
     assert.deepEqual(await refresh(), { status: 502, json: {
@@ -188,7 +188,7 @@ test('manual refresh returns a stable safe error, retains pending credentials an
   assert.equal(changed.status, 409)
   assert.match(changed.json.error, /凭据在核验期间已更改/)
   assert.equal(pool.getAccountCatalogSnapshot(accountId), undefined)
-  writeFileSync(file, JSON.stringify(business))
+  writeFileSync(file, JSON.stringify(business), { mode: 0o600 })
   configure(methods)
   assert.equal((await refresh()).status, 200)
   assert.deepEqual(calls(), ['initialize', 'session/new', 'session/close'])
@@ -200,7 +200,7 @@ test('manual refresh returns a stable safe error, retains pending credentials an
 
 function catalogFixture(t: TestContext) {
   const f = fixture(t)
-  writeFileSync(tokenFile(f.home), JSON.stringify(business))
+  writeFileSync(tokenFile(f.home), JSON.stringify(business), { mode: 0o600 })
   const personal = { id: 'personal', homeDir: join(f.cwd, 'personal'), authMethod: 'oauth-personal',
     env: { SSH_CONNECTION: 'offline' } } as const
   mkdirSync(personal.homeDir)

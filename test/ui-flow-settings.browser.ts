@@ -9,6 +9,7 @@ import {
 import type { AccountUsageSnapshot } from '../src/core/agy-types.ts';
 import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
+import { SCENARIO_GROUPS } from '../src/core/scenario-routing.ts';
 import type { RoutingMutation } from '../src/ui/routing-editor.ts';
 import type { Translate } from '../src/ui/settings-copy.ts';
 
@@ -285,6 +286,16 @@ function press(element: HTMLElement, key: string) {
   element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
 }
 
+function scenarioPrimary(page: HTMLElement, id: string) {
+  const group = SCENARIO_GROUPS.find(g => g.id === id);
+  check(group, 'Unknown scenario ' + id);
+  const name = group[document.documentElement.lang === 'zh' ? 'zh' : 'en'];
+  const row = [...page.querySelectorAll<HTMLElement>('.dtr-scenario-row')]
+    .find(row => !row.closest('details.dtr-advanced') && row.querySelector('[role=combobox]')?.getAttribute('aria-label')?.startsWith(name + ' · '));
+  check(row, 'Missing scenario ' + name);
+  return get<HTMLButtonElement>('.dtr-scenario-cell [role=combobox]', row);
+}
+
 async function choose(trigger: HTMLElement, label: string, inspect?: (labels: string[]) => void) {
   check(trigger.isConnected && !trigger.matches(':disabled'), 'Unavailable picker for ' + label + ': ' + trigger.outerHTML.slice(0,280));
   trigger.focus();
@@ -387,11 +398,7 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   await until(() => inline.querySelector('.dtr-scenario-row'), 'reopened inline');
   check(!inline.textContent?.includes(t('scenarioPreviewReplace')) && !inline.textContent?.includes(t('scenarioFill')),
     'Auto-recommendation buttons are removed');
-  const engineeringRow = [...inline.querySelectorAll<HTMLElement>('.dtr-scenario-row')]
-    .find(row => !row.classList.contains('dtr-scenario-head') && !row.closest('details.dtr-advanced'));
-  check(Boolean(engineeringRow), 'Engineering scenario row missing');
-  const primaryPicker = get<HTMLButtonElement>('[role=combobox]', engineeringRow!);
-  await choose(primaryPicker, 'Codex / gpt-6.2-sol');
+  await choose(scenarioPrimary(inline, 'engineering'), 'Codex / gpt-6.2-sol');
   equal(writes.length, 0, 'Manual scenario selection only stages changes');
   await until(() => details.querySelector('[data-status=dirty]'), 'detail sees staged route');
   equal(renderedText(get('.dtr-status', details)), t('dirtySectionsPrefix', { sections: t('octopusRouting') }), 'Only routing changed');
@@ -446,7 +453,7 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   await until(() => writes.length && main.querySelector('[data-status=saved]') && inline.querySelector('[data-status=saved]'), 'one shared save');
   equal(writes.length, 1, 'Two entries issued duplicate mutations');
   equal(fixture.saved().effortProfile, fixture.initial.effortProfile, 'Unrelated save preserves effort');
-  equal(fixture.saved().scenarioRoutes?.engineering?.primary, { channel: 'local', agent: 'codex', model: 'gpt-6.2-sol' }, 'Confirmed local replacement');
+  equal(fixture.saved().scenarioRoutes?.engineering?.primary, { channel: 'local', agent: 'codex', model: 'gpt-6.2-sol', accountId: 'acct-before' }, 'Changing models on the same agent preserves the account pin');
   equal(fixture.saved().localAgents?.hostCapabilities?.enabled, false, 'Saved shared tools edit');
   equal(fixture.saved().behavior.delegationMode, fixture.initial.behavior.delegationMode, 'Unrelated save preserves legacy work style');
   equal(writes[0]!.revision, 7, 'Shared draft should save against the verified revision');
@@ -855,7 +862,7 @@ export async function run(scenario: string) {
           steps.push('Production account components with offline host transport, safe submission and account state checks.');
         } else if (scenario === 'shared') {
           await sharedFlow(fixture, page);
-          steps.push('One draft across settings, details and Workbench. Efforts, preview invalidation, saved-only simulation and duplicate save checked.');
+          steps.push('One draft across settings, details and Workbench. Efforts, manual selection, saved-only simulation and duplicate save checked.');
           steps.push('New-session default mode saves independently, follows external preset changes and stays synchronized across Settings and Workbench.');
         } else {
           check(probes > 0, 'The guard must reach the mocked same-origin status endpoint');
@@ -864,35 +871,36 @@ export async function run(scenario: string) {
         }
         if (scenario === 'shared') equal(agy.writes, [], 'No AGY updates from Octopus');
       } else {
-        await until(() => !button(t('scenarioFill'),page).disabled, 'discovery ready');
+        check(!page.textContent?.includes(t('scenarioFill')) && !page.textContent?.includes(t('scenarioPreviewReplace')),
+          'Retired recommendation actions must stay hidden');
+        const picker = scenarioPrimary(page, 'engineering');
         if (scenario === 'narrow' || scenario === 'desktop') {
-          const preview = await showPreview(page, t);
-          for (const control of Array.from(page.querySelectorAll('[aria-controls]'))) {
-            check(document.getElementById(control.getAttribute('aria-controls')!), 'Disclosure references a missing element');
-          }
+          picker.focus();
+          press(picker, 'Enter');
+          await until(() => document.querySelector('[role=option]'), 'model picker opens');
           if (scenario === 'narrow') {
             equal(innerWidth, 360, 'Genuine narrow viewport');
             check(visible(get('.dtr-scenario-label', page)), 'Narrow layout needs per-field labels');
             check(page.scrollWidth <= page.clientWidth + 1, 'Settings overflow at 360px');
-            check(preview.scrollWidth <= preview.clientWidth + 1, 'Preview overflows at 360px');
           }
-          preview.focus();
-          press(preview, 'Escape');
-          await until(() => !page.querySelector('.dtr-replace-preview'), 'Escape cancels preview');
-          check(document.activeElement === button(t('scenarioPreviewReplace'), page), 'Cancel lost keyboard focus');
-          check(button(t('save'),page).disabled, 'Cancelling a replacement changed the draft');
+          press(document.activeElement as HTMLElement, 'Escape');
+          await until(() => !document.querySelector('[role=option]'), 'Escape cancels model selection');
+          check(document.activeElement === picker, 'Cancel lost keyboard focus');
+          check(button(t('save'),page).disabled, 'Cancelling a selection changed the draft');
         }
-        button(t('scenarioFill'),page).click();
-        await until(()=>!button(t('save'),page).disabled,'staged recommendations');
-        equal(fixture.writes.length,0,'filling routes must leave the saved configuration intact');
+        for (const group of SCENARIO_GROUPS) {
+          if (group.id !== 'scout-quick') await choose(scenarioPrimary(page, group.id), 'Codex / gpt-6.2-sol');
+        }
+        await until(()=>!button(t('save'),page).disabled,'staged manual selections');
+        equal(fixture.writes.length,0,'staged routes must leave the saved configuration intact');
         button(t('save'),page).click();
         await until(() => fixture.writes.length === 1 && page.querySelector('[data-status=saved]'), 'scenario rules saved once');
         check(button(t('save'), page).disabled, 'Clean draft must disable save');
         const saved=fixture.saved();
         equal(Object.keys(saved.scenarioRoutes ?? {}).sort(),
           ['architecture', 'code-review', 'debugging-qa', 'engineering', 'frontend-visual', 'quick', 'writing-creative'],
-          'Six recommended groups and the paused legacy category are saved');
-        check(!saved.scenarioRoutes?.['scout-quick'], 'A paused member blocks recommendations for its group');
+          'Six manually selected groups and the paused legacy category are saved');
+        check(!saved.scenarioRoutes?.['scout-quick'], 'Unedited group stays unset');
         for (const id of ['architecture', 'code-review', 'debugging-qa', 'engineering', 'frontend-visual', 'writing-creative']) {
           check(saved.scenarioRoutes?.[id]?.primary?.channel === 'local', `${id} has a local model`);
         }
@@ -910,7 +918,7 @@ export async function run(scenario: string) {
           check(button(t('save'), page).disabled, 'Save must disable after unrelated changes');
         }
         if (capture === 'picker') get<HTMLButtonElement>('.dtr-scenario-row button',page).click();
-        steps.push('Seven editable routes, category overrides, staged fill and the paused legacy group verified.');
+        steps.push('Seven editable routes, category overrides, manual model selection and the paused legacy group verified.');
       }
       }
     } finally { if (!capture) fixture.dispose(); }
