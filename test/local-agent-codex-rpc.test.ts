@@ -406,16 +406,19 @@ const testConfinement: AgentConfinement = {
   },
 };
 
-test('Codex reports live internal mount capability independently of user read_paths', () => {
-  assert.equal(createCodexAdapter().canMountInternalReadRoots?.(), false);
+test('Codex reports live supportsAdditionalReadRoots from Linux outer confinement', async () => {
+  assert.equal(createCodexAdapter().manifest.supportsAdditionalReadRoots, false);
   let available = true;
   const adapter = createCodexAdapter(undefined, undefined, undefined, {
     ...testConfinement, canConfine: () => available,
   });
-  assert.equal(adapter.manifest.supportsAdditionalReadRoots, false);
-  assert.equal(adapter.canMountInternalReadRoots?.(), process.platform === 'linux');
+  assert.equal(adapter.manifest.supportsAdditionalReadRoots, process.platform === 'linux');
+  const probedEnabled = await adapter.probe({ enabled: false });
+  assert.equal(probedEnabled.manifest?.supportsAdditionalReadRoots, process.platform === 'linux');
   available = false;
-  assert.equal(adapter.canMountInternalReadRoots?.(), false);
+  assert.equal(adapter.manifest.supportsAdditionalReadRoots, false);
+  const probedDisabled = await adapter.probe({ enabled: false });
+  assert.equal(probedDisabled.manifest?.supportsAdditionalReadRoots, false);
 });
 
 test('Codex passes internal view and skill roots only to the full outer sandbox', { skip: process.platform !== 'linux' }, async t => {

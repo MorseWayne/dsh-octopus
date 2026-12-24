@@ -17,7 +17,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { nativeTitle } from '../../core/agent-sessions.ts';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { ToolStep } from '@deepseek-ai/dsh-tools';
-import { resolveActiveRegistry } from '../../core/active-registry.ts';
+import { DEFAULT_FALLBACK_CATEGORY_ID, resolveActiveRegistry, resolveDefaultCategoryId } from '../../core/active-registry.ts';
 import type { ContextRunRef } from '../../core/delegation-context.ts';
 import { buildCategoryPrompt, validateDelegateArgs } from '../../core/delegation.ts';
 import {
@@ -793,21 +793,21 @@ export class LocalAgentTools {
     const { requiresMcpBridge, requiresStrictReadOnly } = constraints;
     const adapter = this.adapterRegistry.get(executor);
     const manifest = adapter.manifest;
-    const internalRoots = adapter.canMountInternalReadRoots?.() ?? manifest.supportsAdditionalReadRoots;
+    const supportsReadRoots = manifest.supportsAdditionalReadRoots === true;
     this.checkWorkspace(cwd);
     const bridgeKind = hostMcpBridgeKind(executor, manifest);
     const refusal = executorInputRefusal(executor, manifest, turnInputRequirements(undefined, explicitReadPaths));
     if (refusal) throw new PreparationRefused(refusal);
     const readOnlyOps = availableOperations(executor, manifest.workspaceOperations, true, normalizeDelegatedApproval(approvalPolicy) === 'file-only');
     const shellAccess = readOnlyOps.includes('requiresShell');
-    const mountable = Boolean(owner && internalRoots && this.stateDir &&
+    const mountable = Boolean(owner && supportsReadRoots && this.stateDir &&
       !isWithinDirectory(resolve(this.stateDir), resolve(parentWorkspace ?? cwd)) &&
       !isWithinDirectory(resolve(this.stateDir), resolve(cwd)));
     const run = (bridge?: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>>) => {
       if (requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
       const explicit = explicitReadPaths ?? [];
       const context = openTurnContext(this.sessionContext, bound, mountable, cwd, explicit,
-        internalRoots ? bridge?.skillReadRoots ?? [] : [], this.protectedRootOptions(owner));
+        supportsReadRoots ? bridge?.skillReadRoots ?? [] : [], this.protectedRootOptions(owner));
       const release = () => {
         try { context.release?.(); } catch { this.ctx.logger?.warn?.('Could not remove delegated context view.'); }
       };
@@ -1468,8 +1468,9 @@ export class LocalAgentTools {
   private prepareRoute(args: LocalAgentPreviewRequest & { constraints?: TaskConstraints }, owner?: Agent) {
     const registry = resolveActiveRegistry(this.access.config());
     const routing = registry.config;
-    const cat = registry.byId.get(args.category ?? (registry.byId.has('deep') ? 'deep' : registry.entries[0]?.id ?? ''));
-    if (!cat) throw new PreparationRefused('Inactive or unknown category: ' + (args.category ?? 'deep'));
+    const requestedCategory = args.category ?? resolveDefaultCategoryId(registry);
+    const cat = registry.byId.get(requestedCategory);
+    if (!cat) throw new PreparationRefused('Inactive or unknown category: ' + (requestedCategory || DEFAULT_FALLBACK_CATEGORY_ID));
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
     const requestedAgent = args.agent;
     const approvalPolicy = turnApproval(requestedAgent, localCfg, args.approvalPolicy);
@@ -1773,7 +1774,7 @@ export class LocalAgentTools {
     try {
       const adapter = this.adapterRegistry.get(finalAgent);
       if ((bound.inlineContext || bound.focusFiles?.length || bound.briefs.length || bound.runs.length || bound.inspectedWorktree) &&
-          (!caller || !this.stateDir || !(adapter.canMountInternalReadRoots?.() ?? adapter.manifest.supportsAdditionalReadRoots) ||
+          (!caller || !this.stateDir || !adapter.manifest.supportsAdditionalReadRoots ||
             isWithinDirectory(resolve(this.stateDir), resolve(inspectedTarget?.worktree.repoRoot ?? baseCwd))))
         delegation.preflightTurnContext(bound);
       // A required direct bridge must be usable before reserving a turn or saving images.

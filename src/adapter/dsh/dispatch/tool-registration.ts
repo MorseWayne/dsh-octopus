@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { defineTool, type ToolDefinition, type ToolStep } from '@deepseek-ai/dsh-tools';
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
-import { resolveActiveRegistry } from '../../../core/active-registry.ts';
+import { resolveActiveRegistry, resolveDefaultCategoryId } from '../../../core/active-registry.ts';
 import { DELEGATED_APPROVAL_POLICIES, isDelegatedApprovalPolicy, type DelegatedApprovalPolicy } from '../../../core/agent-adapter.ts';
 import {
   parseBriefRefs,
@@ -904,7 +904,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
     name: LOCAL_AGENT_DELEGATE_TOOL,
     description: 'Delegate work to an OS-sandboxed local CLI agent (confined via Linux bwrap; read-only runs make zero file modifications, and worktree runs write only inside an isolated temporary Git branch without altering the main workspace or pushing remotes). Resume via resume_run_id, or steer/queue an active run. Runs in background by default.',
     parameters: {
-      category: { type: 'string', description: 'Optional task category ID (auto-selected when omitted).' },
+      category: { type: 'string', description: 'Task category ID matching intent (e.g. scout, deep, code-review, debugging). Omit on resume; defaults to unspecified on new runs.' },
       prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, and checks (or follow-up / steer instruction on resume).' },
       description: { type: 'string', description: 'Optional short UI title (<=200 chars; auto-derived from prompt when omitted).' },
       context: { type: 'string', description: 'Confirmed user guidance, project rules and constraints for this turn (<=16 KiB).' },
@@ -1197,13 +1197,8 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         return bgReceipt();
       }
 
-      // Fresh delegation: only `prompt` is mandatory; `category` and `description` auto-derive when omitted.
-      const defaultCategory =
-        (registry.byId.has('deep') && !scenarioRule(routing.scenarioRoutes, 'deep')?.needsLocalTarget ? 'deep' : undefined) ??
-        registry.entries.find(e => !scenarioRule(routing.scenarioRoutes, e.id)?.needsLocalTarget)?.id ??
-        registry.entries[0]?.id ??
-        '';
-      const effectiveCategory = rawCategory || defaultCategory;
+      // Fresh delegation: only `prompt` is mandatory; omitted `category` falls back to neutral `unspecified`.
+      const effectiveCategory = rawCategory || resolveDefaultCategoryId(registry);
       const effectiveDescription = rawDescription.trim() ? rawDescription : deriveDelegateDescription(prompt);
       validateDelegateArgs({ category: effectiveCategory, prompt, description: effectiveDescription });
       const cat = registry.byId.get(effectiveCategory);

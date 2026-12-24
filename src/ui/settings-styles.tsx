@@ -587,6 +587,11 @@ const CSS = `
   align-items: center; gap: .65rem; padding: .55rem 0; border-bottom: 1px solid var(--dtr-border-soft);
 }
 .dtr-scenario-row > * { min-inline-size: 0; overflow-wrap: anywhere; }
+.dtr-scenario-name { display: grid; gap: 3px; align-content: center; }
+.dtr-scenario-name > strong { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.dtr-scenario-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; font-size: 11.5px; }
+.dtr-scenario-meta code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.dtr-advanced > summary { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .dtr-scenario-cell { display: grid; grid-template-columns: minmax(0,1fr); gap: .25rem; }
 .dtr-scenario-label { display: none; color: var(--dtr-muted); }
 @container dtr-editor (max-width: 640px) {

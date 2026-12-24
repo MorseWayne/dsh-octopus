@@ -1,8 +1,8 @@
 import * as React from 'react';
-import { BUILTIN_LIST } from '../core/categories.ts';
+import { BUILTINS, BUILTIN_LIST, type BuiltinId } from '../core/categories.ts';
 import { LOCAL_AGENT_IDS, automaticParticipation, effectiveLocalAgentsConfig, availableModelEfforts,
   localAgentEnabled, localDiscoveryKey, type LocalAgentsConfig } from '../core/local-agents.ts';
-import { SCENARIO_GROUPS, type RouteEndpoint, type ScenarioRouteRule } from '../core/scenario-routing.ts';
+import { SCENARIO_GROUPS, scenarioGroup, type RouteEndpoint, type ScenarioRouteRule } from '../core/scenario-routing.ts';
 import { deriveAgentTabTitle } from './local-agent-tabs.ts';
 import { localStatusView } from './local-agent-status.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
@@ -10,6 +10,19 @@ import { localModelOptions, modelOnly } from './route-models.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { RoutingDraft, RoutingEditor } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
+
+export function hasScenarioRuleOverride(rule: ScenarioRouteRule | undefined): boolean {
+  return Boolean(rule && (rule.primary || rule.fallback || rule.effort || rule.needsLocalTarget));
+}
+
+export function groupCategoryOverrides(
+  routes: Readonly<Record<string, ScenarioRouteRule>> | undefined,
+  groupId: string,
+): readonly BuiltinId[] {
+  const group = SCENARIO_GROUPS.find(g => g.id === groupId);
+  if (!group || !routes) return [];
+  return group.categories.filter(catId => catId !== groupId && hasScenarioRuleOverride(routes[catId]));
+}
 
 export function editScenarioRule(rule:ScenarioRouteRule, key: "primary" | "fallback" | "effort", value:string,
   supported:(endpoint:RouteEndpoint | undefined)=>readonly string[]):ScenarioRouteRule {
@@ -62,6 +75,9 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
   }
   const routes = draft.scenarioRoutes ?? {};
   const pending = Object.keys(routes).filter(id => routes[id]?.needsLocalTarget);
+  const detailOverrideCount =
+    BUILTIN_LIST.filter(c => c.id !== 'code-review' && hasScenarioRuleOverride(routes[c.id])).length +
+    draft.custom.filter(c => hasScenarioRuleOverride(routes[c.id])).length;
 
   const formatEndpointLabel = (e: RouteEndpoint | undefined, showAutoAccount = false, fallbackNone = false): string => {
     if (!e) return t(fallbackNone ? 'routeNone' : 'octopusAuto');
@@ -74,28 +90,54 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
     return agentName + ' / ' + e.model + accountSuffix;
   };
 
-  function row(id: string, name: string, toggle?: React.ReactNode, badge?: React.ReactNode) {
+  function row(
+    id: string,
+    name: string,
+    toggle?: React.ReactNode,
+    badge?: React.ReactNode,
+    meta?: React.ReactNode,
+    clearable = false,
+  ) {
     const rule = routes[id] ?? {};
+    const hasOverride = hasScenarioRuleOverride(rule);
     const supported = efforts(rule.primary ?? rule.fallback);
     const savedLock = rule.effort && rule.effort!=='auto' && !supported.includes(rule.effort);
     function edit(key: "primary" | "fallback" | "effort", value: string) {
       editor.setScenarioRule(id,editScenarioRule(rule,key,value,efforts));
     }
     return <div className="dtr-scenario-row" key={id}>
-      <strong>{toggle}{name}{badge}
-        {rule.needsLocalTarget && <span className="dtr-warning">
-          {rule.primary ? (locale === 'zh' ? ' 原备选可能收费，请核对后启用。' : ' Former fallback may incur charges. Review before enabling.') :
-            (locale === 'zh' ? ' 需重选' : ' Reselect')}
-          {rule.primary && <button type="button" disabled={disabled}
-            onClick={() => editor.setScenarioRule(id, {primary: rule.primary!, ...(rule.effort && {effort:rule.effort})})}>
-            {locale === 'zh' ? '采用原备选' : 'Use former fallback'}
-          </button>}
-          <button type="button" disabled={disabled}
-            onClick={() => editor.setScenarioRule(id, rule.effort ? {effort: rule.effort} : {})}>
-            {locale === 'zh' ? '解除暂停，按本地规则选路' : 'Resume local routing'}
-          </button>
-        </span>}
-      </strong>
+      <div className="dtr-scenario-name">
+        <strong>{toggle}{name}{badge}
+          {rule.needsLocalTarget && <span className="dtr-warning">
+            {rule.primary ? (locale === 'zh' ? ' 原备选可能收费，请核对后启用。' : ' Former fallback may incur charges. Review before enabling.') :
+              (locale === 'zh' ? ' 需重选' : ' Reselect')}
+            {rule.primary && <button type="button" disabled={disabled}
+              onClick={() => editor.setScenarioRule(id, {primary: rule.primary!, ...(rule.effort && {effort:rule.effort})})}>
+              {locale === 'zh' ? '采用原备选' : 'Use former fallback'}
+            </button>}
+            <button type="button" disabled={disabled}
+              onClick={() => editor.setScenarioRule(id, rule.effort ? {effort: rule.effort} : {})}>
+              {locale === 'zh' ? '解除暂停，按本地规则选路' : 'Resume local routing'}
+            </button>
+          </span>}
+        </strong>
+        {(meta || (clearable && hasOverride)) && (
+          <div className="dtr-scenario-meta">
+            {meta}
+            {clearable && hasOverride && (
+              <button
+                type="button"
+                className="dtr-link"
+                disabled={disabled}
+                data-clear-override={id}
+                onClick={() => editor.setScenarioRule(id, {})}
+              >
+                {t('scenarioClearOverride')}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
       {(['primary','fallback'] as const).map(key => {
         const endpoint = rule[key];
         const target = endpoint?.channel === 'local' ? endpoint : undefined;
@@ -194,16 +236,32 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
     {(routes['*']?.primary || routes['*']?.fallback) && <p className="dtr-muted">{locale==='zh'?'已设置全局兜底模型。没有更具体的规则时使用该模型。':'A global fallback model is configured. It applies when no more specific rule matches.'}</p>}
     {error && <p role="status">{t('localAgentsProbeUnavailable',{error})}</p>}
     <div className="dtr-scenario-row dtr-scenario-head"><span/><strong>{t('routePrimary')}</strong><strong>{t('routeFallback')}</strong><strong>{t('routeEffort')}</strong></div>
-    {SCENARIO_GROUPS.map(g => row(
-      g.id,
-      g[locale],
-      undefined,
-      g.id === 'code-review' && !draft.builtins['code-review'].enabled
+    {SCENARIO_GROUPS.map(g => {
+      const overrides = groupCategoryOverrides(routes, g.id);
+      const disabledBadge = g.id === 'code-review' && !draft.builtins['code-review'].enabled
         ? <span className="dtr-pill dtr-pill-muted">{t('disabledBadge')}</span>
-        : undefined,
-    ))}
-    <details className="dtr-advanced"><summary>{t('scenarioDetail')}</summary>
-      {row('*',t('routeGlobal'))}
+        : null;
+      const overrideBadge = overrides.length > 0
+        ? <span className="dtr-pill dtr-pill-warn" data-group-overrides={overrides.join(',')}>
+            {t('scenarioGroupOverrides', {
+              count: overrides.length,
+              names: overrides.map(catId => BUILTINS[catId][locale].name).join(locale === 'zh' ? '、' : ', '),
+            })}
+          </span>
+        : null;
+      return row(
+        g.id,
+        g[locale],
+        undefined,
+        disabledBadge || overrideBadge ? <>{disabledBadge}{overrideBadge}</> : undefined,
+      );
+    })}
+    <details className="dtr-advanced"><summary>{t('scenarioDetail')}{detailOverrideCount > 0 && (
+      <span className="dtr-pill dtr-pill-warn" data-detail-overrides={detailOverrideCount}>
+        {t('scenarioDetailOverridesBadge', { count: detailOverrideCount })}
+      </span>
+    )}</summary>
+      {row('*',t('routeGlobal'), undefined, undefined, undefined, true)}
       {BUILTIN_LIST.map(c => c.id === 'code-review'
         ? (
           <div className="dtr-scenario-toggle-only" key={c.id} data-category-toggle="code-review">
@@ -223,10 +281,26 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
             <span className="dtr-muted">{t('codeReviewGroupNote')}</span>
           </div>
         )
-        : row(c.id,c[locale].name,<input type="checkbox" aria-label={c[locale].name} disabled={disabled}
-            checked={draft.builtins[c.id].enabled} onChange={e => editor.setBuiltinEnabled(c.id,e.target.checked)}/>)
+        : (() => {
+            const parentGroup = scenarioGroup(c.id);
+            const meta = (
+              <span className="dtr-muted">
+                <code>{c.id}</code>
+                {parentGroup ? ` · ${t('scenarioMetaBelongsTo', { group: parentGroup[locale] })}` : ''}
+              </span>
+            );
+            return row(
+              c.id,
+              c[locale].name,
+              <input type="checkbox" aria-label={c[locale].name} disabled={disabled}
+                checked={draft.builtins[c.id].enabled} onChange={e => editor.setBuiltinEnabled(c.id, e.target.checked)}/>,
+              undefined,
+              meta,
+              true,
+            );
+          })()
       )}
-      {draft.custom.map(c => row(c.id,c.name || c.id))}
+      {draft.custom.map(c => row(c.id, c.name || c.id, undefined, undefined, <code className="dtr-muted">{c.id}</code>, true))}
       {children}
     </details>
   </section>;

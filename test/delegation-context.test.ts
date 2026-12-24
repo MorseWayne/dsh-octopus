@@ -236,7 +236,11 @@ async function createContextFixture(t: TestContext, opts: { gitRepo?: boolean; m
     models: [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['medium', 'high'] }], probedAt: Date.now(),
   }));
   if (opts.mountable !== 'dsh') {
-    Object.defineProperty(adapter, 'canMountInternalReadRoots', { value: () => opts.mountable === true });
+    const baseManifest = adapter.manifest;
+    Object.defineProperty(adapter, 'manifest', {
+      configurable: true,
+      get: () => ({ ...baseManifest, supportsAdditionalReadRoots: opts.mountable === true }),
+    });
   }
   await router.start();
   t.after(() => router.stop());
@@ -656,7 +660,14 @@ test('Phase 3: main-session conversation auto-projection and bidirectional ask_c
       },
     },
   );
-  Object.defineProperty(router.localAgents.adapterRegistry.get('codex'), 'canMountInternalReadRoots', { value: () => false });
+  {
+    const codexAdapter = router.localAgents.adapterRegistry.get('codex');
+    const baseManifest = codexAdapter.manifest;
+    Object.defineProperty(codexAdapter, 'manifest', {
+      configurable: true,
+      get: () => ({ ...baseManifest, supportsAdditionalReadRoots: false }),
+    });
+  }
   await router.start();
   t.after(() => router.stop());
 
@@ -839,11 +850,13 @@ test('list and preflight leave projections intact and never substitute later evi
   }
 });
 
-test('DSH Codex with confinement mounts the internal view while rejecting user read_paths', { skip: process.platform !== 'linux' }, async t => {
+test('DSH Codex with confinement mounts both user read_paths and the internal view', { skip: process.platform !== 'linux' }, async t => {
   const content = '# Requested\n' + '细节'.repeat(4000);
   let view: string | undefined;
-  const { h, router, owner, stateDir, captured } = await createContextFixture(t, {
+  let seenExplicit = false;
+  const { h, router, owner, stateDir } = await createContextFixture(t, {
     mountable: 'dsh', inspect(req) {
+      seenExplicit = Boolean(req.additionalReadRoots?.includes(explicit));
       view = req.additionalReadRoots?.find(path => isSessionContextPath(path, stateDir));
       assert.ok(view);
       const file = join(view, 'briefs', 'requested.md');
@@ -851,14 +864,13 @@ test('DSH Codex with confinement mounts the internal view while rejecting user r
       assert.equal(readFileSync(file, 'utf8'), content);
     },
   });
-  assert.equal(router.localAgents.adapterRegistry.get('codex').manifest.supportsAdditionalReadRoots, false);
+  assert.equal(router.localAgents.adapterRegistry.get('codex').manifest.supportsAdditionalReadRoots, true);
   const task = { agent: 'codex', prompt: 'consume', worktree: false, run_in_background: false };
   const explicit = join(stateDir, 'explicit');
   mkdirSync(explicit);
-  await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...task, read_paths: [explicit] }), /additional read paths/);
-  assert.equal(captured.length, 0);
   router.localAgents.sessionContext.writeBrief(String(owner.id), 'requested.md', content);
-  await h.tool(owner, 'local_agent_delegate', { ...task, briefs: ['requested.md'] });
+  await h.tool(owner, 'local_agent_delegate', { ...task, read_paths: [explicit], briefs: ['requested.md'] });
+  assert.equal(seenExplicit, true);
   assert.ok(view && !existsSync(view));
 });
 
@@ -1030,4 +1042,19 @@ test('a failed runner releases its view and a refused preflight creates none', a
     prompt: 'fail', worktree: false, briefs: ['brief.md'], run_in_background: false,
   }), /fixture failure/);
   assert.ok(root && !existsSync(root));
+});
+
+test('omitting category on fresh local_agent_delegate defaults to unspecified and schema avoids misleading auto-select copy', async t => {
+  const { h, owner } = await createContextFixture(t);
+  const delegateDef = h.ctx.tools.get('local_agent_delegate', owner);
+  const categoryDesc = String((delegateDef?.parameters as { properties?: { category?: { description?: string } } })?.properties?.category?.description ?? '');
+  assert.doesNotMatch(categoryDesc, /auto-selected when omitted/i);
+  assert.match(categoryDesc, /unspecified/i);
+
+  const result = await h.tool<{ category: string; runId: string }>(owner, 'local_agent_delegate', {
+    prompt: 'check default category',
+    worktree: false,
+    run_in_background: false,
+  });
+  assert.equal(result.category, 'unspecified');
 });

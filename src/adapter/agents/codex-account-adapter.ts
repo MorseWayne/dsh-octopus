@@ -89,11 +89,15 @@ export function createAccountCodexAdapter(
 ): AgentAdapter {
   const cli = createCodexAdapter(stateDir, checkIsolated, inheritHostConfig, confinement);
   const lifetime = manager.lifetime.signal;
-  const manifest = { ...cli.manifest, multiAccount: true, implicitAccountId: cliSelector };
+  const buildManifest = () => ({ ...cli.manifest, multiAccount: true, implicitAccountId: cliSelector });
   return {
-    ...cli, manifest,
+    ...cli,
+    get manifest() {
+      return buildManifest();
+    },
     async probe(entry, options) {
       const signal = options?.signal ? AbortSignal.any([lifetime, options.signal]) : lifetime;
+      const manifest = buildManifest();
       const status = { ...await cli.probe(entry, { ...options, signal }), manifest };
       const { command } = status;
       if (!command || !entry.enabled) return status;
@@ -116,7 +120,7 @@ export function createAccountCodexAdapter(
         } catch { return { accountId, label, signedIn: false }; } // Invalid local account binding.
       }));
       signal.throwIfAborted();
-      return { ...combine(status, rows), manifest };
+      return { ...combine(status, rows), manifest: buildManifest() };
     },
     async manageSession(request) {
       const { accountId, command } = request;

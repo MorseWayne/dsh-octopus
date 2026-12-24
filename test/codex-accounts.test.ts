@@ -932,3 +932,20 @@ rl.on('line', line => {
   assert.ok(!('userCode' in activeDevice.active));
   await call(route, { action: 'cancel', operationId: deviceStarted.operationId });
 });
+
+test('managed Codex account adapter reflects live outer confinement on manifest and probe', async t => {
+  const { manager } = await fixture(t);
+  let confined = true;
+  const adapter = createAccountCodexAdapter(manager, undefined, undefined, undefined, {
+    canConfine: () => confined,
+    async prepare(argv, spec) {
+      return { argv: [...argv], cwd: spec.workspaceRoot, backend: 'bwrap', enforcement: 'full' };
+    },
+  });
+  assert.equal(adapter.manifest.multiAccount, true);
+  assert.equal(adapter.manifest.supportsAdditionalReadRoots, process.platform === 'linux');
+  assert.equal((await adapter.probe({ enabled: false })).manifest?.supportsAdditionalReadRoots, process.platform === 'linux');
+  confined = false;
+  assert.equal(adapter.manifest.supportsAdditionalReadRoots, false);
+  assert.equal((await adapter.probe({ enabled: false })).manifest?.supportsAdditionalReadRoots, false);
+});

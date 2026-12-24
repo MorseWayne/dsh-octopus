@@ -367,6 +367,39 @@ test('ScenarioRoutes omits auto-recommendation buttons and shows disabled code-r
   }
 });
 
+test('ScenarioRoutes highlights category overrides on parent groups, summary count, metadata and clear action', async () => {
+  const { ScenarioRoutes, groupCategoryOverrides, hasScenarioRuleOverride } = await loadUiModule('src/ui/ScenarioRoutes.tsx');
+  const { routingConfigToDraft } = await import('../src/ui/routing-editor.ts');
+  assert.equal(hasScenarioRuleOverride(undefined), false);
+  assert.equal(hasScenarioRuleOverride({}), false);
+  assert.equal(hasScenarioRuleOverride({ effort: 'xhigh' }), true);
+  const routes = {
+    engineering: { primary: { channel: 'local' as const, agent: 'codex', model: 'gpt-5' } },
+    deep: { fallback: { channel: 'local' as const, agent: 'agy', model: 'gemini-4-carbon' }, effort: 'xhigh' },
+    'code-review': { primary: { channel: 'local' as const, agent: 'codex', model: 'gpt-5' } },
+  };
+  assert.deepEqual([...groupCategoryOverrides(routes, 'engineering')], ['deep']);
+  assert.deepEqual([...groupCategoryOverrides(routes, 'code-review')], []);
+  assert.deepEqual([...groupCategoryOverrides(routes, 'architecture')], []);
+
+  const draft = routingConfigToDraft({ version: 3, scenarioRoutes: routes });
+  const enHtml = renderToStaticMarkup(React.createElement(ScenarioRoutes, { t: makeT(en), draft, editor: {}, disabled: false }));
+  const zhHtml = renderToStaticMarkup(React.createElement(ScenarioRoutes, { t: makeT(zh), draft, editor: {}, disabled: false }));
+  for (const [html, groupName, catName, clearLabel] of [
+    [enHtml, 'Development &amp; refactoring', 'Integrated engineering', en.scenarioClearOverride],
+    [zhHtml, '开发与重构', '综合工程实施', zh.scenarioClearOverride],
+  ] as const) {
+    const [visible, details] = html.split('<details');
+    assert.match(visible!, /data-group-overrides="deep"/);
+    assert.ok(visible!.includes(catName));
+    assert.match(details!, /data-detail-overrides="1"/);
+    assert.ok(details!.includes('<code>deep</code>'));
+    assert.ok(details!.includes(groupName));
+    assert.match(details!, /data-clear-override="deep"/);
+    assert.ok(details!.includes(clearLabel));
+  }
+});
+
 test('concurrent AGY surfaces share the initial read without EventSource, including remount during the grace period', async () => {
   const { createStatusStore, isValidSnapshot } = await import('../src/ui/store/agy/status-store.ts');
   let reads = 0;

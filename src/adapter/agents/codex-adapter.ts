@@ -358,12 +358,15 @@ export function createCodexAdapter(
   inheritHostConfig?: () => boolean,
   confinement?: AgentConfinement,
 ): AgentAdapter {
-  const manifest = BUILTIN_AGENT_MANIFESTS.codex;
+  const buildManifest = () => ({
+    ...BUILTIN_AGENT_MANIFESTS.codex,
+    supportsAdditionalReadRoots: process.platform === 'linux' && confinement?.canConfine() === true,
+  });
   return {
-    manifest, requiresExecutable: true,
-    canMountInternalReadRoots() {
-      return process.platform === 'linux' && confinement?.canConfine() === true;
+    get manifest() {
+      return buildManifest();
     },
+    requiresExecutable: true,
     async manageSession(request) {
       if (request.nativeStorage === 'isolated') checkIsolated?.();
       const inherit = request.inheritHostConfig ?? inheritHostConfig?.() ?? true;
@@ -376,6 +379,7 @@ export function createCodexAdapter(
     },
     async probe(entry, options) {
       options?.signal?.throwIfAborted();
+      const manifest = buildManifest();
       let launch: ReturnType<typeof codexCliLaunch> | undefined;
       if (entry.enabled && options?.nativeStorage === 'isolated') {
         try {
@@ -386,11 +390,14 @@ export function createCodexAdapter(
           // An unsafe CLI directory must not suppress independently managed accounts.
           const { command } = resolveLocalAgentCommand(manifest.id, entry.command);
           const detail = err instanceof Error && err.message.trim() ? err.message.trim().slice(0, 200) : 'Isolated Codex home unavailable';
-          return { id: manifest.id, label: manifest.label, enabled: entry.enabled, available: false,
+          return { manifest, id: manifest.id, label: manifest.label, enabled: entry.enabled, available: false,
             ...(command && { command }), models: [], probedAt: Date.now(), error: detail };
         }
       }
-      return cliProbe(manifest.id, manifest.label, (command, signal) => probeCodexAppServer(command, signal, launch), launch?.env)(entry, options);
+      return {
+        ...await cliProbe(manifest.id, manifest.label, (command, signal) => probeCodexAppServer(command, signal, launch), launch?.env)(entry, options),
+        manifest,
+      };
     },
   };
 }

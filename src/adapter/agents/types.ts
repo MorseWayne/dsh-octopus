@@ -28,8 +28,6 @@ export interface AgentAdapter {
   /** Account-backed child sessions require a live DSH root. */
   readonly requiresParent?: boolean;
   readonly manifest: AgentCapabilityManifest;
-  /** Runtime support for internal views and skills. User read_paths still require manifest support. */
-  canMountInternalReadRoots?(): boolean;
   /** The adapter can report a configured account or engine diagnostic before locating a CLI. */
   hasConfiguration?(): boolean;
   /** An explicit-only adapter can detect a conflicting pin without starting its CLI. */

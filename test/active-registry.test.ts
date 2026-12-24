@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { resolveActiveCategory, resolveActiveRegistry } from '../src/core/active-registry.ts';
+import { resolveActiveCategory, resolveActiveRegistry, resolveDefaultCategoryId } from '../src/core/active-registry.ts';
 import { BUILTIN_IDS } from '../src/core/categories.ts';
 import { createDefaultRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
 import type { CustomCategory } from '../src/core/routing-policy.ts';
@@ -54,4 +54,21 @@ test('hashes the canonical fingerprint as SHA-256, including multibyte input', (
   assert.equal(resolveActiveRegistry(config).configDigest, digest);
   config.builtins.quick = { enabled: false };
   assert.notEqual(resolveActiveRegistry(config).configDigest, digest);
+});
+
+test('resolveDefaultCategoryId prefers neutral unspecified and skips disabled or paused defaults', () => {
+  const fresh = createDefaultRoutingConfig();
+  assert.equal(resolveDefaultCategoryId(resolveActiveRegistry(fresh)), 'unspecified');
+
+  const disabled = createDefaultRoutingConfig();
+  disabled.builtins = { ...disabled.builtins, unspecified: { enabled: false } };
+  assert.equal(resolveDefaultCategoryId(resolveActiveRegistry(disabled)), 'visual-engineering');
+
+  const paused = createDefaultRoutingConfig();
+  paused.scenarioRoutes = { unspecified: { needsLocalTarget: true } };
+  assert.equal(resolveDefaultCategoryId(resolveActiveRegistry(paused)), 'visual-engineering');
+
+  const allPaused = createDefaultRoutingConfig();
+  allPaused.scenarioRoutes = { '*': { needsLocalTarget: true } };
+  assert.equal(resolveDefaultCategoryId(resolveActiveRegistry(allPaused)), 'unspecified');
 });

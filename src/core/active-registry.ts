@@ -3,6 +3,7 @@ import type { BuiltinGroupId } from './categories.ts';
 import { resolveRoutingConfig } from './routing-policy.ts';
 import type { RoutingConfig } from './routing-policy.ts';
 import { compareCategoryIds, fingerprintNormalized } from './routing-fingerprint.ts';
+import { scenarioRule } from './scenario-routing.ts';
 import { sha256 } from './sha256.ts';
 
 export interface ActiveCategory {
@@ -79,6 +80,16 @@ export function resolveActiveRegistry(input: unknown): ActiveRegistry {
     frozenRegistryCache.set(input, registry);
   }
   return registry;
+}
+
+export const DEFAULT_FALLBACK_CATEGORY_ID = 'unspecified';
+
+export function resolveDefaultCategoryId(registry: ActiveRegistry): string {
+  const routes = registry.config.scenarioRoutes;
+  const usable = (id: string) => registry.byId.has(id) && !scenarioRule(routes, id)?.needsLocalTarget;
+  if (usable(DEFAULT_FALLBACK_CATEGORY_ID)) return DEFAULT_FALLBACK_CATEGORY_ID;
+  return registry.entries.find(e => !scenarioRule(routes, e.id)?.needsLocalTarget)?.id
+    ?? (registry.byId.has(DEFAULT_FALLBACK_CATEGORY_ID) ? DEFAULT_FALLBACK_CATEGORY_ID : registry.entries[0]?.id ?? '');
 }
 
 export function resolveActiveCategory(registry: ActiveRegistry, id: unknown): ActiveCategory | undefined {

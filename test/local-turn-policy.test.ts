@@ -1368,17 +1368,26 @@ test('AGY execution without an account timer checkpoints sending, while usage al
   assert.match(tracker.deliveryBlocker(runId)!, /unknown/i);
 });
 
-test('internal task views obey the adapter override independently of user read paths', async t => {
+test('internal task views and user read paths consistently obey manifest supportsAdditionalReadRoots', async t => {
   const { tools, delegate, calls, reference } = fixture(t, 'standard', true);
   const adapter = tools.adapterRegistry.get('codex');
+  const baseManifest = adapter.manifest;
   const source = await delegate({ agent: 'codex' });
   for (const enabled of [true, false]) {
-    adapter.canMountInternalReadRoots = () => enabled;
+    Object.defineProperty(adapter, 'manifest', {
+      configurable: true,
+      get: () => ({ ...baseManifest, supportsAdditionalReadRoots: enabled }),
+    });
     await delegate({ agent: 'codex', context_from_runs: [source.runId] });
     const roots = calls.at(-1)?.additionalReadRoots;
     assert.equal(roots?.length ?? 0, enabled ? 1 : 0);
     if (enabled) assert.ok(calls.at(-1)?.prompt.includes(roots![0]!));
-    await assert.rejects(delegate({ agent: 'codex', read_paths: [reference] }), /additional read paths/);
+    if (enabled) {
+      await delegate({ agent: 'codex', read_paths: [reference] });
+      assert.ok(calls.at(-1)?.additionalReadRoots?.includes(reference));
+    } else {
+      await assert.rejects(delegate({ agent: 'codex', read_paths: [reference] }), /additional read paths/);
+    }
   }
 });
 
@@ -1411,7 +1420,11 @@ test('renewed views keep the accepted brief through two handoffs and reject a re
   const contents: string[] = [];
   for (const name of ['codex', 'agy']) {
     const adapter = tools.adapterRegistry.get(name);
-    adapter.canMountInternalReadRoots = () => true;
+    const baseManifest = adapter.manifest;
+    Object.defineProperty(adapter, 'manifest', {
+      configurable: true,
+      get: () => ({ ...baseManifest, supportsAdditionalReadRoots: true }),
+    });
     const execute = adapter.executeTurn.bind(adapter);
     adapter.executeTurn = async req => {
       const root = req.additionalReadRoots![0]!;
@@ -1453,7 +1466,12 @@ test('renewed views keep the accepted brief through two handoffs and reject a re
 
 test('unmountable oversized explicit references fail before a run is registered', async t => {
   const { tools, delegate, tracker, calls } = fixture(t, 'standard', true);
-  tools.adapterRegistry.get('codex').canMountInternalReadRoots = () => false;
+  const adapter = tools.adapterRegistry.get('codex');
+  const baseManifest = adapter.manifest;
+  Object.defineProperty(adapter, 'manifest', {
+    configurable: true,
+    get: () => ({ ...baseManifest, supportsAdditionalReadRoots: false }),
+  });
   tools.sessionContext.writeBrief('owner', 'large.md', 'x'.repeat(21_000));
   await assert.rejects(delegate({ agent: 'codex', briefs: ['large.md'] }), /budget|20480/);
   assert.equal(tracker.list().length, 0);
