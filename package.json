@@ -1,6 +1,6 @@
 {
   "name": "dsh-octopus",
-  "version": "3.8.1",
+  "version": "3.8.2",
   "description": "Run an AI coding team from one DSH chat. Split fixes and tests across Codex, Antigravity, and OpenCode in parallel, then review diffs before merging. Linux only.",
   "keywords": [
     "dsh-plugin",

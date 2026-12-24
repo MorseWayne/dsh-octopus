@@ -4,6 +4,20 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.2] - 2026-12-24
+
+### Added
+- **Analytics Dashboard** adds a core analytics engine, persisted ledger store, authenticated `GET` endpoint, and a Workbench Analytics tab with pure SVG charts and theme-aware styling.
+
+### Changed
+- **DSH `0.4.0-alpha.1` compatibility** updates host peer dependencies, bridge tool bindings, delivery projection re-anchoring, document tool classification, official AGY `auto-review` auxiliary model integration, PTC SDK parsing, multi-directory read-only AGY delegation, and UI host primitives.
+- **Live capability routing** removes the static capability atlas, hardcoded model ranking, and auto-recommendation buttons; unconfigured scenarios fall back to participating executors' live default models, and `imageInput` is reported directly by adapters.
+- **Default delegation category** now falls back to neutral `unspecified` when `category` is omitted on a fresh `local_agent_delegate` call, and the tool schema guides callers to choose an explicit category matching task intent.
+
+### Fixed
+- **Scenario routing visibility** surfaces active category overrides on parent group rows and the collapsible details summary, shows each category's ID and parent group, and adds one-click override clearing.
+- **Codex external read roots** now reflect live Linux `bwrap` confinement dynamically in both CLI and managed account adapter manifests and probe results, removing the internal-only mount bypass.
+
 ## [3.8.1] - 2026-12-21
 
 ### Added
