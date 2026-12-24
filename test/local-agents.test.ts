@@ -18,7 +18,7 @@ import {
   parseCodexModelList,
   parseLocalAgentsConfig,
   resolveCliModelInvocation,
-  recommendScenarioRoutes, scenarioPreviews, LocalCandidatesUnavailable,
+  LocalCandidatesUnavailable,
   selectLocalAgentTarget,
   shouldAutoWorktree,
   type LocalAgentStatus,
@@ -253,17 +253,8 @@ test('built-in opt-outs exclude exceptions, ranking and both recommended endpoin
     const fallback = { [request.category]: {primary:{...endpoint,agent:other.id,model:'missing'},fallback:endpoint} };
     assert.equal(selectLocalAgentTarget(local,statuses,{...request,scenarioRoutes:rules}).selectionMode,'scenario-primary');
     assert.equal(selectLocalAgentTarget(local,statuses,{...request,scenarioRoutes:fallback}).selectionMode,'scenario-fallback');
-    for (const rule of Object.values(recommendScenarioRoutes(statuses,undefined,local,[],undefined,rules))) {
-      assert.equal(rule.primary?.channel === 'local' && rule.primary.agent,other.id);
-      if (rule.fallback?.channel === 'local') assert.equal(rule.fallback.agent,other.id);
-    }
     local.agents[other.id]!.autoParticipate = false;
     assert.throws(() => selectLocalAgentTarget(local,statuses,request),LocalCandidatesUnavailable);
-    assert.deepEqual(scenarioPreviews(statuses,undefined,local).engineering,{});
-    assert.deepEqual(recommendScenarioRoutes(statuses,undefined,local).engineering,{});
-    const catalog = {groups:[{id:'offline',name:'DSH',models:[{id:'only',name:'Only'}]}],failures:[]};
-    assert.deepEqual(recommendScenarioRoutes(statuses,catalog,local).engineering,
-      {});
   }
 });
 
@@ -296,13 +287,13 @@ test('automatic discovery filters opt-outs even with warm inventory and the lega
   assert.deepEqual((await discovery.probeAll(local,{dispatch:'auto'})).map(s=>s.id),['agy']);
 });
 
-test('4-tier local agent selection honors priority: one-time > category exception > agent exception > Plan C auto', () => {
+test('4-tier local agent selection honors priority: one-time > category exception > agent exception > live default fallback', () => {
   const statuses = sampleStatuses();
   const baseCfg = createDefaultLocalAgentsConfig();
   const reviewScenario = scenarioSchema.parse({ workload: 'repository-code', depth: 'complex' });
   const frontendScenario = scenarioSchema.parse({ workload: 'visual', depth: 'complex' });
 
-  // Tier 4: Automatic selection for Codex code-review (complex) -> picks a top measured model
+  // Tier 4: Unconfigured scenario for Codex code-review falls back to Codex live default model (no hardcoded ranking)
   const autoCodex = selectLocalAgentTarget(baseCfg, statuses, {
     agent: 'codex',
     category: 'code-review',
@@ -310,18 +301,18 @@ test('4-tier local agent selection honors priority: one-time > category exceptio
     priority: 'balanced',
   });
   assert.equal(autoCodex.agent, 'codex');
-  assert.equal(autoCodex.selectionMode, 'auto-ranked');
-  assert.equal(autoCodex.model, 'gpt-6.2-astra');
+  assert.equal(autoCodex.selectionMode, 'fallback-default');
+  assert.equal(autoCodex.model, statuses.find(s => s.id === 'codex')!.models.find(m => m.isDefault)?.id ?? statuses.find(s => s.id === 'codex')!.models[0]!.id);
   assert.equal(autoCodex.explanation.chosen.agent,'codex');
 
-  // Tier 4 cross-agent: visual-engineering selects across both Codex & AGY
+  // Tier 4 cross-agent: unconfigured scenario prefers participating live isDefault model across enabled agents
   const autoCross = selectLocalAgentTarget(baseCfg, statuses, {
     category: 'visual-engineering',
     scenario: frontendScenario,
     priority: 'quality',
   });
-  assert.equal(autoCross.selectionMode, 'auto-ranked');
-  assert.equal(autoCross.agent,'agy');
+  assert.equal(autoCross.selectionMode, 'fallback-default');
+  assert.ok(['codex', 'agy'].includes(autoCross.agent));
 
   // Tier 3: Agent-wide exception overrides automatic selection
   const withGlobal = {
@@ -379,7 +370,7 @@ test('4-tier local agent selection honors priority: one-time > category exceptio
     priority: 'balanced',
   }), /disabled/);
 
-  // Deterministic fallback when live models are unknown to capability-atlas
+  // Live default fallback for arbitrary unlisted models & strict runtime imageInput enforcement (no static atlas fallback)
   const unknownStatuses: LocalAgentStatus[] = [{
     id: 'codex',
     label: 'Codex CLI',
@@ -398,6 +389,14 @@ test('4-tier local agent selection honors priority: one-time > category exceptio
   assert.equal(fallback.selectionMode, 'fallback-default');
   assert.equal(fallback.model, 'future-unlisted-model');
   assert.equal(fallback.effort, 'high');
+  assert.throws(() => selectLocalAgentTarget(baseCfg, [{
+    ...unknownStatuses[0]!,
+    models: [{ id: 'gpt-6.2-astra', label: 'Astra', efforts: ['high'], isDefault: true }],
+  }], {
+    agent: 'codex',
+    category: 'code-review',
+    scenario: { ...reviewScenario, image: true },
+  }), /has no confirmed image input/);
 });
 
 test('discovery caches probes, supports forced refresh, and exposes no-store JSON status route', async () => {

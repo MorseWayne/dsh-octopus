@@ -22,7 +22,7 @@ import { prepareMcpDeclarations, ReverseMcpBridge, type BridgeToolResult } from 
 import { planCoordinatorBridge } from '../src/adapter/engines/agy/mcp/display.ts'
 import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts'
 import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
-import { buildMidTurnPromptBlock, buildPromptBlocks } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
+import { buildMidTurnPromptBlock, buildPromptBlocks, ptcToolArguments } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
 import { AcpRunStore, decodeMirrorCallId } from '../src/adapter/engines/agy/provider/run-store.ts'
 
 import {
@@ -40,7 +40,7 @@ const coordinatorEager = [...local, 'read', 'glob', 'grep']
 const coordinatorEdits = ['write', 'edit', 'apply_patch']
 const coordinatorLazy = [...shells, ...coordinatorEdits]
 const blocked = [MIRROR_TOOL_NAME, 'agy_acp_tool', WRAPPER_TOOL_NAME, 'run_command',
-  'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'terminal_run', 'octopus_show_tools']
+  'subagent', 'subagent_fork', 'job_list', 'job_output', 'job_kill', 'terminal_run', 'octopus_show_tools']
 const standard = resolveEffectiveMcpToolPolicy({
   replace: { subagents: 'native', shell_jobs: 'replace' },
   overrides: { local_agent_delegate: 'off', local_agent_worktree: 'lazy', unknown_plugin: 'eager', run_code: 'eager' },
@@ -765,4 +765,34 @@ test('coordinator prompt, preflight and publication use the same custom display 
   assert.match(trace.prompt, /local_agent_worktree/)
   assert.match(trace.prompt, /plugin_other/)
   assert.doesNotMatch(trace.prompt, /plugin_query/)
+})
+
+test('ptcToolArguments parses DSH 0.4.x per-tool run_code sections with nested types and falls back to legacy ToolArgsMap', () => {
+  const modern = [
+    'Available `run_code` tool `read`:',
+    'Read a file.',
+    '```ts',
+    'tools.read: (args: { path: string; note?: "paren ) inside"; /* comment ) */ transform?: (x: number) => string; nested: { items: Array<Record<string, (a: string) => number>> } }) => Promise<{ text: string }>',
+    '```',
+    '',
+    'Available `run_code` tool `mcp.docs.search`:',
+    'Search docs.',
+    '```ts',
+    'tools["mcp.docs.search"]: (args?: {\n  query: string;\n  limit?: number;\n}) => Promise<string[]>',
+    '```',
+  ].join('\n')
+  const parsed = ptcToolArguments(modern)
+  assert.deepEqual([...parsed.keys()], ['read', 'mcp.docs.search'])
+  assert.match(parsed.get('read')!, /^\s+read: \{ path: string;.*transform\?: \(x: number\) => string;.*\}$/s)
+  assert.match(parsed.get('mcp.docs.search')!, /^\s+"mcp\.docs\.search": \{\n\s+query: string;\n\s+limit\?: number;\n\s+\}$/)
+
+  const legacy = [
+    'interface ToolArgsMap {',
+    '  read: { path: string }',
+    '  "mcp.docs.search"?: { query: string }',
+    '}',
+  ].join('\n')
+  const legacyParsed = ptcToolArguments(legacy)
+  assert.deepEqual([...legacyParsed.keys()], ['read', 'mcp.docs.search'])
+  assert.equal(legacyParsed.get('read'), '  read: { path: string }')
 })

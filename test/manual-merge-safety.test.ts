@@ -701,3 +701,44 @@ for (const changed of [false, true]) test('legacy pre-revert lock wait never ret
   assert.equal(f.git(f.repo, 'show-ref'), refs);
   assert.equal(f.calls(), 0);
 });
+
+test('cold sessions include persisted environment resources via workspaceRegistry and reject stale or broken environment state', async t => {
+  const f = await task(t);
+  const state = cold(f);
+  state.dir = f.stateDir;
+  state.mode = 'workspace-write';
+
+  const openBase = f.sessionData.open;
+  let envState: unknown = { id: 'env-1' };
+  let envMeta: { seq: number; registered: boolean; error: boolean } | undefined = { seq: 2, registered: true, error: false };
+  f.sessionData.open = async (id, options) => {
+    const data = await openBase(id, options);
+    const { states, meta } = data.getStates();
+    if (envState !== undefined) states.environment = envState;
+    if (envMeta) meta.environment = { ...envMeta };
+    return data;
+  };
+  const targets = () => f.request({ action: 'targets', members: f.members });
+
+  // Without workspaceRegistry, persisted environment id cannot authorize the foreign repo root.
+  assert.equal((await targets()).status, 403);
+
+  // With workspaceRegistry resolving env-1 -> directory resource pointing at f.repo, cold targets succeed.
+  f.mock.environments.set('env-1', { resources: [{ kind: 'directory', path: f.repo }] });
+  assert.equal((await targets()).ok, true);
+
+  // Stale, unregistered, or errored environment projection must be ignored (returns 403).
+  for (const bad of [
+    { seq: 1, registered: true, error: false },
+    { seq: 2, registered: false, error: false },
+    { seq: 2, registered: true, error: true },
+  ]) {
+    envMeta = bad;
+    assert.equal((await targets()).status, 403, JSON.stringify(bad));
+  }
+  // When environment projection is absent/null, primary workingDirectory still authorizes normally.
+  envState = null;
+  envMeta = { seq: 2, registered: true, error: false };
+  state.dir = f.repo;
+  assert.equal((await targets()).ok, true);
+});

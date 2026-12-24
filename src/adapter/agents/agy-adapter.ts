@@ -75,30 +75,47 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         }
       }
       options?.signal?.throwIfAborted();
-      const models = engine.pool.getStatus().models.map(m => ({
-        id: m.value, label: m.name, efforts: m.efforts, quotaGroup: classifyModelFamily(m.value),
-        ...(m.nativeEffort ? { defaultEffort: m.nativeEffort } : {}),
-      }));
       const routing = engine.accounts.getModelRouting?.();
+      const observedImageByModel = new Map<string, boolean>();
       const accounts = engine.pool.getAccountHealthSnapshots().map(a => {
         const catalog = engine.pool.getAccountCatalogSnapshot(a.id);
         const { modelEfforts, advertisedEfforts } = catalog ?? {};
         const unsupported = new Set(catalog?.unsupportedModels);
+        const rawModels = engine.pool.getStatus().models;
         const preferredModels: string[] = [];
-        for (const id of new Set([...models.map(m => m.id), ...(catalog?.models ?? [])])) {
+        for (const id of new Set([...rawModels.map(m => m.value), ...(catalog?.models ?? [])])) {
           const rule = resolveModelAccountRoute(routing, id)?.rule;
           if (rule?.fallback === 'strict' && rule.accountId !== a.id) unsupported.add(id);
           else if (rule && rule.accountId === a.id) preferredModels.push(id);
         }
         const health = accountStatus(a, Date.now());
         if (!canProbe(a)) health.signedIn = false;
+        const allowedModels = catalog ? catalog.models.filter(id => !unsupported.has(id)) : undefined;
+        const modelCapabilities = catalog?.image !== undefined && allowedModels?.length
+          ? Object.fromEntries(allowedModels.map(id => [id, { imageInput: catalog.image! }]))
+          : undefined;
+        if (health.signedIn && catalog?.image !== undefined && allowedModels) {
+          for (const id of allowedModels) {
+            if (catalog.image) observedImageByModel.set(id, true);
+            else if (!observedImageByModel.has(id)) observedImageByModel.set(id, false);
+          }
+        }
         return { ...health,
           ...(preferredModels.length ? { preferredModels } : {}),
           ...(catalog?.image !== undefined && { supportsImageAttachments: catalog.image }),
-          ...(catalog ? { models: catalog.models.filter(id => !unsupported.has(id)), modelsComplete: catalog.complete } : {}),
+          ...(allowedModels ? { models: allowedModels, modelsComplete: catalog!.complete } : {}),
+          ...(modelCapabilities ? { modelCapabilities } : {}),
           ...(unsupported.size ? { unsupportedModels: [...unsupported] } : {}),
           ...(modelEfforts && Object.keys(modelEfforts).length ? { modelEfforts } : {}),
           ...(advertisedEfforts && Object.keys(advertisedEfforts).length ? { advertisedEfforts } : {}) };
+      });
+      const models = engine.pool.getStatus().models.map(m => {
+        const imageInput = observedImageByModel.get(m.value);
+        return {
+          id: m.value, label: m.name, efforts: m.efforts, quotaGroup: classifyModelFamily(m.value),
+          ...(m.nativeEffort ? { defaultEffort: m.nativeEffort } : {}),
+          ...(imageInput !== undefined ? { imageInput } : {}),
+        };
       });
       const signedIn = accounts.some(a => a.signedIn);
       return { ...status, manifest: this.manifest, models, accounts, signedIn, available: Boolean(command && signedIn && models.length),

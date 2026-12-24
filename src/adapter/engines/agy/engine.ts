@@ -2,7 +2,8 @@ import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { AuxiliaryModel } from '@deepseek-ai/dsh-auxiliary-model'
+import type { ConfigureCall, GenerateOptions, LlmCallConfig, LlmModelInfo, LlmProviderInfo, PreparedLlmCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { maskProxyUrlForDisplay, validateProxyUrl } from '../../../core/agy-account-validation.ts'
 import { resolveConfig } from '../../../core/agy-config.ts'
@@ -29,7 +30,6 @@ import {
   type McpBridgeSnapshot,
   type McpToolCatalogEntry,
   type McpToolCatalogSnapshot,
-  type ReviewProviderOption,
 } from '../../../core/agy-types.ts'
 import { scopedToolView } from '../../../core/agy-mcp-step.ts'
 import { prepareMcpDeclarations, ReverseMcpBridge } from './mcp/server.ts'
@@ -37,7 +37,7 @@ import type { BridgeDisplay } from '../../../core/lazy-tool-policy.ts'
 import type { ToolExposureConfig } from '../../../core/routing-policy.ts'
 import { bridgeSummary, declarationSignature, planCoordinatorBridge } from './mcp/display.ts'
 import { sessionMcpPolicy } from './mcp/session-policy.ts'
-import { AcpAdapter, resolveAutoReviewRedirectOptions } from './provider/adapter.ts'
+import { AcpAdapter } from './provider/adapter.ts'
 import { createShellReceiptRecovery } from './provider/continuation.ts'
 import { defineAgyAcpMirrorTool } from './provider/mirror-tool.ts'
 import { createReadHistoryGate } from './provider/read-history-gate.ts'
@@ -60,7 +60,7 @@ import { CredentialSlotLeaseManager } from './runtime/credential-lease.ts'
 import { formatAgyStatusReport, runAgyDoctor } from './runtime/doctor.ts'
 import { AgyInstaller } from './runtime/env-setup.ts'
 import { hostPermissions, type PermissionHost, type QuestionService, type SessionAgent } from './runtime/host-permissions.ts'
-import { createNativeAutoReviewer } from './runtime/native-auto-review.ts'
+import { AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR, createNativeAutoReviewer } from './runtime/native-auto-review.ts'
 import { SessionIndex } from './runtime/session-index.ts'
 import { AcpSessionPool } from './runtime/session-pool.ts'
 import type { AgentConfinement } from '../../sandbox/types.ts'
@@ -138,6 +138,7 @@ interface DshLlmServiceLike {
   registerAdapter(providers: string[], a: unknown): unknown
   listProviders?(): LlmProviderInfo[]
   listModels?(provider: string): Promise<LlmModelInfo[]>
+  prepareCall?(config: LlmCallConfig, signal?: AbortSignal, configure?: ConfigureCall): Promise<PreparedLlmCall>
   stream?(options: GenerateOptions<string>): AsyncIterable<StreamChunk>
 }
 
@@ -166,13 +167,22 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   let cfg = resolveConfig({ ...baseCfg, ...loaded.patch })
 
   const llm = ctx.get('llm') as DshLlmServiceLike | undefined
+  const autoReviewSlot = typeof ctx.inject === 'function' && ctx.fiber
+    ? AuxiliaryModel.bindSlot(ctx, AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR, 'builtin')
+    : undefined
   const nativeAutoReviewer =
-    typeof llm?.stream === 'function'
+    typeof llm?.prepareCall === 'function' || typeof llm?.stream === 'function'
       ? createNativeAutoReviewer({
-          stream: (options) => llm.stream!(options),
+          slot: autoReviewSlot,
+          ...(typeof llm?.prepareCall === 'function'
+            ? { prepareCall: (config, signal, configure) => llm.prepareCall!(config, signal, configure) }
+            : {}),
+          ...(typeof llm?.stream === 'function'
+            ? { stream: (options) => llm.stream!(options) }
+            : {}),
           getFallbackRoute: () => ({
             provider: PROVIDER_ID,
-            model: cfg.autoReviewModel.trim() || cfg.defaultModel.trim(),
+            model: cfg.defaultModel.trim(),
           }),
           log,
         })
@@ -435,18 +445,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     }
   }
 
-  const listReviewProviders = (): ReviewProviderOption[] => {
-    const raw = llm?.listProviders?.() ?? []
-    const seen = new Set<string>()
-    const out: ReviewProviderOption[] = []
-    for (const p of raw) {
-      if (!p || typeof p.id !== 'string' || !p.id.trim() || seen.has(p.id)) continue
-      seen.add(p.id)
-      out.push({ id: p.id, name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : p.id })
-    }
-    return out
-  }
-
   const runs = new AcpRunStore()
   const shellRecovery = createShellReceiptRecovery()
   const sessionIndex = new SessionIndex(storeOptions('sessions.json'))
@@ -477,7 +475,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     onAccountVerification: (id, status) => {
       if (accountStore.setAuthVerification(id, status)) syncManagedAccounts()
     },
-    listReviewProviders,
     hasPersistedConfig: () => configStore.hasPersistedOverrides,
     onConfigPatch: patch => {
       const persisted = configStore.savePatch(patch)
@@ -698,7 +695,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   }
   pool.on('models-updated', notifyHostModels)
 
-  // 1. Register LLM provider route & optional cross-provider auto-review redirect
+  // 1. Register LLM provider route & strip AGY internal tools from other providers
   if (cfg.enabled) {
     if (llm) {
       llm.registerAdapter([PROVIDER_ID], adapter)
@@ -707,10 +704,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
         ctx.on(
           'llm/stream' as never,
           ((options: GenerateOptions<string>, next: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> => {
-            const redirected = resolveAutoReviewRedirectOptions(options, cfg)
-            if (redirected) {
-              return llm.stream!(redirected)
-            }
             const isAgyTarget =
               options.provider === PROVIDER_ID ||
               (typeof options.model === 'string' && options.model.startsWith(`${PROVIDER_ID}/`))
@@ -847,16 +840,6 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     const webServer = sub.get('webServer') as WebServerLike | undefined
     if (!webServer?.register) return
     return registerAcpRoutes(webServer, pool, {
-      listReviewModels: async (provider: string) => {
-        const providers = listReviewProviders()
-        if (!providers.some(p => p.id === provider)) return null
-        if (provider === PROVIDER_ID) {
-          return pool.getStatus().models.map(m => ({ id: m.value, name: m.name }))
-        }
-        if (typeof llm?.listModels !== 'function') return []
-        const list = await llm.listModels(provider)
-        return list.map(m => ({ id: m.id, name: m.name || m.id }))
-      },
       runEnvCheck: async () => {
         const outcome = await runAgyDoctor({
           pool,

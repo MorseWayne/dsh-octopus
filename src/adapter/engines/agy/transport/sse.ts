@@ -3,7 +3,6 @@ import { ACCOUNT_ID_RE, validateAccountLabel, validateGcpLocation, validateGcpPr
 import { accountVerificationErrorCode } from '../../../../core/agy-account-verification.ts'
 import { validateConfigPatchInput } from '../../../../core/agy-config.ts'
 import {
-  PROVIDER_ID,
   type AccountLoginSessionSnapshot, type AccountAuthMethod,
   type AgyInstallTaskSnapshot,
   type EnvironmentCheckReport,
@@ -16,11 +15,6 @@ import { AccountQuotaError } from '../runtime/account-quota.ts'
 import { AccountStoreError } from '../runtime/account-store.ts'
 import { EnvSetupError } from '../runtime/env-setup.ts'
 import type { AcpSessionPool } from '../runtime/session-pool.ts'
-
-export interface ReviewModelChoice {
-  id: string
-  name: string
-}
 
 export const ENTERPRISE_WEB_LOGIN_DISABLED = '企业账号不支持网页登录，请使用宿主终端登录后刷新验证'
 
@@ -38,7 +32,6 @@ function loginInput(body:Record<string,unknown>): LoginInput {
 }
 
 export interface AcpRoutesOptions {
-  listReviewModels?: (provider: string) => Promise<ReviewModelChoice[] | null>
   /** Coalesce bursty SSE status broadcasts within this window (ms). Defaults to 180ms; 0 disables throttling. */
   sseThrottleMs?: number
   runEnvCheck?: () => Promise<EnvironmentCheckReport>
@@ -260,36 +253,6 @@ export function registerAcpRoutes(
     sendJson(res, 200, pool.getStatus())
   })
 
-  addRoute('GET', '/review-models', async (req, res) => {
-    let provider = ''
-    try {
-      const parsed = new URL(req.url ?? '/review-models', 'http://127.0.0.1')
-      provider = (parsed.searchParams.get('provider') ?? '').trim()
-    } catch {
-      sendJson(res, 400, { error: '无效的查询参数' })
-      return
-    }
-    if (!provider || provider === PROVIDER_ID) {
-      const models = pool.getStatus().models.map(m => ({ id: m.value, name: m.name }))
-      sendJson(res, 200, { ok: true, provider: PROVIDER_ID, models })
-      return
-    }
-    if (!opts?.listReviewModels) {
-      sendJson(res, 200, { ok: true, provider, models: [] })
-      return
-    }
-    try {
-      const models = await opts.listReviewModels(provider)
-      if (!models) {
-        sendJson(res, 404, { error: `未找到已注册的 Provider "${provider}"` })
-        return
-      }
-      sendJson(res, 200, { ok: true, provider, models })
-    } catch {
-      sendJson(res, 502, { error: `获取 Provider "${provider}" 模型列表失败，可手动输入模型 ID` })
-    }
-  })
-
   addRoute('GET', '/events', (req, res, signal) => {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -361,14 +324,6 @@ export function registerAcpRoutes(
     const validated = validateConfigPatchInput(body)
     if (!validated.ok) {
       sendJson(res, 400, { error: validated.error })
-      return
-    }
-
-    const currentCfg = pool.getStatus().config
-    const effectiveReviewProvider = validated.patch.autoReviewProvider ?? currentCfg.autoReviewProvider ?? ''
-    const effectiveReviewModel = validated.patch.autoReviewModel ?? currentCfg.autoReviewModel ?? ''
-    if (effectiveReviewProvider && effectiveReviewProvider !== PROVIDER_ID && !effectiveReviewModel) {
-      sendJson(res, 400, { error: '选择外部自动审查 Provider 时请同时指定审查模型' })
       return
     }
 

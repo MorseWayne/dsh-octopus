@@ -61,7 +61,9 @@ test('classifies universal 2 presets, dsh:builtin, plugin origins, mnemon fallba
 
   // Known core built-ins fall back to dsh:builtin when origin is omitted.
   for (const name of [
-    'web_search', 'present', 'office_render', 'office_convert', 'office_recalculate', 'office_export',
+    'web_search', 'present',
+    'document_render', 'document_convert', 'document_recalculate',
+    'office_render', 'office_convert', 'office_recalculate', 'office_export',
     'get_goal', 'create_goal', 'update_goal',
     'schedule_create', 'schedule_list', 'plugin_manager', 'cordis_inspect',
   ]) {

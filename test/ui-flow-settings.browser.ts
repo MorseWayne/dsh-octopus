@@ -209,8 +209,8 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     workspaces: { list: { getSnapshot: () => ({ phase: 'ready', items: [{ workspaceId: 'project', sessionIds: ['primary'] }] }) } },
     effect(start: () => Disposer) { stopEffects.push(start()); },
     inject(keys:string[], run:(child:unknown)=>void) {
-      if (keys.every(key => key === 'remote.settings' ? remote.settings
-        : withPresets && ['sessions','uiWorkspace','workspaces','remote.agentPresets'].includes(key))) run(context);
+      if (keys.every(key => key === 'remote:settings' ? remote.settings
+        : withPresets && ['sessions','uiWorkspace','workspaces','remote:agentPresets'].includes(key))) run(context);
     },
     get(key: string) { return layout && key === 'layout' ? panels : undefined; }, on: subscribeEvent,
     locale: {
@@ -298,19 +298,6 @@ async function choose(trigger: HTMLElement, label: string, inspect?: (labels: st
   await until(() => !document.querySelector('[role=option]'), 'choice committed');
 }
 
-async function showPreview(page: HTMLElement, t: Translate) {
-  const trigger = button(t('scenarioPreviewReplace'), page);
-  await until(() => !trigger.disabled, 'preview available');
-  const previous = page.querySelector('.dtr-replace-preview');
-  trigger.focus();
-  trigger.click();
-  await until(() => {
-    const region = page.querySelector('.dtr-replace-preview');
-    return region && (region !== previous || !region.querySelector('[role=alert]')) && document.activeElement === region;
-  }, 'preview receives keyboard focus');
-  return get('.dtr-replace-preview', page);
-}
-
 function showsDefaultPreset(page: HTMLElement, selected: string | undefined) {
   const radios = [...page.querySelectorAll<HTMLInputElement>(presetRadio)];
   return radios.length === 2 && radios.some(radio => radio.value === 'standard') && radios.some(radio => radio.value === coordinatorPreset)
@@ -396,28 +383,17 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   equal(tiers(details), expected, 'Preset switch preserves all tiers');
   check(button(t('save'), details).disabled, 'Returning to original preset left an empty edit');
 
-  const first = await showPreview(details, t);
-  for (const text of ['acct-before', 'old-fallback', t('scenarioPreviewEffortCleared', { before: 'max' })]) {
-    check(renderedText(first).includes(text), 'Missing replacement detail ' + text);
-  }
-  button(t('scenarioPreviewCancel'), first).click();
-  await until(() => !details.querySelector('.dtr-replace-preview'), 'explicit preview cancel');
-  equal(writes.length, 0, 'Cancel never persists');
-  check(button(t('save'), details).disabled, 'Cancel leaves a clean draft');
-
   summary.click();
   await until(() => inline.querySelector('.dtr-scenario-row'), 'reopened inline');
-  const old = await showPreview(details, t);
-  const competing = await showPreview(inline, t);
-  await until(() => button(t('scenarioPreviewApply'), old).disabled, 'other entry superseded preview');
-  fixture.emit('llm/models-updated');
-  check(!button(t('scenarioPreviewApply'), competing).disabled, 'Native model changes must not invalidate a local preview');
-  const ready = await showPreview(inline, t);
-  button(t('scenarioPreviewApply'), ready).click();
-  await until(() => !inline.querySelector('.dtr-replace-preview'), 'confirmed preview closes');
-  check(document.activeElement === button(t('scenarioPreviewReplace'), inline), 'Apply lost keyboard focus');
-  equal(writes.length, 0, 'Applying a preview only stages changes');
-  await until(() => details.querySelector('[data-status=dirty]'), 'detail sees staged replacements');
+  check(!inline.textContent?.includes(t('scenarioPreviewReplace')) && !inline.textContent?.includes(t('scenarioFill')),
+    'Auto-recommendation buttons are removed');
+  const engineeringRow = [...inline.querySelectorAll<HTMLElement>('.dtr-scenario-row')]
+    .find(row => !row.classList.contains('dtr-scenario-head') && !row.closest('details.dtr-advanced'));
+  check(Boolean(engineeringRow), 'Engineering scenario row missing');
+  const primaryPicker = get<HTMLButtonElement>('[role=combobox]', engineeringRow!);
+  await choose(primaryPicker, 'Codex / gpt-6.2-sol');
+  equal(writes.length, 0, 'Manual scenario selection only stages changes');
+  await until(() => details.querySelector('[data-status=dirty]'), 'detail sees staged route');
   equal(renderedText(get('.dtr-status', details)), t('dirtySectionsPrefix', { sections: t('octopusRouting') }), 'Only routing changed');
 
   button(t('octopusLaunchRouting'), inline).click();
@@ -671,7 +647,7 @@ export async function run(scenario: string) {
   const agy = {
     writes: [] as Record<string, unknown>[],
     save: deferred<Response>(),
-    snapshot: { enabled: true, updatedAt: 1, sessions: [], accounts: [], models: [], reviewProviders: [],
+    snapshot: { enabled: true, updatedAt: 1, sessions: [], accounts: [], models: [],
       config: { mcpBridge: scenario !== 'shared', sessionIdleTtlMs: 1800000, requestTimeoutMs: 600000, geoFenceMode: 'block' } },
   };
   const first = scenario === 'accounts-first';

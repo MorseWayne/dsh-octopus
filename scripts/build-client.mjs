@@ -6,22 +6,6 @@ import { build, transformSync } from 'esbuild';
 const minify = process.env.OCTOPUS_CLIENT_UNMINIFIED !== '1';
 const sourcemap = process.env.OCTOPUS_CLIENT_SOURCEMAP === '1';
 
-// `capability-atlas.ts` + `model-evidence.ts` (~75.5 KiB) are server-only static tables
-// reachable solely through `src/core/local-agents.ts` (never used in browser previews).
-const browserServerOnlyStub = {
-  name: 'browser-server-only-stub',
-  setup(b) {
-    b.onResolve({ filter: /capability-atlas\.ts$/ }, () => ({
-      path: 'capability-atlas-browser-stub',
-      namespace: 'octopus-stub',
-    }));
-    b.onLoad({ filter: /.*/, namespace: 'octopus-stub' }, () => ({
-      contents: 'export const atlasForRoute = () => undefined;',
-      loader: 'js',
-    }));
-  },
-};
-
 // Minify static inline CSS template literals (e.g. `const *_STYLES = \`...\``) using
 // esbuild's native CSS minifier so ~215 KiB of embedded stylesheets ship compact.
 const INLINE_CSS_DECL_RE = /\b(export\s+const|const)\s+(\w*(?:STYLES|Styles|CSS|Css))\s*=\s*`([^`\\]*(?:\\.[^`\\]*)*)`/g;
@@ -68,7 +52,7 @@ await build({
   format: 'cjs',
   target: 'es2022',
   external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/dsh-client-ui-primitives/client'],
-  plugins: [browserServerOnlyStub, inlineCssMinifyPlugin],
+  plugins: [inlineCssMinifyPlugin],
   banner: { js: `window.__ModuleLoader__.load({id:${JSON.stringify(pkg.name)},factory(require){var module={exports:{}};var exports=module.exports;` },
   footer: { js: ';return module.exports;}});' },
   sourcemap,

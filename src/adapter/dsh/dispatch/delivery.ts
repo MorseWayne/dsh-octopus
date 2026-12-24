@@ -25,6 +25,7 @@ export async function handleDelivery(input: Exclude<DeliveryRequest, { action: '
   }
   const first = runs[0];
   if (!first) return stale;
+  if (runs.some(r => r.worktree!.repoRoot !== first.worktree!.repoRoot)) return stale;
   if (input.action === 'group') {
     if (runs.some(r => r.deliveryGroup || isLocalAgentRunLive(r.phase)) ||
         all.some(r => deliveryOpen(r) && r.deliveryGroup === input.title)) return stale;
@@ -63,6 +64,9 @@ export async function handleDelivery(input: Exclude<DeliveryRequest, { action: '
     source: { kind: 'octopus-local-result', form: 'notice', summary, runId: first.runId, turn: first.turns! },
   });
   if (owner.status === 'idle') owner.followup(message);
-  else owner.inject(message);
+  else {
+    owner.inject(message);
+    owner.wake?.();
+  }
   return { ok: true };
 }

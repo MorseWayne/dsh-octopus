@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
+import { isReplacementSurfaceEvent, type Session, type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection';
 import { z } from 'zod';
 import { deliveryBatches, deliveryMember, deliveryOpen, deliveryStatus, matchesVerification, verificationReported } from '../../core/delivery.ts';
@@ -11,7 +11,12 @@ import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 
 const stamp = z.string().regex(/^[a-f0-9]{64}$/);
 const stamps = z.record(stamp, stamp);
-const stateSchema = z.object({ inherited: z.number(), seen: stamps, proposed: stamps });
+const stateSchema = z.object({
+  inherited: z.number(),
+  compactions: z.number().int().nonnegative(),
+  seen: stamps,
+  proposed: stamps,
+});
 type State = z.infer<typeof stateSchema>;
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -19,13 +24,22 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
+function isCompactionReplacement(event: SessionEvent): boolean {
+  if (!isReplacementSurfaceEvent(event) || event.type !== 'user/message') return false;
+  const sourceKind = (event.data.source as { kind?: unknown } | undefined)?.kind;
+  return sourceKind === 'compact-checkpoint' || event.surfaceOp.startSeq !== event.surfaceOp.endSeq;
+}
+
 // Replaying the owning Session restores acknowledgements. A cancelled request
 // with no assistant response cannot consume a delivery change.
 export const deliveryProjection: ProjectionDefinition<'octopus.delivery', State> = {
-  key: 'octopus.delivery', stateSchema, stateVersion: 1,
-  init: (_, inherited) => ({ inherited, seen: {}, proposed: {} }),
+  key: 'octopus.delivery', stateSchema, stateVersion: 2,
+  init: (_, inherited) => ({ inherited, compactions: 0, seen: {}, proposed: {} }),
   apply(state, event) {
     if (event.seq < state.inherited) return state;
+    if (isCompactionReplacement(event)) {
+      return { ...state, compactions: state.compactions + 1, proposed: {} };
+    }
     if (event.type === 'user/message' && event.data.source.kind === 'octopus-delivery') {
       const parsed = stamps.safeParse(event.data.source.versions);
       if (parsed.success) return { ...state, proposed: parsed.data };
@@ -39,7 +53,7 @@ export const deliveryProjection: ProjectionDefinition<'octopus.delivery', State>
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-export function deliveryNotice(rows: Run[], seen: State['seen']) {
+export function deliveryNotice(rows: Run[], seen: State['seen'], compactions = 0) {
   const updates: object[] = [];
   const versions: State['seen'] = {};
   const add = (key: unknown, value: object) => {
@@ -88,8 +102,8 @@ export function deliveryNotice(rows: Run[], seen: State['seen']) {
     const same = check && v && matchesVerification(check, members.filter(m => deliveryStatus(m) !== 'empty').map(deliveryMember),
       group, v.targetRef, v.head, v.tree);
     const unresolved = members.some(m => m.worktree && pendingPublication(m.worktree));
-    if (!check && !unresolved && !members.some(m => m.handoffFromRunId || m.returnedFromRunId || (m.turns ?? 0) > 1)) continue;
-    add(['group', key], { group, status: unresolved ? 'publication_unconfirmed' : 'not_merged',
+    if (compactions === 0 && !check && !unresolved && !members.some(m => m.handoffFromRunId || m.returnedFromRunId || (m.turns ?? 0) > 1)) continue;
+    add(compactions > 0 ? ['group', key, compactions] : ['group', key], { group, status: unresolved ? 'publication_unconfirmed' : 'not_merged',
       tasks: members.length, members: members.slice(0, 20).map(m => ({ runId:m.runId, turn:m.turns, state:deliveryStatus(m) })),
       ...(check && v && { verification: !same ? 'outdated' : isLocalAgentRunLive(check.phase) ? 'running'
         : verificationReported(check) ? 'agent_reported_complete' : 'incomplete',
@@ -176,7 +190,8 @@ export async function installDeliveryContext(ctx: Context, tracker: LocalAgentRu
         agent.session.id !== agent.id || !isRoot(agent)) return decision;
     const rows = tracker.listDeliveryRuns(String(agent.id), agent.session.header.createdAt);
     if (!rows.length) return decision;
-    const update = deliveryNotice(rows, projection.stateOf(agent.session).seen);
+    const state = projection.stateOf(agent.session);
+    const update = deliveryNotice(rows, state.seen, state.compactions);
     return update ? { ...decision, messages: [...decision.messages, update] } : decision;
   }, { prepend: true });
 }

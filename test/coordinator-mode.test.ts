@@ -66,7 +66,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
     assert.ok(ctx.tools.get(name, standard), name);
     assert.ok(ctx.tools.get(name, owner), name);
   }
-  for (const name of ['str_replace_editor', 'subagent', 'subagent_fork', 'workflow',
+  for (const name of ['str_replace_editor', 'subagent', 'subagent_fork',
     'job_list', 'job_output', 'job_kill', 'terminal_open', 'dsh_call_tool', 'dsh_discover_tools', 'change_host', 'team_task_future', 'terminal_future']) {
     ctx.tools.register(def(name));
     assert.ok(ctx.tools.get(name, standard));
@@ -238,6 +238,7 @@ test('the shipped preset mounts only the platform shell and read-only file tools
     const fsSearch = plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs-search')?.config;
     assert.ok(fsSearch);
     assert.equal(fsSearch.sampleOverCapGlobResults, false);
+    assert.ok(names.includes('@deepseek-ai/dsh-tool-document'), 'the coordinator preset mounts @deepseek-ai/dsh-tool-document');
   }
 });
 
@@ -429,8 +430,8 @@ test('incompatible child tool layers grant nothing during capture or lookup', as
   assert.ok(ctx.tools.get(name, child));
 });
 
-test('a renamed DSH delegation tool stays hidden while the child submits its own structured result', { timeout: 5000 }, async t => {
-  const { SubagentRuntime, STRUCTURED_OUTPUT_TOOL } = await import('@deepseek-ai/dsh-subagent');
+test('a renamed DSH delegation tool stays hidden while the child completes normally', { timeout: 5000 }, async t => {
+  const { SubagentRuntime } = await import('@deepseek-ai/dsh-subagent');
   const spawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process');
   const native = await import('@deepseek-ai/dsh-tool-subagent');
   const { bindScopeParent, createScope, scopeOf } = await import('@deepseek-ai/dsh-scope');
@@ -464,17 +465,15 @@ test('a renamed DSH delegation tool stays hidden while the child submits its own
     const cycle = { ...wrapper, name: 'cycle' };
     cycle.origin = cycle;
     agent.ctx.tools.register(cycle);
-    h.adapter.callToolOnNextRequest(agent.id, STRUCTURED_OUTPUT_TOOL, { ok: true });
   });
   const gate = h.adapter.holdNextRequest();
   const activation = await ctx.subagents.startActivation({
     parent, provider: 'spawn', name: 'review', label: 'review', delivery: 'caller',
     prompt: [{ type: 'text', text: 'Report the result' }], signal: h.signals.signal,
-    outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
   });
   try {
     const request = await gate.started;
-    assert.deepEqual(request.tools?.map(tool => tool.name), [STRUCTURED_OUTPUT_TOOL]);
+    assert.deepEqual(request.tools?.map(tool => tool.name) ?? [], []);
     assert.doesNotMatch(JSON.stringify(request.messages), /dispatch_review/);
     const child = ctx.agents.get(activation.childId)!;
     const denied = await ctx.tools.execute({ agent: child, signal: h.signals.signal,
@@ -483,7 +482,6 @@ test('a renamed DSH delegation tool stays hidden while the child submits its own
     gate.release();
     const result = await activation.result;
     assert.equal(result.stopReason, 'completed');
-    assert.deepEqual(result.structured, { ok: true });
   } finally {
     gate.release();
     await activation.dispose();
@@ -609,7 +607,7 @@ test('coordinator system-prompt governance scopes identity, tool visibility, wit
 
   // Register both coordinator-visible tools and hidden built-in tools + independent sections.
   for (const name of ['get_goal', 'create_goal', 'update_goal', 'job_output', 'job_list', 'job_kill',
-    'terminal_open', 'user_terminal_list', 'session_search', 'workflow', 'ralph']) {
+    'terminal_open', 'user_terminal_list', 'session_search']) {
     ctx.tools.register(def(name));
   }
   ctx.systemPrompt.section({

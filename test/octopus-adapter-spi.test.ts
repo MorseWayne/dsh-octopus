@@ -33,11 +33,11 @@ const request = { category: 'deep', priority: 'balanced' as const,
 
 function fixture() {
   const calls: LocalAgentExecutionRequest[] = [];
-  function adapter(manifest: AgentCapabilityManifest, models: string[]): AgentAdapter {
+  function adapter(manifest: AgentCapabilityManifest, models: string[], defaultModel?: string): AgentAdapter {
     return { manifest,
       async probe(entry) {
         return { id: manifest.id, label: manifest.label, enabled: entry.enabled, available: true, probedAt: 1,
-          models: models.map(id => ({ id, label: id, efforts: ['high'] })),
+          models: models.map(id => ({ id, label: id, efforts: ['high'], ...(id === defaultModel ? { isDefault: true } : {}) })),
           ...(manifest.multiAccount ? { accounts } : {}) };
       },
       async executeTurn(req) {
@@ -50,7 +50,7 @@ function fixture() {
     adapter(BUILTIN_AGENT_MANIFESTS.codex, ['unmeasured-codex']),
     adapter(BUILTIN_AGENT_MANIFESTS.agy, ['unmeasured-agy']),
   ]);
-  registry.register(adapter(claude, ['claude-opus-5-5', 'claude-sonnet-5-5']));
+  registry.register(adapter(claude, ['claude-opus-5-5', 'claude-sonnet-5-5'], 'claude-opus-5-5'));
   registry.register(adapter(multi, ['claude-other', 'gemini-other']));
   return { registry, calls };
 }
@@ -73,7 +73,7 @@ test('adapter config round trips, rejects unsafe identifiers and fingerprints ex
   assert.deepEqual(parseLocalAgentsConfig({}), createDefaultLocalAgentsConfig());
 });
 
-test('open executors rank against built-ins and enforce capability, model-group and account pins', async () => {
+test('open executors participate in default-model fallback and enforce capability, model-group and account pins', async () => {
   const { registry } = fixture();
   const cfg = createDefaultLocalAgentsConfig();
   const statuses = await new LocalAgentDiscovery({ adapterRegistry: registry }).probeAll(cfg);
@@ -81,7 +81,7 @@ test('open executors rank against built-ins and enforce capability, model-group 
     selectLocalAgentTarget(cfg, statuses, { ...request, ...overrides });
   const selected = choose({});
   assert.equal(selected.agent, claude.id);
-  assert.equal(selected.selectionMode, 'auto-ranked');
+  assert.equal(selected.selectionMode, 'fallback-default');
   assert.equal(selected.explanation.chosen.quotaState, 'unknown');
   assert.ok(!('accountId' in selected));
   const strict = choose({ constraints: { requiresStrictReadOnly: true } });

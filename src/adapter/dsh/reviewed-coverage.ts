@@ -8,19 +8,23 @@ import { LazyToolRegistry } from './lazy-tool-registry.ts';
 import { CoordinatorRegistry } from './coordinator-preset.ts';
 import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
 
-// The probes below use non-public host details. Accept the baseline 0.3.x release line
-// (0.3.0-rc.2 and newer 0.3.x builds) alongside runtime prototype identity verification.
-export const VERIFIED_DSH = '0.3.0-rc.4';
+// The probes below use non-public host details. Accept the baseline 0.4.x release line
+// (0.4.0-alpha.1 and newer 0.4.x builds) alongside runtime prototype identity verification.
+export const VERIFIED_DSH = '0.4.0-alpha.1';
 
 export function isCompatibleDshVersion(version: unknown): boolean {
   if (typeof version !== 'string') return false;
-  if (version === VERIFIED_DSH) return true;
-  const match = /^0\.3\.(\d+)(?:-rc\.(\d+))?$/.exec(version.trim());
+  const trimmed = version.trim();
+  if (trimmed === VERIFIED_DSH) return true;
+  const match = /^0\.4\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?$/.exec(trimmed);
   if (!match) return false;
   const patch = Number(match[1]);
-  const rc = match[2] === undefined ? undefined : Number(match[2]);
+  const stage = match[2];
+  const prerelease = match[3] === undefined ? undefined : Number(match[3]);
   if (patch > 0) return true;
-  return rc === undefined || rc >= 2;
+  if (stage === undefined) return true;
+  if (stage === 'beta' || stage === 'rc') return true;
+  return prerelease !== undefined && prerelease >= 1;
 }
 
 export interface VerifiedPtcRoot {

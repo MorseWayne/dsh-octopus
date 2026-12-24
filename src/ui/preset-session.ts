@@ -78,7 +78,7 @@ export function createPresetSession(ctx: Context) {
       }).catch(() => { /* Do not substitute the global default for an unknown session. */ });
     }
   }
-  ctx.inject(['sessions', 'remote.agentPresets'], child => {
+  ctx.inject(['sessions', 'remote:agentPresets'], child => {
     const bound = child as unknown as Host;
     if (!bound.sessions?.binding || !bound.remote?.agentPresets?.select) return;
     host = bound;

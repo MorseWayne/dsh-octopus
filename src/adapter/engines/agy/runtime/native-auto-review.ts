@@ -1,4 +1,5 @@
-import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { AuxiliarySlot } from '@deepseek-ai/dsh-auxiliary-model'
+import type { ConfigureCall, ContentBlock, GenerateOptions, LlmCallConfig, PreparedLlmCall, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { RequestPermissionParams } from '../../../acp/protocol.ts'
 import { PROVIDER_ID } from '../../../../core/agy-types.ts'
 import {
@@ -80,8 +81,31 @@ export interface ReviewableSessionAgent {
   readonly session: ReviewableSessionLike
 }
 
+/**
+ * Descriptor matching `@deepseek-ai/dsh-experimental-auto-review` verbatim so Octopus
+ * shares the host's single `auto-review` auxiliary slot without declaration conflicts.
+ */
+export const AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR = {
+  id: 'auto-review',
+  defaultModel: 'primary' as const,
+  defaultEffort: 'inherit' as const,
+  notice: 'fullAccess' as const,
+  label: {
+    en: 'Auto review',
+    zh: '自动审查',
+    ja: '自動レビュー',
+    de: 'Automatische Prüfung',
+    es: 'Revisión automática',
+    fr: 'Vérification automatique',
+    pt: 'Revisão automática',
+    ru: 'Автопроверка',
+  },
+} as const
+
 export interface NativeAutoReviewerDeps {
-  stream(options: GenerateOptions<string>): AsyncIterable<StreamChunk>
+  slot?: AuxiliarySlot | undefined
+  prepareCall?: ((config: LlmCallConfig, signal?: AbortSignal, configure?: ConfigureCall) => Promise<PreparedLlmCall>) | undefined
+  stream?: ((options: GenerateOptions<string>) => AsyncIterable<StreamChunk>) | undefined
   getFallbackRoute?: () => { provider?: string; model?: string | undefined }
   timeoutMs?: number
   log?: ((msg: string) => void) | undefined
@@ -535,8 +559,8 @@ export function createNativeAutoReviewer(deps: NativeAutoReviewerDeps) {
     if (signal.aborted) {
       return { decision: 'error', reason: '请求已取消' }
     }
-    const route = resolveReviewRoute(agent, deps.getFallbackRoute)
-    if (!route) {
+    const primary = resolveReviewRoute(agent, deps.getFallbackRoute)
+    if (!deps.slot && !primary) {
       return { decision: 'error', reason: '未检测到可用的自动审查模型路由' }
     }
 
@@ -544,17 +568,61 @@ export function createNativeAutoReviewer(deps: NativeAutoReviewerDeps) {
     const startedAt = Date.now()
     const toolLabel = req.toolCall.name ?? req.toolCall.kind ?? 'tool'
     try {
-      const options: GenerateOptions<string> = {
-        provider: route.provider,
-        model: route.model,
-        system: NATIVE_AUTO_REVIEW_POLICY,
-        messages: buildReviewMessages(agent, req, policy),
-        temperature: 0,
-        sessionId: agent.session.id as NonNullable<GenerateOptions<string>['sessionId']>,
-        purpose: 'auto-review',
-        signal: reviewSignal,
+      const messages = buildReviewMessages(agent, req, policy)
+      const sessionId = agent.session.id as NonNullable<GenerateOptions<string>['sessionId']>
+      let reviewStream: AsyncIterable<StreamChunk>
+      if (deps.slot) {
+        const selection = await deps.slot.resolve(primary ?? undefined, reviewSignal)
+        if (deps.prepareCall) {
+          const prepared = await deps.prepareCall({ ...selection.route, temperature: 0 }, reviewSignal, selection.configure)
+          reviewStream = prepared.stream({
+            ...prepared.config,
+            system: NATIVE_AUTO_REVIEW_POLICY,
+            messages,
+            sessionId,
+            purpose: 'auto-review' as never,
+            signal: reviewSignal,
+          })
+        } else if (deps.stream) {
+          reviewStream = deps.stream({
+            provider: selection.route.provider,
+            model: selection.route.model,
+            system: NATIVE_AUTO_REVIEW_POLICY,
+            messages,
+            temperature: 0,
+            sessionId,
+            purpose: 'auto-review',
+            signal: reviewSignal,
+          })
+        } else {
+          return { decision: 'error', reason: '宿主 LLM 服务未就绪，无法执行自动审查' }
+        }
+      } else if (deps.prepareCall && primary) {
+        const prepared = await deps.prepareCall({ ...primary, temperature: 0 }, reviewSignal)
+        reviewStream = prepared.stream({
+          ...prepared.config,
+          system: NATIVE_AUTO_REVIEW_POLICY,
+          messages,
+          sessionId,
+          purpose: 'auto-review' as never,
+          signal: reviewSignal,
+        })
+      } else if (deps.stream && primary) {
+        const options: GenerateOptions<string> = {
+          provider: primary.provider,
+          model: primary.model,
+          system: NATIVE_AUTO_REVIEW_POLICY,
+          messages,
+          temperature: 0,
+          sessionId,
+          purpose: 'auto-review',
+          signal: reviewSignal,
+        }
+        reviewStream = deps.stream(options)
+      } else {
+        return { decision: 'error', reason: '未检测到可用的自动审查模型路由' }
       }
-      const verdict = await readReviewDecisionFromStream(deps.stream(options))
+      const verdict = await readReviewDecisionFromStream(reviewStream)
       const elapsed = Date.now() - startedAt
       if (verdict.decision === 'allow') {
         deps.log?.(`native auto-review: ${toolLabel} (${req.toolCall.kind ?? 'other'}) -> allow (${verdict.risk}, ${elapsed}ms)`)

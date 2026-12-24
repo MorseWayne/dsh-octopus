@@ -112,7 +112,7 @@ export function createPresetDefault(ctx: Context) {
     else if (state.status === 'ready') publish({ ...state, unconfirmed: true });
   }
   const stopReset = client.on('connection/reset', () => { unavailable(); refresh(); });
-  client.inject(['remote.agentPresets', 'remote.settings'], child => {
+  client.inject(['remote:agentPresets', 'remote:settings'], child => {
     const scope = child as unknown as Services;
     const remote = scope.remote;
     if (disposed || !remote?.agentPresets || !remote.settings) return;

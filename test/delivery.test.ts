@@ -189,3 +189,33 @@ for (const mode of ['clean','retain','ignored','edited','committed','incomplete'
     }
   });
 }
+
+test('delivery rejects cross-repoRoot member mixing and wakes a non-idle owner after coordinate inject', async t => {
+  const f = fixture(t);
+  const other = fixture(t);
+  const a = await f.start('a', 'a.txt');
+  f.finish(a.id);
+  const foreignWt = await createLocalAgentWorktree(other.repo, 'b', { worktreeBaseDir: join(f.stateDir, 'worktrees') });
+  const bId = f.tools.tracker.start({
+    sessionId: f.owner.id, readOnly: false, agent: 'codex', category: 'deep',
+    prompt: 'foreign repo edit', description: 'foreign edit', background: true, worktree: foreignWt,
+  });
+  f.finish(bId);
+  const delivery = f.tools.routeActions().delivery!;
+  const mixed = await delivery({
+    action: 'group', title: 'Mixed', sessionId: f.owner.id,
+    members: [{ runId: a.id, turn: 1 }, { runId: bId, turn: 1 }],
+  }, new AbortController().signal);
+  assert.equal(mixed.ok, false);
+  if (!mixed.ok) assert.equal(mixed.error, 'selection_stale');
+
+  // Same-repo coordinate on a non-idle owner injects and wakes the owner.
+  f.owner.status = 'running';
+  const coord = await delivery({
+    action: 'coordinate', sessionId: f.owner.id,
+    members: [{ runId: a.id, turn: 1 }],
+  }, new AbortController().signal);
+  assert.equal(coord.ok, true);
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.wakes(), 1);
+});

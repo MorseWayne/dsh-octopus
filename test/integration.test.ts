@@ -8,7 +8,7 @@ import {SessionId} from '@deepseek-ai/dsh-session';
 import {NativeHarness} from './helpers.ts';
 import {TeamRouter} from '../src/index.ts';
 import {AgentAdapterRegistry} from '../src/adapter/agents/registry.ts';
-import {BUILTIN_AGENT_MANIFESTS,createDefaultLocalAgentsConfig,createDefaultHostCapabilitiesConfig,resolvePermittedBridgeToolNames,scenarioPreviews} from '../src/core/local-agents.ts';
+import {BUILTIN_AGENT_MANIFESTS,createDefaultLocalAgentsConfig,createDefaultHostCapabilitiesConfig,resolvePermittedBridgeToolNames} from '../src/core/local-agents.ts';
 import {createDefaultRoutingConfig,resolveRoutingConfig} from '../src/core/routing-policy.ts';
 import {resolveEffectiveMcpToolPolicy,resolveToolExposure} from '../src/core/agy-mcp-tool-policy.ts';
 
@@ -119,10 +119,6 @@ test('Team and native delegation tools denied even with a previous allowlist or 
  const policy=resolveEffectiveMcpToolPolicy({overrides:Object.fromEntries(retired.map(n=>[n,'eager']))});
  for(const name of retired)assert.equal(resolveToolExposure(name,policy).mode,'off',name);
  assert.equal(resolveToolExposure('local_agent_delegate',policy).mode,'eager');
-});
-test('no DSH model in recommendations even when catalog is available',()=>{
- const catalog={groups:[{id:'offline',name:'D',models:[{id:'fast',name:'F'}]}],failures:[]};
- assert.ok(Object.values(scenarioPreviews([],catalog)).every(r=>!r.primary && !r.fallback));
 });
 test('real PTC registry resolves local delegation directly without smart dispatch',async t=>{
  const {h,root,calls}=await setup(t,{primary:a});

@@ -67,3 +67,27 @@ test('fallback lightbox focuses, traps Tab, dismisses Escape, and restores focus
   cleanup();
   assert.equal(focus, 'previous');
 });
+
+test('fallback FailureNotice and useRetryNotice render message, details, retry button, and transition safely', async () => {
+  const code = await loadPrimitivesBundle();
+  const mod = { exports: {} as Record<string, any> };
+  const require = createRequire(import.meta.url);
+  // Provide a window stub without setTimeout (like manual-merge-ui.test.ts) to ensure globalThis.setTimeout is used.
+  runInNewContext(`(function(require,module,exports){${code}\n})`, { console, window: {}, setTimeout, clearTimeout })(require, mod, mod.exports);
+  let retries = 0;
+  function Probe() {
+    const notice = mod.exports.useRetryNotice('Network timeout', false, () => { retries++; });
+    return React.createElement(mod.exports.FailureNotice, {
+      message: notice.message ?? '',
+      retryLabel: 'Retry',
+      retryBusy: notice.retryBusy,
+      retryFailed: notice.retryFailed,
+      onRetry: notice.onRetry,
+    }, React.createElement('span', null, 'Diagnostic detail'));
+  }
+  const html = renderToStaticMarkup(React.createElement(Probe));
+  assert.match(html, /Network timeout/);
+  assert.match(html, /Diagnostic detail/);
+  assert.match(html, /Retry/);
+  assert.equal(retries, 0);
+});

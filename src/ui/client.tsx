@@ -122,7 +122,7 @@ export function apply(ctx: Context): void {
     child.effect(() => () => { unsubscribe(); if (sessionList === list) sessionList = undefined; notifySessions(); }, 'octopus: sessions');
   });
   let describe: (() => ReturnType<NonNullable<ClientServices['remote']['settings']>['describe']>) | undefined;
-  optional.inject(['remote.settings'], child => {
+  optional.inject(['remote:settings'], child => {
     const settings = (child as unknown as ClientServices).remote.settings!;
     describe = () => settings.describe();
     child.effect(() => () => { describe = undefined; }, 'octopus: release settings probe');
@@ -183,8 +183,6 @@ export function apply(ctx: Context): void {
     const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot);
     const revisionSnapshot = React.useSyncExternalStore(revisions.subscribe, revisions.getSnapshot);
     const {revisionPending, confirmedRevision} = revisionSnapshot;
-    const sourcesCurrent = React.useCallback(() =>
-      revisions.getSnapshot() === revisionSnapshot, [revisionSnapshot]);
     const awaitingRevision = revisionPending || (confirmedRevision !== undefined && (host.revision === undefined || host.revision < confirmedRevision));
     const instance = React.useId();
     const locale: 'en' | 'zh' = t('language') === 'zh' ? 'zh' : 'en';
@@ -263,7 +261,6 @@ export function apply(ctx: Context): void {
       </div>}
       {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} disabled={disabled}
         savedAgents={savedAgents}
-        sourcesCurrent={sourcesCurrent}
         status={status}>
         <CustomCategoryEditor t={t} locale={locale} custom={draft.custom} instance={instance}
           disabled={disabled} issue={state.issue}
@@ -281,7 +278,7 @@ export function apply(ctx: Context): void {
         {simulator}
       </details>}
       {state.issue && <p role="alert">{state.issue.section} · {fieldLabel(t,state.issue.field)} · {state.issue.detail ?? reasonLabel(t,state.issue.reason)}</p>}
-      {state.error && <p role="alert">{state.error.detail || t(state.error.kind === 'previewChanged' ? 'previewChanged' : 'refused')}</p>}
+      {state.error && <p role="alert">{state.error.detail || t('refused')}</p>}
       {state.stale && <p role="status" className="dtr-warning">{t('stale')}</p>}
       <footer className="dtr-footer">
         <div className="dtr-footer-meta">

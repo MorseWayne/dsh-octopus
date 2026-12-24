@@ -86,7 +86,7 @@ export const SHOW_TOOLS_NAME = 'octopus_show_tools';
 const blockedTools = new Set<string>([
   SHOW_TOOLS_NAME,
   'local_agent_delegate',
-  'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief', 'workflow', 'ask_user_question',
+  'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_brief', 'ask_user_question',
   ...MIRROR_TOOL_NAMES, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME, 'create_skill', 'timeline_tree', 'timeline_tasks', 'timeline_reply', 'timeline_pull',
   'exit_plan_mode',
   'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'bash', 'pwsh', 'job_list', 'job_output', 'job_kill',
@@ -103,6 +103,9 @@ const MNEMON_READ_ONLY_SET = new Set<string>(MNEMON_READ_ONLY_TOOLS);
 const KNOWN_DSH_BUILTIN_TOOLS = new Set<string>([
   'web_search',
   'present',
+  'document_render',
+  'document_convert',
+  'document_recalculate',
   'office_render',
   'office_convert',
   'office_recalculate',
@@ -114,7 +117,7 @@ const KNOWN_DSH_BUILTIN_TOOLS = new Set<string>([
 ]);
 
 export function isKnownDshBuiltinTool(name: string): boolean {
-  return KNOWN_DSH_BUILTIN_TOOLS.has(name) || name.startsWith('office_') || name.startsWith('schedule_');
+  return KNOWN_DSH_BUILTIN_TOOLS.has(name) || name.startsWith('document_') || name.startsWith('office_') || name.startsWith('schedule_');
 }
 
 export function isHostToolGroupId(value: unknown): value is HostToolGroupId {

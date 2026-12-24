@@ -548,3 +548,22 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
     'terminal execution not permitted under file-only approval policy',
   );
 });
+
+test('processPolicyKey excludes additionalWritableRoots in non-workspace-write modes and resumePolicyKey preserves workspace-write continuity', async () => {
+  const { processPolicyKey, resumePolicyKey } = await import('../src/adapter/engines/agy/runtime/permission-manager.ts');
+  const base = { sessionId: 's1', workspaceRoot: '/ws', approval: 'ask' as const, preset: 'custom' as const };
+  for (const variant of [
+    { ...base, mode: 'read-only' as const },
+    { ...base, mode: 'danger-full-access' as const },
+    { ...base, mode: 'workspace-write' as const, coordinator: true },
+  ]) {
+    const a = { ...variant, additionalWritableRoots: ['/extra-a'] };
+    const b = { ...variant, additionalWritableRoots: ['/extra-a', '/extra-b'] };
+    assert.equal(processPolicyKey(a), processPolicyKey(b), `processPolicyKey should ignore additionalWritableRoots for ${variant.mode}/coordinator=${Boolean(variant.coordinator)}`);
+    assert.equal(resumePolicyKey(a), resumePolicyKey(b));
+  }
+  const wwA = { ...base, mode: 'workspace-write' as const, additionalWritableRoots: ['/extra-a'] };
+  const wwB = { ...base, mode: 'workspace-write' as const, additionalWritableRoots: ['/extra-a', '/extra-b'] };
+  assert.notEqual(processPolicyKey(wwA), processPolicyKey(wwB), 'workspace-write rebuilds sandbox when writable roots change');
+  assert.equal(resumePolicyKey(wwA), resumePolicyKey(wwB), 'workspace-write preserves resumePolicyKey across writable-root updates');
+});

@@ -12,6 +12,24 @@ export type StateDotProps = { state: 'done' | 'warning' | 'ongoing' | 'error' | 
 export type TerminalBlockLabels = { commandLine: (line: number) => string; signal: (signal: string) => string; exitCode: (code: number) => string; noExitCode: string; running: string; failed: string; done: string; copy: string; copied: string; noOutput: string; collapseAria: string; collapse: string; expandAria: (hidden: number) => string; expand: (hidden: number) => string };
 export type TerminalBlockProps = { command: string; output?: string | undefined; exitCode?: number | null | undefined; running?: boolean | undefined; runStateDot?: boolean | undefined; labels: TerminalBlockLabels };
 export type ImageLightboxProps = { src: string; alt: string; labels: { dialog: string; close: string }; onClose: () => void };
+export type RetryNoticeState = {
+  message: string | undefined;
+  retryBusy: boolean;
+  retryFailed: boolean;
+  onRetry: () => void;
+};
+export type FailureNoticeProps = {
+  readonly message: string;
+  readonly retryLabel?: string | undefined;
+  readonly retryAriaLabel?: string | undefined;
+  readonly retryDisabled?: boolean | undefined;
+  readonly retryBusy?: boolean | undefined;
+  readonly retryFailed?: boolean | undefined;
+  readonly onRetry?: (() => void) | undefined;
+  readonly children?: React.ReactNode;
+  readonly role?: 'alert' | 'status' | undefined;
+  readonly className?: string | undefined;
+} & Readonly<Record<`data-${string}`, true>>;
 type Primitives = {
   MarkdownText?: React.ComponentType<MarkdownProps>;
   UserMessageBubble?: React.ComponentType<React.ComponentPropsWithoutRef<'div'>>;
@@ -20,6 +38,8 @@ type Primitives = {
   StateDot?: React.ComponentType<StateDotProps>;
   TerminalBlock?: React.ComponentType<TerminalBlockProps>;
   ImageLightbox?: React.ComponentType<ImageLightboxProps>;
+  FailureNotice?: React.ComponentType<FailureNoticeProps>;
+  useRetryNotice?: (message: string | undefined, loading: boolean, retry: () => void) => RetryNoticeState;
 };
 
 // The host's factory supplies require; Node's ESM test runner does not.
@@ -59,6 +79,53 @@ function FallbackImageLightbox({ src, alt, labels, onClose }: ImageLightboxProps
   return <div role="dialog" aria-modal="true" aria-label={labels.dialog} onClick={event => { if (event.target === event.currentTarget) onClose(); }} style={{ position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,.85)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><button ref={closeRef} type="button" onClick={onClose} style={{ position: 'absolute', top: 16, right: 16 }}>{labels.close}</button><img src={src} alt={alt} style={{ maxWidth: '90vw', maxHeight: '90vh', objectFit: 'contain' }} /></div>;
 }
 export const ImageLightbox: React.ComponentType<ImageLightboxProps> = primitives.ImageLightbox ?? FallbackImageLightbox;
+function fallbackUseRetryNotice(message: string | undefined, loading: boolean, retry: () => void): RetryNoticeState {
+  const [held, setHeld] = React.useState<string | undefined>(undefined);
+  const [elapsed, setElapsed] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
+  React.useEffect(() => {
+    if (held === undefined) return;
+    const timer = globalThis.setTimeout(() => { setElapsed(true); }, 400);
+    return () => { globalThis.clearTimeout(timer); };
+  }, [held]);
+  if (held !== undefined && !loading && (elapsed || message === undefined)) {
+    setHeld(undefined);
+    setElapsed(false);
+    setFailed(message !== undefined);
+  }
+  if (failed && (loading || message === undefined)) setFailed(false);
+  return {
+    message: message ?? held,
+    retryBusy: held !== undefined || loading,
+    retryFailed: failed,
+    onRetry: () => {
+      setFailed(false);
+      setHeld(message);
+      retry();
+    },
+  };
+}
+function FallbackFailureNotice({
+  message, retryLabel, retryAriaLabel, retryDisabled, retryBusy, retryFailed, onRetry, children,
+  role = 'alert', className, ...root
+}: FailureNoticeProps) {
+  const [expanded, setExpanded] = React.useState(false);
+  return <div className={className} data-retry-failed={retryFailed ? 'true' : undefined} {...root}>
+    <span role={role}>
+      {children === undefined ? message : (
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{message}</button>
+      )}
+    </span>
+    {children !== undefined && <div hidden={!expanded}>{children}</div>}
+    {retryLabel !== undefined && onRetry !== undefined && (
+      <button type="button" aria-label={retryAriaLabel ?? retryLabel} aria-busy={retryBusy}
+        disabled={retryDisabled || retryBusy} onClick={onRetry}>{retryLabel}</button>
+    )}
+  </div>;
+}
+export const useRetryNotice: (message: string | undefined, loading: boolean, retry: () => void) => RetryNoticeState =
+  primitives.useRetryNotice ?? fallbackUseRetryNotice;
+export const FailureNotice: React.ComponentType<FailureNoticeProps> = primitives.FailureNotice ?? FallbackFailureNotice;
 export const writeClipboard = primitives.writeClipboard ?? (async (text: string) => {
   try {
     if (!globalThis.navigator?.clipboard?.writeText) return false;

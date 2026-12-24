@@ -67,15 +67,35 @@ interface PendingCall {
   timer?: ReturnType<typeof setTimeout> | undefined
 }
 
+function extractTraceId(source: unknown): string | undefined {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined
+  const rec = source as Record<string, unknown>
+  const meta = rec._meta && typeof rec._meta === 'object' && !Array.isArray(rec._meta)
+    ? (rec._meta as Record<string, unknown>)
+    : undefined
+  const data = rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)
+    ? (rec.data as Record<string, unknown>)
+    : undefined
+  for (const candidate of [rec.traceId, rec.trace_id, meta?.traceId, meta?.trace_id, data?.traceId, data?.trace_id]) {
+    if (typeof candidate !== 'string') continue
+    const trimmed = candidate.trim()
+    if (trimmed.length > 0 && trimmed.length <= 256 && !/[\u0000-\u001f\u007f]/.test(trimmed)) return trimmed
+  }
+  return undefined
+}
+
 export class AcpRpcError extends Error {
   readonly code: number
   readonly data?: unknown
+  readonly traceId?: string | undefined
 
-  constructor(code: number, message: string, data?: unknown) {
+  constructor(code: number, message: string, data?: unknown, traceId?: string) {
     super(`ACP RPC error (${code}): ${message}`)
     this.name = 'AcpRpcError'
     this.code = code
     this.data = data
+    const resolved = traceId ?? extractTraceId(data)
+    if (resolved) this.traceId = resolved
   }
 }
 
@@ -479,7 +499,14 @@ export class AcpClient {
     return this.request<SessionPromptResult>('session/prompt', params, timeoutMs, {
       sessionId: params.sessionId,
       inactivity: true, diagnostics,
-    }).then(res => ({ stopReason: normalizeStopReason(res?.stopReason), ...(res?.usage ? { usage: res.usage } : {}) }))
+    }).then(res => {
+      const traceId = extractTraceId(res)
+      return {
+        stopReason: normalizeStopReason(res?.stopReason),
+        ...(res?.usage ? { usage: res.usage } : {}),
+        ...(traceId ? { traceId } : {}),
+      }
+    })
   }
 
   sessionCancel(sessionId: string): void {
@@ -592,7 +619,7 @@ export class AcpClient {
       }
       const resp = msg as unknown as JsonRpcResponse
       if (resp.error) {
-        entry.reject(new AcpRpcError(resp.error.code, resp.error.message, resp.error.data))
+        entry.reject(new AcpRpcError(resp.error.code, resp.error.message, resp.error.data, extractTraceId(resp.error)))
       } else {
         entry.resolve(resp.result)
       }

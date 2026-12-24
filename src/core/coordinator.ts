@@ -24,10 +24,9 @@ export const COORDINATOR_DENIED_INHERITED_TOOLS = [
   // Legacy editor alias not part of standard DSH file tools
   'str_replace_editor', 'local_terminal', 'run_command', 'call_mcp_tool', 'dsh_call_tool', 'dsh_discover_tools',
   'plugin_manager', 'create_skill', 'create_worktree', 'working_directory', 'change_host',
-  // Native subagents, subagent control, workflows, and ralph
+  // Native subagents and subagent control
   'subagent', 'subagent_fork', 'list_subagent_models',
   'list_agents', 'wait_agent', 'send_message', 'interrupt_agent',
-  'workflow', 'ralph',
   // Background jobs
   'job_output', 'job_list', 'job_kill',
   // Interactive PTY terminals and user terminal panel

@@ -39,7 +39,15 @@ function fixture() {
     connection: { generation: { getSnapshot: () => connected ? {} : undefined, subscribe: (cb: () => void) => { connectionChange = cb; return () => {}; } } },
     on: (_event: string, cb: () => void) => { reset = cb; return () => {}; },
     effect: (cb: () => () => void) => { effects.push(cb()); },
-    inject: (_keys: string[], cb: (child: unknown) => void) => { cb(ctx); return { dispose() {} }; },
+    inject: (keys: string[], cb: (child: unknown) => void) => {
+      assert.ok(
+        JSON.stringify(keys) === JSON.stringify(['remote:agentPresets', 'remote:settings'])
+        || JSON.stringify(keys) === JSON.stringify(['connection']),
+        `Unexpected inject keys: ${JSON.stringify(keys)}`,
+      );
+      cb(ctx);
+      return { dispose() {} };
+    },
   };
   return { ctx: ctx as unknown as Context, writes, emit: (ns = 'agent-preset-registry') => listener(ns), reset: () => reset(),
     connect(value: boolean) { connected = value; connectionChange(); },

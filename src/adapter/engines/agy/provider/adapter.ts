@@ -2,6 +2,7 @@ import {
   LlmAdapter,
   LlmError,
   ReasoningEffortId,
+  type ProviderTraceId,
   type ToolCallId,
   type ToolSchema,
   type GenerateOptions,
@@ -98,30 +99,8 @@ export interface AcpAdapterDeps {
   log?: ((msg: string) => void) | undefined
 }
 
-export function resolveAutoReviewRedirectOptions(
-  options: GenerateOptions<string>,
-  cfg: Pick<PluginConfig, 'enabled' | 'autoReviewProvider' | 'autoReviewModel' | 'autoReviewEffort'>,
-): GenerateOptions<string> | null {
-  const purpose: string | undefined = options.purpose
-  if (!cfg.enabled || options.provider !== PROVIDER_ID || purpose !== 'auto-review') {
-    return null
-  }
-  const reviewProvider = cfg.autoReviewProvider.trim()
-  const reviewModel = cfg.autoReviewModel.trim()
-  if (!reviewProvider || reviewProvider === PROVIDER_ID || !reviewModel) {
-    return null
-  }
-  const reviewEffort = cfg.autoReviewEffort.trim()
-  return {
-    ...options,
-    provider: reviewProvider,
-    model: reviewModel,
-    ...(reviewEffort ? { reasoningEffort: ReasoningEffortId(reviewEffort) } : {}),
-  }
-}
-
 // A PTC root exposes only run_code. The host attributes the step's generated
-// ToolArgsMap to tools:sdk in the leading system message.
+// tool signatures to tools:sdk in the leading system message.
 function ptcBindingNames(messages: GenerateOptions['messages']): ReadonlySet<string> {
   const head = messages[0]
   if (head?.role !== 'system' || head.source?.kind !== 'system-prompt') return new Set()
@@ -132,8 +111,28 @@ function ptcBindingNames(messages: GenerateOptions['messages']): ReadonlySet<str
   return new Set(ptcToolArguments(block.text).keys())
 }
 
-function acpError(message: string, code: string): LlmError {
-  return LlmError.fromFailure({ message, code })
+function toProviderTraceId(value: unknown): ProviderTraceId | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? (trimmed as ProviderTraceId) : undefined
+}
+
+function extractErrorTraceId(error: unknown): ProviderTraceId | undefined {
+  if (error instanceof LlmError) {
+    return toProviderTraceId(error.failure.traceId) ?? extractErrorTraceId(error.cause)
+  }
+  if (error instanceof AcpRpcError) {
+    return toProviderTraceId(error.traceId) ?? extractErrorTraceId(error.cause)
+  }
+  if (error && typeof error === 'object') {
+    const rec = error as { traceId?: unknown; cause?: unknown }
+    return toProviderTraceId(rec.traceId) ?? extractErrorTraceId(rec.cause)
+  }
+  return undefined
+}
+
+function acpError(message: string, code: string, traceId?: ProviderTraceId): LlmError {
+  return LlmError.fromFailure({ message, code, ...(traceId ? { traceId } : {}) })
 }
 
 export class AcpAdapter extends LlmAdapter {
@@ -682,12 +681,14 @@ export class AcpAdapter extends LlmAdapter {
           const noAccountFailover = reason.kind !== 'stop' && res.stopReason !== 'refusal'
           const hiddenFailure = cancelled ? undefined : outcomeWatcher.check(res,
             !noAccountFailover && !rec.diagnostics.reverseMcpCalls)
+          const responseTraceId = toProviderTraceId(res.traceId)
           if (hiddenFailure) {
             if (res.usage) this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: false })
             if (hiddenFailure.kind === 'tos') {
               const tosErr = acpError(
                 `[风控熔断] 账号“${session.accountId}”触发上游服务条款/账号风控限制（TOS_VIOLATION）。已立即本地隔离该账号并中止自动切换备用账号，以防连坐封禁；请排查请求内容与账号状态后在控制台手动解除隔离。`,
                 'ACP_TOS_VIOLATION',
+                responseTraceId,
               )
               this.deps.pool.reportAccountFailure(session.accountId, targetModel, tosErr, { code: 'TOS_VIOLATION' })
               if (this.deps.pool.owns(session)) this.deps.pool.evictSession(sessionKey)
@@ -705,6 +706,7 @@ export class AcpAdapter extends LlmAdapter {
               const verErr = acpError(
                 `[需验证账号] 账号“${session.accountId}”：${formatAccountVerificationReason(kind)}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
                 verCode,
+                responseTraceId,
               )
               this.deps.pool.reportAccountFailure(session.accountId, targetModel, verErr, { code: verCode })
               if (this.deps.pool.owns(session)) this.deps.pool.evictSession(sessionKey)
@@ -715,7 +717,7 @@ export class AcpAdapter extends LlmAdapter {
             if (hiddenFailure.sessionBroken) {
               // Saved thinking signature corrupted: permanently broken native session, evict so next turn rebuilds cleanly.
               this.deps.log?.(`evicting corrupted ACP session "${sessionKey}" (${hiddenFailure.code})`)
-              const err = acpError(hiddenFailure.message, hiddenFailure.code)
+              const err = acpError(hiddenFailure.message, hiddenFailure.code, responseTraceId)
               this.deps.pool.recordAccountFailureUsage(session.accountId, usageMeta.model, err)
               if (this.deps.pool.owns(session)) this.deps.pool.evictSession(sessionKey)
               cleanupTurn()
@@ -727,6 +729,7 @@ export class AcpAdapter extends LlmAdapter {
                 ? `QUOTA_EXHAUSTED: ${hiddenFailure.message}`
                 : hiddenFailure.message,
               hiddenFailure.code,
+              responseTraceId,
             )
             this.deps.pool.reportAccountFailure(session.accountId, targetModel, err, {
               ...(hiddenFailure.resetAt !== undefined ? { resetAt: hiddenFailure.resetAt } : {}),
@@ -747,7 +750,7 @@ export class AcpAdapter extends LlmAdapter {
           this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: !cancelled })
           // Release active turn slot synchronously BEFORE waking consumers to prevent next-turn race.
           cleanupTurn()
-          rec.finish(res.stopReason, res.usage, reason)
+          rec.finish(res.stopReason, res.usage, reason, responseTraceId)
         })
         .catch((err: unknown) => {
           if (err instanceof SessionPolicyChangedError) {
@@ -757,6 +760,7 @@ export class AcpAdapter extends LlmAdapter {
           }
           const isCleanRpcError = err instanceof AcpRpcError
           let error = err instanceof Error ? err : new Error(String(err))
+          const errorTraceId = extractErrorTraceId(err)
           const parsedResetAt = extractResetAtMs(error.message)
           if (err instanceof AcpProcessExitError) {
             const { interruptedBeforeGrant, granted } = turn.permissions
@@ -781,11 +785,12 @@ export class AcpAdapter extends LlmAdapter {
             error = acpError(
               'Antigravity 历史会话中的 thinking 签名已失效（INVALID_THINKING_SIGNATURE），已自动重置原生会话，下条消息将携带摘要重建新会话。',
               'INVALID_THINKING_SIGNATURE',
+              errorTraceId,
             )
           } else if (corruptRpc) {
             // A fresh binding has no restored history to retire. Never loop through replacements
             // (or penalize an account) for this upstream rejection.
-            error = acpError('Antigravity 拒绝了本轮思考签名；没有重放请求或更换账号。', 'ACP_THOUGHT_SIGNATURE')
+            error = acpError('Antigravity 拒绝了本轮思考签名；没有重放请求或更换账号。', 'ACP_THOUGHT_SIGNATURE', errorTraceId)
             this.deps.pool.recordAccountFailureUsage(session.accountId, usageMeta.model, error)
           } else if (!(err instanceof AcpProcessExitError) && isTosViolationError(error)) {
             this.deps.pool.reportAccountFailure(session.accountId, targetModel, error)
@@ -793,6 +798,7 @@ export class AcpAdapter extends LlmAdapter {
             error = acpError(
               `[风控熔断] 账号“${session.accountId}”触发上游服务条款/账号风控限制（TOS_VIOLATION）。已立即本地隔离该账号并中止自动切换备用账号，以防连坐封禁；请排查请求内容与账号状态后在控制台手动解除隔离。`,
               'ACP_TOS_VIOLATION',
+              errorTraceId,
             )
           } else if (!(err instanceof AcpProcessExitError) && isAccountVerificationError(error)) {
             const kind = classifyAccountVerificationError(error)!
@@ -802,6 +808,7 @@ export class AcpAdapter extends LlmAdapter {
             error = acpError(
               `[需验证账号] 账号“${session.accountId}”：${formatAccountVerificationReason(kind)}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
               verCode,
+              errorTraceId,
             )
           } else if (!(err instanceof AcpProcessExitError) && isGeoUnsupportedError(error)) {
             finishGeoFailure(error)
@@ -889,16 +896,8 @@ export class AcpAdapter extends LlmAdapter {
     const combinedSignal = options.signal ? AbortSignal.any([ac.signal, options.signal]) : ac.signal
 
     const purpose: string | undefined = options.purpose
-    const isAutoReview = purpose === 'auto-review'
-    const useInternalReviewConfig =
-      isAutoReview && (!cfg.autoReviewProvider || cfg.autoReviewProvider === PROVIDER_ID)
-    const configuredReviewModel = useInternalReviewConfig ? cfg.autoReviewModel.trim() : ''
-    const configuredReviewEffort = useInternalReviewConfig ? cfg.autoReviewEffort.trim() : ''
-    const baseFallbackModel = options.model || cfg.defaultModel || undefined
-    const resolvedModel =
-      configuredReviewModel ||
-      (isAutoReview ? this.deps.pool.preferredFastReviewModel?.(baseFallbackModel) ?? baseFallbackModel : baseFallbackModel)
-    const resolvedEffort = configuredReviewEffort || options.reasoningEffort || undefined
+    const resolvedModel = options.model || cfg.defaultModel || undefined
+    const resolvedEffort = options.reasoningEffort || undefined
 
     void this.deps.pool
       .runAuxiliaryPrompt({
@@ -906,7 +905,6 @@ export class AcpAdapter extends LlmAdapter {
         sessionKey: options.sessionId,
         model: resolvedModel,
         effort: resolvedEffort,
-        preferLowestEffort: isAutoReview && !resolvedEffort,
         verifySelection,
         systemPromptAppend: append,
         systemFallbackBlock: fallbackBlock,
@@ -915,20 +913,23 @@ export class AcpAdapter extends LlmAdapter {
         onUpdate: (update) => rec.pushUpdate(update),
       })
       .then((res) => {
-        rec.finish(res.stopReason, res.usage)
+        rec.finish(res.stopReason, res.usage, undefined, toProviderTraceId(res.traceId))
       })
       .catch((err: unknown) => {
         let error = err instanceof Error ? err : new Error(String(err))
+        const errorTraceId = extractErrorTraceId(err)
         if (isTosViolationError(error)) {
           error = acpError(
             '[风控熔断] 账号触发上游服务条款/账号风控限制（TOS_VIOLATION）。已本地隔离该账号并中止自动切号；请核查账号状态后手动解除隔离。',
             'ACP_TOS_VIOLATION',
+            errorTraceId,
           )
         } else if (isAccountVerificationError(error)) {
           const kind = classifyAccountVerificationError(error)!
           error = acpError(
             `[需验证账号] ${formatAccountVerificationReason(kind)}。已暂停该账号自动轮换；请在浏览器完成验证后点击「刷新配额」或「重新登录」。`,
             accountVerificationErrorCode(kind),
+            errorTraceId,
           )
         } else if (isGeoUnsupportedError(error)) {
           error = acpError(
@@ -936,6 +937,7 @@ export class AcpAdapter extends LlmAdapter {
               ? '[地域限制熔断] Google API 拒绝了当前出口地域，已在本地暂停使用该账号出口 60 秒。'
               : sanitizeDiagnosticText(error.message, 300),
             'ACP_GEO_UNSUPPORTED',
+            errorTraceId,
           )
         }
         rec.fail(error)
@@ -1144,11 +1146,16 @@ export class AcpAdapter extends LlmAdapter {
           return
         }
         if (mayRetry) return blockIdx
+        const traceId = extractErrorTraceId(item.error)
         yield {
           type: 'finish',
           reason: {
             kind: 'error',
-            failure: { code: item.error instanceof LlmError ? item.error.code ?? 'ACP_ERROR' : 'ACP_ERROR', message: item.error.message },
+            failure: {
+              code: item.error instanceof LlmError ? item.error.code ?? 'ACP_ERROR' : 'ACP_ERROR',
+              message: item.error.message,
+              ...(traceId ? { traceId } : {}),
+            },
           },
         }
         return
@@ -1239,7 +1246,8 @@ export class AcpAdapter extends LlmAdapter {
         }
         rec.releaseRecording()
         if (usage) yield { type: 'usage', usage }
-        yield { type: 'finish', reason }
+        const traceId = toProviderTraceId(item.traceId)
+        yield { type: 'finish', reason, ...(traceId ? { traceId } : {}) }
         return
       }
 

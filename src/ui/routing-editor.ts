@@ -16,7 +16,7 @@ import {
 import type {
   BuiltinOverride, CustomCategory, ParsedRoutingConfig, RoutingBehavior, RoutingConfig,
 } from '../core/routing-policy.ts';
-import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS, SCENARIO_GROUPS, type ScenarioRouteRule } from '../core/scenario-routing.ts';
+import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS, type ScenarioRouteRule } from '../core/scenario-routing.ts';
 import { sameHostCapabilitiesConfig } from './shared-tools-status.ts';
 
 export interface RoutingFormValue {
@@ -70,7 +70,7 @@ export interface RoutingValidationIssue {
   detail?: string;
 }
 export type RoutingEditorError = {
-  kind: 'validation' | 'refused' | 'transport' | 'previewChanged' | 'smartReviewerUnavailable';
+  kind: 'validation' | 'refused' | 'transport' | 'smartReviewerUnavailable';
   detail: string;
 };
 export type RoutingDirtySection = 'basics' | 'agents' | 'routing';
@@ -85,25 +85,6 @@ export interface RoutingEditorSnapshot {
   error: RoutingEditorError | undefined;
   notice: 'saved' | undefined;
 }
-export type ScenarioFillStatus = 'filled' | 'empty' | 'noEmpty' | 'incompatible' | 'stale';
-export interface ScenarioFillReport {
-  status: ScenarioFillStatus;
-  filledIds: readonly string[];
-  skippedExistingIds: readonly string[];
-  skippedIncompatibleIds: readonly string[];
-}
-export interface ScenarioReplaceItem {
-  groupId: string;
-  before: ScenarioRouteRule;
-  after: ScenarioRouteRule;
-  effortCleared?: string;
-}
-export interface ScenarioReplacePreview {
-  items: readonly ScenarioReplaceItem[];
-}
-export type ScenarioReplacePrepareResult =
-  | { status: 'ready'; preview: ScenarioReplacePreview }
-  | { status: 'empty' | 'unchanged' | 'stale' };
 export type BuiltinPreset = 'all' | 'classic7';
 export interface CustomCategorySeed {
   id?: string;
@@ -115,7 +96,6 @@ export interface CustomCategorySeed {
 
 const UNSAFE_TEXT = /[\p{Cc}\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
 const CLASSIC7_SET = new Set<BuiltinId>(CLASSIC7_IDS);
-const SCENARIO_GROUP_IDS = new Set(SCENARIO_GROUPS.map(g => g.id));
 
 const defaultAgents = JSON.stringify(parseLocalAgentsConfig(createDefaultLocalAgentsConfig()));
 
@@ -180,25 +160,6 @@ function sectionValues({ localAgents, effortProfile, toolExposure, behavior, cus
     routing: [LOCAL_AGENT_IDS.map(id => automaticParticipation(id, config)),
       routingBehavior, routes, [...custom].sort(compareCategoryIds)],
   };
-}
-
-type ScenarioLoader = () => Promise<Record<string, ScenarioRouteRule>>;
-type SupportedEfforts = (endpoint: ScenarioRouteRule['primary']) => readonly string[];
-interface ScenarioRequest {
-  edited?: Set<string>;
-  current?: (() => boolean) | undefined;
-  preview?: ScenarioReplacePreview;
-}
-
-function proposedRule(before: ScenarioRouteRule, row: ScenarioRouteRule, supported?: SupportedEfforts) {
-  const effort = before.effort;
-  const clear = effort && effort !== 'auto' && supported && !supported(row.primary).includes(effort);
-  const after: ScenarioRouteRule = {
-    primary: row.primary!,
-    ...(row.fallback && { fallback: row.fallback }),
-    ...(!clear && effort && { effort }),
-  };
-  return { after, ...(clear && effort ? { effortCleared: effort } : {}) };
 }
 
 function validSingleLine(value: string, limit: number): boolean {
@@ -378,7 +339,6 @@ export class RoutingEditor {
   private stopFormSub: (() => void) | undefined;
   private readonly suspendWhenUnmounted: boolean;
   private mountCount = 0;
-  private scenario: ScenarioRequest | undefined;
   private activeSave: Promise<boolean> | undefined;
   private disposed = false;
   private readonly form: RoutingForm;
@@ -402,7 +362,6 @@ export class RoutingEditor {
       else {
         const host = this.form.getSnapshot();
         const stale = this.baselineChanged(host);
-        if (stale || !host.writable) this.scenario = undefined;
         this.publish({ ...this.state, stale });
       }
     });
@@ -433,7 +392,6 @@ export class RoutingEditor {
       released = true;
       this.mountCount = Math.max(0, this.mountCount - 1);
       if (this.suspendWhenUnmounted && this.mountCount === 0) {
-        this.scenario = undefined;
         this.releaseFormSubscription();
       }
     };
@@ -444,7 +402,7 @@ export class RoutingEditor {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
-  dispose(): void { this.disposed = true; this.scenario = undefined; this.releaseFormSubscription(); this.listeners.clear(); }
+  dispose(): void { this.disposed = true; this.releaseFormSubscription(); this.listeners.clear(); }
 
   private publish(state: RoutingEditorSnapshot): void {
     if (this.disposed) return;
@@ -475,7 +433,6 @@ export class RoutingEditor {
   }
 
   private accept(notice?: 'saved'): void {
-    this.scenario = undefined;
     const host = this.form.getSnapshot();
     try {
       const config = host.value === undefined ? undefined : routingFormConfig(host.value);
@@ -507,7 +464,6 @@ export class RoutingEditor {
     const cloned = structuredClone(draft);
     if (cloned.scenarioRoutes && !Object.keys(cloned.scenarioRoutes).length) delete cloned.scenarioRoutes;
     restoreOmissions(cloned, this.savedConfig);
-    if (this.scenario) this.trackScenarioEdit(this.state.draft!, cloned);
     const dirtySections = this.dirtySections(cloned);
     this.publish({
       ...this.state, draft: cloned, revision, dirty: dirtySections.length > 0, dirtySections, stale,
@@ -603,118 +559,6 @@ export class RoutingEditor {
     this.edit({...draft,scenarioRoutes:routes});
   }
 
-  private trackScenarioEdit(before: RoutingDraft, after: RoutingDraft): void {
-    const edited = this.scenario?.edited;
-    if (!edited || JSON.stringify([before.localAgents, before.effortProfile]) !== JSON.stringify([after.localAgents, after.effortProfile])) {
-      this.scenario = undefined;
-      return;
-    }
-    // A fill may finish for untouched groups. Remember edits even if later undone.
-    for (const id of new Set([...Object.keys(before.scenarioRoutes ?? {}), ...Object.keys(after.scenarioRoutes ?? {})])) {
-      if (JSON.stringify(before.scenarioRoutes?.[id]) === JSON.stringify(after.scenarioRoutes?.[id])) continue;
-      if (!SCENARIO_GROUP_IDS.has(id)) { this.scenario = undefined; return; }
-      edited.add(id);
-    }
-  }
-
-  private scenarioReady(): boolean {
-    const host = this.form.getSnapshot();
-    return !this.disposed && (!this.suspendWhenUnmounted || this.mountCount > 0)
-      && !!this.state.draft && !this.state.stale && !this.state.saving
-      && host.writable && !this.baselineChanged(host);
-  }
-
-  private beginScenario(request: ScenarioRequest) {
-    if (!this.scenarioReady()) return;
-    const previous = this.scenario;
-    this.scenario = request;
-    if (previous?.preview || this.state.error?.kind === 'previewChanged') {
-      this.publish({ ...this.state, error: this.state.error?.kind === 'previewChanged' ? undefined : this.state.error });
-    }
-    return true;
-  }
-
-  private isCurrent(request: ScenarioRequest): boolean {
-    return this.scenario === request && this.scenarioReady() && request.current?.() !== false;
-  }
-
-  async fillScenarioRoutes(load: ScenarioLoader, supported?: SupportedEfforts): Promise<'filled'|'empty'|'stale'> {
-    const { status } = await this.fillScenarioRoutesDetailed(load, supported);
-    return status === 'filled' || status === 'stale' ? status : 'empty';
-  }
-
-  async fillScenarioRoutesDetailed(load: ScenarioLoader, supported?: SupportedEfforts, current?: () => boolean): Promise<ScenarioFillReport> {
-    const edited = new Set<string>();
-    const request = { edited, current };
-    const proposed = this.beginScenario(request) && await load();
-    const filledIds: string[] = [], skippedExistingIds: string[] = [], skippedIncompatibleIds: string[] = [];
-    const report = (status: ScenarioFillStatus) => ({ status, filledIds, skippedExistingIds, skippedIncompatibleIds });
-    if (!proposed || !this.isCurrent(request)) return report('stale');
-    this.scenario = undefined;
-    const draft = this.state.draft!;
-    const routes = { ...draft.scenarioRoutes };
-    for (const { id } of SCENARIO_GROUPS) {
-      if (edited.has(id)) continue;
-      const before = routes[id] ?? {};
-      if (before.needsLocalTarget || before.primary || before.fallback) { skippedExistingIds.push(id); continue; }
-      const row = proposed[id];
-      if (!row?.primary) continue;
-      const { after, effortCleared } = proposedRule(before, row, supported);
-      if (effortCleared) { skippedIncompatibleIds.push(id); continue; }
-      routes[id] = after;
-      filledIds.push(id);
-    }
-    if (filledIds.length) {
-      this.edit({ ...draft, scenarioRoutes: routes });
-      return report('filled');
-    }
-    if (skippedIncompatibleIds.length) return report('incompatible');
-    return report(SCENARIO_GROUPS.some(({ id }) => proposed[id]?.primary) ? 'noEmpty' : 'empty');
-  }
-
-  async prepareScenarioReplace(load: ScenarioLoader, supported?: SupportedEfforts, current?: () => boolean): Promise<ScenarioReplacePrepareResult> {
-    const request: ScenarioRequest = { current };
-    const proposed = this.beginScenario(request) && await load();
-    if (!proposed || !this.isCurrent(request)) return { status: 'stale' };
-    const items: ScenarioReplaceItem[] = [];
-    let found = false;
-    for (const { id } of SCENARIO_GROUPS) {
-      const row = proposed[id];
-      if (!row?.primary) continue;
-      found = true;
-      const before = this.state.draft!.scenarioRoutes?.[id] ?? {};
-      const change = proposedRule(before, row, supported);
-      if (JSON.stringify([before.primary, before.fallback]) !== JSON.stringify([change.after.primary, change.after.fallback]) || change.effortCleared) {
-        items.push(structuredClone({ groupId: id, before, ...change }));
-      }
-    }
-    if (!items.length) return { status: found ? 'unchanged' : 'empty' };
-    request.preview = { items };
-    return { status: 'ready', preview: request.preview };
-  }
-
-  isScenarioReplacePreviewValid(preview: ScenarioReplacePreview): boolean {
-    return this.scenario?.preview === preview && this.isCurrent(this.scenario);
-  }
-
-  cancelScenarioReplace(preview: ScenarioReplacePreview): void {
-    if (this.scenario?.preview === preview) this.scenario = undefined;
-  }
-
-  applyScenarioReplace(preview: ScenarioReplacePreview): boolean {
-    if (!this.isScenarioReplacePreviewValid(preview)) {
-      this.publish({ ...this.state, error: { kind: 'previewChanged', detail: '' } });
-      return false;
-    }
-    const draft = this.state.draft!;
-    const routes = { ...draft.scenarioRoutes };
-    for (const item of preview.items) {
-      if (SCENARIO_GROUP_IDS.has(item.groupId)) routes[item.groupId] = item.after;
-    }
-    this.edit({ ...draft, scenarioRoutes: routes });
-    return true;
-  }
-
   discard(): void { if (!this.disposed && !this.state.saving) this.accept(); }
 
   async save(): Promise<boolean> {
@@ -745,7 +589,6 @@ export class RoutingEditor {
     const configDirty = formDigest(parsedConfig) !== this.savedFingerprint;
     if (!configDirty) return false;
 
-    this.scenario = undefined;
     this.publish({ ...state, saving: true, issue: undefined, error: undefined, notice: undefined });
     const run = (async () => {
       try {

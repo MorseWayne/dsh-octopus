@@ -116,7 +116,6 @@ export function makeAgySnapshot(
     },
     accounts: [],
     models: [],
-    reviewProviders: [],
     config: {
       agyBin: '',
       workspaceRoot: '',

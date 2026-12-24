@@ -313,8 +313,9 @@ test('scenario editor renders seven primary rows, removes duplicate code-review 
     assert.match(visible!, /Use model default|使用模型默认强度/);
     assert.match(visible!, /global fallback model is configured|已设置全局兜底模型/);
     assert.match(visible!, /max · (saved|已保存)/);
-    assert.ok(visible!.includes(dict.scenarioFill));
-    assert.ok(visible!.includes(dict.scenarioPreviewReplace));
+    assert.equal(visible!.includes(dict.scenarioFill), false);
+    assert.equal(visible!.includes(dict.scenarioPreviewReplace), false);
+    assert.ok(visible!.includes(dict.routeRefresh));
     for (const label of [dict.routePrimary,dict.routeFallback,dict.routeEffort]) {
       assert.equal(visible!.split(`class="dtr-scenario-label">${label}</span>`).length-1,7);
     }
@@ -340,7 +341,7 @@ test('editing a scenario clears only an incompatible lock on a changed selection
   assert.equal(editScenarioRule({effort:'max'},'effort','',supported).effort,undefined);
 });
 
-test('ScenarioRoutes shows fill + preview replace buttons and disabled code-review badge with kept rule in en/zh', async () => {
+test('ScenarioRoutes omits auto-recommendation buttons and shows disabled code-review badge with kept rule in en/zh', async () => {
   const { ScenarioRoutes } = await loadUiModule('src/ui/ScenarioRoutes.tsx');
   const { routingConfigToDraft } = await import('../src/ui/routing-editor.ts');
   const draft = routingConfigToDraft({
@@ -357,8 +358,9 @@ test('ScenarioRoutes shows fill + preview replace buttons and disabled code-revi
   const enHtml = renderToStaticMarkup(React.createElement(ScenarioRoutes, { t: makeT(en), draft, editor: {}, disabled: false }));
   const zhHtml = renderToStaticMarkup(React.createElement(ScenarioRoutes, { t: makeT(zh), draft, editor: {}, disabled: false }));
   for (const [html, dict] of [[enHtml, en], [zhHtml, zh]] as const) {
-    assert.ok(html.includes(dict.scenarioFill));
-    assert.ok(html.includes(dict.scenarioPreviewReplace));
+    assert.equal(html.includes(dict.scenarioFill), false);
+    assert.equal(html.includes(dict.scenarioPreviewReplace), false);
+    assert.ok(html.includes(dict.routeRefresh));
     assert.ok(html.includes(dict.codeReviewDisabledBadge));
     assert.ok(html.includes(dict.codeReviewGroupNote));
     assert.equal(html.includes('code-review" disabled'), false);

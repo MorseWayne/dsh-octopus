@@ -1,4 +1,5 @@
 import { CleanupSummary } from './DeliveryHistory.tsx';
+import { FailureNotice, useRetryNotice } from './dsh-primitives.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import * as React from 'react';
 import { createRoot } from 'react-dom/client';
@@ -638,6 +639,11 @@ export function ManualCleanupSetting({ t, disabled, compact }: { t: Translate; d
   }, []);
   const locked = disabled || !!state.pending || state.value === undefined;
   const change = () => void cleanupPreference.update(!state.value);
+  const retry = useRetryNotice(
+    state.error ? t('mmSettingsError') : undefined,
+    state.pending === 'read',
+    () => void cleanupPreference.update(),
+  );
   return <>
     {compact ? <div className="oct-merge-opt-wrap">
       <label className="oct-merge-opt">
@@ -650,7 +656,8 @@ export function ManualCleanupSetting({ t, disabled, compact }: { t: Translate; d
         aria-labelledby={id} aria-describedby={id + '-desc'} disabled={locked} onClick={change}/>
     </div>}
     {state.pending && <small role="status">{t(state.pending === 'write' ? 'mmSaving' : 'localAgentsRefreshing')}</small>}
-    {state.error && <div className="oct-merge-alert" role="alert">{t('mmSettingsError')} <button type="button" onClick={() => void cleanupPreference.update()}>{t('mmReload')}</button></div>}
+    {retry.message && <FailureNotice className="oct-merge-alert" message={retry.message}
+      retryLabel={t('mmReload')} retryBusy={retry.retryBusy} retryFailed={retry.retryFailed} onRetry={retry.onRetry}/>}
   </>;
 }
 
@@ -664,6 +671,12 @@ export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate
   const busy = phase === 'committing' || phase === 'cleaning' || phase === 'refreshing' || (phase === 'ask' && setting.pending === 'write');
   const unknown = phase === 'unknown' || phase === 'refreshing';
   const stale = failure?.error === 'selection_stale';
+  const failureMessage = (phase === 'error' || unknown) && failure ? mergeError(failure.error, t) : undefined;
+  const retryFailure = useRetryNotice(
+    phase === 'error' && !stale ? failureMessage : undefined,
+    phase === 'targets' || phase === 'checking',
+    () => void flow.load(),
+  );
   const branch = s.targetRef.slice('refs/heads/'.length);
   const loadingText = phase === 'targets' ? t('wtReadingTarget')
     : phase === 'checking' ? t('mmChecking')
@@ -783,17 +796,18 @@ export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate
       {phase === 'unknown' && <div className="oct-merge-alert" role="alert">
         <div className="oct-merge-alert-head"><span className="oct-merge-alert-icon"><AlertIcon /></span><p>{t(s.canRecheck ? 'mmRetryHint' : 'mmUnknown')}</p></div>
       </div>}
-      {(phase === 'error' || unknown) && failure && <div className="oct-merge-alert" role="alert">
-        <div className="oct-merge-alert-head"><span className="oct-merge-alert-icon"><AlertIcon /></span><span>{mergeError(failure.error, t)}</span></div>
-        {failure.affectedRuns?.map(id => <div key={id}>{flow.runs.find(r => r.runId === id)?.description ?? id}</div>)}
-        {!!failure.paths?.length && <ul>{failure.paths.map(path => <li key={path}><code>{path}</code></li>)}</ul>}
+      {(failureMessage || retryFailure.message) && <div className="oct-merge-alert">
+        <FailureNotice message={failureMessage ?? retryFailure.message!} retryFailed={retryFailure.retryFailed}/>
+        {failure?.affectedRuns?.map(id => <div key={id}>{flow.runs.find(r => r.runId === id)?.description ?? id}</div>)}
+        {!!failure?.paths?.length && <ul>{failure.paths.map(path => <li key={path}><code>{path}</code></li>)}</ul>}
       </div>}
     </main>
     <footer>
       <button type="button" disabled={busy} onClick={close}>{t(phase === 'ask' ? 'mmKeep' : result || unknown ? 'mmDone' : 'localAgentsWorktreeCancel')}</button>
       {phase === 'unknown' && <button type="button" className="primary" onClick={() => void flow.refresh()}>{t('mmReload')}</button>}
       {phase === 'unknown' && s.canRecheck && <button type="button" onClick={() => void flow.recheck()}>{t('mmRecheck')}</button>}
-      {phase === 'error' && !stale && <button type="button" onClick={() => void flow.load()}>{t('mmRecheck')}</button>}
+      {phase === 'error' && !stale && <button type="button" aria-busy={retryFailure.retryBusy} disabled={retryFailure.retryBusy}
+        onClick={retryFailure.onRetry}>{t('mmRecheck')}</button>}
       {!unknown && !result && phase !== 'error' && <button className="primary" type="button" disabled={!ready}
         onClick={() => void flow.commit(ready)}>{branch && branch.length <= 36 ? t('mmConfirm', { branch }) : t('wtMerge')}</button>}
       {(phase === 'ask' || (phase === 'retained' && !!remaining?.length)) && <button className="primary" type="button" disabled={busy} onClick={() => void flow.clean()}>

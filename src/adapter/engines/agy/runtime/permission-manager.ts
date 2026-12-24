@@ -95,6 +95,19 @@ export function policyKey(policy: SessionPolicy): string {
   return policy.coordinator ? key + ':coordinator' : key
 }
 
+/** Process launch fingerprint: additionalWritableRoots only alter the OS sandbox in non-coordinator workspace-write mode. */
+export function processPolicyKey(policy: SessionPolicy): string {
+  const roots = !policy.coordinator && policy.mode === 'workspace-write' ? (policy.additionalWritableRoots ?? []) : []
+  const key = JSON.stringify([policy.sessionId, policy.mode, policy.workspaceRoot, roots, policy.preset, policy.approval])
+  return policy.coordinator ? key + ':coordinator' : key
+}
+
+/** Session-index resume fingerprint: allows ACP native resume/load after workspace-write sandbox rebuilds for extra directories. */
+export function resumePolicyKey(policy: SessionPolicy): string {
+  const key = JSON.stringify([policy.sessionId, policy.mode, policy.workspaceRoot, policy.preset, policy.approval])
+  return policy.coordinator ? key + ':coordinator' : key
+}
+
 export class SessionPolicyChangedError extends Error {
   constructor() {
     super('会话权限、工作目录或执行主机已更改，本轮已停止。下一条消息将使用新设置。')

@@ -665,9 +665,6 @@ test('AgyConfigTab guards unsaved draft on shared-tools jump (ZH/EN) and AgySess
       workspaceRoot: '',
       defaultModel: '',
       defaultEffort: '',
-      autoReviewProvider: '',
-      autoReviewModel: '',
-      autoReviewEffort: '',
       mcpBridge: true,
       mcpExposeOverlappingTools: false,
       mcpToolPolicy: {
@@ -682,7 +679,6 @@ test('AgyConfigTab guards unsaved draft on shared-tools jump (ZH/EN) and AgySess
     },
     accounts: [],
     models: [],
-    reviewProviders: [],
     sessions: [],
     mcpBridge: { activeBridges: 1, inFlightCalls: 0, totalCalls: 3, failedCalls: 0, transport: 'http' },
     activeLogin: null,

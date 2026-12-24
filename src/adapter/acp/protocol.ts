@@ -205,6 +205,8 @@ export interface AcpUsage {
 export interface SessionPromptResult {
   stopReason: string
   usage?: AcpUsage | undefined
+  traceId?: string | undefined
+  _meta?: Record<string, unknown> | undefined
 }
 
 export interface AcpToolCallContentEntry {

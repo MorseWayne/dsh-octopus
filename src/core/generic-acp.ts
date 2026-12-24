@@ -27,7 +27,7 @@ export interface GenericAcpAgentConfig {
   defaultModel?: string;
   /** Explicit host environment variable names forwarded into the confined child process. */
   envAllowlist?: string[];
-  /** Optional capability-atlas provider hint (defaults to 'acp'). */
+  /** Legacy optional provider hint kept for config compatibility (defaults to 'acp'). */
   atlasProvider?: string;
   /** Whether to attach the per-turn HTTP MCP bridge when advertised by the peer. */
   mcpBridge?: GenericAcpMcpBridgeMode;

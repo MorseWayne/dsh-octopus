@@ -391,8 +391,12 @@ export class LocalAgentTurnDriver {
   }
 
   private notify(owner: Agent, message: ReturnType<typeof createUserMessage>): void {
-    if (owner.status === 'idle' && (this.policy.wakeOnResult ?? DEFAULT_LOCAL_EXECUTION.wakeOnResult)) owner.followup(message);
-    else owner.inject(message);
+    const wake = this.policy.wakeOnResult ?? DEFAULT_LOCAL_EXECUTION.wakeOnResult;
+    if (owner.status === 'idle' && wake) owner.followup(message);
+    else {
+      owner.inject(message);
+      if (wake) owner.wake?.();
+    }
   }
 
   private deliver(entry: ActiveTurn, result: LocalAgentTurnResult): void {

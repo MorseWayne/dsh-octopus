@@ -266,64 +266,6 @@ describe('RoutingEditor V3 behaviors, presets, custom categories & recommendatio
   });
 });
 
-it('fills only blank scenario groups, preserves compatible effort-only rows, skips incompatible effort without changing it, and ignores rows edited during discovery', async () => {
-  const form = new FakeForm();
-  const editor = new RoutingEditor(form);
-  const primary = { channel: 'local' as const, agent: 'codex', model: 'ready' };
-  const compatOnly = { channel: 'local' as const, agent: 'codex', model: 'supports-low' };
-  // engineering already has fallback -> whole group must remain untouched; debugging-qa has only compatible effort -> keeps effort and fills primary;
-  // writing-creative has only incompatible effort -> skipped without silently dropping effort.
-  editor.setScenarioRule('engineering', { effort: 'low', fallback: primary });
-  editor.setScenarioRule('debugging-qa', { effort: 'low' });
-  editor.setScenarioRule('writing-creative', { effort: 'xhigh' });
-  editor.setScenarioRule('architecture', { effort: 'high' });
-  const gate = Promise.withResolvers<void>();
-  const pending = editor.fillScenarioRoutesDetailed(
-    async () => {
-      await gate.promise;
-      return {
-        engineering: { primary },
-        'debugging-qa': { primary: compatOnly },
-        'writing-creative': { primary: compatOnly },
-        architecture: { primary },
-        'code-review': { primary },
-        'frontend-visual': { primary },
-      };
-    },
-    endpoint => (endpoint?.model === 'supports-low' ? ['low'] : ['low', 'high']),
-  );
-  editor.setScenarioRule('architecture', { effort: 'medium' });
-  editor.setScenarioRule('code-review', { effort: 'low' });
-  editor.setScenarioRule('code-review', {});
-  gate.resolve();
-  const report = await pending;
-  assert.equal(report.status, 'filled');
-  assert.deepEqual(report.filledIds, ['frontend-visual', 'debugging-qa']);
-  assert.deepEqual(report.skippedExistingIds, ['engineering']);
-  assert.deepEqual(report.skippedIncompatibleIds, ['writing-creative']);
-  const routes = editor.getSnapshot().draft!.scenarioRoutes!;
-  assert.deepEqual(routes.engineering, { effort: 'low', fallback: primary });
-  assert.deepEqual(routes['debugging-qa'], { primary: compatOnly, effort: 'low' });
-  assert.deepEqual(routes['writing-creative'], { effort: 'xhigh' });
-  assert.deepEqual(routes.architecture, { effort: 'medium' });
-  assert.equal(routes['code-review'], undefined);
-  assert.deepEqual(routes['frontend-visual'], { primary });
-  assert.equal(form.writes.length, 0);
-
-  // Calling again when remaining blank groups either have no candidate or incompatible effort reports 'incompatible' / 'noEmpty' cleanly.
-  const second = await editor.fillScenarioRoutesDetailed(
-    async () => ({ engineering: { primary }, 'writing-creative': { primary: compatOnly } }),
-    endpoint => (endpoint?.model === 'supports-low' ? ['low'] : []),
-  );
-  assert.equal(second.status, 'incompatible');
-  assert.deepEqual(editor.getSnapshot().draft!.scenarioRoutes!['writing-creative'], { effort: 'xhigh' });
-  const noEmpty = await editor.fillScenarioRoutesDetailed(
-    async () => ({ engineering: { primary }, 'frontend-visual': { primary } }),
-  );
-  assert.equal(noEmpty.status, 'noEmpty');
-  editor.dispose();
-});
-
 it('tracks dirtySections accurately across basics, agents, routing, reverts back to clean, deduplicates concurrent saves, and retains shared draft across unmounts', async () => {
   const form = new FakeForm();
   const editor = new RoutingEditor(form, { suspendWhenUnmounted: true });
@@ -408,77 +350,7 @@ it('tracks dirtySections accurately across basics, agents, routing, reverts back
   assert.equal(form.listeners.size, 0);
 });
 
-it('handles Preview Replace diffs, effort clearing, cancel/no-auto-save, and guards against async races, discard, save, and external revisions', async () => {
-  const form = new FakeForm();
-  const editor = new RoutingEditor(form);
-  const oldPrimary = { channel: 'local' as const, agent: 'codex', model: 'gpt-6.2-astra', accountId: 'acct-a' };
-  const newPrimary = { channel: 'local' as const, agent: 'agy', model: 'gemini-4-neon' };
-  const fallback = { channel: 'local' as const, agent: 'codex', model: 'gpt-5-mini' };
-  editor.setScenarioRule('engineering', { primary: oldPrimary, fallback, effort: 'max' });
-  editor.setScenarioRule('*', { primary: oldPrimary });
-  editor.setScenarioRule('deep', { primary: oldPrimary });
-
-  const prepared = await editor.prepareScenarioReplace(
-    async () => ({ engineering: { primary: newPrimary }, 'code-review': { primary: newPrimary } }),
-    endpoint => (endpoint?.model === 'gemini-4-neon' ? ['low', 'high'] : ['low', 'max']),
-  );
-  assert.equal(prepared.status, 'ready');
-  if (prepared.status !== 'ready') throw new Error('expected ready preview');
-  assert.equal(prepared.preview.items.length, 2);
-  const engItem = prepared.preview.items.find(i => i.groupId === 'engineering')!;
-  assert.equal(engItem.effortCleared, 'max');
-  assert.deepEqual(engItem.after, { primary: newPrimary });
-  assert.equal(form.writes.length, 0, 'preparing preview must not write');
-
-  // If draft changes while preview is open, applyScenarioReplace refuses cleanly.
-  editor.setScenarioRule('writing-creative', { effort: 'low' });
-  assert.equal(editor.isScenarioReplacePreviewValid(prepared.preview), false);
-  assert.equal(editor.applyScenarioReplace(prepared.preview), false);
-  assert.equal(editor.getSnapshot().error?.kind, 'previewChanged');
-
-  // Fresh preview applies cleanly to draft only (zero writes) and leaves '*', builtin 'deep', and custom untouched.
-  const fresh = await editor.prepareScenarioReplace(
-    async () => ({ engineering: { primary: newPrimary } }),
-    () => ['low', 'high'],
-  );
-  assert.equal(fresh.status, 'ready');
-  if (fresh.status !== 'ready') throw new Error('expected ready preview');
-  assert.equal(editor.applyScenarioReplace(fresh.preview), true);
-  assert.equal(form.writes.length, 0, 'applying preview must not auto-save');
-  const routes = editor.getSnapshot().draft!.scenarioRoutes!;
-  assert.deepEqual(routes.engineering, { primary: newPrimary });
-  assert.deepEqual(routes['*'], { primary: oldPrimary });
-  assert.deepEqual(routes.deep, { primary: oldPrimary });
-
-  // Stale async fill / preview rejected after discard or superseded call!
-  const gate1 = Promise.withResolvers<Record<string, { primary: typeof newPrimary }>>();
-  const gate2 = Promise.withResolvers<Record<string, { primary: typeof fallback }>>();
-  const fill1 = editor.fillScenarioRoutesDetailed(() => gate1.promise);
-  const fill2 = editor.fillScenarioRoutesDetailed(() => gate2.promise);
-  gate2.resolve({ 'frontend-visual': { primary: fallback } });
-  gate1.resolve({ 'frontend-visual': { primary: newPrimary } });
-  assert.equal((await fill2).status, 'filled');
-  assert.equal((await fill1).status, 'stale');
-  assert.deepEqual(editor.getSnapshot().draft!.scenarioRoutes!['frontend-visual'], { primary: fallback });
-
-  // Discard during pending load rejects async result as stale.
-  const gate3 = Promise.withResolvers<Record<string, { primary: typeof newPrimary }>>();
-  const pendingPreview = editor.prepareScenarioReplace(() => gate3.promise);
-  editor.discard();
-  gate3.resolve({ 'scout-quick': { primary: newPrimary } });
-  assert.equal((await pendingPreview).status, 'stale');
-  editor.dispose();
-});
-
 describe('shared routing draft boundaries', () => {
-  const primary = { channel: 'local', agent: 'codex', model: 'gpt-5-mini' } as const;
-  const load = async () => ({ engineering: { primary } });
-  const preview = async (editor: RoutingEditor, current?: () => boolean) => {
-    const result = await editor.prepareScenarioReplace(load, undefined, current);
-    assert.equal(result.status, 'ready');
-    return result.preview;
-  };
-
   it('keeps unset defaults absent and labels partial and invalid edits in their actual section', async () => {
     const form = new FakeForm({});
     const editor = new RoutingEditor(form);
@@ -524,83 +396,13 @@ describe('shared routing draft boundaries', () => {
     reopened.dispose();
   });
 
-  it('invalidates both discovery modes on changed settings, including undo, read-only or changed data sources', async () => {
-    for (const change of ['*', 'backend-data', 'profile', 'participation', 'source', 'readOnly', 'external', 'discard']) {
-      for (const mode of ['fill', 'replace']) {
-        const form = new FakeForm();
-        const editor = new RoutingEditor(form);
-        let valid = true;
-        const pending = mode === 'fill'
-          ? editor.fillScenarioRoutesDetailed(load, undefined, () => valid)
-          : editor.prepareScenarioReplace(load, undefined, () => valid);
-        const draft = editor.getSnapshot().draft!;
-        switch (change) {
-          case 'readOnly': form.state = { ...form.state, writable: false }; break;
-          case 'source': valid = false; break;
-          case 'external': form.push(v3()); break;
-          case 'discard': editor.discard(); break;
-          case 'profile': editor.edit({ ...draft, effortProfile: { preset: 'fast' } }); break;
-          case 'participation': editor.edit({ ...draft, localAgents: { ...createDefaultLocalAgentsConfig(), agents: { codex: { enabled: true, autoParticipate: false }, agy: { enabled: true } } } }); break;
-          default:
-            editor.setScenarioRule(change, { effort: 'high' });
-            editor.setScenarioRule(change, {});
-        }
-        assert.equal((await pending).status, 'stale', mode + ' / ' + change);
-        assert.equal(editor.getSnapshot().draft!.scenarioRoutes, undefined);
-        assert.deepEqual(form.writes, []);
-        editor.dispose();
-      }
-    }
-  });
-
-  it('only applies the latest preview to the same client and consumes it exactly once', async () => {
-    const form = new FakeForm();
-    const editor = new RoutingEditor(form);
-    const other = new RoutingEditor(new FakeForm());
-    const older = await preview(editor);
-    const latest = await preview(editor);
-    assert.equal(other.applyScenarioReplace(latest), false);
-    assert.equal(editor.applyScenarioReplace(older), false);
-    editor.cancelScenarioReplace(older);
-    assert.equal(editor.isScenarioReplacePreviewValid(latest), true);
-    editor.cancelScenarioReplace(latest);
-    assert.equal(editor.applyScenarioReplace(latest), false);
-    let valid = true;
-    const revoked = await preview(editor, () => valid);
-    valid = false;
-    assert.equal(editor.applyScenarioReplace(revoked), false);
-    for (const id of ['*', 'backend-data', 'engineering']) {
-      const open = await preview(editor);
-      editor.setScenarioRule(id, { effort: 'low' });
-      editor.setScenarioRule(id, {});
-      assert.equal(editor.applyScenarioReplace(open), false, id);
-    }
-    const beforeExternal = await preview(editor);
-    form.push({ routing: { ...createDefaultRoutingConfig(), historyLimit: 91 } }, 1);
-    assert.equal(editor.applyScenarioReplace(beforeExternal), false);
-    editHistory(editor);
-    const beforeSave = await preview(editor);
-    assert.equal(await editor.save(), true);
-    assert.equal(editor.applyScenarioReplace(beforeSave), false);
-    const fresh = await preview(editor);
-    assert.equal(editor.applyScenarioReplace(fresh), true);
-    assert.equal(editor.applyScenarioReplace(fresh), false);
-    assert.deepEqual(editor.getSnapshot().draft?.scenarioRoutes, { engineering: { primary } });
-    assert.equal(form.writes.length, 1);
-    assert.equal(other.getSnapshot().draft?.scenarioRoutes, undefined);
-    editor.dispose();
-    other.dispose();
-  });
-
-  it('cancels a pending fill when the last surface unmounts without losing its draft or leaking a subscriber', async () => {
+  it('retains draft across unmount without leaking a subscriber', async () => {
     const form = new FakeForm();
     const editor = new RoutingEditor(form, { suspendWhenUnmounted: true });
     const release = editor.retain();
     editHistory(editor);
-    const pending = editor.fillScenarioRoutesDetailed(load);
     release();
     const remount = editor.retain();
-    assert.equal((await pending).status, 'stale');
     assert.equal(editor.getSnapshot().draft!.historyLimit, '42');
     assert.equal(editor.getSnapshot().draft!.scenarioRoutes, undefined);
     form.delay = true;
@@ -724,7 +526,6 @@ describe('local-only profile migration', () => {
     assert.deepEqual(scenarioRule(draft.scenarioRoutes,'deep'), {needsLocalTarget:true, effort:'low'});
     assert.deepEqual(scenarioRule(draft.scenarioRoutes,'code-review'), {needsLocalTarget:true});
     assert.equal(Object.hasOwn(draft.localAgents!, 'priority'), false);
-    assert.equal(await editor.fillScenarioRoutes(async()=>({'code-review': {primary:local}})), 'empty');
     editor.editBehavior({guidance:false});
     assert.ok(await editor.save());
     assert.deepEqual(form.state.value!.routing!.scenarioRoutes, draft.scenarioRoutes);

@@ -70,7 +70,7 @@ export interface PendingMcpCall {
 export type RunItem =
   | { kind: 'update'; update: SessionUpdatePayload }
   | { kind: 'mcp-call'; call: PendingMcpCall }
-  | { kind: 'done'; stopReason: string; reason: FinishReason; usage?: AcpUsage | undefined }
+  | { kind: 'done'; stopReason: string; reason: FinishReason; usage?: AcpUsage | undefined; traceId?: string | undefined }
   | { kind: 'error'; error: Error; noAccountFailover?: boolean }
 
 export function normalizeLocations(raw: unknown, maxItems = 32): NormalizedLocation[] | undefined {
@@ -681,13 +681,13 @@ export class AcpRunRecording {
     return idx
   }
 
-  finish(stopReason: string, usage?: AcpUsage, reason = this.finishReason(stopReason)): void {
+  finish(stopReason: string, usage?: AcpUsage, reason = this.finishReason(stopReason), traceId?: string): void {
     if (this.settled) return
     this.settled = true
     this.diagnostics.onToolPermission = undefined
     this.unobservedGrants.clear()
     this.failAllPendingMcpCalls(new Error('ACP turn finished before delegated MCP call resolved'))
-    this.items.push({ kind: 'done', stopReason, usage, reason })
+    this.items.push({ kind: 'done', stopReason, usage, reason, ...(traceId ? { traceId } : {}) })
     this.wakeAll()
   }
 

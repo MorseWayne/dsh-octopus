@@ -4,7 +4,7 @@ import { LocalTurnFailure, hasPostDenialAnswer, permissionWasDenied } from '../.
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
 import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
 import { agyPromptInput } from '../../../acp/protocol.ts'
-import { cancelled, codexStoreInUse, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
+import { cancelled, codexStoreInUse, canFinishConfinedTurn, policyKey, processPolicyKey, resumePolicyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -58,7 +58,6 @@ import {
   type McpBridgeSnapshot,
   type McpToolCatalogSnapshot,
   type PluginConfig,
-  type ReviewProviderOption,
   type SessionSummary,
   type StatusSnapshot,
   type UsageTotals,
@@ -836,7 +835,6 @@ export class AcpSessionPool extends EventEmitter {
       accounts,
       preferredAccountId,
       models: this.publicModels(menu).filter(m => !m.variantOf),
-      ...(this.deps.listReviewProviders ? { reviewProviders: this.deps.listReviewProviders() } : {}),
       ...(this.deps.getEnvironmentSnapshot ? { environment: this.deps.getEnvironmentSnapshot() } : {}),
       ...(this.deps.getActiveLoginSnapshot ? { activeLogin: this.deps.getActiveLoginSnapshot() } : {}),
       config: {
@@ -844,9 +842,6 @@ export class AcpSessionPool extends EventEmitter {
         workspaceRoot: cfg.workspaceRoot,
         defaultModel: cfg.defaultModel,
         defaultEffort: cfg.defaultEffort,
-        autoReviewProvider: cfg.autoReviewProvider,
-        autoReviewModel: cfg.autoReviewModel,
-        autoReviewEffort: cfg.autoReviewEffort,
         mcpBridge: cfg.mcpBridge,
         mcpExposeOverlappingTools: cfg.mcpExposeOverlappingTools,
         ...(cfg.mcpToolPolicy ? { mcpToolPolicy: cfg.mcpToolPolicy } : {}),
@@ -877,7 +872,7 @@ export class AcpSessionPool extends EventEmitter {
     const session = this.sessions.get(key)
     if (!session?.hasMcpServers || session.routingModel !== model || this.opening.has(key)) return false
     try {
-      if (this.policies.get(key) !== policyKey(this.policy(key))) return false
+      if (this.policies.get(key) !== processPolicyKey(this.policy(key))) return false
     } catch { return false }
     const route = session.modelRoutes.get(model)
     return session.currentModel === (route?.value ?? model) &&
@@ -885,17 +880,23 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   policyChanged(key: string): void {
-    this.deps.sessionIndex?.delete(key)
+    let current: SessionPolicy | undefined
+    try {
+      current = this.policy(key)
+    } catch { /* Unknown authority requires closing the existing sandbox. */ }
+    const persisted = this.deps.sessionIndex?.get(key)
+    if (!current || (persisted && persisted.policyFingerprint !== resumePolicyKey(current) && persisted.policyFingerprint !== processPolicyKey(current))) {
+      this.deps.sessionIndex?.delete(key)
+    }
     const turn = this.active.get(key)
-    if (turn) {
-      try {
-        const current = this.policy(key)
-        if (this.policies.get(key) === policyKey(current)) return
-        if (!this.sessions.get(key)?.hasMcpServers && canFinishConfinedTurn(turn.launchPolicy, current)) {
-          turn.retire = true
-          return
-        }
-      } catch { /* Unknown authority requires closing the existing sandbox. */ }
+    if (turn && current) {
+      if (this.policies.get(key) === processPolicyKey(current)) return
+      if (!this.sessions.get(key)?.hasMcpServers && canFinishConfinedTurn(turn.launchPolicy, current)) {
+        turn.retire = true
+        return
+      }
+    } else if (current && this.policies.get(key) === processPolicyKey(current)) {
+      return
     }
     this.invalidate(key, new SessionPolicyChangedError())
   }
@@ -996,7 +997,7 @@ export class AcpSessionPool extends EventEmitter {
 
   activeSignal(key: string): AbortSignal | undefined {
     const signal = this.active.get(key)?.controller.signal
-    if (!signal || signal.aborted || this.policies.get(key) !== policyKey(this.policy(key))) return undefined
+    if (!signal || signal.aborted || this.policies.get(key) !== processPolicyKey(this.policy(key))) return undefined
     return signal
   }
 
@@ -1013,7 +1014,7 @@ export class AcpSessionPool extends EventEmitter {
     const launchPolicy = this.policy(key)
     this.assertAccountEnabled(session.accountId)
     if (launchPolicy.coordinator && session.currentMode !== 'default') throw new Error('AGY coordinator requires confirmed default mode')
-    if (this.sessions.get(key) !== session || this.active.has(key) || this.opening.has(key) || this.policies.get(key) !== policyKey(launchPolicy)) {
+    if (this.sessions.get(key) !== session || this.active.has(key) || this.opening.has(key) || this.policies.get(key) !== processPolicyKey(launchPolicy)) {
       throw new Error('ACP session policy changed or session is busy; retry the turn')
     }
     if (selection) {
@@ -1250,7 +1251,8 @@ export class AcpSessionPool extends EventEmitter {
     else if (previous) throw new Error('ACP session already has an active turn')
     const policy = this.policy(key)
     if (cwd !== policy.workspaceRoot) throw new Error('DSH workspace changed during startup')
-    const fingerprint = policyKey(policy)
+    const fingerprint = processPolicyKey(policy)
+    const resumeFingerprint = resumePolicyKey(policy)
     const effort = options?.effort
     exclude = this.excludeSignedOut(exclude)
     const effectiveExclude = this.excludeUnsupportedAccounts(model, exclude, effort)
@@ -1293,7 +1295,7 @@ export class AcpSessionPool extends EventEmitter {
     ) {
       this.accountEnvFor(existing)
       if (!this.owns(existing)) throw new Error('Account session was evicted; retry')
-      if (policyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
+      if (processPolicyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
       if (!options?.checkReplacementModel) existing.routingModel = model || existing.currentModel
       existing.lastActiveAt = Date.now()
       this.deps.sessionIndex?.updateMeta(key, { touch: true })
@@ -1320,7 +1322,7 @@ export class AcpSessionPool extends EventEmitter {
       // Keep a scheduler-confirmed live session unless its selector itself needs a fresh handshake.
       if (preserve && lease.accountId === existing.accountId && !refreshLive) {
         if (!this.owns(existing)) throw new Error('Account session was evicted; retry')
-        if (policyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
+        if (processPolicyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
         return { client: current, session: existing, created: false }
       }
 
@@ -1328,15 +1330,16 @@ export class AcpSessionPool extends EventEmitter {
         const turn = this.active.get(key)
         if (!turn || this.clients.get(key) !== client || req.sessionId !== this.sessions.get(key)?.acpSessionId) return cancelled()
         const { signal } = turn.controller
+        const { launchPolicy } = turn
         const live = this.policy(key)
-        if (signal.aborted || (fingerprint !== policyKey(live) && !(turn.retire && canFinishConfinedTurn(policy, live)))) return cancelled()
+        if (signal.aborted || (fingerprint !== processPolicyKey(live) && !(turn.retire && canFinishConfinedTurn(launchPolicy, live)))) return cancelled()
         const permissions = turn.permissions
         const id = req.toolCall.toolCallId
         permissions.requests++
         permissions.pending.add(id)
         try {
           const hasReverseMcpBridge = Boolean(this.sessions.get(key)?.hasMcpServers)
-          const result = await this.deps.onPermission?.(req, key, signal, policy, { hasReverseMcpBridge }) ?? cancelled()
+          const result = await this.deps.onPermission?.(req, key, signal, launchPolicy, { hasReverseMcpBridge }) ?? cancelled()
           if (signal.aborted) return cancelled()
           const { outcome } = result
           if (outcome.outcome === 'selected' && req.options.some(o =>
@@ -1405,7 +1408,7 @@ export class AcpSessionPool extends EventEmitter {
             throw new Error('AGY coordinator requires confirmed default mode')
           selected = await this.selectAdvertisedModel(client, sessionResult, lease.accountId, model, undefined, effort)
           opening.signal.throwIfAborted()
-          if (policyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
+          if (processPolicyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
         } catch (err) {
           if (!opening.signal.aborted) await this.finishHelperSession(client, launched.initResult, sessionResult.sessionId)
           throw err
@@ -1443,7 +1446,9 @@ export class AcpSessionPool extends EventEmitter {
         persistedCompactionMatches &&
         matchesBindingAccount(persisted, lease.accountId, accountSource) &&
         persisted.cwd === cwd &&
-        persisted.policyFingerprint === fingerprint,
+        (persisted.policyFingerprint === resumeFingerprint ||
+          persisted.policyFingerprint === fingerprint ||
+          persisted.policyFingerprint === policyKey(policy)),
       )
 
       let resumedFromDisk = false
@@ -1529,7 +1534,7 @@ export class AcpSessionPool extends EventEmitter {
           throw err
         }
       }
-      if (policyKey(this.policy(key)) !== fingerprint) throw new Error('DSH session policy changed during startup')
+      if (processPolicyKey(this.policy(key)) !== fingerprint) throw new Error('DSH session policy changed during startup')
       const selectedOptions = selected?.configOptions
       const { routes: modelRoutes, models } = this.captureCatalogFromSession(sessionResult, {
         accountId: lease.accountId, initResult: launched.initResult, image: launched.initResult.agentCapabilities?.promptCapabilities?.image === true,
@@ -1599,7 +1604,7 @@ export class AcpSessionPool extends EventEmitter {
         accountId: session.accountId,
         accountSource,
         cwd: session.cwd,
-        policyFingerprint: fingerprint,
+        policyFingerprint: resumeFingerprint,
         appliedSystemHash: session.appliedSystemHash,
         appliedSystemBlockHashes: session.appliedSystemBlockHashes,
         appliedSystemSectionHashes: session.appliedSystemSectionHashes,
@@ -1741,17 +1746,6 @@ export class AcpSessionPool extends EventEmitter {
       targets.delete(controller)
       if (!targets.size && this.auxiliaryTargets.get(key) === targets) this.auxiliaryTargets.delete(key)
     }
-  }
-
-  /** Selects an available fast Flash-family model for internal auto-review when none is explicitly configured. */
-  preferredFastReviewModel(fallbackModel?: string): string | undefined {
-    const models = this.getStatus().models
-    for (const entry of models) {
-      if (entry.variantOf) continue
-      if (classifyModelFamily(entry.value) !== 'gemini-flash') continue
-      if (this.callAccountFor(entry.value)) return entry.value
-    }
-    return fallbackModel
   }
 
   private disposeWarmAuxiliary(accountId?: string, reason?: Error): void {

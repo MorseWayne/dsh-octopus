@@ -623,3 +623,162 @@ test('main and delegated AGY prompts distinguish quoted warnings from fresh quot
   assert.ok(health.families.claude!.cooldownUntil! >= before + 3 * 3600_000);
   assert.equal(prompts.mock.callCount(), 4);
 });
+
+test('NativeAutoReviewer binds official AuxiliaryModel auto-review slot without conflict and dispatches via prepareCall(config, signal, configure)', async t => {
+  const { AuxiliaryModel } = await import('@deepseek-ai/dsh-auxiliary-model');
+  const { createNativeAutoReviewer, AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR } = await import('../src/adapter/engines/agy/runtime/native-auto-review.ts');
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  h.fibers.push(await h.ctx.plugin(AuxiliaryModel).await());
+  // Binding the same official descriptor twice (e.g. alongside @deepseek-ai/dsh-experimental-auto-review) must not conflict.
+  const hostSlot = AuxiliaryModel.bindSlot(h.ctx, AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR, 'builtin');
+  const octoSlot = AuxiliaryModel.bindSlot(h.ctx, AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR, 'builtin');
+  assert.ok(hostSlot && octoSlot);
+
+  const preparedCalls: Array<{ config: unknown; isSignal: boolean; hasConfigure: boolean }> = [];
+  const review = createNativeAutoReviewer({
+    slot: octoSlot,
+    prepareCall: async (config, signal, configure) => {
+      preparedCalls.push({ config, isSignal: signal instanceof AbortSignal, hasConfigure: typeof configure === 'function' });
+      return {
+        config,
+        stream: async function* () {
+          yield { type: 'text-delta', text: '{"risk":"low","decision":"allow"}' };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      } as never;
+    },
+  });
+  const policy = { sessionId: 's1', workspaceRoot: h.directory, mode: 'workspace-write' as const, approval: 'ask' as const, preset: 'auto' as const };
+  const agent = { session: { id: 's1', requestHeader: () => ({ config: { provider: 'offline', model: 'fast' } }) } };
+  const decision = await review(
+    agent,
+    { sessionId: 'acp-1', toolCall: { toolCallId: 'c1', title: 'read', kind: 'read', rawInput: { Path: join(h.directory, 'a.txt') } }, options: [] } as never,
+    policy,
+    new AbortController().signal,
+  );
+  assert.equal(decision.decision, 'allow');
+  assert.equal(decision.risk, 'low');
+  assert.equal(preparedCalls.length, 1);
+  assert.equal(preparedCalls[0]!.isSignal, true);
+  assert.equal(preparedCalls[0]!.hasConfigure, true);
+  assert.equal((preparedCalls[0]!.config as { provider?: string; model?: string; temperature?: number }).provider, 'offline');
+  assert.equal((preparedCalls[0]!.config as { model?: string }).model, 'fast');
+  assert.equal((preparedCalls[0]!.config as { temperature?: number }).temperature, 0);
+});
+
+test('AcpAdapter preserves genuine upstream traceId on finish/failure, omits fabricated traceId, and does not silently switch auxiliary models', async () => {
+  const { AcpAdapter } = await import('../src/adapter/engines/agy/provider/adapter.ts');
+  const { AcpRunStore } = await import('../src/adapter/engines/agy/provider/run-store.ts');
+  const { resolveConfig } = await import('../src/core/agy-config.ts');
+  const { resolveEffectiveMcpToolPolicy } = await import('../src/core/agy-mcp-tool-policy.ts');
+
+  const auxModels: string[] = [];
+  const fakePool = {
+    getStatus: () => ({ models: [{ value: 'gemini-pro', name: 'Gemini Pro', efforts: ['high'] }] }),
+    runAuxiliaryPrompt: async (opts: { model: string; onUpdate?: (u: unknown) => void }) => {
+      auxModels.push(opts.model);
+      opts.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'aux ok' } });
+      return { stopReason: 'end_turn', traceId: 'trace-aux-1' };
+    },
+  };
+  const runs = new AcpRunStore();
+  const adapter = new AcpAdapter({
+    getConfig: () => resolveConfig({ enabled: true }),
+    getMcpPolicy: () => resolveEffectiveMcpToolPolicy(),
+    prepareMcpDeclarations: () => {},
+    pool: fakePool as never,
+    runs,
+  });
+
+  // streamAuxiliary honors the exact requested model and forwards upstream traceId.
+  const auxChunks = await Array.fromAsync(adapter.stream({
+    provider, model: 'gemini-pro', purpose: 'auto-review',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Classify' }] }],
+    signal: new AbortController().signal,
+  }));
+  assert.deepEqual(auxModels, ['gemini-pro']);
+  const auxFinish = auxChunks.find(c => c.type === 'finish');
+  assert.ok(auxFinish && auxFinish.type === 'finish' && auxFinish.reason.kind === 'stop');
+  assert.equal(auxFinish.traceId, 'trace-aux-1');
+
+  // When upstream does not return a traceId, finish.traceId is omitted (never fabricated).
+  fakePool.runAuxiliaryPrompt = async (opts: { model: string; onUpdate?: (u: unknown) => void }) => {
+    auxModels.push(opts.model);
+    opts.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'no trace' } });
+    return { stopReason: 'end_turn' } as never;
+  };
+  const noTraceChunks = await Array.fromAsync(adapter.stream({
+    provider, model: 'gemini-pro', purpose: 'auto-review',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Classify' }] }],
+    signal: new AbortController().signal,
+  }));
+  const noTraceFinish = noTraceChunks.find(c => c.type === 'finish');
+  assert.ok(noTraceFinish && noTraceFinish.type === 'finish' && !('traceId' in noTraceFinish));
+
+  // On AcpRpcError carrying upstream traceId, LlmFailure receives the exact traceId.
+  fakePool.runAuxiliaryPrompt = async () => {
+    throw new AcpRpcError(-32000, 'upstream failed', { traceId: 'trace-err-9' });
+  };
+  const errChunks = await Array.fromAsync(adapter.stream({
+    provider, model: 'gemini-pro', purpose: 'auto-review',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Classify' }] }],
+    signal: new AbortController().signal,
+  }));
+  const errFinish = errChunks.find(c => c.type === 'finish');
+  assert.ok(errFinish && errFinish.type === 'finish' && errFinish.reason.kind === 'error');
+  assert.equal(errFinish.reason.failure?.traceId, 'trace-err-9');
+});
+
+test('embedded AGY adapter reports live imageInput per account and aggregated model capabilities without static atlas', async () => {
+  const engine = {
+    active: true, getConfig: () => ({ enabled: true }), resolveBin: () => peer,
+    accounts: { getAccountStates: () => [{ id: 'vision' }, { id: 'text-only' }] },
+    pool: {
+      getStatus: () => ({ models: [{ value: 'custom-model', name: 'Custom', efforts: ['high'] }] }),
+      getAccountHealthSnapshots: () => [
+        { id: 'vision', label: 'vision', authStatus: 'logged_in', enabled: true, families: {} },
+        { id: 'text-only', label: 'text-only', authStatus: 'logged_in', enabled: true, families: {} },
+      ],
+      refreshAccountQuota: async () => {},
+      refreshModels: async () => {},
+      getAccountCatalogSnapshot: (id: string) => ({
+        models: ['custom-model'], complete: true, unsupportedModels: [], modelEfforts: {},
+        image: id === 'vision',
+      }),
+    },
+  };
+  const status = await createEmbeddedAgyAdapter(engine as unknown as AgyAcpEngine).probe({ enabled: true });
+  assert.equal(status.models[0]?.imageInput, true);
+  assert.equal(status.accounts?.find(a => a.accountId === 'vision')?.modelCapabilities?.['custom-model']?.imageInput, true);
+  assert.equal(status.accounts?.find(a => a.accountId === 'text-only')?.modelCapabilities?.['custom-model']?.imageInput, false);
+});
+
+test('read-only AGY delegation allows cwd within additionalWritableRoots and rejects outside paths', async t => {
+  const { h, engine, root, cwd } = await readOnlyHarness(t);
+  assert.ok(engine.active && engine.delegation);
+  const extraDir = await h.tempDir('dsh-octopus-extra-dir-');
+  const outsideDir = await h.tempDir('dsh-octopus-outside-dir-');
+  const origPolicy = engine.pool.policy.bind(engine.pool);
+  engine.pool.policy = key => {
+    const base = origPolicy(key);
+    if (key === root.session.id) return { ...base, additionalWritableRoots: [extraDir] };
+    return { ...base, workspaceRoot: extraDir, additionalWritableRoots: [] };
+  };
+
+  const allowed = await engine.delegation.runReadOnly({
+    parent: root, accountId: 'acct-a', model: 'claude-opus', cwd: extraDir,
+    prompt: 'Inspect extra dir', signal: new AbortController().signal,
+  });
+  assert.equal(allowed.cwd, extraDir);
+  assert.equal(allowed.text, 'acct-a/claude-opus/child');
+
+  await assert.rejects(
+    engine.delegation.runReadOnly({
+      parent: root, accountId: 'acct-a', model: 'claude-opus', cwd: outsideDir,
+      prompt: 'Inspect outside dir', signal: new AbortController().signal,
+    }),
+    /must stay within the parent workspace/,
+  );
+  assert.ok(cwd);
+});

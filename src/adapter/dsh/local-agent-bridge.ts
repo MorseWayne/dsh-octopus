@@ -600,12 +600,18 @@ function schemaCost(tool: BridgeToolSchema) { return Buffer.byteLength(JSON.stri
  * the settings catalog's unscoped fallback for either. */
 function bridgeDefinitions(ctx: Context, agent?: Agent, step?: ToolStep): readonly ToolDefinition[] {
   const svc = ctx.tools as unknown as {
-    selectRoot?(scope: Agent): { getAllUnderlying?(s: Agent): readonly ToolDefinition[] } | undefined;
+    selectRoot?(scope: Agent): unknown;
   };
   const root = agent && svc.selectRoot?.(agent);
   if (agent && root instanceof CoordinatorRegistry) return root.workerTools(agent, step);
+  const dynamicRoot = root as {
+    getAllUnderlying?(s: Agent): readonly ToolDefinition[];
+    bindings?(scope?: Agent, toolStep?: ToolStep): readonly ToolDefinition[];
+  } | undefined;
   // Standard lazy roots have separate bindings outside the model's direct declarations.
-  if (agent && root?.getAllUnderlying) return root.getAllUnderlying(agent);
+  if (agent && typeof dynamicRoot?.getAllUnderlying === 'function') return dynamicRoot.getAllUnderlying(agent);
+  // PTC roots expose only `run_code` via getAll(), while underlying tools live in bindings().
+  if (agent && typeof dynamicRoot?.bindings === 'function') return dynamicRoot.bindings(agent, step);
   const defs = ctx.tools.getAll(agent);
   return step ? defs.filter(def => step.agent === agent && step.declares(def)) : defs;
 }
@@ -691,14 +697,20 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
           continue;
         }
         const toolsSvc = ctx.tools as unknown as {
+          getRegistration?(n: string, s: unknown): ToolDefinition | undefined;
           selectRoot?(scope: unknown): { getUnderlying?(n: string, s: unknown): ToolDefinition | undefined } | undefined;
           get?(n: string, s: unknown): ToolDefinition | undefined;
           getAll(s: unknown): readonly ToolDefinition[];
         };
-        const root = agent ? toolsSvc.selectRoot?.(agent) : undefined;
-        const live = typeof root?.getUnderlying === 'function'
-          ? root.getUnderlying(name, agent)
-          : toolsSvc.get ? toolsSvc.get(name, agent) : toolsSvc.getAll(agent).find(def => def.name === name);
+        let live: ToolDefinition | undefined;
+        if (typeof toolsSvc.getRegistration === 'function') {
+          live = toolsSvc.getRegistration(name, agent);
+        } else {
+          const root = agent ? toolsSvc.selectRoot?.(agent) : undefined;
+          live = typeof root?.getUnderlying === 'function'
+            ? root.getUnderlying(name, agent)
+            : toolsSvc.get ? toolsSvc.get(name, agent) : toolsSvc.getAll(agent).find(def => def.name === name);
+        }
         if (live !== original) withdraw(name);
       }
     } catch { dispose(); } // A lost scope, invalid policy or ambiguous lookup cannot confer permission.

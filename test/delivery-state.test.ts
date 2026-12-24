@@ -82,3 +82,65 @@ test('test counts must be structured, nonnegative and consistent with the worker
   assert.equal(report({passed:9,failed:1,skipped:0}).delivery,'invalid_report');
   assert.deepEqual(report({passed:4,failed:0,skipped:1}).reportedTests,{passed:4,failed:0,skipped:1});
 });
+
+test('deliveryProjection v2 re-anchors open groups once after compaction replacement without re-emitting merged history or pruning noise', () => {
+  assert.equal(deliveryProjection.stateVersion, 2);
+  const openRun = makeRun({ runId: 'open-1', deliveryGroup: 'Auth', turns: 2, worktree: makeWorktree(), phase: 'completed' });
+  const oid = 'a'.repeat(40);
+  const head = 'b'.repeat(40);
+  const tree = 'c'.repeat(40);
+  const mergedRun = makeRun({
+    runId: 'merged-1', sessionId: 's1', deliveryGroup: 'Done', turns: 1, phase: 'completed',
+    worktree: makeWorktree({
+      status: 'merged',
+      mergeCommit: oid,
+      agentMerge: {
+        status: 'merged', turn: 1, stage: 'complete', verified: true, outcome: 'newly_merged',
+        batchId: 'b1', commit: oid, plannedCommit: oid,
+        checkoutSync: { head, commit: oid, targetRef: 'refs/heads/main' },
+        manual: {
+          runId: 'merged-1', sessionId: 's1', turn: 1, repoId: 'repo-1', targetRef: 'refs/heads/main',
+          strategy: 'squash', memberCount: 1,
+          delivery: { group: 'Done', tree, fileCount: 1, checks: [] },
+        },
+      },
+    }),
+  });
+  const rows = [openRun, mergedRun];
+  const initial = deliveryProjection.init({} as never, 0 as never);
+  assert.equal(initial.compactions, 0);
+  const firstNotice = deliveryNotice(rows, initial.seen, initial.compactions)!;
+  assert.ok(firstNotice);
+  assert.match((firstNotice.content[0] as { text: string }).text, /Auth/);
+  assert.match((firstNotice.content[0] as { text: string }).text, /Done/);
+
+  const fold = (s: typeof initial, event: Record<string, unknown>) => deliveryProjection.apply(s, event as never);
+  const afterClaim = fold(initial, { type: 'user/message', data: firstNotice, seq: 1 });
+  const afterConfirm = fold(afterClaim, { type: 'assistant/message', data: {}, seq: 2 });
+  assert.equal(deliveryNotice(rows, afterConfirm.seen, afterConfirm.compactions), undefined);
+
+  // Single-node tool-result pruner replacement must NOT increment compactions.
+  const afterPrune = fold(afterConfirm, {
+    type: 'tool/result', data: { callId: 'c1', result: { isError: false, value: 'trimmed' } }, seq: 3,
+    surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 },
+  });
+  assert.equal(afterPrune.compactions, 0);
+  assert.equal(deliveryNotice(rows, afterPrune.seen, afterPrune.compactions), undefined);
+
+  // Compaction checkpoint replacement increments compactions and clears proposed.
+  const afterCompact = fold(afterPrune, {
+    type: 'user/message', data: { source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'summary' }] }, seq: 4,
+    surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 },
+  });
+  assert.equal(afterCompact.compactions, 1);
+  assert.deepEqual(afterCompact.proposed, {});
+  const reanchored = deliveryNotice(rows, afterCompact.seen, afterCompact.compactions)!;
+  assert.ok(reanchored);
+  const reanchoredText = (reanchored.content[0] as { text: string }).text;
+  assert.match(reanchoredText, /Auth/, 'open unmerged group re-anchors after compaction');
+  assert.doesNotMatch(reanchoredText, /Done/, 'already-merged history is not re-emitted after compaction');
+
+  // Once acknowledged at compaction=1, it is not repeated again.
+  const acked = fold(fold(afterCompact, { type: 'user/message', data: reanchored, seq: 5 }), { type: 'assistant/message', data: {}, seq: 6 });
+  assert.equal(deliveryNotice(rows, acked.seen, acked.compactions), undefined);
+});

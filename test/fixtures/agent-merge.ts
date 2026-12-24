@@ -38,9 +38,21 @@ export function fixture(t: TestContext) {
   const local = cfg.localAgents = createDefaultLocalAgentsConfig();
 
   const notices: { source: { kind: string }; content: unknown }[] = [];
-  const owner = { id: 'owner', options: {}, session: { id: 'owner', header: { id: 'owner', createdAt: 1 } }, status: 'idle', whenIdle: async () => {}, followup(message: never) { notices.push(message); } };
+  let wakes = 0;
+  const owner = {
+    id: 'owner', options: {}, session: { id: 'owner', header: { id: 'owner', createdAt: 1 } },
+    status: 'idle' as 'idle' | 'running',
+    whenIdle: async () => {},
+    followup(message: never) { notices.push(message); },
+    inject(message: never) { notices.push(message); },
+    wake() { wakes++; },
+  };
   let calls = 0;
-  const mock = { additionalWritableRoots: [] as string[], ownerOpen: true, authorized: true, writable: true };
+  const mock = {
+    additionalWritableRoots: [] as string[],
+    environments: new Map<string, { resources?: ReadonlyArray<{ kind?: string; path?: string }> }>(),
+    ownerOpen: true, authorized: true, writable: true,
+  };
   const sessionData = {
     async open(id: string, options: { mode: string; signal: AbortSignal }) {
       assert.equal(options.mode, 'read');
@@ -51,7 +63,9 @@ export function fixture(t: TestContext) {
     },
   };
   const ctx = { agents: { get: (id: string) => id === owner.id && mock.ownerOpen ? owner : undefined },
-    get: (key: string) => key === 'sessionData' ? sessionData : key === 'sandboxPolicy' ? {
+    get: (key: string) => key === 'sessionData' ? sessionData
+      : key === 'workspaceRegistry' && mock.environments.size ? { environments: mock.environments }
+      : key === 'sandboxPolicy' ? {
       resolve: ({ session }: { session?: unknown }) => ({ mode: mock.writable ? 'workspace-write' : 'read-only',
         workspaceRoot: repo, additionalWritableRoots: session ? mock.additionalWritableRoots : [] }),
     } : undefined,
@@ -86,7 +100,7 @@ export function fixture(t: TestContext) {
     assert.equal(preview.ok, true, JSON.stringify(preview));
     return request({ action: 'commit', ...preview.plan }, host);
   }
-  return { owner, notices, sessionData, repo, stateDir, git, base, local, mock, tools, route, build, calls: () => calls,
+  return { owner, notices, wakes: () => wakes, sessionData, repo, stateDir, git, base, local, mock, tools, route, build, calls: () => calls,
     start, finish, request, preflight, publish };
 }
 

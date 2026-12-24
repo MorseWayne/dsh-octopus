@@ -28,7 +28,14 @@ function fixture() {
     } },
     uiWorkspace: { startSession(...args: unknown[]) { starts.push(args); } },
     workspaces: { list: { getSnapshot: () => ({ phase: 'ready', items: workspaces }) } },
-    inject(_keys: string[], bind: (child: unknown) => void) { bind(ctx); },
+    inject(keys: string[], bind: (child: unknown) => void) {
+      assert.ok(
+        JSON.stringify(keys) === JSON.stringify(['sessions', 'remote:agentPresets'])
+        || JSON.stringify(keys) === JSON.stringify(['uiWorkspace', 'workspaces']),
+        `Unexpected inject keys: ${JSON.stringify(keys)}`,
+      );
+      bind(ctx);
+    },
     on: () => () => {},
     effect(start: () => () => void) { stops.push(start()); },
   };

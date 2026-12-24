@@ -117,8 +117,98 @@ const SYSTEM_BRIDGE_GUIDANCE = [
 
 const SUBAGENT_BRIDGE_GUIDANCE = SUBAGENT_REPLACEMENT_GUIDANCE
 
-// Match only top-level ToolArgsMap members emitted by the DSH SDK renderer.
+const PTC_IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/u
+const PTC_TOOL_HEADING_RE = /^Available `run_code` tool `((?:\\`|[^`\n])+)`:$/gmu
+
+function scanBalancedType(source: string, start: number): { text: string; end: number } | null {
+  let paren = 0
+  let brace = 0
+  let bracket = 0
+  let angle = 0
+  let quote: string | null = null
+  for (let i = start; i < source.length; i++) {
+    const ch = source[i]!
+    const next = source[i + 1]
+    if (quote) {
+      if (ch === '\\') { i++; continue }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      const nl = source.indexOf('\n', i + 2)
+      if (nl === -1) break
+      i = nl
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      if (end === -1) return null
+      i = end + 1
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch
+      continue
+    }
+    if (ch === '=' && next === '>') {
+      i++
+      continue
+    }
+    if (ch === '(') paren++
+    else if (ch === ')') {
+      if (paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
+        return { text: source.slice(start, i).trim(), end: i }
+      }
+      if (paren > 0) paren--
+    } else if (ch === '{') brace++
+    else if (ch === '}') { if (brace > 0) brace-- }
+    else if (ch === '[') bracket++
+    else if (ch === ']') { if (bracket > 0) bracket-- }
+    else if (ch === '<') angle++
+    else if (ch === '>') { if (angle > 0) angle-- }
+  }
+  return null
+}
+
+function formatPtcMember(name: string, paramsType: string): string {
+  const key = PTC_IDENTIFIER_RE.test(name) ? name : JSON.stringify(name)
+  const lines = paramsType.split('\n')
+  if (lines.length <= 1) return `  ${key}: ${paramsType}`
+  return `  ${key}: ${lines[0]}\n${lines.slice(1).map(line => `  ${line}`).join('\n')}`
+}
+
+function parsePtcSectionToolArgs(text: string): Map<string, string> {
+  const matches = [...text.matchAll(PTC_TOOL_HEADING_RE)]
+  const types = new Map<string, string>()
+  for (let idx = 0; idx < matches.length; idx++) {
+    const current = matches[idx]!
+    const name = current[1]!.replaceAll('\\`', '`')
+    const sectionStart = current.index! + current[0].length
+    const sectionEnd = idx + 1 < matches.length ? matches[idx + 1]!.index! : text.length
+    const segment = text.slice(sectionStart, sectionEnd)
+    const binding = PTC_IDENTIFIER_RE.test(name) ? `tools.${name}` : `tools[${JSON.stringify(name)}]`
+    const fenceMarker = '```ts\n' + binding + ':'
+    const fenceIndex = segment.indexOf(fenceMarker)
+    if (fenceIndex === -1) continue
+    const bodyStart = fenceIndex + '```ts\n'.length
+    const fenceEnd = segment.indexOf('\n```', bodyStart)
+    const block = fenceEnd === -1 ? segment.slice(bodyStart) : segment.slice(bodyStart, fenceEnd)
+    const afterBinding = block.slice(binding.length + 1)
+    const argsPrefix = /^\s*\(\s*args\??:\s*/u.exec(afterBinding)
+    if (!argsPrefix) continue
+    const scanned = scanBalancedType(afterBinding, argsPrefix[0].length)
+    if (!scanned || !scanned.text) continue
+    if (!/^\s*=>\s*Promise</u.test(afterBinding.slice(scanned.end + 1))) continue
+    types.set(name, formatPtcMember(name, scanned.text))
+  }
+  return types
+}
+
+// Match per-tool `tools:sdk` sections emitted by DSH 0.4.x PTC renderer,
+// falling back to legacy top-level `interface ToolArgsMap` blocks.
 export function ptcToolArguments(text: string): Map<string, string> {
+  const modern = parsePtcSectionToolArgs(text)
+  if (modern.size > 0) return modern
   const body = /^interface ToolArgsMap \{\n([\s\S]*?)^\}$/mu.exec(text)?.[1] ?? ''
   const types = new Map<string, string>()
   for (const member of body.split(/\n(?=  [\w$"/])/u)) {

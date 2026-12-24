@@ -4,7 +4,7 @@ import { BUILTIN_IDS } from '../src/core/categories.ts';
 import { SCENARIO_GROUPS, resolveScenarioEffort, scenarioRule } from '../src/core/scenario-routing.ts';
 import { parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
 import { routingConfigToDraft, routingDraftToConfig } from '../src/ui/routing-editor.ts';
-import { createDefaultLocalAgentsConfig, parseCodexRateLimits, recommendScenarioRoutes, selectLocalAgentTarget,
+import { createDefaultLocalAgentsConfig, parseCodexRateLimits, selectLocalAgentTarget,
   type LocalAgentSelectionRequest, type LocalAgentStatus } from '../src/core/local-agents.ts';
 
 const levels = ['low','medium','high','xhigh','ultra'];
@@ -20,14 +20,25 @@ const both = [status('codex',['gpt-6.2-astra','gpt-6.2-sol','gpt-6-luna']),statu
 const pick = (category: string, request: Partial<LocalAgentSelectionRequest> = {}, statuses = both) =>
   selectLocalAgentTarget(localConfig,statuses,{category,scenario,...request});
 
-test('the seven groups partition all builtins and provide deterministic default owners',()=>{
+test('the seven groups partition all builtins and unconfigured scenarios fall back to live default models without hardcoded ranking',()=>{
   assert.equal(SCENARIO_GROUPS.length,7);
   assert.deepEqual(SCENARIO_GROUPS.flatMap(g=>g.categories).sort(),[...BUILTIN_IDS].sort());
-  for (const g of SCENARIO_GROUPS) for (const id of g.categories) {
-    assert.equal(pick(id).model,g.models[0],id);
-  }
-  assert.equal(pick('code-review').agent,'codex');
-  assert.equal(pick('ultrabrain').model,'gpt-6.2-astra');
+  const withDefault = [
+    status('codex',['gpt-6.2-astra','gpt-6.2-sol']),
+    { ...status('agy',['gemini-4-neon','gemini-4-hydrogen']),
+      models: [{ id: 'gemini-4-neon', label: 'gemini-4-neon', efforts: levels, imageInput: true },
+        { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen', efforts: levels, imageInput: true, isDefault: true }] },
+  ];
+  // Unconfigured scenarios prefer the live advertised isDefault model across participating executors (no hardcoded model ranking).
+  const fallbackPick = pick('ultrabrain', {}, withDefault);
+  assert.equal(fallbackPick.selectionMode, 'fallback-default');
+  assert.equal(fallbackPick.agent, 'agy');
+  assert.equal(fallbackPick.model, 'gemini-4-hydrogen');
+  // Explicit agent narrows fallback-default to that agent's default / advertised model.
+  const explicitAgent = pick('code-review', { agent: 'codex' }, withDefault);
+  assert.equal(explicitAgent.selectionMode, 'fallback-default');
+  assert.equal(explicitAgent.agent, 'codex');
+  assert.equal(explicitAgent.model, 'gpt-6.2-astra');
   assert.equal(pick('scout').effort,'low');
 });
 
@@ -76,8 +87,6 @@ test('V3 edits retire channel priority and keep local exception precedence', () 
     assert.equal(choose('deep', { deep: { primary }, engineering: { primary: fallback } }).model, primary.model);
     assert.equal(choose('deep', { deep: { effort: 'high' } }).model, exact.model);
     assert.equal(choose('writing', {}).model, global.model);
-    const preview = recommendScenarioRoutes(both, catalog, localAgents);
-    assert.equal(preview.engineering?.primary?.channel, 'local');
   }
 });
 
@@ -111,17 +120,6 @@ test('only unavailable primary endpoints roll over; warning and spendable credit
     assert.ok(selected.explanation.excluded.some(e=>e.agent==='codex'));
   }
 });
-test('fill uses live routes, diversifies backups and ignores DSH-only catalogs',()=>{
-  const catalog = {groups:[{id:'native',name:'Native',models:[{id:'gpt-6.2-sol',name:'Sol'}]}],failures:[]};
-  const routes = recommendScenarioRoutes(both,catalog,localConfig);
-  assert.equal(routes.engineering?.primary?.channel,'local');
-  assert.equal(Object.keys(routes).length,7);
-  assert.deepEqual(routes['frontend-visual']?.primary,fallback);
-  assert.equal(routes['frontend-visual']?.fallback?.channel,'local');
-  assert.deepEqual(recommendScenarioRoutes([],catalog).engineering,{});
-  assert.deepEqual(recommendScenarioRoutes([]).engineering,{});
-});
-
 test('explicit difficulty overrides category and depth, and only an explicit ultra lock permits ultra', () => {
   assert.equal(resolveScenarioEffort(levels,'deep','complex','standard'),'high');
   assert.equal(resolveScenarioEffort(levels,'quick','routine','standard'),'high');
@@ -155,16 +153,10 @@ test('profile compatibility is resolved on the chosen local model', () => {
   assert.equal(resolveScenarioEffort(['high','xhigh'],'deep','routine','standard',{preset:'fast'}),'high');
 });
 
-test('incompatible preferred effort blocks preview and fill before channel fallback', async () => {
-  const {scenarioPreviews} = await import('../src/core/local-agents.ts');
+test('incompatible preferred effort blocks selection before fallback', () => {
   const local=[status('codex',[primary.model])];
   local[0]!.models[0]!.efforts=['xhigh'];
-  const native={groups:[{id:'native',name:'N',models:[{id:'ready',name:'Ready'}]}],failures:[]};
-  const config=localConfig;
-  assert.match(scenarioPreviews(local,native,config).engineering!.blocked!,/No compatible automatic effort/);
-  assert.deepEqual(recommendScenarioRoutes(local,native,config).engineering,{});
-  assert.throws(()=>selectLocalAgentTarget(config,local,{category:'deep',scenario}),/No compatible automatic effort/);
-  assert.match(scenarioPreviews(local,native,localConfig).engineering!.blocked!,/No compatible automatic effort/);
+  assert.throws(()=>selectLocalAgentTarget(localConfig,local,{category:'deep',scenario}),/No compatible automatic effort/);
 });
 
 test('fallback uses only its supported account efforts and skips exhausted accounts',()=>{

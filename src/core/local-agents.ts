@@ -1,12 +1,11 @@
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
 import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, manifestRefusal, inferModelQuotaGroup, isValidAgentId, normalizeDelegatedApproval, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
-import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
 import { isNativeControlTool, HOST_TOOL_NAME_RE, MAX_ALLOWED_HOST_TOOLS, type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
 import type { Scenario, RankingPolicy } from './reviewed-routing.ts';
 import {
-  IncompatibleEffortProfile, endpointRank, resolveScenarioEffort, selectedModelEffort, scenarioRule, SCENARIO_GROUPS,
+  IncompatibleEffortProfile, resolveScenarioEffort, selectedModelEffort, scenarioRule,
   type Difficulty, type EffortProfile, type RouteEndpoint, type ScenarioRouteRule
 } from './scenario-routing.ts';
 import {
@@ -64,12 +63,6 @@ const WORKTREE_DEFAULTS = Object.freeze({
 export const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>> = Object.freeze({
   codex: BUILTIN_AGENT_MANIFESTS.codex.label,
   agy: BUILTIN_AGENT_MANIFESTS.agy.label,
-});
-
-/** Maps each local CLI agent to the closest canonical channel provider in capability-atlas. */
-export const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>> = Object.freeze({
-  codex: BUILTIN_AGENT_MANIFESTS.codex.atlasProvider,
-  agy: BUILTIN_AGENT_MANIFESTS.agy.atlasProvider,
 });
 
 export interface LocalAgentEntryConfig {
@@ -700,7 +693,6 @@ export function parseAgyModelsOutput(stdout: string): LocalAgentModelEntry[] {
   return order.map(id => {
     const g = byId.get(id)!;
     const efforts = sortEfforts(g.efforts);
-    const atlas = atlasForRoute('antigravity-acp', id);
     const defaultEffort = efforts.includes('high') ? 'high' : efforts.includes('medium') ? 'medium' : efforts[0];
     return {
       id: g.id,
@@ -709,7 +701,6 @@ export function parseAgyModelsOutput(stdout: string): LocalAgentModelEntry[] {
       ...(defaultEffort ? { defaultEffort } : {}),
       ...(g.hasVariant ? { cliModelByEffort: g.cliModelByEffort } : {}),
       ...(g.cliModel ? { cliModel: g.cliModel } : {}),
-      ...(atlas?.image === true ? { imageInput: true } : {}),
     };
   });
 }
@@ -958,7 +949,6 @@ export type LocalAgentSelectionMode =
   | 'requested-once'
   | 'exception-category'
   | 'exception-agent'
-  | 'auto-ranked'
   | 'fallback-default';
 
 export interface LocalAgentSelectionRequest {
@@ -1044,12 +1034,9 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   savedEffort?: string, implicitOnly = false, requiresImage = requiresImageAttachment): AccountChoice | undefined {
   function supportsImage(account?: AgentAccountStatus) {
     if (!requiresImage) return true;
-    const reported = account?.modelCapabilities
+    // Rely strictly on live runtime capability declarations reported by the executor or account.
+    const image = account?.modelCapabilities
       ? account.modelCapabilities[model.id]?.imageInput : model.imageInput;
-    // The original CLI may rely on its legacy atlas. Managed inventories require
-    // their own positive observation, even if another account advertises vision.
-    const image = reported ?? ((!account?.modelCapabilities || account.implicit)
-      ? atlasForRoute(manifest?.atlasProvider ?? status.id, model.id)?.image : undefined);
     if (image) return true;
     excluded.push({ agent: status.id, ...(account && { accountId: account.accountId }), reason: 'missing-capability',
       detail: status.id + '/' + model.id + (image === false ? ' does not support image input.' : ' has no confirmed image input.') });
@@ -1178,13 +1165,13 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     }
   }
   const hasChain = !!(rule?.primary || rule?.fallback);
-  // An explicit local agent/model can override the chain. Automatic dispatch stays within it.
+  // An explicit local agent/model can override the chain. Unconfigured scenarios fall back
+  // to participating executors' live default models (isDefault first, then advertised order).
   if (!hasChain || requestedModel || (request.agent && !options.some(o => o.endpoint.agent === request.agent))) {
     const defaults = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), named, config)).flatMap(status => status.models.map(model => ({
       endpoint: { channel: 'local' as const, agent: status.id, model: model.id }, isDefault: !!model.isDefault,
-    }))).sort((a,b) => endpointRank(category,a.endpoint) - endpointRank(category,b.endpoint)
-      || Number(b.isDefault) - Number(a.isDefault));
-    for (const {endpoint} of defaults) add(endpoint, endpointRank(category,endpoint) === 1000 ? 'fallback-default' : 'auto-ranked', rule?.effort);
+    }))).sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+    for (const { endpoint } of defaults) add(endpoint, 'fallback-default', rule?.effort);
   }
   const byId = new Map(statuses.map(s => [s.id,s]));
   const matches = requestedModel ? statuses.filter(s => (!request.agent || s.id === request.agent) && s.enabled && s.available
@@ -1213,7 +1200,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     const model = match.entry;
     const manifest = manifestFor(status);
     // Naming a model must not append an unpinned copy of a configured endpoint.
-    if (requestedModel && (mode === 'auto-ranked' || mode === 'fallback-default') &&
+    if (requestedModel && mode === 'fallback-default' &&
         [rule?.primary, rule?.fallback].some(e => e?.channel === 'local' && e.agent === agent && e.accountId &&
           findModelInAgent(status, e.model)?.entry === model)) continue;
     const advertised = request.manifests?.[agent] ?? status.manifest;
@@ -1256,7 +1243,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     const result = { agent, model: model.id, ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
       ...resolveCliModelInvocation(model, effort), selectionMode,
       explanation: {selectionMode, chosen, excluded, summary: routeSummary(chosen,selectionMode)} };
-    if (mode !== 'auto-ranked' && mode !== 'fallback-default' || requestedModel) return [result];
+    if (mode !== 'fallback-default' || requestedModel) return [result];
     ready.push(result);
   }
   if (ready.length) {
@@ -1282,64 +1269,6 @@ export function routeSummary(chosen: RouteDecisionExplanation['chosen'], mode: L
   const fallback = chosen.unavailableEffort
     ? ` · saved effort "${chosen.unavailableEffort}" unavailable on this route, using ${chosen.effort ?? 'model default'}` : '';
   return `${mode}: ${chosen.label} · ${chosen.model}${chosen.effort ? ' (' + chosen.effort + ')' : ''}${chosen.accountId ? ' · account ' + chosen.accountId : ''} · quota ${chosen.quotaState}${fallback}`;
-}
-
-export function previewWorkload(group:string): Scenario['workload'] {
-  if (group === 'debugging-qa') return 'terminal';
-  if (group === 'engineering') return 'repository-code';
-  return 'general';
-}
-interface PreviewCandidate {
-  endpoint: RouteEndpoint;
-  effort?: string | undefined;
-}
-export interface ScenarioPreview {
-  primary?: PreviewCandidate;
-  fallback?: PreviewCandidate;
-  blocked?: string;
-}
-export function scenarioPreviews(statuses: readonly LocalAgentStatus[], _legacyCatalog?: unknown,
-  config = createDefaultLocalAgentsConfig(), _legacyBenchmarks?: unknown, profile?: EffortProfile,
-  routes?: Record<string,ScenarioRouteRule>, localError?:string): Record<string,ScenarioPreview> {
-  const owner = (e: RouteEndpoint) => e.channel === 'local' ? 'local:' + e.agent : 'dsh:' + e.provider;
-  function preview(group: typeof SCENARIO_GROUPS[number]): ScenarioPreview {
-    // For mixed groups like scout-quick (['scout', 'quick', 'unspecified']),
-    // check needsLocalTarget across all member categories and evaluate against a
-    // writable member if any exists so worktree policy doesn't recommend a read-only route.
-    const category = group.categories.find(cat => !(LOCAL_AGENT_READ_ONLY_CATEGORIES as readonly string[]).includes(cat)) ?? group.categories[0]!;
-    if (group.categories.some(cat => scenarioRule(routes, cat)?.needsLocalTarget)) {
-      return { blocked: 'Select a local agent for this legacy route in Scenario routing.' };
-    }
-    const rule = scenarioRule(routes, category) ?? scenarioRule(routes, group.categories[0]!);
-    const lock = rule?.effort;
-    const scenario:Scenario = {workload:previewWorkload(group.id),depth:'routine',focus:'none',image:false,minContextTokens:0};
-    const ranked:PreviewCandidate[] = [];
-    try {
-      if (localError) throw new PreparationRefused(localError);
-      const writeBoundary=localTurnWriteBoundary(config.writePolicy,category);
-      const local = rankedLocalTargets(config,statuses,{category,scenario,
-        ...(writeBoundary === 'worktree' && {constraints:{requiresWorktree:true}}),
-        writeBoundary,
-        ...(profile && {effortProfile:profile}),
-        ...(lock && {scenarioRoutes:{[category]:{effort:lock}}})});
-      for (const choice of local) ranked.push({endpoint:{channel:'local',agent:choice.agent,model:choice.model},
-        effort:choice.effort});
-    } catch (error) {
-      if (error instanceof LocalCandidatesUnavailable) return {};
-      if (!(error instanceof PreparationRefused)) throw error;
-      return {blocked:error.message};
-    }
-    const primary=ranked[0];
-    if (!primary) return {};
-    const fallback=ranked.find(c=>c.endpoint.channel===primary.endpoint.channel && owner(c.endpoint)!==owner(primary.endpoint)) ?? ranked[1];
-    return {primary,...(fallback && {fallback})};
-  }
-  return Object.fromEntries(SCENARIO_GROUPS.map(g=>[g.id,preview(g)]));
-}
-
-export function recommendScenarioRoutes(...args:Parameters<typeof scenarioPreviews>): Record<string,ScenarioRouteRule> {
-  return Object.fromEntries(Object.entries(scenarioPreviews(...args)).map(([id,{primary,fallback}]) =>
-    [id,{...(primary && {primary:primary.endpoint}),...(fallback && {fallback:fallback.endpoint})}]));
 }
 
 export function localAgentWritePolicySummary(writePolicy: LocalAgentWritePolicy): string {

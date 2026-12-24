@@ -100,9 +100,11 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
         if (classifyWorkspaceRoot(cwd, { ...opts, requirePhysical: true }) !== 'project') {
           throw new Error('Delegation requires a safe physical project directory')
         }
+        const allowedReadRoots = [p.workspaceRoot, ...(p.additionalWritableRoots ?? [])]
         if (
-          p.workspaceRoot !== cwd &&
-          (!isWithinRoots([cwd], p.workspaceRoot) || hasSensitiveTargetInRoots([cwd], p.workspaceRoot))
+          !allowedReadRoots.includes(cwd) &&
+          (!isWithinRoots([cwd], p.workspaceRoot, p.additionalWritableRoots) ||
+            hasSensitiveTargetInRoots([cwd], p.workspaceRoot, p.additionalWritableRoots))
         ) {
           throw new Error('Delegated read-only workspace must stay within the parent workspace without sensitive segments')
         }

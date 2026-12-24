@@ -7,12 +7,16 @@ import { LocalAgentTurnDriver, resultPage } from '../src/adapter/dsh/local-agent
 import { DIRECT_RESULT_PAGE_BYTES, NOTICE_INLINE_BYTES } from '../src/core/local-agent-delivery.ts';
 
 test('route one attributed background result to a live owner without turning it into a human instruction', async () => {
-  for (const [status, wakeOnResult, expected] of [
-    ['idle', true, 'wake'], ['running', true, 'queue'], ['idle', false, 'queue'],
+  for (const [status, wakeOnResult, expected, expectedWakes] of [
+    ['idle', true, 'wake', 0],
+    ['running', true, 'queue', 1],
+    ['running', false, 'queue', 0],
+    ['idle', false, 'queue', 0],
   ] as const) {
     const tracker = new LocalAgentRunTracker();
     const runId = tracker.start({ sessionId: 'lead', category: 'scout', description: 'test', background: true, readOnly: true });
     const notices: string[] = [];
+    let wakes = 0;
     const record = (mode: string, message: UserMessage) => {
       notices.push(mode);
       assert.equal(message.source.kind, 'octopus-local-result');
@@ -21,10 +25,16 @@ test('route one attributed background result to a live owner without turning it 
       assert.equal(tracker.turnResult(runId, 1)?.response, 'answer', 'result is available before notification');
       assert.deepEqual(JSON.parse((message.content[0] as {text: string}).text), { type: 'result', runId, turn: 1, status: 'completed', receipt: { source: 'worker', delivery: 'answer', acceptance: 'not_requested', sideEffects: 'unknown' }, body: 'answer' });
     };
-    const owner = { id: 'lead', status, followup: (m: UserMessage) => record('wake', m), inject: (m: UserMessage) => record('queue', m) } as unknown as Agent;
+    const owner = {
+      id: 'lead', status,
+      followup: (m: UserMessage) => record('wake', m),
+      inject: (m: UserMessage) => record('queue', m),
+      wake: () => { wakes++; },
+    } as unknown as Agent;
     const driver = new LocalAgentTurnDriver(tracker, a => a === owner, { wakeOnResult }, assert.fail);
     await driver.launch(owner, runId, 1, true, async () => ({ status: 'completed', runId, turn: 1, response: 'answer', durationMs: 5 }));
     assert.deepEqual(notices, [expected]);
+    assert.equal(wakes, expectedWakes);
     await driver.dispose();
   }
 });

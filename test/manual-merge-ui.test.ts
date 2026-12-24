@@ -580,3 +580,38 @@ test('a newer turn frees unaffected tasks without dropping the original pending 
   assert.equal(h.count('commit'), 1);
   assert.equal(h.count('cleanup'), 0);
 });
+
+test('GroupPicker enforces single-repo selection and disables Select All across mixed repositories', async ctx => {
+  const h = await loadStatefulUiBundle(`
+    export { GroupPicker } from './src/ui/DeliveryCard.tsx';
+  `, {
+    window: { addEventListener() {}, removeEventListener() {}, location: { origin: 'http://localhost' } },
+    document: { baseURI: 'http://localhost/' },
+    fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+  });
+  ctx.after(() => h.resetHooks());
+  const repoA1 = makeRun({ runId: 'r-a1', description: 'Repo A task 1', sessionId: 's1', worktree: makeWorktree({ repoRoot: '/repos/alpha' }) });
+  const repoA2 = makeRun({ runId: 'r-a2', description: 'Repo A task 2', sessionId: 's1', worktree: makeWorktree({ repoRoot: '/repos/alpha' }) });
+  const repoB1 = makeRun({ runId: 'r-b1', description: 'Repo B task 1', sessionId: 's1', worktree: makeWorktree({ repoRoot: '/repos/beta' }) });
+  const render = (runs = [repoA1, repoA2, repoB1]) => h.render(h.exports.GroupPicker, { runs, t });
+  const initial = render();
+  const selectAll = () => render().controls.find(c => c.text === t('dlAll'))!;
+  const boxes = () => render().controls.filter(c => c.props.type === 'checkbox');
+  assert.equal(initial.controls.filter(c => c.props.type === 'checkbox').length, 3);
+  // Across mixed repos with nothing selected yet, Select All must be disabled.
+  assert.equal(selectAll().props.disabled, true);
+  // Checking a repo-alpha item enables Select All for repo-alpha and disables repo-beta's checkbox.
+  boxes()[0]!.props.onChange({ target: { checked: true } });
+  const afterPickA = boxes();
+  assert.equal(afterPickA[0]!.props.checked, true);
+  assert.equal(afterPickA[1]!.props.disabled, false);
+  assert.equal(afterPickA[2]!.props.disabled, true);
+  assert.equal(selectAll().props.disabled, false);
+  // Clicking Select All selects only the two repo-alpha runs, never repo-beta.
+  selectAll().props.onClick();
+  const afterAll = boxes();
+  assert.equal(afterAll[0]!.props.checked, true);
+  assert.equal(afterAll[1]!.props.checked, true);
+  assert.equal(afterAll[2]!.props.checked, false);
+  assert.equal(afterAll[2]!.props.disabled, true);
+});

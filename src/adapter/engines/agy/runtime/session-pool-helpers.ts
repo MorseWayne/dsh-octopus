@@ -12,7 +12,6 @@ import type {
   McpToolCatalogSnapshot,
   PersistedConfigPatch,
   PluginConfig,
-  ReviewProviderOption,
   UsageTotals,
 } from '../../../../core/agy-types.ts'
 import type { CoordinatorBridgePlan, McpToolView } from '../../../../core/agy-mcp-step.ts'
@@ -148,7 +147,6 @@ export interface SessionPoolDeps {
   getEnvironmentSnapshot?: () => EnvironmentSnapshot
   onAccountVerification?: (accountId: string, result: 'verified' | 'local_only') => void
   getActiveLoginSnapshot?: () => AccountLoginSessionSnapshot | null
-  listReviewProviders?: () => ReviewProviderOption[]
   onConfigPatch?: (patch: PersistedConfigPatch) => void | Promise<void>
   onConfigReset?: () => void | Promise<void>
   hasPersistedConfig?: () => boolean

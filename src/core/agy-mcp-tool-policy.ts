@@ -117,6 +117,9 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
     description: 'PDF / DOCX / 表格读取，以及 Office 文档转换、渲染与公式重算',
     defaultMode: 'lazy',
     tools: [
+      'document_render',
+      'document_convert',
+      'document_recalculate',
       'office_render',
       'office_convert',
       'office_recalculate',
@@ -128,8 +131,8 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
   {
     id: 'goals_teams_workflow',
     kind: 'supplement',
-    label: '目标、时间线、团队任务与多代理工作流',
-    description: '长时目标（goal）、Timeline 任务树、JS 多代理 workflow 与 Plan 模式退出',
+    label: '目标、时间线与 Plan 模式控制',
+    description: '长时目标（goal）、Timeline 任务树与 Plan 模式退出',
     defaultMode: 'lazy',
     tools: [
       'get_goal',
@@ -140,7 +143,6 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
       'timeline_read',
       'timeline_reply',
       'timeline_pull',
-      'workflow',
       'exit_plan_mode',
     ],
   },

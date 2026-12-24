@@ -57,8 +57,13 @@ export function GroupPicker({ runs, t, disabled }: Props) {
   const [name, setName] = React.useState('');
   const [error, setError] = React.useState('');
   const [busy, setBusy] = React.useState(false);
+  const repoOf = (r: Run) => r.worktree?.repoRoot ?? r.cwd;
   const selected = runs.filter(r => ids.includes(r.runId));
-  const blocked = disabled || busy || selected.length < 2 || selected.length > MAX_MANUAL_MEMBERS;
+  const selectedRepo = selected.length ? repoOf(selected[0]!) : undefined;
+  const mixedRepos = new Set(selected.map(repoOf)).size > 1;
+  const repos = new Set(runs.map(repoOf));
+  const canSelectAll = selectedRepo !== undefined || repos.size <= 1;
+  const blocked = disabled || busy || mixedRepos || selected.length < 2 || selected.length > MAX_MANUAL_MEMBERS;
   async function group() {
     if (blocked || !name.trim()) return;
     setBusy(true);
@@ -69,11 +74,18 @@ export function GroupPicker({ runs, t, disabled }: Props) {
   }
   return <details className="dl-group"><summary>{t('dlGroup')}</summary>
     <div className="dl-pick">
-      <div>{t('dlSelect')} <button type="button" disabled={disabled || busy} onClick={() => setIds(runs.map(r => r.runId))}>{t('dlAll')}</button></div>
-      {runs.map(r => <label key={r.runId}>
-        <input type="checkbox" checked={ids.includes(r.runId)} disabled={busy} onChange={e => setIds(e.target.checked
-          ? [...ids, r.runId] : ids.filter(id => id !== r.runId))}/>{r.description || r.runId}
-      </label>)}
+      <div>{t('dlSelect')} <button type="button" disabled={disabled || busy || !canSelectAll} onClick={() => setIds(
+        runs.filter(r => selectedRepo === undefined || repoOf(r) === selectedRepo).map(r => r.runId),
+      )}>{t('dlAll')}</button></div>
+      {runs.map(r => {
+        const checked = ids.includes(r.runId);
+        const otherRepo = !checked && selectedRepo !== undefined && repoOf(r) !== selectedRepo;
+        return <label key={r.runId}>
+          <input type="checkbox" checked={checked} disabled={busy || otherRepo} onChange={e => setIds(e.target.checked
+            ? (selectedRepo !== undefined && repoOf(r) !== selectedRepo ? ids : [...ids, r.runId])
+            : ids.filter(id => id !== r.runId))}/>{r.description || r.runId}
+        </label>;
+      })}
       <div className="dl-actions"><input type="text" value={name} placeholder={t('dlName')} aria-label={t('dlName')} maxLength={100}
         onChange={e => setName(e.target.value)}/>
         <button type="button" disabled={blocked || !name.trim()} onClick={() => void group()}>{t('dlGroupApply')}</button>

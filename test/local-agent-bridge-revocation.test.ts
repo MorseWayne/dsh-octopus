@@ -337,3 +337,39 @@ test('a real coordinator step delegates a folded tool before activation and only
   assert.deepEqual(stats.details?.records.map(r => r.source), ['codex']);
   assert.equal(stats.tools.find(t => t.name === 'local_agent_delegate')?.success, 1);
 });
+
+test('PTC mode uses ctx.tools.getRegistration(name, agent) without falsely revoking shared tools', { timeout: 5000 }, async t => {
+  const { PtcToolRegistry } = await import('@deepseek-ai/dsh-tool-registry-ptc');
+  const host = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => host.close());
+  const owner = await host.lead();
+  const net = memoryNetwork(t);
+  const runtime = {
+    language: 'typescript', isolation: 'in-process-test', programFormat: 'function-body', retainsState: false,
+    release: async () => {},
+    resolve: (r: Record<string, unknown>) => ({ ...r, timeoutMs: 60_000 }),
+    run: async () => ({ output: [], outputTruncated: false }),
+  };
+  const ptc = new PtcToolRegistry(owner.ctx, { name: 'run_code', runtime } as never);
+  ptc.mountRoot();
+  const unregisterLookup = owner.ctx.tools.register(query('lookup', async () => 'ptc-ok'));
+  owner.ctx.tools.register(query('web_fetch', async () => 'fetch-ok'));
+  // In PTC mode, ctx.tools.get('lookup', owner) returns undefined because only run_code is directly declared,
+  // while the 0.4.0 public API ctx.tools.getRegistration('lookup', owner) resolves the underlying tool.
+  assert.equal(host.ctx.tools.get('lookup', owner), undefined);
+  assert.ok(host.ctx.tools.getRegistration('lookup', owner));
+  const bridge = await startLocalAgentCapabilityBridge({
+    ctx: host.ctx, agent: owner, policy: policy(), readOnlyRun: false,
+  });
+  t.after(() => bridge.dispose());
+  const { call, lazy, list } = client(net, bridge);
+  assert.ok((await list()).includes('web_fetch'));
+  // Registering an unrelated tool triggers tools/change; shared tools must stay active via getRegistration.
+  const unregisterOther = owner.ctx.tools.register(query('unrelated_tool', async () => 'noop'));
+  unregisterOther();
+  assert.equal((await call('web_fetch')).isError, false);
+  assert.equal((await lazy('lookup')).content[0].text, 'ptc-ok');
+  // Actually unregistering the underlying tool revokes it promptly.
+  unregisterLookup();
+  assert.equal((await lazy('lookup')).isError, true);
+});

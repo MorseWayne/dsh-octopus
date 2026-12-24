@@ -175,7 +175,7 @@ const gatewayTools = (coordinator: boolean): readonly NormalizedBridgeTool[] => 
           type: 'string',
           description: coordinator
             ? 'Exact name of an on-demand tool returned by dsh_discover_tools.'
-            : 'Exact name of the DSH host tool to invoke (e.g. "workflow", "office_convert", "codex_image_generate").',
+            : 'Exact name of the DSH host tool to invoke (e.g. "document_convert", "get_goal", "codex_image_generate").',
         },
         arguments: {
           type: 'object',
@@ -249,7 +249,7 @@ function isEffectivePolicy(
  * DSH host tools whose local capabilities already exist natively in Antigravity (`agy acp`).
  * Filtering them out by default saves ~6-10K prompt tokens per session, avoids tool-choice
  * splitting (e.g. `mcp_dsh-tools_glob` scanning `node_modules`), and preserves DSH-unique
- * extensions (`mnemon_*`, `team_task_*`, `goal`, `office_*`, `present`, `web_fetch`, etc.)
+ * extensions (`mnemon_*`, `team_task_*`, `goal`, `document_*`, `present`, `web_fetch`, etc.)
  * as well as DSH multi-agent orchestration tools (`subagent`, `subagent_fork`, `list_agents`,
  * `wait_agent`, `send_message`, `list_subagent_models`) required for cross-provider task
  * routing and host Agent Teams (which Antigravity's native `invoke_subagent` cannot perform).

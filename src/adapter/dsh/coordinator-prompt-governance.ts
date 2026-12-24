@@ -41,8 +41,6 @@ export const BUILTIN_TOOL_SECTION_OWNERS: Readonly<Record<string, readonly strin
   'tool:session-query': ['session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read'],
   'tool:goal': ['get_goal', 'create_goal', 'update_goal'],
   'tool:schedule': ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'],
-  'tool:workflow': ['workflow'],
-  'tool:ralph': ['ralph'],
   'tool:subagent': ['subagent', 'subagent_fork'],
   'tool:subagent:depth': ['subagent', 'subagent_fork'],
   'mcp-resource-servers': ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'],
