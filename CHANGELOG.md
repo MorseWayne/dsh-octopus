@@ -4,6 +4,17 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.4] - 2026-12-24
+
+### Changed
+- **AGY delegation** uses in-memory DSH child sessions for permission checks. Tool and thinking transcript entries now have size limits. Full turn answers remain available separately.
+- **Storage maintenance** removes expired AGY account backups and abandoned manual login directories after seven days by default. Orphaned worktree markers and legacy ownership files have a one-hour grace period.
+
+### Fixed
+- **AGY account isolation** keeps host execution hooks, permission overrides and Google Cloud settings out of isolated accounts while preserving account-owned CLI credentials.
+- **AGY errors and usage** recognize HTTP failures in executor warnings, exclude account probes without a model from failure counts and group Helium usage with Gemini Pro.
+- **Worktree cleanup** records why a merged checkout was retained, including when authorization fails before cleanup starts. The reason survives restarts and clears after a successful retry.
+
 ## [3.8.3] - 2026-12-24
 
 ### Fixed
