@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/npm/v/dsh-octopus?style=flat-square&color=547DAE&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.8.0"><img src="https://img.shields.io/badge/release-v3.8.0-3B8276?style=flat-square" alt="Release v3.8.0" /></a>
-  <img src="https://img.shields.io/badge/DSH-0.3.0--rc.4-6E9B90?style=flat-square" alt="DSH 0.3.0-rc.4" />
+  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.9.0"><img src="https://img.shields.io/badge/release-v3.9.0-3B8276?style=flat-square" alt="Release v3.9.0" /></a>
+  <img src="https://img.shields.io/badge/DSH-0.4.0--alpha.2-6E9B90?style=flat-square" alt="DSH 0.4.0-alpha.2" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6374A8?style=flat-square" alt="Node.js 24+" />
   <img src="https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square" alt="Linux only" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -27,7 +27,9 @@
    dsh plugin --profile web add dsh-octopus
    ```
 
-> **Requirements:** Linux host (or WSL2) · Node.js 24+ · DSH `0.3.0-rc.4`
+> **Requirements:** Linux host (or WSL2) · Node.js 24+ · DSH `0.4.0-alpha.2`
+>
+> For DSH `0.4.0-alpha.1`, stay on Octopus `3.8.4`. After upgrading, you can review older tasks whose original session cannot be verified. Start a new task to continue that work.
 
 Enable the plugin, restart DSH if prompted, then open **Dispatch Center → Agents & accounts** to enable any configured local agent (`Save changes → Refresh detection`).
 
@@ -85,7 +87,7 @@ Open **Dispatch Center → Workbench** to inspect the selected agent, tool calls
 | [Architecture & Release Checks](docs/ARCHITECTURE.md) | Internal module boundaries, verification checklist, and release gates |
 | [Security Model](SECURITY.md) | Sandbox boundaries, credential isolation, and MCP bridge trust guarantees |
 | [OpenCode ACP Guide (中文)](docs/opencode.zh.md) | OpenCode ACP configuration, credentials, and migration notes |
-| [Changelog](CHANGELOG.md) | Release history and [v3.8.0 highlights](CHANGELOG.md#380---2026-12-21) |
+| [Changelog](CHANGELOG.md) | Release history and [v3.9.0 highlights](CHANGELOG.md#390---2026-12-26) |
 
 ---
 
@@ -95,7 +97,7 @@ Open **Dispatch Center → Workbench** to inspect the selected agent, tool calls
 ### Install from source (unreleased tags or local development)
 
 ```bash
-git clone --depth 1 --branch v3.8.0 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.9.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus && npm ci && npm run build
 dsh plugin --profile web add "link:$PWD"
 ```

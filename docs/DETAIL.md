@@ -6,10 +6,11 @@
 
 ![Octopus Coordinator splits a request into separate Git worktrees for the implementation and tests. Review the combined diff in Workbench before merging into local main.](dispatch.svg)
 
-> **Platform & compatibility:** Targets **DSH `0.3.0-rc.4`**, **Node.js 24+**, and **Linux hosts only**. Native Windows and macOS are not supported (Windows users should run DSH inside WSL2).
+> **Platform & compatibility:** Targets **DSH `0.4.0-alpha.2`**, **Node.js 24+**, and **Linux hosts only**. Native Windows and macOS are not supported (Windows users should run DSH inside WSL2).
 
 ## Table of Contents
 
+- [Release Highlights (v3.9.0)](#release-highlights-v390)
 - [Release Highlights (v3.8.0)](#release-highlights-v380)
 - [Release Highlights (v3.7.2)](#release-highlights-v372)
 - [Release Highlights (v3.7.1)](#release-highlights-v371)
@@ -24,6 +25,15 @@
 - [Tool Reference & Async Coordinator Semantics](#tool-reference--async-coordinator-semantics)
 - [Troubleshooting](#troubleshooting)
 - [Installation, Upgrades & Development](#installation-upgrades--development)
+
+---
+
+## Release Highlights (v3.9.0)
+
+- **Compatibility.** This release requires DSH `0.4.0-alpha.2`. Stay on Octopus `3.8.4` for `alpha.1`.
+- **Recovery.** The workbench explains why a task cannot resume. If ownership of an older task cannot be verified, review its history and start a new task.
+- **Background work.** Stopping a session cancels its work and pauses follow-ups while keeping unmerged worktrees.
+- **Search and reporting.** Optionally include DSH conversation matches and reuse verified host checkpoints for recent tool usage summaries.
 
 ---
 
@@ -265,11 +275,11 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 
 ### Installation Options
 
-1. **DSH Plugin Market:** Search **DSH Octopus** and verify host compatibility (`DSH 0.3.0-rc.4`, `Node.js 24+`, Linux).
+1. **DSH Plugin Market:** Search **DSH Octopus** and verify host compatibility (`DSH 0.4.0-alpha.2`, `Node.js 24+`, Linux).
 2. **npm CLI / Web UI:** Run `dsh plugin --profile web add dsh-octopus` (or enter `dsh-octopus` in **Plugins → Add plugin**). Check available versions on [npm](https://www.npmjs.com/package/dsh-octopus).
 3. **Git Source (`link:$PWD`):** Useful for unreleased tags or local development:
    ```bash
-   git clone --depth 1 --branch v3.8.0 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.9.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

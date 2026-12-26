@@ -6,10 +6,11 @@
 
 ![Octopus 总控将修复和回归测试分派到两个独立的 Git 工作树。你可以在任务工作台审阅两份差异，确认后再合入所选本地分支。](dispatch.svg)
 
-> **平台与版本支持**：当前适配 **DSH `0.3.0-rc.4`** 与 **Node.js 24+**，**仅支持 Linux 主机**；暂不支持原生 Windows 与 macOS（Windows 用户请在 WSL2 中运行 DSH）。
+> **平台与版本支持**：当前适配 **DSH `0.4.0-alpha.2`** 与 **Node.js 24+**，**仅支持 Linux 主机**；暂不支持原生 Windows 与 macOS（Windows 用户请在 WSL2 中运行 DSH）。
 
 ## 目录
 
+- [v3.9.0 核心变化](#v390-核心变化)
 - [v3.8.0 核心变化](#v380-核心变化)
 - [v3.7.2 核心变化](#v372-核心变化)
 - [v3.7.1 核心变化](#v371-核心变化)
@@ -24,6 +25,15 @@
 - [工具参数规范与异步协同机制](#工具参数规范与异步协同机制)
 - [常见问题排查](#常见问题排查)
 - [安装方式、升级迁移与开发测试](#安装方式升级迁移与开发测试)
+
+---
+
+## v3.9.0 核心变化
+
+- **升级要求**。本版适配 DSH `0.4.0-alpha.2`。使用 `alpha.1` 的用户可继续使用 Octopus `3.8.4`。
+- **会话恢复**。工作台显示无法续聊的原因。旧任务若缺少可核验的归属信息，仍可查看历史，请新建任务继续工作。
+- **后台任务**。停止会话时取消关联工作并暂停队列，保留未合并的工作区。
+- **查找与统计**。可按需加入 DSH 主会话搜索结果，近期工具用量汇总复用已核验的宿主检查点。
 
 ---
 
@@ -265,11 +275,11 @@ AGY 在收到上游地区限制错误时，默认暂停受影响账号 **60 秒*
 
 ### 安装方式
 
-1. **DSH 插件市场（推荐）**：搜索 **DSH Octopus**，确认版本与宿主环境（DSH `0.3.0-rc.4`、`Node.js 24+`、Linux）后一键安装。
+1. **DSH 插件市场（推荐）**：搜索 **DSH Octopus**，确认版本与宿主环境（DSH `0.4.0-alpha.2`、`Node.js 24+`、Linux）后一键安装。
 2. **npm CLI / Web 插件页**：运行 `dsh plugin --profile web add dsh-octopus`（或在 **插件 → 添加插件** 输入 `dsh-octopus`），可在 [npm](https://www.npmjs.com/package/dsh-octopus) 查看发布版本。
 3. **Git 源码链接安装（贡献者 / 未发布标签）**：
    ```bash
-   git clone --depth 1 --branch v3.8.0 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.9.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

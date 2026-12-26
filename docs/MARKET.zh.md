@@ -26,7 +26,7 @@
 
 在新会话里先发 `/octo preview scout`，预演一次只读排查。
 
-仅支持 Linux（Windows 请用 WSL2），需 Node.js 24+ 和 DSH 0.3.0-rc.4。
+仅支持 Linux（Windows 请用 WSL2），需 Node.js 24+ 和 DSH 0.4.0-alpha.2。
 
 实际派单可能向所选供应商发送任务内容和代码，并产生费用。停用插件前，请先处理待合入的工作树。
 

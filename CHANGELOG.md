@@ -4,6 +4,24 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.0] - 2026-12-26
+
+### Upgrade guidance
+
+**This release requires DSH `0.4.0-alpha.2`.** If you use DSH `0.4.0-alpha.1`, keep Octopus `3.8.4` until you upgrade the host. Older tasks without verifiable session ownership remain available for review. Start a new task to continue work on them.
+
+### Added
+- **Workbench search** can include matching DSH conversations when the host offers search. Only eligible tasks already associated with those conversations appear.
+- **Recovery guidance** explains when an archived, deleted, unavailable or mismatched session blocks a task from continuing.
+
+### Changed
+- **Tool usage reports** reuse verified DSH checkpoints for repeated 7-day and 30-day summaries. Changed sessions, missing checkpoints and detail pages use exact reads.
+- **Workspace integration** reports active background work even while the lead is idle. Stopping a session cancels its work, pauses queued follow-ups and revokes shared tools.
+
+### Fixed
+- **Session ownership** now survives restarts. Reusing a session ID or changing storage cannot silently reconnect a task to an unrelated conversation or native thread.
+- **Late results** no longer wake a stopped session or restart pending handoffs. Octopus releases its own handles and preserves independent task history and unmerged worktrees.
+
 ## [3.8.4] - 2026-12-24
 
 ### Changed
