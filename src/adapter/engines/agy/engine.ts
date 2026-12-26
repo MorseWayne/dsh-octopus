@@ -628,6 +628,12 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     else if (event.type === 'turn/start' && typeof event.data?.turn === 'number') runs.beginHostTurn(session.id, event.data.turn)
     else if (event.type === 'turn/end' && typeof event.data?.turn === 'number') runs.endHostTurn(session.id, event.data.turn)
   }) as never, { global: true })
+  ctx.on('workspace/session-stop', ({ sessionIds }) => {
+    for (const id of new Set(sessionIds)) {
+      runs.closeOwnerTurn(id)
+      pool.evictSession(id)
+    }
+  }, { global: true })
   ctx.on('session/disposed' as never, ((session: { id: string }) => {
     runs.closeOwnerTurn(session.id)
     pool.evictSession(session.id)

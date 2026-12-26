@@ -1,4 +1,4 @@
-import type { NativeStorage, AgentCapabilityManifest, LocalAgentEntryConfig, LocalAgentModelEntry, LocalAgentStatus } from '../../core/local-agents.ts';
+import type { NativeStorage, AgentCapabilityManifest, LocalAgentEntryConfig, LocalAgentStatus } from '../../core/local-agents.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../dsh/local-agent-executor.ts';
 
 export type { LocalAgentExecutionRequest, LocalAgentExecutionResult };

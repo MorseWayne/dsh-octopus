@@ -1,3 +1,4 @@
+import { WorkspaceSessionWork } from '../src/adapter/dsh/workspace-session-work.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -178,6 +179,7 @@ test('reading a recovered result leaves review open and a subsequent merge still
   const h = await NativeHarness.create({}, { mountRouter: false });
   const owner = await h.lead();
   const initial = new LocalAgentRunTracker({ storagePath: join(h.directory, 'local-agent-runs.json') });
+  initial.bindSessions(new WorkspaceSessionWork(h.ctx, h.signals.signal));
   const runId = initial.start({ ...task, sessionId: owner.id, worktree: tree, readOnly: false });
   initial.finish(runId, { phase: 'completed', response: 'ready', notify: true });
   await initial.dispose();

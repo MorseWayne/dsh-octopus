@@ -1,3 +1,4 @@
+import { WorkspaceSessionWork } from './workspace-session-work.ts';
 import { deliveryMember } from '../../core/delivery.ts';
 import { deliveryDiff } from './delivery-publication.ts';
 import { handleDelivery } from './dispatch/delivery.ts';
@@ -198,13 +199,11 @@ export class LocalAgentTools {
   private readonly worktreeBaseDir: string | undefined;
   private readonly registry = new LocalToolRegistry();
   private readonly lifetime = new AbortController();
-  private readonly pendingForks = new Set<string>();
   private readonly driver: LocalAgentTurnDriver;
   private readonly coverage: HostToolCoverage | undefined;
-  private readonly pendingContexts = new Set<string>();
   private readonly pendingSteers = new Map<string, PendingSteerEntry>();
   private readonly steeringRuns = new Set<string>();
-  private readonly uiRootHandles = new Set<{ dispose(): Promise<void> }>();
+  private readonly sessionWork: WorkspaceSessionWork;
   private readonly liveControls = new Map<string, LocalAgentLiveControl>();
   private readonly maintenance: LocalAgentWorktreeMaintenance;
   private readonly analytics: AnalyticsSource | undefined;
@@ -224,10 +223,11 @@ export class LocalAgentTools {
     },
   ) {
     this.ctx = ctx;
+    this.sessionWork = new WorkspaceSessionWork(ctx, this.lifetime.signal);
     this.access = access;
     this.stateDir = dependencies?.stateDir;
     this.protectedRootsProvider = dependencies?.protectedRoots;
-    this.sessionContext = new SessionContextStore(this.stateDir);
+    this.sessionContext = new SessionContextStore(this.stateDir, id => this.sessionWork.bindings.namespace(id));
     const shared = dependencies?.discovery?.adapterRegistry;
     if (shared && dependencies?.adapterRegistry && shared !== dependencies.adapterRegistry) {
       throw new TypeError('Discovery and execution require the same adapter registry');
@@ -248,6 +248,7 @@ export class LocalAgentTools {
         }
       },
     });
+    this.tracker.bindSessions(this.sessionWork);
     this.analytics = dependencies?.analytics;
     this.analytics?.store.backfillFromTracker(this.tracker);
     this.analytics?.store.attachTracker(this.tracker);
@@ -265,6 +266,12 @@ export class LocalAgentTools {
       steeringRuns: this.steeringRuns,
       config: () => this.access.config(),
       isRoot: owner => this.access.root(owner),
+      writeGuard: id => this.sessionWork.writeGuard(id),
+      verifyOwner: (runId, scope) => {
+        const binding = scope.header && scope.inherited !== undefined
+          ? this.sessionWork.bindings.fromHeader(scope.header, scope.inherited) : undefined;
+        this.tracker.checkWriteOwner(runId, binding);
+      },
       localConfig: () => this.localConfig(),
       checkParent: (owner, boundary, workspace) => this.checkParent(owner, boundary, workspace),
       runCleanupReview: (prompt, baseDir, window) => this.runCleanupReviewTurn(prompt, baseDir, window),
@@ -319,10 +326,7 @@ export class LocalAgentTools {
         else finish();
       });
     } finally {
-      reviewer.lifetime.abort();
-      await reviewer.driver.dispose();
-      await Promise.all([...reviewer.uiRootHandles].map(handle => handle.dispose()));
-      reviewer.uiRootHandles.clear();
+      await reviewer.shutdown(false);
     }
   }
 
@@ -455,7 +459,8 @@ export class LocalAgentTools {
   private checkParent(owner: Agent | undefined, boundary: LocalAgentWritePolicy, workspace: string) {
     this.checkWorkspace(workspace);
     if (!owner) return;
-    if (!this.access.root(owner) || (owner.session?.id && owner.session.id !== owner.id) ||
+    if (this.sessionWork.blocked(owner.id) || (this.ctx.get?.('sessionData') && !this.sessionWork.bindings.capture(owner.id)) ||
+        !this.access.root(owner) || (owner.session?.id && owner.session.id !== owner.id) ||
         (this.ctx.agents?.get && this.ctx.agents.get(owner.id) !== owner))
       throw new PreparationRefused('The owning session changed.');
     if (this.ctx.get?.('workingDirectory')?.host?.(owner.session))
@@ -897,13 +902,22 @@ export class LocalAgentTools {
     foreground?: AbortSignal,
     dispose?: () => Promise<void>,
   ): Promise<CompletedLocalTurn> {
-    const done = this.driver.launch(owner, runId, turn, notify, work, foreground, dispose);
-    void done.then(
-      payload => this.afterTurnSettled(owner, runId, turn,
-        payload.receipt?.acceptance !== 'incomplete' && payload.receipt?.delivery !== 'missing'),
-      () => this.afterTurnSettled(owner, runId, turn, false),
-    );
-    return done;
+    const operation = this.sessionWork.begin(owner?.id, runId);
+    const settled = (success: boolean) => {
+      operation[Symbol.dispose]();
+      if (!operation.signal.aborted) this.afterTurnSettled(owner, runId, turn, success);
+    };
+    try {
+      const done = this.driver.launch(owner, runId, turn, notify, work, foreground, dispose, operation.signal);
+      void done.then(
+        payload => settled(payload.receipt?.acceptance !== 'incomplete' && payload.receipt?.delivery !== 'missing'),
+        () => settled(false),
+      );
+      return done;
+    } catch (error) {
+      operation[Symbol.dispose]();
+      throw error;
+    }
   }
 
   private afterTurnSettled(owner: Agent | undefined, runId: string, turn: number, succeeded: boolean): void {
@@ -1017,7 +1031,7 @@ export class LocalAgentTools {
     const agent = run.agent;
     if (!agent || !this.adapterRegistry.manifest(agent))
       throw new PreparationRefused('The original local agent is unavailable.');
-    if (run.sessionId !== owner?.id || (!owner && this.adapterRegistry.get(agent).requiresParent))
+    if (run.resumeBlocked || run.sessionId !== owner?.id || (!owner && this.adapterRegistry.get(agent).requiresParent))
       throw new PreparationRefused('Open the owning session before resuming this run.');
     if (!this.matchesAccount(run, options.accountId) ||
         (run.accountId !== undefined && !run.accountId.trim()) ||
@@ -1231,8 +1245,11 @@ export class LocalAgentTools {
     };
   }
 
-  private startResumedTurn(runId: string, owner: Agent | undefined, prompt: string, options: LocalAgentResumeOptions = {},
+  private async startResumedTurn(runId: string, owner: Agent | undefined, prompt: string, options: LocalAgentResumeOptions = {},
     launch: { originatingStep?: ToolStep; callId?: string; notify?: boolean; foreground?: AbortSignal; queuedItemId?: string } = {}) {
+    let operation;
+    try { operation = this.sessionWork.begin(owner?.id, runId); }
+    catch (error) { return { ok: false as const, status: 409, error: (error as Error).message }; }
     const { foreground, queuedItemId } = launch;
     // Only a tool invocation has a host call ID. Bind its mode before waiting for the checkout lock.
     const toolCoordinator = launch.callId === undefined ? undefined : this.coordinator(owner);
@@ -1257,8 +1274,9 @@ export class LocalAgentTools {
         if (!run.threadId && this.tracker.requiresOriginalThread(runId))
           throw new PreparationRefused('Recovery history incomplete. Requires the original thread.');
         this.driver.checkAdmission(owner, runId);
-        const signal = foreground ? AbortSignal.any([foreground, this.lifetime.signal]) : this.lifetime.signal;
+        const signal = foreground ? AbortSignal.any([foreground, operation.signal]) : operation.signal;
         const checkQueue = () => {
+          signal.throwIfAborted();
           if (queuedItemId && !this.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === queuedItemId))
             throw new PreparationRefused('Queued prompt is no longer available.');
         };
@@ -1272,6 +1290,7 @@ export class LocalAgentTools {
         const materials = pinExplicit(run.sessionId, current);
         const binding = recoveryBinding(run, delivery, this.sessionContext, current);
         const plan = await this.prepareContinuation(run, owner, options, signal, toolCoordinator);
+        signal.throwIfAborted();
         if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
           try {
             recreated = await createLocalAgentWorktree(run.worktree.repoRoot, runId, {
@@ -1297,6 +1316,7 @@ export class LocalAgentTools {
         const evidence = await recoveryEvidence({ ...recovery, ...(worktree && { worktree }) },
           previous?.response ?? (run.turns === 1 ? previous?.error : undefined));
         plan.recheck();
+        signal.throwIfAborted();
         const capabilities = opened = await this.openTurnBridge(plan.agent, owner, plan.localCfg, cwd,
           plan.boundary === 'read-only', readPaths, plan.approval, plan.constraints, launch.originatingStep,
           run.threadId ? binding.nativeView : binding.bound, worktree?.repoRoot ?? plan.cwd);
@@ -1344,7 +1364,8 @@ export class LocalAgentTools {
         return { ok: false as const, status: 409, error: err instanceof Error ? err.message : String(err) };
       }
     };
-    return this.withWorktreeWrite(runId, start);
+    try { return await this.withWorktreeWrite(runId, start); }
+    finally { operation[Symbol.dispose](); }
   }
 
   /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer and queued drains). */
@@ -1369,6 +1390,7 @@ export class LocalAgentTools {
 
   private handoffQueueHost() {
     return {
+      sessionWork: this.sessionWork,
       ctx: this.ctx,
       tracker: this.tracker,
       sessionContext: this.sessionContext,
@@ -1376,7 +1398,6 @@ export class LocalAgentTools {
       discovery: this.discovery,
       driver: this.driver,
       maintenance: this.maintenance,
-      lifetimeSignal: this.lifetime.signal,
       stateDir: this.stateDir,
       liveControls: this.liveControls,
       steeringRuns: this.steeringRuns,
@@ -1650,7 +1671,7 @@ export class LocalAgentTools {
     const roots = this.ctx.agents?.list?.().filter(agent => this.access.root(agent)) ?? [];
     const chooseOwner = (error: string) => ({ ok: false as const, status: 409, error, sessionIds: roots.map(agent => String(agent.id)) });
     const source = req.sourceRunId ? this.tracker.get(req.sourceRunId, false) : undefined;
-    if (req.sourceRunId && (!source || (req.sessionId && req.sessionId !== source.sessionId)))
+    if (req.sourceRunId && (!source || source.resumeBlocked || (req.sessionId && req.sessionId !== source.sessionId)))
       return chooseOwner('Selected task is missing or belongs to another session');
     const sessionId = source?.sessionId ?? req.sessionId;
     if (!source && !sessionId && roots.length > 1)
@@ -1686,6 +1707,8 @@ export class LocalAgentTools {
     },
     caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal, originatingStep?: ToolStep,
     verification?: { base: Awaited<ReturnType<typeof verificationBase>>; metadata: NonNullable<LocalAgentRunSnapshot['verification']> }) {
+    using preparation = this.sessionWork.begin(caller?.id);
+    signal = AbortSignal.any([signal, preparation.signal]);
     const inspectRunId = args.inspectRunId;
     let inspectedTarget: Awaited<ReturnType<typeof resolveInspectedWorktree>> | undefined;
     let routeArgs = args;
@@ -1735,6 +1758,7 @@ export class LocalAgentTools {
     const bound = bindTurnDelegatedContext(caller ? String(caller.id) : undefined, this.tracker,
       this.sessionContext, { ...contextInput, ...(caller && { owner: caller }) });
     const { selection, chosenStatus } = await prepare(signal);
+    signal.throwIfAborted();
     const { agent: finalAgent, model: finalModel, effort: finalEffort, cliModel: finalCliModel, cliEffort: finalCliEffort } = selection;
     if (args.agent || args.accountId || explicitFast !== undefined) markRequested(selection);
     const chosen = selection.explanation.chosen;
@@ -1746,29 +1770,21 @@ export class LocalAgentTools {
     const fastOpts = this.resolveCodexFastOptions(finalAgent, localCfg, chosenStatus, finalModel, selection.accountId, explicitFast);
     if (args.sourceRunId) {
       const current = this.tracker.get(args.sourceRunId, false);
-      if (!current || current.sessionId !== caller?.id)
+      if (!current || current.resumeBlocked || current.sessionId !== caller?.id)
         throw new PreparationRefused('Selected task changed during preflight');
     }
     if (constraints.requiresMcpBridge) checkRequiredBridgePolicy(finalAgent, localCfg, this.adapterRegistry.manifest(finalAgent));
-    let createdUiHandle: { agent: Agent; dispose(): Promise<void> } | undefined;
-    if (!caller) {
-      const parentRequired = this.adapterRegistry.get(selection.agent).requiresParent ||
-        (selection.agent === 'agy' && requiredOperations(constraints).length > 0);
-      if (parentRequired && !this.ctx.agents?.create)
-        throw new PreparationRefused('Open a local root session for AGY delegation.');
-      if (parentRequired && this.ctx.agents?.create) {
-        const handle = await this.ctx.agents.create({ sessionId: SessionId(randomUUID()), meta: { cwd: resolve(baseCwd) }, signal });
-        this.uiRootHandles.add(handle);
-        createdUiHandle = handle;
-        caller = handle.agent;
-      }
+    const parentRequired = !caller && (this.adapterRegistry.get(selection.agent).requiresParent ||
+      (selection.agent === 'agy' && requiredOperations(constraints).length > 0));
+    const uiId = parentRequired ? SessionId(randomUUID()) : undefined;
+    using uiPreparation = this.sessionWork.begin(uiId);
+    if (uiId) {
+      if (!this.ctx.agents?.create) throw new PreparationRefused('Open a local root session for AGY delegation.');
+      signal = AbortSignal.any([signal, uiPreparation.signal]);
+      caller = await this.sessionWork.createRoot(uiId, resolve(baseCwd), signal);
     }
     const disposeUiHandle = () => {
-      if (!createdUiHandle) return;
-      const handle = createdUiHandle;
-      createdUiHandle = undefined;
-      this.uiRootHandles.delete(handle);
-      try { void handle.dispose().catch(() => {}); } catch { /* ignore */ }
+      if (uiId) void this.sessionWork.releaseRoot(uiId).catch(() => this.ctx.logger.warn('Could not release Octopus session'));
     };
     let opened: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>> | undefined;
     try {
@@ -2030,6 +2046,8 @@ export class LocalAgentTools {
 
     let done: Promise<CompletedLocalTurn>;
     try {
+      preparation[Symbol.dispose]();
+      uiPreparation[Symbol.dispose]();
       done = this.launchManagedTurn(caller, runId, 1, runInBackground && !!callId, executePipeline,
         runInBackground ? undefined : signal, opened?.dispose);
     } catch (error) {
@@ -2037,7 +2055,7 @@ export class LocalAgentTools {
       disposeUiHandle();
       throw error;
     }
-    if (createdUiHandle) {
+    if (uiId) {
       const releaseUiHandle = () => {
         const snap = this.tracker.get(runId, false);
         if (!snap?.canResume) disposeUiHandle();
@@ -2070,6 +2088,8 @@ export class LocalAgentTools {
             if (!this.worktreeBaseDir) throw new Error('storage_unavailable');
             return await deliveryDiff(this.manualHost(this.worktreeBaseDir, signal), input);
           }
+          using operation = this.sessionWork.begin(input.sessionId);
+          signal = AbortSignal.any([signal, operation.signal]);
           return await handleDelivery(input, {
             tracker: this.tracker,
             owner: () => {
@@ -2082,6 +2102,7 @@ export class LocalAgentTools {
               this.checkParent(owner, 'worktree', first.worktree!.repoRoot);
               const base = await verificationBase(this.manualHost(this.worktreeBaseDir, signal),
                 runs.map(deliveryMember), request.targetRef, request.tree, request.head);
+              operation.signal.throwIfAborted();
               const metadata = { group: first.deliveryGroup!, targetRef: request.targetRef, tree: request.tree,
                 head: request.head, sources: runs.map(r => r.runId), sourceTurns: runs.map(r => r.turns!),
                 repoId: base.repoId, candidateCommit: base.commit };
@@ -2160,11 +2181,18 @@ export class LocalAgentTools {
     this.maintenance.stopMaintenanceTimers();
   }
 
-  async dispose(): Promise<void> {
+  private disposal?: Promise<void>;
+
+  dispose(): Promise<void> {
+    return this.disposal ??= this.shutdown();
+  }
+
+  private async shutdown(invalidateDiscovery = true): Promise<void> {
     this.stopMaintenanceTimers();
+    if (invalidateDiscovery) this.discovery.invalidate();
     this.lifetime.abort();
     try {
-      await this.driver.dispose();
+      await Promise.all([this.driver.dispose(), this.sessionWork.dispose()]);
       await this.maintenance.awaitAllWorktreeWrites();
     } finally {
       try { await this.tracker.dispose(); }
@@ -2174,10 +2202,6 @@ export class LocalAgentTools {
 
   private withWorktreeWrite<T>(runId: string, action: () => Promise<T>): Promise<T> {
     return this.maintenance.withWorktreeWrite(runId, action);
-  }
-
-  private withWorktreeWrites<T>(keys: readonly string[] | Set<string>, action: () => Promise<T>): Promise<T> {
-    return this.maintenance.withWorktreeWrites(keys, action);
   }
 
   private manualHost(baseDir: string, signal?: AbortSignal) {
@@ -2249,10 +2273,24 @@ export class LocalAgentTools {
     const tools = (enabled ?? (this.activeAgents().length > 0))
       ? [LOCAL_AGENT_DELEGATE_TOOL, LOCAL_AGENT_STATUS_TOOL, LOCAL_AGENT_BRIEF_TOOL]
       : [];
-    if (tools.length || this.tracker.list(String(agent.id)).length) {
+    if (tools.length || this.tracker.hasSessionRuns(String(agent.id))) {
       tools.push(LOCAL_AGENT_RESULT_TOOL, LOCAL_AGENT_CANCEL_TOOL, LOCAL_AGENT_WORKTREE_TOOL);
     }
     this.registry.set(agent, tools);
+  }
+
+  installWorkspaceLifecycle(): void {
+    this.sessionWork.install(runs => {
+      for (const id of runs) {
+        const steer = this.pendingSteers.get(id);
+        this.pendingSteers.delete(id);
+        steer?.releaseImages?.();
+        if (this.tracker.get(id, false)?.queuedPrompts?.length) this.tracker.setQueuePaused(id, true);
+      }
+    }, (id, prior) => {
+      if (prior) this.sessionContext.forgetSession(this.sessionWork.bindings.key(prior));
+      this.tracker.ownerDeleted(id, prior);
+    });
   }
 
   install(): void {
@@ -2269,9 +2307,9 @@ export class LocalAgentTools {
       stateDir: this.stateDir,
       protectedRoots: owner => this.protectedRootOptions(owner),
       lifetime: this.lifetime,
-      uiRootHandles: this.uiRootHandles,
+      dispose: () => this.dispose(),
       config: () => this.access.config(),
-      root: agent => this.access.root(agent),
+      root: agent => this.access.root(agent) && !this.sessionWork.blocked(agent.id),
       coordinator: owner => this.coordinator(owner),
       isAgy: owner => Boolean(owner && this.access.isAgy?.(owner)),
       stopMaintenanceTimers: () => this.stopMaintenanceTimers(),

@@ -264,17 +264,17 @@ test('AGY keeps an empty store inert, masks disabled records, and never widens d
     await mkdir(root, { recursive: true, mode: 0o700 });
     const options = { stateDir, hostHome: join(h.directory, 'fake-home'), workspaceRoot, mode: 'danger-full-access' as const };
     const raw = [command, 'acp'];
-    assert.equal(maskCodexAccounts(raw, raw, options, false), raw);
+    assert.equal(maskCodexAccounts(raw, options, false), raw);
     const { store } = router.codexAccounts;
     const accountId = activate(store, command);
     store.change({ action: 'setEnabled', accountId, enabled: false });
     const overlay = ['--tmpfs', root, '--remount-ro', root];
     const restricted = ['bwrap', '--ro-bind', '/', '/', '--', ...raw];
     // Unconfined launches are not forced into bwrap; confined bwrap launches inject codex-accounts masks.
-    assert.equal(maskCodexAccounts(raw, raw, options, false), raw);
-    assert.equal(maskCodexAccounts(raw, raw, options, true), raw);
-    assert.equal(maskCodexAccounts(['other', ...raw], raw, { ...options, mode: 'read-only' }, false)[0], 'other');
-    assert.equal(maskCodexAccounts([join(workspaceRoot, 'bwrap'), '--', ...raw], raw, { ...options, mode: 'read-only' }, false)[0], join(workspaceRoot, 'bwrap'));
+    assert.equal(maskCodexAccounts(raw, options, false), raw);
+    assert.equal(maskCodexAccounts(raw, options, true), raw);
+    assert.equal(maskCodexAccounts(['other', ...raw], { ...options, mode: 'read-only' }, false)[0], 'other');
+    assert.equal(maskCodexAccounts([join(workspaceRoot, 'bwrap'), '--', ...raw], { ...options, mode: 'read-only' }, false)[0], join(workspaceRoot, 'bwrap'));
     const original = fs.lstatSync;
     const stat = t.mock.method(fs, 'lstatSync', (file: string, ...args: any[]) => {
       if (['/', '/usr', '/usr/bin', '/usr/bin/bwrap'].includes(file)) return {
@@ -284,15 +284,15 @@ test('AGY keeps an empty store inert, masks disabled records, and never widens d
     });
     syncBuiltinESMExports();
     try {
-      const catalog = maskCodexAccounts(restricted, raw, { ...options, mode: 'read-only' }, false);
+      const catalog = maskCodexAccounts(restricted, { ...options, mode: 'read-only' }, false);
       assert.deepEqual(catalog, ['/usr/bin/bwrap', '--ro-bind', '/', '/', ...overlay, '--', ...raw]);
       const delegated = ['bwrap', '--ro-bind', '/', '/', '--bind', workspaceRoot, workspaceRoot, '--tmpfs', '/tmp', '--', ...raw];
-      const confined = maskCodexAccounts(delegated, raw, { ...options, mode: 'workspace-write' }, true);
+      const confined = maskCodexAccounts(delegated, { ...options, mode: 'workspace-write' }, true);
       assert.deepEqual(confined, ['/usr/bin/bwrap', ...delegated.slice(1, -3), ...overlay, '--', ...raw]);
     } finally { stat.mock.restore(); syncBuiltinESMExports(); }
     store.change({ action: 'remove', accountId });
-    assert.equal(maskCodexAccounts(raw, raw, options, false), raw);
-    assert.equal(maskCodexAccounts(restricted, raw, { ...options, mode: 'read-only' }, false), restricted);
+    assert.equal(maskCodexAccounts(raw, options, false), raw);
+    assert.equal(maskCodexAccounts(restricted, { ...options, mode: 'read-only' }, false), restricted);
     assert.equal(isProtectedExternalReadPath(root, stateDir), true);
   });
 

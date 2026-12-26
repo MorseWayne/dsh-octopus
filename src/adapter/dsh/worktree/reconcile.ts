@@ -1,6 +1,6 @@
 import { reviewTarget } from "../smart-merge-target.ts";
 import { closeSync, constants, openSync, readSync, existsSync, lstatSync, readlinkSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { LocalAgentDiffFile, LocalAgentWorktreeInfo } from "../../../core/local-agent-runs.ts";
 import { execFileAsync, RECONCILE_GIT_TIMEOUT_MS, MAX_ABSORPTION_CHECK_FILES, MAX_ABSORPTION_FILE_BYTES, type WorktreeReconcileOutcome, runGit, runGitBuffer, runGitOk, isWithinRoot } from "./git-primitives.ts";
 import { activeLinkedSymlinks, gitPathspecWithExcludes, collectChangeManifest } from "./diff.ts";

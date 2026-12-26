@@ -645,7 +645,7 @@ test('coordinator republish replaces only an idle connection whose direct declar
   const tools = ['read', 'plugin_query', 'plugin_other'].map(name => ({ name, description: name }))
   const plan = planCoordinatorBridge(tools)
   const next = planCoordinatorBridge(tools, { plugin_query: 'direct' })
-  const open = (bridgePlan: typeof plan) => pool.getOrCreateSession('main', cwd, 'a', undefined, undefined,
+  const open = (bridgePlan: typeof plan) => pool.getOrCreateSession('main', cwd, 'a', undefined,
     { checkReplacementModel: true, bridgePlan })
   const first = await open(plan)
   const turn = pool.beginPrompt(first.session)

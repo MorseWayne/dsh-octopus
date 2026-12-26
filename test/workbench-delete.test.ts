@@ -130,7 +130,7 @@ test('force forget cancels before removing the checkout, branch, private shards,
   const tracker = f.tools.tracker;
   const sessions = f.tools.routeActions().sessions!;
   const path = join(f.stateDir, 'local-agent-runs.json');
-  const id = tracker.start({ ...input, images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] });
+  const id = tracker.start({ ...input, sessionId: f.owner.id, images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] });
   const wt = await createLocalAgentWorktree(f.repo, id, join(f.stateDir, 'worktrees'));
   tracker.updateWorktree(id, wt);
   tracker.finish(id, { phase: 'completed', threadId: 'first' });

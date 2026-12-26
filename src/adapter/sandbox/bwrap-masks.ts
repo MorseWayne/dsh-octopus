@@ -242,7 +242,6 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
  */
 export function maskCodexAccounts(
   argv: string[],
-  command: string[],
   options: DelegatedBwrapMaskOptions,
   delegated: boolean,
 ): string[] {

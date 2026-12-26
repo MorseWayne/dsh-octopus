@@ -1,3 +1,4 @@
+import type { HostSearch } from './session-search.ts';
 import * as React from 'react';
 import { resolveActiveRegistry } from '../core/active-registry.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
@@ -579,7 +580,8 @@ export function TaskForm({
 
 type DeleteTarget = { kind: 'run'; run: LocalAgentRunSnapshot } | { kind: 'group'; group: WorkbenchSessionGroup };
 
-export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftDirtySections, agyGuardRef }: Omit<Props, 'editor'> & {
+export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftDirtySections, search }: Omit<Props, 'editor'> & {
+  search?: HostSearch | undefined;
   renderEditor: (view: OctopusTab, simulator: React.ReactNode) => React.ReactNode;
   sessionsById?: WorkbenchSessions | undefined;
 }) {
@@ -899,7 +901,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
       )}
     </div> : null}
     {activeTab === 'sessions' && <div className="oct-page"><div className="oct-page-inner oct-page-wide">
-      <AgentSessions t={t} localAgentsConfig={config?.localAgents} runs={list.runs} refresh={list.refresh} sessionsById={sessionsById} storageView={storageView}/>
+      <AgentSessions search={search} t={t} localAgentsConfig={config?.localAgents} runs={list.runs} refresh={list.refresh} sessionsById={sessionsById} storageView={storageView}/>
     </div></div>}
     {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel runs={list.runs} disconnected={!!list.error} refreshRuns={list.refresh} view={storageView} t={t} sessionsById={sessionsById}/></div></div>}
     {activeTab === 'analytics' && <div className="oct-page"><div className="oct-page-inner oct-page-wide"><AnalyticsDashboard t={t} /></div></div>}

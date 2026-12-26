@@ -434,3 +434,13 @@ test('AgyAcpSettingsSection hides Windows compatibility note on Linux and displa
   }));
   assert.match(winHtml, /原生 Windows 支持尚不完整/);
 });
+
+test('host Settings opens the Octopus section when the Workbench layout is unavailable', () => {
+  const seen: string[] = [];
+  const stop = octopusNav.bindSettingsNavigation({ open: target => seen.push(target.section) });
+  try {
+    assert.equal(octopusNav.canNavigateToSharedTools(), true);
+    assert.equal(octopusNav.openSharedToolsSettings(), true);
+    assert.deepEqual(seen, ['octopus']);
+  } finally { stop(); }
+});

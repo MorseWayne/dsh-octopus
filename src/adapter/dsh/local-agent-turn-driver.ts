@@ -97,7 +97,7 @@ export class LocalAgentTurnDriver {
   }
 
   launch(owner: Agent | undefined, runId: string, turn: number, notify: boolean,
-    work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal, dispose?: () => Promise<void>) {
+    work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal, dispose?: () => Promise<void>, session?: AbortSignal) {
     if (!this.tracker.isLiveTurn(runId, turn) || this.active.has(runId))
       throw new PreparationRefused('Local turn is stale or already launched');
     const abort = new AbortController();
@@ -125,6 +125,13 @@ export class LocalAgentTurnDriver {
       stallReported: false,
       detachForeground,
     };
+    const stop = () => {
+      entry.released = true;
+      this.clearStallTimer(entry);
+      abort.abort(session?.reason);
+    };
+    session?.addEventListener('abort', stop, { once: true });
+    if (session?.aborted) stop();
     this.active.set(runId, entry);
     this.tracker.setCancel(runId, reason => abort.abort(new Error(reason ?? 'Stopped')));
     if (notify) this.armStallTimer(entry);
@@ -198,6 +205,7 @@ export class LocalAgentTurnDriver {
       return payload;
     }).finally(() => {
       entry.settled = true;
+      session?.removeEventListener('abort', stop);
       entry.detachForeground?.();
       entry.detachForeground = undefined;
       this.clearStallTimer(entry);

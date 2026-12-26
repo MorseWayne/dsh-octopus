@@ -27,7 +27,6 @@ import {
 } from '../../core/local-agent-runs.ts';
 import type { ManualMember } from '../../core/manual-merge.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
-import { isProtectedExternalReadPath } from '../sandbox/path-policy.ts';
 import { coordinatorWorktreeActions, pageItems } from './coordinator-delivery.ts';
 import { retainWorktree } from './local-agent-inputs.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
@@ -74,6 +73,8 @@ export interface WorktreeMaintenanceDeps {
   readonly pendingSteers: ReadonlyMap<string, unknown>;
   readonly steeringRuns: ReadonlySet<string>;
   readonly config: () => RoutingConfig;
+  readonly verifyOwner?: (runId: string, scope: Awaited<ReturnType<typeof mergeScope>>) => void;
+  readonly writeGuard?: (sessionId: string) => () => void;
   readonly isRoot: (agent: Agent) => boolean;
   readonly localConfig: () => LocalAgentsConfig;
   readonly checkParent: (owner: Agent | undefined, boundary: LocalAgentWritePolicy, workspace: string) => void;
@@ -264,18 +265,26 @@ export class LocalAgentWorktreeMaintenance {
   }
 
   manualHost(baseDir: string, signal?: AbortSignal) {
+    const guards = new Map<string, () => void>();
     const lifetime = signal ? AbortSignal.any([this.deps.lifetime.signal, signal]) : this.deps.lifetime.signal;
     return {
       tracker: this.deps.tracker,
       baseDir,
       signal: lifetime,
       logWarn: (message: string) => this.deps.ctx.logger.warn(message),
-      authorize: async ({ runId, sessionId }: ManualMember, tree: LocalAgentWorktreeInfo) => {
+      authorize: async ({ runId, sessionId }: ManualMember) => {
+        const guard = guards.get(sessionId) ?? this.deps.writeGuard?.(sessionId);
+        if (guard) {
+          guards.set(sessionId, guard);
+          guard();
+        }
         const scope = await mergeScope(this.deps.ctx, sessionId, lifetime, owner => this.deps.isRoot(owner));
         return {
           createdAt: scope.createdAt,
           check: (paths: string[]) => {
             if (this.deps.pendingSteers.has(runId) || this.deps.steeringRuns.has(runId)) throw new Error('run_busy');
+            guard?.();
+            this.deps.verifyOwner?.(runId, scope);
             scope.check(paths);
           },
         };
@@ -850,7 +859,7 @@ export class LocalAgentWorktreeMaintenance {
       const turn = member.turn ?? (run?.turns ?? 1);
       if (
         !run?.worktree ||
-        run.sessionId !== owner.id ||
+        run.resumeBlocked || run.sessionId !== owner.id ||
         !Number.isSafeInteger(turn) ||
         turn < 1 ||
         (run.turns !== turn && action !== 'status')

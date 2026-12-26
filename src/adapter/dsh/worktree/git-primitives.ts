@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { devNull } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { PreparationRefused } from "../../../core/dispatch-receipt.ts";
 import type { CleanupSelection, LocalAgentRunSnapshot, LocalAgentWorktreeInfo, WorktreeReconcileState, WorktreeStorageItem } from "../../../core/local-agent-runs.ts";

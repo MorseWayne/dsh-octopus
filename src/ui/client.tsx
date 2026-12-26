@@ -1,3 +1,4 @@
+import type { HostSearch } from './session-search.ts';
 import { closeManualMerge } from './ManualMerge.tsx';
 import { ScenarioRoutes } from './ScenarioRoutes.tsx';
 import { effectiveLocalAgentsConfig, localDiscoveryKey } from '../core/local-agents.ts';
@@ -7,7 +8,7 @@ import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './feature
 import type { AgentToolTabId } from './local-agent-tabs.ts';
 import { OctopusWorkbench, ActiveRunsBadge, OctopusIcon, WorkbenchLauncher } from './OctopusWorkbench.tsx';
 import type { WorkbenchSessions } from './workbench-grouping.ts';
-import { bindOctopusLayout, openWorkbench, type OctopusLayout, type OctopusTab } from './octopus-navigation.ts';
+import { bindOctopusLayout, bindSettingsNavigation, type OctopusLayout, type OctopusTab } from './octopus-navigation.ts';
 import { registerAgyConsole } from './features/agy/AgySlots.tsx';
 import { ensureUnifiedDesignStyles } from './design/styles.ts';
 import * as React from 'react';
@@ -110,16 +111,23 @@ export function apply(ctx: Context): void {
   type SessionSnapshot = { ids: string[]; byId: WorkbenchSessions };
   type SessionList = { getSnapshot(): SessionSnapshot; subscribe(listener: () => void): () => void };
   let sessionList: SessionList | undefined;
+  let search: HostSearch | undefined;
   const sessionListeners = new Set<() => void>();
   const notifySessions = () => { for (const listener of sessionListeners) listener(); };
   const subscribeSessions = (listener: () => void) => { sessionListeners.add(listener); return () => { sessionListeners.delete(listener); }; };
+  optional.inject(['settingsNavigation'], child => {
+    const service = child.get('settingsNavigation') as Parameters<typeof bindSettingsNavigation>[0] | undefined;
+    if (service) child.effect(() => bindSettingsNavigation(service), 'octopus: settings navigation');
+  });
   optional.inject(['sessions'], child => {
-    const list = (child as unknown as { sessions?: { list?: SessionList } }).sessions?.list;
+    const service = (child as unknown as { sessions?: { list?: SessionList; searchStream?: HostSearch } }).sessions;
+    const list = service?.list;
     if (!list || typeof list.getSnapshot !== 'function' || typeof list.subscribe !== 'function') return;
     sessionList = list;
+    search = service?.searchStream?.bind(service);
     const unsubscribe = list.subscribe(notifySessions);
     notifySessions();
-    child.effect(() => () => { unsubscribe(); if (sessionList === list) sessionList = undefined; notifySessions(); }, 'octopus: sessions');
+    child.effect(() => () => { unsubscribe(); if (sessionList === list) { sessionList = undefined; search = undefined; } notifySessions(); }, 'octopus: sessions');
   });
   let describe: (() => ReturnType<NonNullable<ClientServices['remote']['settings']>['describe']>) | undefined;
   optional.inject(['remote:settings'], child => {
@@ -239,12 +247,6 @@ export function apply(ctx: Context): void {
           onAccountsChanged={onAccountsChanged}
         />
       ) : undefined}
-      onOpenRouting={() => {
-        if (view) return openWorkbench('routing');
-        const target = document.getElementById(instance + '-scenario-routing');
-        target?.focus({ preventScroll: true });
-        target?.scrollIntoView({ block: 'start' });
-      }}
       onChange={localAgents => editor.edit({...draft,localAgents})}/>;
     const dirtyLabels = state.dirtySections.map(dirtySectionLabel);
     const dirtySeparator = locale === 'zh' ? '、' : ', ';
@@ -325,8 +327,8 @@ export function apply(ctx: Context): void {
     );
     if (launcher) return <WorkbenchLauncher config={config} t={t} draftDirtySections={draftDirtySections}
       agyGuardRef={launcherAgyGuardRef} editor={<Editor t={t} close={close} agyGuardRef={launcherAgyGuardRef}/>}/>;
-    return <OctopusWorkbench config={config} t={t} sessionsById={(liveSessions ?? slotSessions)?.byId}
-      draftDirtySections={draftDirtySections} agyGuardRef={workbenchGuard}
+    return <OctopusWorkbench search={search} config={config} t={t} sessionsById={(liveSessions ?? slotSessions)?.byId}
+      draftDirtySections={draftDirtySections}
       renderEditor={(view, simulator) => <Editor t={t} view={view} simulator={simulator} agyGuardRef={workbenchGuard}/>}/>;
   }
   if (hasLayout) {

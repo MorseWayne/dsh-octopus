@@ -7,7 +7,6 @@ import {
   type AgyInstallTaskSnapshot,
   type EnvironmentCheckReport,
   type ManagedAccountRecord,
-  type StatusSnapshot,
 } from '../../../../core/agy-types.ts'
 import type { AgyVersionReport } from '../../../../core/agy-version.ts'
 import { AccountLoginError } from '../runtime/account-login.ts'

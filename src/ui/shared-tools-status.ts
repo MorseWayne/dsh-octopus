@@ -2,7 +2,6 @@ import {
   BUILTIN_AGENT_MANIFESTS, builtinManifest, effectiveHostCapabilitiesConfig, effectiveMcpTransports, hostMcpBridgeKind, requiresMcpHandshake,
   formatLocalAgentLabel,
   localAgentEnabled,
-  type AgentCapabilityManifest,
   type LocalAgentHostCapabilitiesConfig,
   type LocalAgentId,
   type LocalAgentStatus,

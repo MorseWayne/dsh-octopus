@@ -8,7 +8,7 @@ import { readStoredBoolean, readStoredDiffMode, STORAGE_DIFF_HIDE_GENERATED, STO
 import { ManualMergeButton } from "../../ManualMerge.tsx";
 import { pendingFor, pendingMerges, subscribePending } from "../../pending-merge.ts";
 import type { Translate } from "../../settings-copy.ts";
-import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeFileDiffState } from "../../WorktreeDiffReviewer.tsx";
+import { FileDiffLoadNotice, statusInitial, type WorktreeFileDiffState } from "../../WorktreeDiffReviewer.tsx";
 import { WorktreeHistory } from "../../WorktreeMergeNotice.tsx";
 import { getActiveWorktreeAction, manualMergeBlockCopy, manualMergeBlockReason, releaseWorktreeAction, sameReviewTree, subscribeWorktreeAction, tryAcquireWorktreeAction } from "../../worktree-state.ts";
 import { ChevronSvg, ExpandDiffIcon } from "./TranscriptRows.tsx";
@@ -322,7 +322,6 @@ export function WorktreeMergeBlockedPill({ run, t }: { run: LocalAgentRunSnapsho
 
 /** Compact overview drawer rendered inside the workbench right sidebar; clicking expand or any file launches Full-Page Diff. */
 export function WorktreeInspectorOverview({
-  runId,
   worktree,
   live,
   canResume,
@@ -331,7 +330,6 @@ export function WorktreeInspectorOverview({
   review,
   onOpenFullDiff,
 }: {
-  runId: string;
   worktree: LocalAgentWorktreeInfo;
   live: boolean;
   canResume: boolean;
@@ -617,7 +615,6 @@ export function WorktreeInspectorOverview({
 
 /** Inline compact worktree panel for standalone narrow right-sidebar tabs outside OctopusWorkbench. */
 export function WorktreePanel({
-  runId,
   worktree,
   live,
   canResume,
@@ -629,7 +626,6 @@ export function WorktreePanel({
   selectedFile,
   onSelectedFileChange,
 }: {
-  runId: string;
   worktree: LocalAgentWorktreeInfo;
   live: boolean;
   canResume: boolean;

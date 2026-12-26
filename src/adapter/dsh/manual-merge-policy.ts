@@ -70,7 +70,7 @@ async function storedScope(ctx: Context, id: SessionId, signal: AbortSignal) {
         environmentDirs = resolveEnvironmentDirectories(ctx, envRead.states.environment, dir as string | null);
       }
     } catch { /* Optional session-environment projection; absence grants no extra directories. */ }
-    return { mode, dir, environmentDirs, createdAt: data.header.createdAt };
+    return { mode, dir, environmentDirs, header: data.header, inherited: data.inheritedEventCount };
   } catch { return denied(); }
 }
 
@@ -106,5 +106,7 @@ export async function mergeScope(ctx: Context, sessionId: string, signal: AbortS
     if (mode !== 'workspace-write' || !paths.every(path => roots.some(candidate =>
       candidate && isAbsolute(candidate) && realpathSync.native(candidate) === candidate && isWithinRoots([path], candidate)))) denied();
   };
-  return { check, createdAt: stored?.createdAt ?? initial.session?.header?.createdAt };
+  const header = stored?.header ?? initial.session?.header;
+  const inherited = stored?.inherited ?? initial.session?.inheritedEventCount;
+  return { check, createdAt: header?.createdAt, header, inherited };
 }

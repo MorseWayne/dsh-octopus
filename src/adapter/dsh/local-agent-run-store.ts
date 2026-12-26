@@ -1,3 +1,4 @@
+import type { SessionBinding } from './session-binding.ts';
 import type { RunDelivery } from './local-agent-delivery.ts';
 import { sessionSummary, type SessionStorage, type SessionSummary } from '../../core/agent-sessions.ts';
 import { randomUUID } from 'node:crypto';
@@ -8,6 +9,8 @@ import type { LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
 import { discardTurns, persistenceWarning, readTurnBytes, writePrivateJson, writePrivateJsonAsync, type TurnReference } from './local-agent-turn-history.ts';
 
 export interface StoredRun {
+  binding?: SessionBinding;
+  ownerDeleted?: boolean;
   delivery?: RunDelivery;
   snapshot: LocalAgentRunSnapshot;
   turnIndex?: TurnReference[] | undefined;
@@ -228,7 +231,7 @@ export class LocalAgentRunStore {
     dirty: Set<string>,
     getRun: (id: string) => StoredRun | undefined,
     saveSession = false,
-  ): Promise<{ superseded: boolean }> {
+  ): Promise<{ superseded: boolean; cleanup?: Promise<void[]> }> {
     const startVersion = this.writeVersion;
     const captured: Array<[string, StoredRun | undefined]> = [];
     for (const id of dirty) captured.push([id, getRun(id)]);
@@ -290,10 +293,9 @@ export class LocalAgentRunStore {
         else this.saved.delete(id);
       }
       this.writeVersion++;
-      if (previousFiles.length > 0) {
-        await Promise.all(previousFiles.map(name => this.removeAsync(name)));
-      }
-      return { superseded: false };
+      // The manifest is committed. Let the tracker clear its in-flight dirty
+      // flags before yielding for unlink, or a sync flush rewrites this generation.
+      return { superseded: false, cleanup: Promise.all(previousFiles.map(name => this.removeAsync(name))) };
     } catch (err) {
       await Promise.all(stagedList.map(name => this.removeAsync(name)));
       throw err;

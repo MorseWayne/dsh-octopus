@@ -17,6 +17,11 @@ interface NavigationState {
 let state: NavigationState = { activeTab: 'tasks' };
 type LeaveAgents = (proceed: () => void) => void;
 let layout: { service: OctopusLayout; leaveAgents: LeaveAgents | undefined } | undefined;
+let settings: { open(target: { section: string }): void } | undefined;
+export function bindSettingsNavigation(service: NonNullable<typeof settings>) {
+  settings = service;
+  return () => { if (settings === service) settings = undefined; };
+}
 let focusSeq = 0;
 let consumedFocusSeq = 0;
 const listeners = new Set<() => void>();
@@ -80,10 +85,10 @@ export function openSharedToolsSettings(): boolean {
     activeTab: 'agents',
     focusRequest,
   };
-  layout?.service.selectPanel('octopus');
+  if (layout) layout.service.selectPanel('octopus');
+  else if (settings && !hasInlineTools()) settings.open({ section: 'octopus' });
   for (const listener of listeners) listener();
-  if (layout) return true;
-  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-octopus-section="shared-tools"], [data-octopus-agents-panel]'));
+  return canNavigateToSharedTools();
 }
 
 export function isPendingFocusRequest(request: OctopusFocusRequest | undefined, target: OctopusFocusTarget): request is OctopusFocusRequest {
@@ -95,7 +100,10 @@ export function acknowledgeFocusRequest(seq: number): void {
 }
 
 export function canNavigateToSharedTools(): boolean {
-  if (layout) return true;
+  return !!layout || !!settings || hasInlineTools();
+}
+
+function hasInlineTools() {
   return typeof document !== 'undefined' && Boolean(document.querySelector('[data-octopus-section="shared-tools"], [data-octopus-agents-panel]'));
 }
 

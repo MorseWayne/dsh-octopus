@@ -50,6 +50,12 @@ const noStore = { 'cache-control': 'no-store' };
 const sseEncoder = new TextEncoder();
 const SSE_PING_FRAME = sseEncoder.encode(': ping\n\n');
 
+// A session-specific stream must apply the same filter as the initial list,
+// including when the user opens a new session reusing an old logical ID.
+function visibleInSession(run: LocalAgentRunSnapshot | undefined, id: string): boolean {
+  return run?.sessionId === id && (!run.resumeBlocked || run.resumeBlocked === 'owner_archived' || run.resumeBlocked === 'owner_stopped');
+}
+
 function encodeSseFrame(event: string, data: unknown): Uint8Array {
   return sseEncoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
@@ -181,7 +187,7 @@ class TrackerSseHub {
     for (const client of only ? [only] : this.clients) {
       if (client.runId) {
         if (change.batch || client.runId !== change.runId || (!only && client.defer(change))) continue;
-        if (change.type === 'delete') {
+        if (change.type === 'delete' || (client.sessionId && !visibleInSession(getDetailSnapshot(), client.sessionId))) {
           detailNotFoundFrame ??= encodeSseFrame('not_found', { runId: change.runId });
           client.sendBytes(detailNotFoundFrame);
           continue;
@@ -203,6 +209,10 @@ class TrackerSseHub {
           !change.batch?.some(item => item.sessionId === client.sessionId)) continue;
       if (!only && client.defer(change)) continue;
       if (client.deltaMode && !change.batch) {
+        if (client.sessionId && change.type !== 'delete' && !visibleInSession(this.tracker.get(change.runId, false), client.sessionId)) {
+          client.sendBytes(encodeSseFrame('delete', { runId: change.runId }));
+          continue;
+        }
         if (change.type === 'delete') {
           listDeltaFrame ??= encodeSseFrame('delete', { runId: change.runId });
           client.sendBytes(listDeltaFrame);
@@ -315,6 +325,9 @@ export function localAgentRunsRoute(tracker: RunRouteTracker) {
       }
       const params = new URL(request.url).searchParams;
       const runId = params.get('runId')?.trim();
+      const scope = params.get('sessionId')?.trim();
+      if (scope && runId && !visibleInSession(tracker.get(runId, false), scope))
+        return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
       const includeResult = params.get('include') === 'result';
       if (params.has('turn') || includeResult) {
         const rawTurn = params.get('turn');
@@ -380,7 +393,7 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
       const runId = params.get('runId')?.trim() || undefined;
       const sessionId = params.get('sessionId')?.trim() || undefined;
 
-      if (runId && !tracker.get(runId, false)) {
+      if (runId && !(sessionId ? visibleInSession(tracker.get(runId, false), sessionId) : tracker.get(runId, false))) {
         return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
       }
 

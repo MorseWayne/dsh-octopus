@@ -1,5 +1,4 @@
 import {
-  BUILTIN_AGENT_MANIFESTS,
   builtinManifest,
   formatLocalAgentLabel,
   localAgentEnabled,

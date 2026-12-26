@@ -1,3 +1,4 @@
+import { matchingOwners, type HostSearch } from './session-search.ts';
 import * as React from 'react';
 import { isSessionSafelyDeletable, sessionSummary, type SessionAction, type SessionBatchResult, type NativeCleanupSummary } from '../core/agent-sessions.ts';
 import type { LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
@@ -17,6 +18,7 @@ import {
 } from './agent-sessions-model.ts';
 
 type Props = {
+  search?: HostSearch | undefined;
   t: Translate; runs: readonly LocalAgentRunSnapshot[]; refresh: () => void;
   localAgentsConfig?: LocalAgentsConfig | undefined;
   sessionsById?: WorkbenchSessions | undefined;
@@ -314,6 +316,25 @@ export function AgentSessions(props: Props) {
   const isolatedCodex = (localAgentsConfig?.codexSessionStorage ?? 'isolated') === 'isolated';
   const { rows, storage, act, busy, dialog, setDialog, message, notify, reload } = useSessions(props);
   const [query, setQuery] = React.useState('');
+  const [includeHost, setIncludeHost] = React.useState(false);
+  const [matches, setMatches] = React.useState<{ text: string; search: HostSearch; ids?: Set<string>; complete?: boolean }>();
+  const zh = t('language') === 'zh';
+  const search = props.search;
+  const text = includeHost && search ? query.trim() : '';
+  const result = text && matches && matches.search === search && matches.text === text ? matches : undefined;
+  React.useEffect(() => {
+    setMatches(undefined);
+    if (!text || !search || text.length > 500) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void matchingOwners(search, text, controller.signal).then(page => {
+        if (!controller.signal.aborted) setMatches({ text, search, ...page });
+      }, () => {
+        if (!controller.signal.aborted) setMatches({ text, search });
+      });
+    }, 180);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [text, search]);
   const [agent, setAgent] = React.useState('');
   const [archived, setArchived] = React.useState(false);
   const [status, setStatus] = React.useState<SessionFilter>('all');
@@ -325,9 +346,18 @@ export function AgentSessions(props: Props) {
   const all = React.useMemo(() => sessionRows(rows, sessionsById, storage?.items, t), [rows, sessionsById, storage, t]);
   const overview = React.useMemo(() => sessionOverview(all), [all]);
   const filtered = !!(query.trim() || agent || status !== 'all');
-  const [activeRows, archivedRows] = React.useMemo(() => [
-    filterSessions(all, false, status, agent, query), filterSessions(all, true, status, agent, query),
-  ] as const, [all, status, agent, query]);
+  const [activeRows, archivedRows] = React.useMemo(() => {
+    const eligible = new Set(runs.filter(run => !run.resumeBlocked && run.sessionId &&
+      sessionsById && Object.hasOwn(sessionsById, run.sessionId) && result?.ids?.has(run.sessionId)).map(run => run.runId));
+    const select = (saved: boolean) => {
+      const local = filterSessions(all, saved, status, agent, query);
+      if (!eligible.size) return local;
+      const existing = new Set(local.map(row => row.runId));
+      return local.concat(filterSessions(all, saved, status, agent, '').filter(row =>
+        eligible.has(row.runId) && !existing.has(row.runId)));
+    };
+    return [select(false), select(true)] as const;
+  }, [all, status, agent, query, result, runs, sessionsById]);
   const visible = archived ? archivedRows : activeRows;
   const sections = React.useMemo(() => groupSessions(visible, mode, sortBy, sortDir), [visible, mode, sortBy, sortDir]);
   const recent = React.useMemo(() => new Set([...sections].sort((a, b) => b.latest - a.latest).slice(0, 3).map(g => g.key)), [sections]);
@@ -407,6 +437,14 @@ export function AgentSessions(props: Props) {
       <label className="oct-search"><WorkbenchIcon name="search"/><input type="search" aria-label={t('sessionSearch')}
         placeholder={t('sessionSearch')} value={query} onChange={e => setQuery(e.currentTarget.value)}/>
         {query && <button type="button" aria-label={t('octopusClearSearch')} onClick={() => setQuery('')}>×</button>}</label>
+      {search && <label><input type="checkbox" checked={includeHost}
+        onChange={event => setIncludeHost(event.currentTarget.checked)} />
+        {zh ? '同时搜索 DSH 主会话' : 'Include DSH conversation matches'}</label>}
+      {text && !result?.complete && <span role="status">{text.length > 500
+        ? (zh ? 'DSH 搜索限 500 字符' : 'DSH search is limited to 500 characters')
+        : !result ? (zh ? '正在搜索 DSH…' : 'Searching DSH…')
+        : result.ids ? (zh ? 'DSH 索引覆盖不完整' : 'Partial DSH results')
+        : (zh ? 'DSH 搜索不可用，仅显示本地结果' : 'DSH search unavailable. Showing local results.')}</span>}
       <OctopusSelect aria-label={t('sessionAll')} value={agent} onChange={setAgent}
         variant="inline" size="sm" searchable={false} options={[
           { value: '', label: t('sessionAll') },

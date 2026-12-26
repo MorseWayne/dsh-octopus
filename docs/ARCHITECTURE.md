@@ -1,6 +1,6 @@
 # DSH Octopus 本地派单架构
 
-DSH 0.3.0-rc.4 提供主会话、工具执行、权限和设置。Octopus 仅向本地适配器派单。DSH 自带 Team 模式由宿主管理，插件不会创建看板任务或改写宿主委派。
+DSH 0.4.0-alpha.2 提供主会话、工具执行、权限和设置。Octopus 仅向本地适配器派单。DSH 自带 Team 模式由宿主管理，插件不会创建看板任务或改写宿主委派。
 
 > 架构决策与分层守卫索引：安全与执行底座见 [ADR-0001](architecture/execution-foundation-adr.md)；分层治理、通用 ACP 适配与前端单轨统一见 [ADR-0002](architecture/platform-evolution-adr.md)（静态约束由 [layering.test.ts](../test/layering.test.ts) 守护）。历史横向对比快照见 [2026-12 多 Agent 工作台调研快照](research/2026-12-multi-agent-orchestrator-landscape.zh.md)（`verified_at: 2026-12-16`，**选型或升级前须按文档锚点复核上游最新状态**）。
 
@@ -54,6 +54,24 @@ DSH 0.3.0-rc.4 提供主会话、工具执行、权限和设置。Octopus 仅向
 - **Git Worktree 隔离环境准备与批注闭环（[local-agent-worktree.ts](<../src/adapter/dsh/local-agent-worktree.ts>) 与 [src/adapter/dsh/worktree/](<../src/adapter/dsh/worktree/>) 无环 DAG、[diff-annotations.ts](<../src/core/diff-annotations.ts>)）**：支持三档写入策略（只读 / 自动隔离分支 / 直接写工作区）；普通执行器创建隔离分支 `octopus/<runId>` 时自动复制 `.worktreeinclude` 中的忽略文件、软链配置的共享忽略目录并可选运行初始化命令（忽略/软链项不进入 Diff 与提交）。右侧栏可查看基线差异、按行批注、发回修改或手动合入当前任务。
 - **统一前端架构（[src/ui/design/](<../src/ui/design/>)、[src/ui/store/](<../src/ui/store/>)、[src/ui/features/](<../src/ui/features/>)）**：已彻底废弃旧双轨 `src/ui/agy/`，全站采用单一 React + TSX + `useSyncExternalStore` 轨道，样式令牌继承宿主 `--dsw-*` 变量、下拉组件统一使用 [OctopusSelect.tsx](<../src/ui/OctopusSelect.tsx>)（零原生 `<select>`），运行会话与 Diff 审阅视图按样式/子组件模块化拆分。
 
+## 工作区归档与永久删除
+
+从 DSH 0.4.0-alpha.2 起，Octopus 在 `workspace/session-activity` 中报告当前会话正在准备或执行的任务。主助手空闲时仍能看到后台工作。普通归档会等待用户决定是否停止，已完成的待验收改动不会阻止归档。
+
+`workspace/session-stop` 一次可以携带多个会话。插件撤销本批操作、暂停队列、停止结果唤醒，并释放自己创建的工作台根句柄。聊天根由原持有者负责释放。解档完成后可以显式发起新操作。删除失败或结果不明时，旧 Agent 实例保持停止，请重新打开原会话。已停止的输入不会自动重放。只有 `workspace/session-deleted` 确认的成员才记为已删除。宿主删除会话不会自动擦除 Octopus 独立保存的运行记录、资料、原生线程或未合并工作区，仍按各自的保留和清理策略处理。
+
+## 会话身份、恢复与工作台
+
+详见 [ADR-0003](architecture/session-binding-adr.md)。任务私有记录与原始 DSH 存储和会话头绑定。工作台会保留独立的历史记录，在来源不匹配、已删除、未加载或缺乏旧版身份依据时说明原因并阻止续聊。恢复已有任务需打开原存储和原会话。无法确认的旧任务可查阅历史并由用户另行发起新任务，保留现场供人工验收。
+
+工作台的本地筛选不依赖 DSH 全文索引。宿主提供 `sessions.searchStream` 时可显式勾选“同时搜索 DSH 主会话”，只合并当前工作台已有且归属可核验的关联任务，不显示来自其他会话的片段。取消、切换查询或服务卸载后丢弃旧结果。设置直达优先保留现有工作台和内联入口，缺少对应入口时允许使用原生设置导航。
+
+## 工具统计与验证
+
+保留精确事件折叠。可用时，通过 `sessionData.register` 注册带版本的有界统计投影，使用宿主检查点存储。最近 7 天和 30 天的汇总首次读取会核对精确观察和持久化游标。后续复用要求同存储服务实例、同 revision、同会话头和匹配序号。长历史、未决调用、游标未确认和详情分页均可精确读取。服务缺失时保留原有读取路径。
+
+运行 `node --expose-gc scripts/bench-tool-usage.mjs 50 128` 比较同一目标版本下启用和关闭统计摘要的开销。两个参数为会话数和每轮输入字节数。脚本使用 JSONL、官方投影缓存和离线模型，核对会话数、轮次及完整性，分别输出首次读、重复查询 p50、p95、CPU 时间和查询后堆增量。另用 `node scripts/bench-run-persistence.mjs` 观察单条转录更新的写入量。
+
 ## 宿主兼容性验证
 
 日常先用 `npm run test:fast`，改动特定模块时用 `npm run test:focus -- local-agent-bridge`。若只跑集成层，先确保 `lib/` 对应当前源码，工作台测试会读取构建产物。新增 `test/*.test.ts` 默认进入集成层，在确认测试足够轻量且不污染进程后可加入 [快速测试清单](../scripts/run-tests.mjs)。
@@ -69,7 +87,7 @@ export DSH_TEST_CLI_PACKAGE="$DSH_INSTALL_DIR/package.json"
 npm run check
 npm run test:ui
 npm pack --ignore-scripts --pack-destination "$DSH_HOME"
-node scripts/test-host-compat.mjs 0.3.0-rc.4 "$DSH_HOME"/dsh-octopus-*.tgz
+node scripts/test-host-compat.mjs 0.4.0-alpha.2 "$DSH_HOME"/dsh-octopus-*.tgz
 ```
 
 - **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 先跑完整源码测试，再在 `engines.dsh` 列出的每个版本上安装同一个打包产物，检查宿主兼容性、客户端插槽与宿主集成用例。PR、发布标签和手动触发运行宿主兼容检查。

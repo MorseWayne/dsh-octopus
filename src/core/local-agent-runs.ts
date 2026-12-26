@@ -679,6 +679,7 @@ export interface LocalAgentRunSnapshot {
   canCancel: boolean;
   cancelRequested?: boolean;
   canResume?: boolean;
+  resumeBlocked?: 'owner_unavailable' | 'owner_archived' | 'owner_deleted' | 'owner_mismatch' | 'legacy_unverified' | 'owner_stopped';
 }
 
 /** Authoritative on-demand response payload for `GET /api/octopus/runs?runId=...&turn=N&include=result`. */

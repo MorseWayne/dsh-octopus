@@ -2,7 +2,9 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session';
 import type { SessionStateHandle } from '@deepseek-ai/dsh-session-data';
-import type {} from '@deepseek-ai/dsh-session-query';
+import { assertSessionHeadersCompatible } from '@deepseek-ai/dsh-session-query';
+import type {} from '@deepseek-ai/dsh-session-projection-cache';
+import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { PROVIDER_ID, isMirrorToolName } from '../../core/agy-types.ts';
 import { SHOW_TOOLS_NAME } from '../../core/host-tool-policy.ts';
@@ -81,8 +83,8 @@ export function recordPublication(ctx: Context, agent: Agent, display: BridgeDis
     store.appendPluginRecord(agent.session, PUBLISHED_RECORD, publishedCounts(display));
 }
 
-type Fact = { engine?: Declaration['engine']; time: number; source: UsageRecord['source']; turn: string;
-  name?: string; outcome?: UsageRecord['outcome'] };
+type Fact = { engine?: Declaration['engine'] | undefined; time: number; source: UsageRecord['source']; turn: string;
+  name?: string | undefined; outcome?: UsageRecord['outcome'] | undefined };
 interface UsageState {
   inherited: number;
   preset?: string;
@@ -167,6 +169,81 @@ function fold(state: UsageState, event: SessionEvent): UsageState {
   }
 }
 
+// A small checkpoint for aggregate queries only. Keep the full in-memory fold
+// authoritative for detail pages, long sessions and unsettled or repaired tails.
+const summaryKey = 'octopus.usageSummary';
+const maxFacts = 64;
+const engineSchema = z.enum(['native', 'agy']);
+const factSchema = z.object({
+  engine: engineSchema.optional(), time: z.number(), turn: z.string().max(64),
+  source: z.enum(['main', 'codex', 'agy', 'other']),
+  name: z.string().max(256).optional(), outcome: z.enum(['success', 'failed', 'unknown']).optional(),
+});
+const summarySchema = z.object({
+  inherited: z.number().int().nonnegative(), preset: z.string().optional(),
+  engine: engineSchema.optional(), stepTime: z.number().optional(),
+  facts: z.array(factSchema).max(maxFacts),
+  pending: z.array(z.tuple([z.string().max(256), factSchema])).max(maxFacts),
+}).nullable();
+type Summary = z.infer<typeof summarySchema>;
+
+function foldSummary(state: Summary, event: SessionEvent): Summary {
+  if (!state) return null;
+  const before: UsageState = {
+    inherited: state.inherited, pending: new Map(state.pending),
+    ...(state.preset && { preset: state.preset }),
+    ...(state.engine && { current: { engine: state.engine, seq: 0, time: 0, names: [] } }),
+    ...(state.stepTime !== undefined && { stepTime: state.stepTime }),
+  };
+  const next = fold(before, event);
+  if (next === before) return state;
+  const added: Fact[] = [];
+  for (let item = next.head; item; item = item.prev) added.push(item.fact);
+  if (added.length + state.facts.length + next.pending.size > maxFacts) return null;
+  const pending = [...next.pending];
+  if (pending.some(([id, fact]) => id.length > 256 || (fact.name?.length ?? 0) > 256)) return null;
+  return {
+    inherited: next.inherited, pending, facts: added.length ? [...added, ...state.facts] : state.facts,
+    ...(next.preset && { preset: next.preset }), ...(next.current && { engine: next.current.engine }),
+    ...(next.stepTime !== undefined && { stepTime: next.stepTime }),
+  };
+}
+
+// JSONL stat may omit eventCount. Remember only a proven cursor for that exact
+// revision, never the log, tool arguments or authorization. Missing proof means read.
+type Proof = { identity: symbol; revision: string; seq: number };
+const proofs = new WeakMap<SessionStateHandle<UsageState>, Map<string, Proof>>();
+
+export async function registerUsageSummary(ctx: Context, handle: SessionStateHandle<UsageState>) {
+  if (!ctx.get('sessionProjectionCache')) return;
+  await ctx.sessionData.register({
+    key: summaryKey, stateVersion: 1, stateSchema: summarySchema,
+    init: (header: SessionHeader, inherited: number): Summary => ({
+      inherited, facts: [], pending: [], ...(header.agentPreset && { preset: header.agentPreset }),
+    }),
+    apply: foldSummary,
+  });
+  proofs.set(handle, new Map());
+}
+
+async function checkpoint(ctx: Context, header: SessionHeader, proof: Proof, signal: AbortSignal) {
+  const storage = ctx.get('sessionPersistence');
+  if (!storage || storage.identity !== proof.identity || ctx.sessions.get(header.id)) return;
+  const stat = await storage.stat(header.id, { signal });
+  signal.throwIfAborted();
+  if (!stat || stat.revision !== proof.revision || ctx.sessions.get(header.id) ||
+      ctx.get('sessionPersistence')?.identity !== proof.identity) return;
+  assertSessionHeadersCompatible(header, stat.header);
+  if (header.origin !== stat.header.origin || stat.formatStatus === 'migration-required') return;
+  const snapshot = ctx.sessionData.getStatesFromCache(stat.header, [summaryKey]);
+  const meta = snapshot?.meta[summaryKey];
+  if (!snapshot || !meta?.registered || meta.error || meta.stateVersion !== 1 ||
+      meta.seq !== proof.seq || snapshot.asOfSeq !== proof.seq) return;
+  const summary = snapshot.states[summaryKey] as Summary | undefined;
+  if (!summary || summary.pending.length) return;
+  return summary;
+}
+
 export function registerUsage(ctx: Context) {
   return ctx.get('sessionData')!.register({
     key: 'octopus.toolUsage',
@@ -186,7 +263,7 @@ export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageSt
   const counts = new Map<string, UsageCount>();
   const records: UsageRecord[] = [];
   const daily = Array<number>(days).fill(0);
-  function add(sessionId: string, state: UsageState) {
+  function add(sessionId: string, state: UsageState | NonNullable<Summary>) {
     const turns = new Set<string>();
     const perTool = new Map<string, Set<string>>();
     function visit(fact: Fact) {
@@ -218,8 +295,12 @@ export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageSt
         }
       }
     }
-    for (let item = state.head; item; item = item.prev) visit(item.fact);
-    for (const fact of state.pending.values()) visit(fact);
+    if ('facts' in state) {
+      for (const fact of state.facts) visit(fact);
+    } else {
+      for (let item = state.head; item; item = item.prev) visit(item.fact);
+      for (const fact of state.pending.values()) visit(fact);
+    }
     if (turns.size || !days) report.sessions++;
     report.turns += turns.size;
   }
@@ -233,18 +314,37 @@ export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageSt
     if (!cwd || !engine?.observeSession) report.partial = true;
     else try {
       const sessions = await engine.filterSessions([{ kind: 'cwd', values: [cwd] }], signal);
-      for (const { header } of sessions) {
+      const cursors = !query.name ? proofs.get(handle) : undefined;
+      for (const { header, live } of sessions) {
         if (header.id === session.id || header.cwd !== cwd || header.origin === 'subagent' || header.delegationDepth) continue;
         signal.throwIfAborted();
         try {
+          const proof = !live && cursors?.get(header.id);
+          if (proof) {
+            const summary = await checkpoint(ctx, header, proof, signal).catch(() => undefined);
+            signal.throwIfAborted();
+            if (summary) {
+              if (summary.preset === COORDINATOR_PRESET) add(header.id, summary);
+              continue;
+            }
+            cursors?.delete(header.id);
+          }
+          const storage = cursors && ctx.get('sessionPersistence');
           const cut = await engine.observeSession(header.id, { signal, projectionMode: 'none' });
           try {
             if (cut.header.id !== header.id || cut.header.cwd !== cwd || cut.header.origin === 'subagent'
                 || cut.header.delegationDepth) continue;
+            assertSessionHeadersCompatible(header, cut.header);
             const state = handle.stateOf(cut.data);
+            if (cursors && storage && cut.source === 'prepared' && cut.revision &&
+                cut.persistedEventCount === cut.cursor + 1 && !state.pending.size &&
+                storage.identity === ctx.get('sessionPersistence')?.identity) {
+              if (cursors.size >= 512) cursors.delete(cursors.keys().next().value!);
+              cursors.set(header.id, { identity: storage.identity, revision: cut.revision, seq: cut.cursor });
+            }
             if (state.preset === COORDINATOR_PRESET) add(header.id, state);
           } finally { cut[Symbol.dispose](); }
-        } catch { report.partial = true; }
+        } catch { signal.throwIfAborted(); report.partial = true; }
       }
     } catch { signal.throwIfAborted(); report.partial = true; }
   }

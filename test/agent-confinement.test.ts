@@ -222,6 +222,7 @@ test('Linux read-only confinement refuses non-bwrap backends and DSH version gua
     );
   }
   assert.equal(isCompatibleDshVersion('0.4.0-alpha.1'), true);
+  assert.equal(isCompatibleDshVersion('0.4.0-alpha.2-invalid'), false);
   assert.equal(isCompatibleDshVersion('0.4.0-alpha.2'), true);
   assert.equal(isCompatibleDshVersion('0.4.0-beta.1'), true);
   assert.equal(isCompatibleDshVersion('0.4.0-rc.1'), true);

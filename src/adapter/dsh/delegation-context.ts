@@ -118,7 +118,7 @@ export async function resolveInspectedWorktree(
     throw new PreparationRefused('inspect_run_id requires an owning root session.');
   }
   const target = tracker.get(inspectRunId, false);
-  if (!target || target.sessionId !== sessionId) {
+  if (!target || target.resumeBlocked || target.sessionId !== sessionId) {
     throw new PreparationRefused(`Cannot inspect worktree for run "${inspectRunId}": run not found in this session.`);
   }
   const wt = target.worktree;

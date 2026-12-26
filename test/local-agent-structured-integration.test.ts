@@ -107,6 +107,7 @@ function makeRichFakeContext(rootAgent: { id: string; session: { header: { cwd?:
         included.push(reg);
         return () => {};
       },
+      getRegistration: (name: string) => hostTools.find(t => t.name === name),
       getAll: () => hostTools,
       execute: async (batch: { calls: ReadonlyArray<{ id: unknown; name: string; arguments: string }>; log?: unknown }) => {
         const results = [];

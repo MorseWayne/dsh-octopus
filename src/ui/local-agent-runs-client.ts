@@ -1033,8 +1033,6 @@ function getDetailChannel(runId: string): RunDetailChannel {
   return channel;
 }
 
-const noopSubscribe = () => () => {};
-const getEmptyDetail = () => EMPTY_DETAIL_STATE;
 
 export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
   refresh: (run?: LocalAgentRunSnapshot) => void;

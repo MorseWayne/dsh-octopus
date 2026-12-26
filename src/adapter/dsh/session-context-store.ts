@@ -208,13 +208,21 @@ export class SessionContextStore {
   private readonly blockedPlans = new Set<string>();
   private readonly projectedStamps = new Map<string, Map<string, string>>();
 
-  constructor(stateDir?: string) {
+  forgetSession(id: string): void {
+    this.memory.delete(id);
+    this.projectedStamps.delete(id);
+    for (const key of this.blockedPlans) if (JSON.parse(key)[0] === id) this.blockedPlans.delete(key);
+  }
+
+  private readonly namespace: (id: string) => string;
+  constructor(stateDir?: string, namespace: (id: string) => string = id => id) {
+    this.namespace = namespace;
     this.rootDir = stateDir ? join(resolve(stateDir), 'session-context') : undefined;
   }
 
   sessionRootPath(sessionId: string): string | undefined {
     if (!this.rootDir) return undefined;
-    const candidate = join(this.rootDir, sessionHash(sessionId));
+    const candidate = join(this.rootDir, sessionHash(this.namespace(sessionId)));
     if (!candidate.startsWith(this.rootDir + sep)) {
       throw new PreparationRefused('Invalid session context path.');
     }
@@ -341,7 +349,7 @@ export class SessionContextStore {
       }
     }
 
-    const planKey = JSON.stringify([sessionId, name]);
+    const planKey = JSON.stringify([this.namespace(sessionId), name]);
     // An unsuccessful oversized approval must not silently leave the old approval live.
     if (content === INCOMPLETE_PLAN) this.blockedPlans.add(planKey);
     const base = this.sessionRootPath(sessionId);
@@ -350,7 +358,7 @@ export class SessionContextStore {
       ensurePrivateDir(base);
     }
     const entries = base ? this.index(base) : undefined;
-    const memory = this.memory.get(sessionId);
+    const memory = this.memory.get(this.namespace(sessionId));
     const previous = entries?.get(name);
     const oldData = base && previous ? this.briefData(base, previous) : undefined;
     const prev = oldData ? previous : memory?.get(name);
@@ -394,7 +402,7 @@ export class SessionContextStore {
     } else {
       const briefs = memory ?? new Map<string, StoredBrief>();
       briefs.set(name, record);
-      this.memory.set(sessionId, briefs);
+      this.memory.set(this.namespace(sessionId), briefs);
     }
     this.blockedPlans.delete(planKey);
     return { ...record };
@@ -403,9 +411,9 @@ export class SessionContextStore {
   readBrief(sessionId: string, rawName: string): StoredBrief | undefined {
     const name = validateBriefName(rawName);
     const base = this.sessionRootPath(sessionId);
-    if (this.blockedPlans.has(JSON.stringify([sessionId, name]))) invalidBrief();
+    if (this.blockedPlans.has(JSON.stringify([this.namespace(sessionId), name]))) invalidBrief();
     if (!base) {
-      const record = this.memory.get(sessionId)?.get(name);
+      const record = this.memory.get(this.namespace(sessionId))?.get(name);
       return record && { ...record };
     }
     const entry = this.index(base).get(name);
@@ -418,7 +426,7 @@ export class SessionContextStore {
 
   listBriefs(sessionId: string): SessionBriefMeta[] {
     const base = this.sessionRootPath(sessionId);
-    const records = base ? [...this.index(base).values()] : [...(this.memory.get(sessionId)?.values() ?? [])];
+    const records = base ? [...this.index(base).values()] : [...(this.memory.get(this.namespace(sessionId))?.values() ?? [])];
     return records.sort((a, b) => b.updatedAt - a.updatedAt)
       .map(({ name, title, bytes, version, updatedAt, source }) => ({ name, title, bytes, version, updatedAt, source }));
   }
@@ -426,13 +434,13 @@ export class SessionContextStore {
   deleteBrief(sessionId: string, rawName: string): boolean {
     const name = validateBriefName(rawName);
     const base = this.sessionRootPath(sessionId);
-    if (!base) return this.memory.get(sessionId)?.delete(name) ?? false;
+    if (!base) return this.memory.get(this.namespace(sessionId))?.delete(name) ?? false;
     const entries = this.index(base);
     if (!entries.has(name)) return false;
     this.prepareBriefMutation(base, entries);
     entries.delete(name);
     this.persistBriefIndex(base, entries);
-    this.blockedPlans.delete(JSON.stringify([sessionId, name]));
+    this.blockedPlans.delete(JSON.stringify([this.namespace(sessionId), name]));
     const dir = join(base, 'briefs');
     try {
       if (checkDirectory(dir)) rmSync(join(dir, name), { force: true });
@@ -486,8 +494,8 @@ export class SessionContextStore {
     if (!base) return { bytes };
 
     ensurePrivateDir(this.rootDir!);
-    const stamps = this.projectedStamps.get(sessionId) ?? new Map<string, string>();
-    this.projectedStamps.set(sessionId, stamps);
+    const stamps = this.projectedStamps.get(this.namespace(sessionId)) ?? new Map<string, string>();
+    this.projectedStamps.set(this.namespace(sessionId), stamps);
     const filename = `${run.runId}-t${turn}.md`;
     const stamp = sha256(markdown);
     const runsDir = ensurePrivateDir(join(ensurePrivateDir(base), 'runs'));

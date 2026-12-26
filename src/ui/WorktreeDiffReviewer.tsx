@@ -1,16 +1,14 @@
-import { WorktreeHistory, worktreeHistoryStyles } from './WorktreeMergeNotice.tsx';
+import { WorktreeHistory } from './WorktreeMergeNotice.tsx';
 import { ManualMergeButton } from './ManualMerge.tsx';
 import { pendingPublication } from '../core/local-agent-runs.ts';
 import { sameReviewTree } from './worktree-state.ts';
 import * as React from 'react';
 import type { DiffAnnotation, ParsedDiffFile, ParsedDiffLine } from '../core/diff-annotations.ts';
-import { tokenizeSyntaxLine, type DiffLanguage } from '../core/diff-syntax.ts';
 import {
   buildDiffFileTree,
   filterDiffFiles,
   buildDiffFileViewModel,
   diffstatSegments,
-  mergeSyntaxAndInlineSpans,
   partitionDiffFiles,
   isGeneratedDiffPath,
   type DiffFileViewModel,
@@ -18,12 +16,11 @@ import {
   type DiffTreeNode,
 } from '../core/diff-view-model.ts';
 import type {
-  LocalAgentDiffFile,
   LocalAgentDiffResponse,
   LocalAgentWorktreeInfo,
   LocalAgentRunSnapshot,
 } from '../core/local-agent-runs.ts';
-import { createDiffLoadScheduler, INITIAL_PREFETCH_FILE_COUNT, MAX_AUTO_LOAD_UNTRACKED_BYTES, shouldDeferFileDiffAutoLoad } from '../core/diff-load-scheduler.ts';
+import { createDiffLoadScheduler, INITIAL_PREFETCH_FILE_COUNT, shouldDeferFileDiffAutoLoad } from '../core/diff-load-scheduler.ts';
 import type { Translate } from './settings-copy.ts';
 import {
   clampDiffTreeWidth,

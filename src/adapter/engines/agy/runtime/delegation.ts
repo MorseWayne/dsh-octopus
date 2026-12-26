@@ -73,6 +73,9 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
     if (event.type === 'workspace-root/change') revoke(session.id)
     else if (['sandbox/mode', 'approval/policy'].includes(event.type)) revoke(session.id, true)
   }, { global: true })
+  ctx.on('workspace/session-stop', ({ sessionIds }) => {
+    for (const id of new Set(sessionIds)) revoke(id)
+  }, { global: true })
   ctx.on('agent/disposed', ({ agent }) => revoke(agent.session.id), { global: true })
   ctx.on('session/disposed', session => revoke(session.id), { global: true })
   ctx.effect(() => () => lifetime.abort())
@@ -88,6 +91,8 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
       (ctx.get('octopusProtectedRoots') as (() => ProtectedRootOptions) | undefined)?.()
     const policy = (owner: Agent, allowParentReadOnlyInWorktree = false): SessionPolicy => {
       scoped.throwIfAborted()
+      if (ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(parentId))
+        throw new Error('Cannot delegate from an archived session')
       if (ctx.agents.get(owner.session.id) !== owner) throw new Error('Delegation requires a live local Agent')
       const p = pool.policy(owner.session.id)
       if (realpathSync.native(cwd) !== cwd || ctx.get('workingDirectory')?.get(owner.session) !== p.workspaceRoot) {
@@ -168,15 +173,15 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
       // Prefer DSH's standard in-memory ArraySessionData so ephemeral policy-probe child agents
       // pass the full host setup pipeline without polluting ~/.dsh/sessions/ on disk.
       const sessionData = ctx.get('sessionData')
-      const handle = sessionData && typeof ctx.agents.createFromData === 'function'
-        ? await ctx.agents.createFromData(
-            new ArraySessionData(
-              checkSessionLog(childId, buildSessionHeader(childId, childMeta), undefined, undefined, 'snapshot'),
-              sessionData,
-            ),
-            { signal: scoped, setup },
-          )
-        : await ctx.agents.create({ sessionId: childId, meta: childMeta, signal: scoped, setup })
+      if (!sessionData || typeof ctx.agents.createFromData !== 'function')
+        throw new Error('AGY requires in-memory DSH session support')
+      const handle = await ctx.agents.createFromData(
+        new ArraySessionData(
+          checkSessionLog(childId, buildSessionHeader(childId, childMeta), undefined, undefined, 'snapshot'),
+          sessionData,
+        ),
+        { signal: scoped, setup },
+      )
       let receipt: Awaited<ReturnType<AcpSessionPool['runDelegatedPrompt']>>
       try {
         const child = handle.agent

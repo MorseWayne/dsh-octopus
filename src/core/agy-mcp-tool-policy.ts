@@ -277,9 +277,6 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
 const SUPPLEMENT_GROUP_BY_ID = new Map<SupplementGroupId, SupplementGroupMeta>(
   SUPPLEMENT_GROUPS.map((g) => [g.id, g]),
 )
-const REPLACE_GROUP_BY_ID = new Map<ReplaceGroupId, ReplaceGroupMeta>(
-  REPLACE_GROUPS.map((g) => [g.id, g]),
-)
 
 const TOOL_TO_GROUP = new Map<string, SupplementGroupMeta | ReplaceGroupMeta>()
 for (const g of SUPPLEMENT_GROUPS) {

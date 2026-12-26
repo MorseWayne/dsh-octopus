@@ -1,3 +1,5 @@
+import { sameBinding, type SessionBinding, type ResumeBlock } from './session-binding.ts';
+import type { WorkspaceSessionWork } from './workspace-session-work.ts';
 import {
   acceptInput, addInput, encodeDelivery, endInput, MAX_QUEUE_CHARS, recoveryInputs, restoreDelivery, UNKNOWN_DELIVERY,
   type DeliveryInput, type InputContent, type RunDelivery,
@@ -6,7 +8,7 @@ import { runTelemetry, turnTelemetry, type LocalAgentRunTelemetry } from '../../
 import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason, type SessionSummary } from '../../core/agent-sessions.ts';
-import { assessLocalDelivery, type LocalPendingQuestion, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
+import { assessLocalDelivery, type LocalPendingQuestion, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -57,6 +59,8 @@ const PERSIST_DEBOUNCE_MS = 750;
 const STREAM_NOTIFY_THROTTLE_MS = 80;
 
 interface MutableRunRecord {
+  binding?: SessionBinding;
+  ownerDeleted?: boolean;
   delivery: RunDelivery;
   pendingContext?: { summary: DelegatedContextSummary; title: string };
   priorTelemetry?: LocalAgentRunTelemetry;
@@ -185,6 +189,36 @@ function settleTranscriptItems(transcript: LocalAgentTranscriptItem[], phase: 'c
 }
 
 export class LocalAgentRunTracker {
+  private workspace?: WorkspaceSessionWork;
+
+  bindSessions(sessions: WorkspaceSessionWork) {
+    this.workspace = sessions;
+  }
+
+  private ownerBlock(rec: Pick<StoredRun, 'binding' | 'ownerDeleted' | 'snapshot'>): ResumeBlock | undefined {
+    if (rec.ownerDeleted) return 'owner_deleted';
+    const id = rec.snapshot.sessionId;
+    if (!id || !this.workspace) return;
+    const problem = this.workspace.bindings.check(id, rec.binding);
+    return problem ?? (this.workspace.blocked(id) ? 'owner_stopped' : undefined);
+  }
+
+  private view(rec: MutableRunRecord, detail: boolean) {
+    const snapshot = cloneSnapshot(rec, detail);
+    const problem = this.ownerBlock(rec);
+    if (problem) {
+      snapshot.canResume = false;
+      snapshot.resumeBlocked = problem;
+    }
+    return snapshot;
+  }
+
+  checkWriteOwner(runId: string, current: SessionBinding | undefined) {
+    const rec = this.records.get(runId) ?? this.store?.readSession(runId);
+    if (!rec || rec.ownerDeleted || (rec.binding && (!current || !sameBinding(rec.binding, current))) ||
+        (!rec.binding && current && this.workspace)) throw new Error('target_write_denied');
+  }
+
   private readonly records = new Map<string, MutableRunRecord>();
   private readonly imagePins = new Map<string, Map<string, number>>();
   private readonly listeners = new Set<(change: LocalAgentTrackerChange) => void>();
@@ -379,7 +413,7 @@ export class LocalAgentRunTracker {
     this.dirty.clear();
     for (const id of batch) this.inFlightDirty.add(id);
     try {
-      const { superseded } = await this.store.commitAsync(batch, id => {
+      const { superseded, cleanup } = await this.store.commitAsync(batch, id => {
         const rec = this.records.get(id);
         if (rec?.history.hasPendingWrites()) this.retryTurns.add(id);
         return rec && storedRun(rec);
@@ -399,6 +433,8 @@ export class LocalAgentRunTracker {
           }
         }
         this.indexWarning = undefined;
+        for (const id of batch) this.inFlightDirty.delete(id);
+        await cleanup;
       }
     } catch (err) {
       for (const id of this.inFlightDirty) this.dirty.add(id);
@@ -496,7 +532,7 @@ export class LocalAgentRunTracker {
     try {
       const parsed = this.store.load();
       const now = Date.now();
-      for (const { snapshot: item, turnIndex, delivery } of parsed.runs) {
+      for (const { snapshot: item, turnIndex, delivery, binding, ownerDeleted } of parsed.runs) {
         if (!item || typeof item !== 'object' || typeof item.runId !== 'string' || !item.runId) continue;
         if (item.turns !== undefined && (!Number.isSafeInteger(item.turns) || item.turns < 1)) continue;
         const cleanRefs = (images: LocalAgentImageAttachment[] | undefined) => (Array.isArray(images) ? images.map(validateLocalAgentImageRef).filter((image): image is LocalAgentImageAttachment => !!image) : []);
@@ -655,6 +691,7 @@ export class LocalAgentRunTracker {
         if (snapshot.worktree?.agentMerge) history.recordMerge(snapshot.worktree.agentMerge);
         if (wasLive || parsed.version !== 3 || delivery?.version === undefined) this.dirty.add(item.runId);
         this.records.set(item.runId, {
+          ...(binding && { binding }), ...(ownerDeleted && { ownerDeleted }),
           delivery: restoreDelivery(delivery, item, snapshot, committed?.status === 'completed'),
           snapshot,
           history,
@@ -700,6 +737,7 @@ export class LocalAgentRunTracker {
   }
 
   start(input: StartTrackedRunInput, protectId?: string): string {
+    const binding = input.sessionId && this.workspace?.bindings.capture(input.sessionId);
     const now = Date.now();
     const runId = `lar-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
     const clippedPrompt = input.prompt ? clipBounded(input.prompt, MAX_PROMPT_CHARS) : undefined;
@@ -791,6 +829,7 @@ export class LocalAgentRunTracker {
       delete previousOwner.snapshot.resultPendingTurn;
     }
     this.records.set(runId, {
+      ...(binding && { binding }),
       delivery,
       snapshot,
       history: new LocalAgentTurnHistory(runId, this.storagePath, undefined, this.store?.storage(runId)),
@@ -810,6 +849,14 @@ export class LocalAgentRunTracker {
       }
       this.emitChange({ type: 'upsert', runId: previousSnapshot.runId,
         ...(input.sessionId ? { sessionId: input.sessionId } : {}) }, true);
+    }
+    if (binding && !previousOwner) {
+      try { this.assertRunPersisted(runId); }
+      catch (error) {
+        this.records.delete(runId);
+        if (images.length) this.deleteImages(runId);
+        throw error;
+      }
     }
     this.prune(input.handoffFromRunId ?? protectId);
     this.emitChange({
@@ -944,7 +991,7 @@ export class LocalAgentRunTracker {
   } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
-    if (this.deliveryBlocker(runId) || (rec.delivery.nativeOnly && !rec.snapshot.threadId)) return undefined;
+    if (this.ownerBlock(rec) || this.deliveryBlocker(runId) || (rec.delivery.nativeOnly && !rec.snapshot.threadId)) return undefined;
     if (isLocalAgentRunLive(rec.snapshot.phase) || rec.snapshot.sessionArchived || this.sessionLocks.has(runId)) return undefined;
     const worktree = rec.snapshot.worktree;
     if (worktree && isWorktreeClosedForResume(worktree)) return undefined;
@@ -1446,7 +1493,7 @@ export class LocalAgentRunTracker {
     const changed: string[] = [];
     for (const { runId, turn } of results) {
       const run = this.records.get(runId)?.snapshot;
-      if (!run || run.sessionId !== sessionId || run.startedAt < createdAt ||
+      if (!run || run.sessionId !== sessionId || this.ownerBlock(this.records.get(runId)!) || run.startedAt < createdAt ||
           run.resultPendingTurn !== turn || (run.turns ?? 1) !== turn) continue;
       delete run.resultPendingTurn;
       if (this.store) this.dirty.add(runId);
@@ -1505,7 +1552,7 @@ export class LocalAgentRunTracker {
   getForSession(sessionId: string, runId: string, includeArchived = true): { snapshot: LocalAgentRunSnapshot; archived: boolean } | undefined {
     const rec = this.records.get(runId);
     if (rec) {
-      if (rec.snapshot.sessionId !== sessionId) return undefined;
+      if (rec.snapshot.sessionId !== sessionId || this.ownerBlock(rec)) return undefined;
       return { snapshot: cloneSnapshot(rec, false), archived: Boolean(rec.snapshot.sessionArchived) };
     }
     if (!includeArchived || !this.store) return undefined;
@@ -1513,7 +1560,7 @@ export class LocalAgentRunTracker {
     if (!summary || summary.owner !== sessionId) return undefined;
     try {
       const stored = this.store.readSession(runId);
-      if (!stored || stored.snapshot.sessionId !== sessionId) return undefined;
+      if (!stored || stored.snapshot.sessionId !== sessionId || this.ownerBlock(stored)) return undefined;
       return { snapshot: stored.snapshot, archived: true };
     } catch {
       return undefined;
@@ -1532,7 +1579,7 @@ export class LocalAgentRunTracker {
   ): { result: LocalAgentTurnResult; archived: boolean } | undefined {
     const rec = this.records.get(runId);
     if (rec) {
-      if (rec.snapshot.sessionId !== sessionId) return undefined;
+      if (rec.snapshot.sessionId !== sessionId || this.ownerBlock(rec)) return undefined;
       const effectiveTurn = turn ?? (rec.snapshot.turns ?? 1);
       const result = rec.history.get(effectiveTurn);
       if (!result) return undefined;
@@ -1543,7 +1590,7 @@ export class LocalAgentRunTracker {
     if (!summary || summary.owner !== sessionId) return undefined;
     try {
       const stored = this.store.readSession(runId);
-      if (!stored || stored.snapshot.sessionId !== sessionId) return undefined;
+      if (!stored || stored.snapshot.sessionId !== sessionId || this.ownerBlock(stored)) return undefined;
       const effectiveTurn = turn ?? (stored.snapshot.turns ?? 1);
       const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
       const result = history.get(effectiveTurn);
@@ -1565,7 +1612,8 @@ export class LocalAgentRunTracker {
     if (this.store) {
       for (const row of this.store.saved.values()) {
         if (row.owner === sessionId && !this.records.has(row.runId)) {
-          archivedAll.push({ ...row });
+          const saved = this.store.readSession(row.runId);
+          if (saved && !this.ownerBlock(saved)) archivedAll.push({ ...row });
         }
       }
       archivedAll.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
@@ -1582,8 +1630,9 @@ export class LocalAgentRunTracker {
   } | undefined {
     const key = deliveryKey(sessionId, callId);
     const queuePrefix = `q-${key}-`;
-    for (const { snapshot, history, delivery, transcript } of this.records.values()) {
-      if (snapshot.sessionId !== sessionId) continue;
+    for (const rec of this.records.values()) {
+      const { snapshot, history, delivery, transcript } = rec;
+      if (snapshot.sessionId !== sessionId || this.ownerBlock(rec)) continue;
       if (snapshot.callId === callId) return { runId: snapshot.runId, turn: 1 };
       if (snapshot.turnCallId === callId) return { runId: snapshot.runId, turn: snapshot.turns ?? 1 };
       const prior = history.index().find(ref => ref.callId === callId);
@@ -1738,9 +1787,30 @@ export class LocalAgentRunTracker {
     return 'requested';
   }
 
+  /** Keep independent run history and checkouts. Only the confirmed host owner is gone. */
+  ownerDeleted(sessionId: string, prior?: SessionBinding): void {
+    for (const [runId, rec] of this.records) {
+      if (rec.snapshot.sessionId !== sessionId || rec.ownerDeleted) continue;
+      if (prior && rec.binding && !sameBinding(rec.binding, prior)) continue;
+      rec.ownerDeleted = true;
+      if (this.store) this.dirty.add(runId);
+      this.emitChange({ type: 'upsert', runId, sessionId }, true);
+    }
+    this.flushToDisk();
+    if (!this.store) return;
+    const edits: SessionEdits = new Map();
+    for (const row of this.store.saved.values()) {
+      if (row.owner !== sessionId || this.records.has(row.runId)) continue;
+      const stored = this.store.readSession(row.runId);
+      if (!stored || stored.ownerDeleted || (prior && stored.binding && !sameBinding(stored.binding, prior))) continue;
+      edits.set(row.runId, { ...stored, ownerDeleted: true });
+    }
+    this.commitSessionEdits(edits);
+  }
+
   get(runId: string, includeDetail = true): LocalAgentRunSnapshot | undefined {
     const rec = this.records.get(runId);
-    return rec ? cloneSnapshot(rec, includeDetail) : undefined;
+    return rec ? this.view(rec, includeDetail) : undefined;
   }
 
   hasWorktreeReader(runId: string, path: string) {
@@ -1805,6 +1875,7 @@ export class LocalAgentRunTracker {
     const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex, this.store.storage(runId));
     this.store.commit(new Set([runId]), () => ({ ...stored, delivery: encodeDelivery(delivery, snapshot) }));
     this.records.set(runId, {
+      ...(stored.binding && { binding: stored.binding }), ...(stored.ownerDeleted && { ownerDeleted: true }),
       delivery,
       snapshot, history, transcript, ...(prompt !== undefined && { prompt }),
       ...(response !== undefined && { response }), ...(latestDeliveredCorrection && { latestDeliveredCorrection }),
@@ -1967,8 +2038,13 @@ export class LocalAgentRunTracker {
     } finally { this.sessionLocks.delete(runId); }
   }
 
+  hasSessionRuns(sessionId: string): boolean {
+    for (const rec of this.records.values()) if (rec.snapshot.sessionId === sessionId && !this.ownerBlock(rec)) return true;
+    return false;
+  }
+
   list(sessionId?: string): LocalAgentRunSnapshot[] {
-    return this.listMatching(run => !sessionId || run.sessionId === sessionId);
+    return this.listMatching(run => !sessionId || run.sessionId === sessionId, !!sessionId);
   }
 
   listWorkingSet(sessionId: string): LocalAgentRunSnapshot[] {
@@ -1981,11 +2057,12 @@ export class LocalAgentRunTracker {
       (!createdAt || run.startedAt >= createdAt) && !!(run.worktree || run.deliveryGroup || run.verification));
   }
 
-  private listMatching(matches: (run: LocalAgentRunSnapshot) => boolean): LocalAgentRunSnapshot[] {
+  private listMatching(matches: (run: LocalAgentRunSnapshot) => boolean, scoped = true): LocalAgentRunSnapshot[] {
     const items: LocalAgentRunSnapshot[] = [];
     for (const rec of this.records.values()) {
       if (!matches(rec.snapshot)) continue;
-      items.push(cloneSnapshot(rec, false));
+      const item = this.view(rec, false);
+      if (!scoped || !item.resumeBlocked || item.resumeBlocked === 'owner_stopped' || item.resumeBlocked === 'owner_archived') items.push(item);
     }
     items.sort((a, b) => {
       const aLive = isLocalAgentRunLive(a.phase);
@@ -2100,7 +2177,8 @@ function updateCorrection(rec: MutableRunRecord) {
 
 function storedRun(rec: MutableRunRecord): StoredRun {
   const snapshot = cloneSnapshot(rec, true);
-  return { snapshot, turnIndex: rec.history.index(), delivery: encodeDelivery(rec.delivery, snapshot) };
+  return { snapshot, turnIndex: rec.history.index(), delivery: encodeDelivery(rec.delivery, snapshot),
+    ...(rec.binding && { binding: rec.binding }), ...(rec.ownerDeleted && { ownerDeleted: true }) };
 }
 
 function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgentRunSnapshot {
@@ -2127,7 +2205,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
       },
     } : {}),
     ...(snapshot.queuedPrompts?.length ? { queuedPrompts: snapshot.queuedPrompts.map(item => ({ ...item })) } : {}),
-    canResume: !snapshot.sessionArchived && canResumeLocalAgentRun(snapshot),
+    canResume: !rec.ownerDeleted && !snapshot.sessionArchived && canResumeLocalAgentRun(snapshot),
     events: snapshot.events.map(e => ({ ...e })),
     ...(includeDetail ? {
       ...(rec.latestDeliveredCorrection ? { latestDeliveredCorrection: rec.latestDeliveredCorrection } : {}),

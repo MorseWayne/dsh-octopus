@@ -2,7 +2,7 @@ import { OctopusAnalyticsStore } from './analytics-store.ts';
 import { installDeliveryContext } from './delivery-context.ts';
 import { previewCoordinatorBridge } from '../engines/agy/mcp/display.ts';
 import { coordinatorPreferences, managementReport } from './tool-management.ts';
-import { readUsage, registerUsage, recordPublication } from './tool-usage.ts';
+import { readUsage, registerUsage, registerUsageSummary, recordPublication } from './tool-usage.ts';
 import type { ExposureSettings } from './coordinator-exposure.ts';
 import { installOctopusCommand } from './octopus-command.ts';
 import { coordinatorChildRoot, coordinatorView, isLiveRoot, sessionMode } from './coordinator-preset.ts';
@@ -337,6 +337,7 @@ export class OctopusRouter {
     }
   }
   async start(): Promise<void> {
+    this.localAgents.installWorkspaceLifecycle();
     this.localAgents.install();
     await installDeliveryContext(this.ctx, this.localAgents.tracker, a => this.isLiveRoot(a));
     this.ctx.effect(
@@ -475,10 +476,14 @@ export class OctopusRouter {
     this.ctx.effect(() => () => this.stop(), 'octopus.cleanup');
     this.localAgents.refreshVisibility('startup');
   }
-  async stop(): Promise<void> {
+  private shutdown?: Promise<void>;
+  stop(): Promise<void> {
+    return this.shutdown ??= this.dispose();
+  }
+
+  private async dispose(): Promise<void> {
     this.stopped = true;
     this.providerLifetime.abort();
-    this.localAgents.discovery.invalidate();
     try {
       await this.localAgents.dispose();
     } finally {
@@ -500,6 +505,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   try {
     if (ctx.get('sessionData')) usage = await registerUsage(ctx);
   } catch { ctx.logger.warn('Tool usage statistics are unavailable.'); }
+  if (usage) {
+    try { await registerUsageSummary(ctx, usage); }
+    catch { ctx.logger.warn('Using exact reads for historical tool usage.'); }
+  }
   installLocalAgentStatusRoute(
     ctx,
     () => effectiveLocalAgentsConfig(readRoutingConfig(config).localAgents),

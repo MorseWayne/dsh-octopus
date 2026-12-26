@@ -138,3 +138,50 @@ test('switching the main model separates native and AGY counts without counting 
   assert.equal(history?.engine, 'agy');
   assert.equal(history?.after.gateways, 2);
 });
+
+test('only proven cold checkpoints serve aggregate usage, while details, changed revisions and stale rows use exact reads', async t => {
+  const { registerUsageSummary } = await import('../src/adapter/dsh/tool-usage.ts');
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { ctx } = h;
+  h.fibers.push(await ctx.plugin((await import('@deepseek-ai/dsh-storage')).default));
+  h.fibers.push(await ctx.plugin(await import('@deepseek-ai/dsh-storage-json'), { root: await h.tempDir() }));
+  h.fibers.push(await ctx.plugin(await import('@deepseek-ai/dsh-storage-domain'), { backend: 'json' }));
+  h.fibers.push(await ctx.plugin((await import('@deepseek-ai/dsh-session-projection-cache')).SessionProjectionCache,
+    { writeEveryEvents: 200, writeIntervalMs: 5000 }));
+  ctx.tools.register(tool());
+  const handle = await registerUsage(ctx);
+  await registerUsageSummary(ctx, handle);
+  const owner = await h.lead();
+  const id = SessionId('checkpoint-worker');
+  const worker = await ctx.agents.create({ sessionId: id, meta: { cwd: h.directory, agentPreset: 'octopus-coordinator' },
+    agentOptions: route('strong') });
+  h.adapter.callToolOnNextRequest(id, name, { q: 'private query' });
+  await h.drive(worker.agent, 'go');
+  await ctx.sessionProjectionCache.write(worker.agent.session);
+  const summary = ctx.sessionData.getStatesFromCache(worker.agent.session.header, ['octopus.usageSummary']);
+  assert.ok(summary);
+  assert.doesNotMatch(JSON.stringify(summary), /private query|private result/);
+  await worker.dispose();
+  const read = (range: '7' | '30', details = false) =>
+    readUsage(ctx, handle, owner, { range, source: 'all', ...(details && { name }) }, h.signals.signal);
+  const observe = t.mock.method(ctx.sessionQuery, 'observeSession');
+  const first = await read('7');
+  assert.equal(first.tools[0]?.success, 1);
+  assert.equal(observe.mock.callCount(), 1);
+  assert.deepEqual(await read('30'), first);
+  assert.equal(observe.mock.callCount(), 1);
+  assert.equal((await read('7', true)).details?.records.length, 1);
+  assert.equal(observe.mock.callCount(), 2);
+  const invalid = t.mock.method(ctx.sessionData, 'getStatesFromCache', () => ({ ...summary, asOfSeq: -1 }));
+  assert.deepEqual(await read('7'), first);
+  assert.equal(observe.mock.callCount(), 3);
+  invalid.mock.restore();
+  const reopened = await ctx.agents.resume({ resumeSessionId: id, agentOptions: route('strong') });
+  h.adapter.callToolOnNextRequest(id, name, { q: 'new' });
+  await h.drive(reopened.agent, 'more');
+  await ctx.sessionProjectionCache.write(reopened.agent.session);
+  await reopened.dispose();
+  assert.equal((await read('7')).tools[0]?.success, 2);
+  assert.equal(observe.mock.callCount(), 4);
+});

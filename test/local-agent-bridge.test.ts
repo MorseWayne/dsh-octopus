@@ -154,6 +154,7 @@ test('agent-scoped discovery, host execution without log, scoped skills and Code
   const definitions = ['skill', 'mnemon_status', 'read'].map(name => ({ name, description: name, parameters: { type: 'object' } }));
   const ctx = {
     tools: {
+      getRegistration: (name: string) => definitions.find(t => t.name === name),
       getAll(scope: Agent) { assert.equal(scope, agent); return definitions; },
       execute(input: ToolBatchInput) {
         inputs.push(input);
@@ -532,6 +533,7 @@ test('capability bridge collects safe skillReadRoots and forwards MCP image bloc
       return undefined;
     },
     tools: {
+      getRegistration: (name: string) => definitions.find(t => t.name === name),
       getAll: () => definitions,
       execute: async ({ calls }: ToolBatchInput) => ({
         results: calls.map(c => ({

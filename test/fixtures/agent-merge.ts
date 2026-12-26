@@ -41,7 +41,7 @@ export function fixture(t: TestContext) {
   const notices: { source: { kind: string }; content: unknown }[] = [];
   let wakes = 0;
   const owner = {
-    id: 'owner', options: {}, session: { id: 'owner', header: { id: 'owner', createdAt: 1 } },
+    id: 'owner', options: {}, session: { id: 'owner', inheritedEventCount: 0, header: { id: 'owner', createdAt: 1, version: 4, isSeeded: false } },
     status: 'idle' as 'idle' | 'running',
     whenIdle: async () => {},
     followup(message: never) { notices.push(message); },
@@ -60,11 +60,13 @@ export function fixture(t: TestContext) {
       options.signal.throwIfAborted();
       const states: Record<string, unknown> = { sandboxMode: null, workingDirectory: repo, workingDirectoryHost: null };
       const meta = Object.fromEntries(Object.keys(states).map(key => [key, { seq: 2, registered: true, error: false }]));
-      return { header: { id, createdAt: 1, origin: undefined as string | undefined }, getStates: () => ({ states, meta, asOfSeq: 2 }) };
+      return { inheritedEventCount: 0, header: { id, createdAt: 1, version: 4, isSeeded: false, origin: undefined as string | undefined }, getStates: () => ({ states, meta, asOfSeq: 2 }) };
     },
   };
-  const ctx = { agents: { get: (id: string) => id === owner.id && mock.ownerOpen ? owner : undefined },
-    get: (key: string) => key === 'sessionData' ? sessionData
+  let starting: string | undefined;
+  const ctx = { agents: { get: (id: string) => id === owner.id && mock.ownerOpen ? owner
+    : id === starting ? { id, session: { id, inheritedEventCount: 0, header: { ...owner.session.header, id } } } : undefined },
+    get: (key: string) => key === 'sessionPersistence' ? { persistenceId: stateDir } : key === 'sessionData' ? sessionData
       : key === 'workspaceRegistry' && mock.environments.size ? { environments: mock.environments }
       : key === 'sandboxPolicy' ? {
       resolve: ({ session }: { session?: unknown }) => ({ mode: mock.writable ? 'workspace-write' : 'read-only',
@@ -79,8 +81,10 @@ export function fixture(t: TestContext) {
   async function start(name = 'test', file = 'fixture.txt', sessionId = owner.id) {
     const wt = await createLocalAgentWorktree(repo, name, { worktreeBaseDir: join(stateDir, 'worktrees'), worktreeSyncUncommitted: local.worktreeSyncUncommitted === true });
     writeFileSync(join(wt.path, file), 'fixture text\n');
+    starting = sessionId;
     const id = tools.tracker.start({ sessionId, readOnly: false, agent: 'codex', category: 'deep',
       prompt: 'Add fixture.txt containing fixture text.', description: 'Add fixture', background: true, worktree: wt });
+    starting = undefined;
     return { id, wt, member: { sessionId, runId: id, turn: 1 } };
   }
   function finish(id: string) {

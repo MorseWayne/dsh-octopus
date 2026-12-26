@@ -1,4 +1,3 @@
-import * as React from 'react';
 import { sessionStorageStyles } from './octopus-styles.ts';
 
 const CSS = `

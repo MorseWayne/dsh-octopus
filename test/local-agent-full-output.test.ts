@@ -1,3 +1,4 @@
+import { WorkspaceSessionWork } from '../src/adapter/dsh/workspace-session-work.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -261,7 +262,7 @@ test('commitHandoff and runCleanupReviewTurn read full untruncated turn-history 
     maintenance: {
       hasManualLock: () => false,
     } as unknown as HandoffQueueHost['maintenance'],
-    lifetimeSignal: new AbortController().signal,
+    sessionWork: new WorkspaceSessionWork(ctx, new AbortController().signal),
     stateDir: dir,
     liveControls: new Map(),
     steeringRuns: new Set(),

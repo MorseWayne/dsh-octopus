@@ -356,6 +356,12 @@ test('AGY delegation uses ephemeral in-memory ArraySessionData and writes zero c
       assert.equal(p.workspaceRoot, realChildCwd);
       assert.equal(p.mode, 'read-only');
       assert.equal(p.approval, 'never');
+      if (_prompt === 'stop parent') {
+        await ctx.parallel('workspace/session-stop', { sessionIds: [SessionId('unrelated')] });
+        authority();
+        await ctx.parallel('workspace/session-stop', { sessionIds: [parentHandle.agent.id] });
+        authority();
+      }
       return { accountId, model, cwd: p.workspaceRoot, text: 'ok', acpSessionId: 'acp-ephemeral' };
     },
   } as unknown as AcpSessionPool;
@@ -373,6 +379,14 @@ test('AGY delegation uses ephemeral in-memory ArraySessionData and writes zero c
   assert.equal(receipt.text, 'ok');
   assert.ok(observedChildId && observedChildId !== parentHandle.agent.id);
   assert.equal(observedChildEvents, 2); // sandbox/mode + approval/policy
+  assert.equal(ctx.agents.get(SessionId(observedChildId)), undefined);
+  assert.deepEqual(sessionFiles(), before);
+  const firstChild = observedChildId;
+  await assert.rejects(runReadOnly({
+    parent: parentHandle.agent, accountId: 'acct-1', model: 'gemini-4-neon',
+    cwd: realChildCwd, prompt: 'stop parent', signal: new AbortController().signal,
+  }), { name: 'AbortError' });
+  assert.notEqual(observedChildId, firstChild);
   assert.equal(ctx.agents.get(SessionId(observedChildId)), undefined);
   assert.deepEqual(sessionFiles(), before);
 });

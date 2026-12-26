@@ -14,9 +14,8 @@ import {
   parseInspectRunId,
   type ContextRunRef,
 } from '../../../core/delegation-context.ts';
-import { DELEGATE_FIELDS, deriveDelegateDescription, validateDelegateArgs } from '../../../core/delegation.ts';
+import { deriveDelegateDescription, validateDelegateArgs } from '../../../core/delegation.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
-import { effectiveHostCapabilitiesConfig } from '../../../core/host-tool-policy.ts';
 import {
   AGY_RESULT_PAGE_BYTES,
   AGY_WORKTREE_PAGE_BYTES,
@@ -34,7 +33,6 @@ import {
   executorInputRefusal,
   formatLocalAgentLabel,
   isLocalAgentId,
-  localAgentEnabled,
   type LocalAgentId,
 } from '../../../core/local-agents.ts';
 import { operationParameters, turnInputRequirements } from '../../../core/local-task-capabilities.ts';
@@ -118,7 +116,7 @@ export interface ToolRegistrationHost {
   readonly stateDir: string | undefined;
   readonly protectedRoots?: ((owner?: Agent) => ProtectedRootOptions) | undefined;
   readonly lifetime: AbortController;
-  readonly uiRootHandles: Set<{ dispose(): Promise<void> }>;
+  dispose(): Promise<void>;
   config(): RoutingConfig;
   root(agent: Agent): boolean;
   coordinator(owner?: Agent): boolean;
@@ -190,15 +188,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
   host.stopMaintenanceTimers();
   host.maintenance.startMaintenanceTimers();
 
-  host.ctx.effect(() => async () => {
-    host.stopMaintenanceTimers();
-    host.lifetime.abort();
-    host.discovery.invalidate();
-    await host.driver.dispose();
-    await host.maintenance.awaitAllWorktreeWrites();
-    await Promise.all([...host.uiRootHandles].map(handle => handle.dispose()));
-    host.uiRootHandles.clear();
-  }, 'octopus.localAgentsLifetime');
+  host.ctx.effect(() => () => host.dispose(), 'octopus.localAgentsLifetime');
 
   const jsonOutput = {
     schema: { type: 'json' } as const,
@@ -523,7 +513,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           return { runId: id, turn: expectedTurn, status: 'turn-mismatch' as const };
         }
         const run = host.tracker.get(id, false);
-        if (!run || run.sessionId !== sessionId) {
+        if (!run || run.resumeBlocked || run.sessionId !== sessionId) {
           if (strict) throw new PreparationRefused('Local agent run not found in this session');
           return { runId: id, ...(expectedTurn !== undefined ? { turn: expectedTurn } : {}), status: 'not-found' as const };
         }
@@ -1088,7 +1078,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           throw new PreparationRefused('inspect_run_id cannot be combined with resume_run_id.');
         }
         const existing = host.tracker.get(resumeRunId, false);
-        if (!existing || existing.sessionId !== String(caller.id)) {
+        if (!existing || existing.resumeBlocked || existing.sessionId !== String(caller.id)) {
           throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": run not found.`);
         }
         const categoryId = rawCategory || existing.category;

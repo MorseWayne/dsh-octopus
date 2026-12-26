@@ -1,6 +1,6 @@
 // Test the shipped bytes, not a rebuild or a workspace link. Usage:
-// node scripts/test-host-compat.mjs 0.3.0-rc.4 /path/to/dsh-octopus.tgz
-// node scripts/test-host-compat.mjs --canary 0.3.0 /path/to/dsh-octopus.tgz
+// node scripts/test-host-compat.mjs 0.4.0-alpha.2 /path/to/dsh-octopus.tgz
+// node scripts/test-host-compat.mjs --canary 0.4.0-alpha.3 /path/to/dsh-octopus.tgz
 // Canary mode re-pins only the packed manifest to an undeclared host so the same
 // built code can be probed early. Its result is a warning, never a release gate.
 import assert from 'node:assert/strict';
@@ -130,6 +130,7 @@ try {
     'sessionPanelActivities',
     'sessions',
     'sessions,remote:agentPresets',
+    'settingsNavigation',
     'uiWorkspace,workspaces',
   ]);
   const detail = slots.get('plugins.bundle.config/' + pkg), settings = slots.get('settings.section/octopus');
@@ -143,6 +144,9 @@ try {
 
   const tests = [
     'integration.test.ts',
+    'workspace-session-stop.test.ts',
+    'host-job-contract.test.ts',
+    'session-search.test.ts',
     'local-route-admission.test.ts',
     'settings.test.ts',
     'local-agent-structured-integration.test.ts',

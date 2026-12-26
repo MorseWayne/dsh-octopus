@@ -1,39 +1,29 @@
 /// <reference lib="es2024.promise" />
-import { AccountModelUnsupportedError, type AgyTimingPhase } from '../../../../core/agent-adapter.ts'
-import { LocalTurnFailure, hasPostDenialAnswer, permissionWasDenied } from '../../../../core/local-turn-receipt.ts'
-import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
-import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
-import { agyPromptInput } from '../../../acp/protocol.ts'
-import { cancelled, codexStoreInUse, canFinishConfinedTurn, policyKey, processPolicyKey, resumePolicyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
-import { createHash, randomUUID } from 'node:crypto'
-import { realpathSync, mkdtempSync } from 'node:fs'
+import { cancelled, canFinishConfinedTurn, policyKey, processPolicyKey, resumePolicyKey, SessionPolicyChangedError, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
+import { mkdtempSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { addAbortListener, EventEmitter } from 'node:events'
 import { isDeepStrictEqual } from 'node:util'
-import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../../../acp/client.ts'
+import { AcpClient, AcpRpcError, AcpTimeoutError } from '../../../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
-import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../../../acp/prompt-diagnostics.ts'
 import type { CoordinatorBridgePlan, McpToolView } from '../../../../core/agy-mcp-step.ts'
 import { resolveModelAccountRoute } from '../../../../core/agy-account-routing.ts'
 import {
   AccountVerificationError,
   accountVerificationErrorCode,
   classifyAccountVerificationError,
-  formatAccountVerificationReason,
   isAccountVerificationError,
 } from '../../../../core/agy-account-verification.ts'
 import { enforcesGeoFence, isGeoUnsupportedError } from '../../../../core/agy-geo.ts'
-import { redactCredentials, sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
+import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import {
   supportsMcpHttp,
   supportsSessionLoad,
   supportsSessionResume,
-  type AcpConfigOption,
   type AcpMcpServerSpec,
   type AcpUsage,
   type InitializeResult,
-  type PromptContentBlock,
   type SessionLoadResult,
   type SessionNewResult,
   type SessionPromptResult,
@@ -50,14 +40,9 @@ import {
   type AccountHealthSnapshot,
   type AccountModelCatalogSnapshot,
   type AccountLease,
-  type AccountLoginSessionSnapshot,
   type AccountProvider,
   type AccountQuotaSample,
   type AcpModelOption,
-  type EnvironmentSnapshot,
-  type McpBridgeSnapshot,
-  type McpToolCatalogSnapshot,
-  type PluginConfig,
   type SessionSummary,
   type StatusSnapshot,
   type UsageTotals,
@@ -80,7 +65,6 @@ import {
   type CallModelCapabilities,
   type CatalogProbeSource,
   type CatalogRefreshSource,
-  type DelegatedPermissions,
   type DelegatedTurnOptions,
   type ManagedAcpSession,
   type MenuObservation,
@@ -89,17 +73,6 @@ import {
 } from './session-pool-helpers.ts'
 import { runAgyDelegatedPrompt } from './delegated-runner.ts'
 import { reportAgyAuxiliaryPrompt } from './auxiliary-runner.ts'
-
-export {
-  UnsupportedModelError,
-  formatCatalogProbeError,
-  type AuxiliaryPromptParams,
-  type CallModelCapabilities,
-  type DelegatedPermissions,
-  type DelegatedTurnOptions,
-  type ManagedAcpSession,
-  type SessionPoolDeps,
-} from './session-pool-helpers.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { readAgyEnv } from '../../../shared/agy-env.ts'
 import { accountCredentialLayout, inspectAccountAuthStatus } from './account-store.ts'
@@ -119,12 +92,23 @@ import type { AgentConfinement } from '../../../sandbox/types.ts'
 import { createAgentConfinement } from '../../../sandbox/confinement.ts'
 import { maskCodexAccounts, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount, withDelegatedShellBin } from './session-cleanup.ts'
 import { syncAgyHostConfig } from './host-config.ts'
-import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
+import { matchesBindingAccount } from './session-index.ts'
 import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
 import { computeSystemPromptBlockHashes } from './prompt-hashes.ts'
 import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
+
+export {
+  UnsupportedModelError,
+  formatCatalogProbeError,
+  type AuxiliaryPromptParams,
+  type CallModelCapabilities,
+  type DelegatedPermissions,
+  type DelegatedTurnOptions,
+  type ManagedAcpSession,
+  type SessionPoolDeps,
+} from './session-pool-helpers.ts'
 
 // Types and helper classes are re-exported from ./session-pool-helpers.ts above.
 
@@ -1137,7 +1121,7 @@ export class AcpSessionPool extends EventEmitter {
     } else {
       argv = await this.prepareArgv(coordinator ? [...command] : command, policy, signal)
       if (!coordinator) {
-        argv = maskCodexAccounts(argv, command, {
+        argv = maskCodexAccounts(argv, {
           stateDir: this.deps.stateDir, agyStorageDir: this.deps.agyStorageDir, workspaceRoot: policy.workspaceRoot, mode: policy.mode,
           activeAccountHome, executablePath: bin, additionalReadRoots: delegation?.additionalReadRoots,
           ...(process.platform === 'linux' && hasPrivateTmpMount(argv, '/tmp') && { privateTmpRoot: '/tmp' }),
@@ -1235,7 +1219,6 @@ export class AcpSessionPool extends EventEmitter {
     cwd: string,
     model = '',
     exclude?: ReadonlySet<string>,
-    systemPrompt?: { append: string; hash: string },
     options?: {
       forceNew?: boolean
       checkReplacementModel?: boolean

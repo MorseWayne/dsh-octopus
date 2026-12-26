@@ -14,7 +14,6 @@ import {
   type ExecutorHealthState,
 } from '../core/executor-diagnostics.ts';
 import {
-  formatLocalAgentLabel,
   LOCAL_AGENT_IDS,
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS,
   LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
@@ -222,7 +221,6 @@ interface LocalAgentsPanelProps {
   onChange: (next: LocalAgentsConfig) => void;
   view?: 'basics' | 'agents' | 'routing' | 'all';
   effortSlot?: React.ReactNode;
-  onOpenRouting?: (() => void) | undefined;
   onNavigateSharedTools?: (() => void) | undefined;
   externalSharedFocusToken?: number | undefined;
   listenGlobalSharedFocus?: boolean | undefined;
@@ -246,7 +244,6 @@ export function LocalAgentsPanel({
   onChange,
   view = 'all',
   effortSlot,
-  onOpenRouting,
   onNavigateSharedTools,
   externalSharedFocusToken = 0,
   listenGlobalSharedFocus = true,

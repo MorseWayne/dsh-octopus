@@ -392,7 +392,6 @@ export class AcpAdapter extends LlmAdapter {
           cwd,
           requestedModel,
           triedAccounts.size > 0 ? triedAccounts : undefined,
-          undefined,
           {
             forceNew: Boolean(recoveryPolicy || recovered),
             checkReplacementModel: true,

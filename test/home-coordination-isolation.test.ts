@@ -471,6 +471,7 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
     resolve: () => ({ sessionId: 'main-root', mode: 'workspace-write', workspaceRoot: sessionCwd }),
   } as never);
   ctx.provide('tools' as never, {
+    getRegistration: (name: string) => name === sampleTool.name ? sampleTool : undefined,
     getAll: () => [sampleTool],
     get: (name: string) => (name === sampleTool.name ? sampleTool : undefined),
     execute: async () => ({ results: [{ result: { isError: false, output: 'ok' } }] }),
@@ -604,13 +605,13 @@ test('AGY read-only delegation narrows broad parent to safe physical subproject 
   agyCtx.provide('workingDirectory' as never, {
     get: (s: { id: string }) => sessionCwds.get(s.id),
   } as never);
+  agyCtx.provide('sessionData' as never, {} as never);
   agyCtx.provide('agents' as never, {
     get: (id: string) => (id === 'agy-parent' ? agyParent : children.get(id)),
-    create: async ({ sessionId, meta, setup }: {
-      sessionId: string;
-      meta: { cwd: string; parentSession: string; origin: string; delegationDepth: number };
+    createFromData: async ({ header: meta }: { header: { id: string; cwd: string; parentSession: string; origin: string; delegationDepth: number } }, { setup }: {
       setup: (childCtx: { tools: { restrict(): void } }, child: Agent) => { commit?: () => void };
     }) => {
+      const sessionId = meta.id;
       sessionCwds.set(sessionId, meta.cwd);
       const child = {
         id: sessionId,

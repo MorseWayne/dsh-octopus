@@ -1,3 +1,4 @@
+import { WorkspaceSessionWork } from '../src/adapter/dsh/workspace-session-work.ts';
 import pkg from '../package.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { watch } from 'node:fs';
@@ -1118,6 +1119,7 @@ test('Review fixes: restarted_with_history omits [Execution Policy Update], clon
   const storagePath = join(stateDir, 'local-agent-runs.json');
   const root = await h.lead('legacy-codex-resume');
   const seedTracker = new LocalAgentRunTracker({ storagePath });
+  seedTracker.bindSessions(new WorkspaceSessionWork(h.ctx, h.signals.signal));
 
   // Case 3a: legacy run with writeBoundary / approvalPolicy / readPaths drift.
   const legacyRunId = seedTracker.start({

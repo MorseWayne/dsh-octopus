@@ -7,27 +7,11 @@ import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import type { DelegatedApprovalPolicy } from '../core/agent-adapter.ts';
 import * as React from 'react';
 import {
-  formatDiffAnnotationsPrompt,
-  parseUnifiedDiff,
-  type DiffAnnotation,
-  type ParsedDiffFile,
-  type ParsedDiffLine,
-} from '../core/diff-annotations.ts';
-import {
-  buildDiffFileTree,
-  buildDiffFileViewModel,
-  diffstatSegments,
-  partitionDiffFiles,
-  type DiffTreeNode,
-} from '../core/diff-view-model.ts';
-import {
   formatRunDuration,
   type LocalAgentImageAttachment,
   isLocalAgentRunLive,
-  type LocalAgentDiffResponse,
   type LocalAgentRunSnapshot,
   type LocalAgentTranscriptItem,
-  type LocalAgentWorktreeInfo,
 } from '../core/local-agent-runs.ts';
 import {
   formatLocalAgentLabel,
@@ -36,12 +20,8 @@ import {
 } from '../core/local-agents.ts';
 import {
   groupTranscriptEntries,
-  type TranscriptStepGroup,
 } from '../core/transcript-folding.ts';
 import {
-  discardLocalAgentWorktree,
-  fetchLocalAgentDiff,
-  fetchLocalAgentFileDiff,
   openLocalAgentRunInSidebar,
   parseLocalAgentRunAddress,
   useLocalAgentRunDetail,
@@ -56,18 +36,10 @@ import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
 import type { Translate } from './settings-copy.ts';
-import {
-  readStoredBoolean,
-  readStoredDiffMode,
-  STORAGE_DIFF_HIDE_GENERATED,
-  STORAGE_DIFF_WRAP,
-  writeStoredBoolean,
-  writeStoredDiffMode,
-} from './workbench-layout.ts';
-import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeFileDiffState } from './WorktreeDiffReviewer.tsx';
+import { statusInitial, WorktreeDiffReviewer } from './WorktreeDiffReviewer.tsx';
 
 import { ensureSessionViewStyles, SESSION_VIEW_STYLES } from "./features/runs/session-view-styles.ts";
-import { AssistantMessage, ChevronSvg, ExpandDiffIcon, MessageCopy, PromptBubble, SendArrow, StepGroupRow, ThinkingRow, ToolItemRow } from "./features/runs/TranscriptRows.tsx";
+import { AssistantMessage, ChevronSvg, PromptBubble, SendArrow, StepGroupRow, ThinkingRow, ToolItemRow } from "./features/runs/TranscriptRows.tsx";
 import { findHydratableMessageTurns, useTurnFullOutputs, type TurnFullOutputEntry } from "./features/runs/full-output.ts";
 import { useWorktreeReview, WorktreeInspectorOverview, WorktreeMergeBlockedPill, WorktreePanel } from "./features/runs/WorktreePanel.tsx";
 
@@ -293,7 +265,7 @@ export function LocalAgentSessionInner({
   const pinnedRef = React.useRef(true);
 
   const live = run ? isLocalAgentRunLive(run.phase) : false;
-  const canSteer = true;
+  const canSteer = !run?.resumeBlocked;
   const effectiveCanResume = Boolean(run?.canResume);
   const canViewWorktreeDiff = true;
 
@@ -525,7 +497,6 @@ export function LocalAgentSessionInner({
   const inspector = run.worktree ? (
     workbench ? (
       <WorktreeInspectorOverview
-        runId={run.runId}
         worktree={run.worktree}
         live={live}
         canResume={effectiveCanResume}
@@ -536,7 +507,6 @@ export function LocalAgentSessionInner({
       />
     ) : (
       <WorktreePanel
-        runId={run.runId}
         worktree={run.worktree}
         live={live}
         canResume={effectiveCanResume}
@@ -562,7 +532,7 @@ export function LocalAgentSessionInner({
           <span className="dtr-sv-dot" role="img" aria-label={phaseLabel(run.phase, t, run.receipt)} data-state={runDotState(run.phase, run.receipt)} />
           <span className="dtr-sv-title" title={run.description}>{run.sessionTitle || run.description}</span>
           <div className="dtr-sv-actions">
-            {!live && readyHandoffAgents.length > 0 && (
+            {!live && !run.resumeBlocked && readyHandoffAgents.length > 0 && (
               <button
                 type="button"
                 className="dtr-sv-btn"
@@ -608,6 +578,16 @@ export function LocalAgentSessionInner({
             {workbench && onRequestDelete && <button type="button" className="dtr-sv-btn oct-header-delete" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={() => onRequestDelete(run)}><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></svg></button>}
           </div>
         </div>
+        {run.resumeBlocked && <div className="dtr-sv-wt-msg" role="status">
+          {{
+            owner_deleted: zh ? '原会话已删除，已保留任务记录。' : 'The original session was deleted. Task history is retained.',
+            owner_mismatch: zh ? '会话来源已变更，请切回原存储和会话。' : 'Session identity changed. Reopen the original store and session.',
+            owner_unavailable: zh ? '请打开原会话后再继续。' : 'Open the original session to continue.',
+            legacy_unverified: zh ? '旧记录缺少会话依据，请新建任务。' : 'Cannot verify this older record. Start a new task.',
+            owner_archived: zh ? '请先恢复已归档的原会话。' : 'Restore the archived session first.',
+            owner_stopped: zh ? '会话已停止，重新打开原会话后再试。' : 'Session stopped. Reopen the original session before retrying.',
+          }[run.resumeBlocked]}
+        </div>}
         <div className="dtr-sv-route">
           <div className="dtr-sv-route-info">
             <span>{[routeLabel, run.category].filter(Boolean).join(' · ')}</span>
@@ -643,7 +623,7 @@ export function LocalAgentSessionInner({
 
       </div>
 
-      {handoffOpen && !live && (
+      {handoffOpen && !live && !run.resumeBlocked && (
         <div className="dtr-sv-handoff-bar">
           <div className="dtr-sv-wt-row" style={{ fontWeight: 550 }}>
             <span>{t('localAgentsHandoffTitle')}</span>

@@ -1,3 +1,4 @@
+import type { WorkspaceSessionWork } from '../workspace-session-work.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -70,6 +71,7 @@ export interface PendingSteerEntry {
 }
 
 export interface HandoffQueueHost {
+  readonly sessionWork: WorkspaceSessionWork;
   readonly ctx: Context;
   readonly tracker: LocalAgentRunTracker;
   readonly sessionContext: SessionContextStore;
@@ -77,7 +79,6 @@ export interface HandoffQueueHost {
   readonly discovery: LocalAgentDiscovery;
   readonly driver: LocalAgentTurnDriver;
   readonly maintenance: LocalAgentWorktreeMaintenance;
-  readonly lifetimeSignal: AbortSignal;
   readonly stateDir: string | undefined;
   readonly liveControls: Map<string, LocalAgentLiveControl>;
   readonly steeringRuns: Set<string>;
@@ -199,6 +200,8 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Tool
     return { ok: true, runId, queued: 0 };
   }
 
+  if (existing.resumeBlocked) throw new PreparationRefused('Open the original owning session before continuing.');
+  using operation = host.sessionWork.begin(existing.sessionId, runId);
   if (existing.worktree && isWorktreeClosedForResume(existing.worktree))
     return { ok: false, status: 400, error: 'The worktree is closed.' };
 
@@ -278,8 +281,9 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Tool
   try {
     const owner = existing.sessionId ? host.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
     const reuseLiveCache = !model && !effort && !!host.liveControls.get(runId)?.steer;
-    const plan = await host.prepareContinuation(existing, owner, { ...modelOpt, ...effortOpt, ...imageOpt }, host.lifetimeSignal, undefined, false, !reuseLiveCache);
+    const plan = await host.prepareContinuation(existing, owner, { ...modelOpt, ...effortOpt, ...imageOpt }, operation.signal, undefined, false, !reuseLiveCache);
     if (existing.worktree) await verifyManagedWorktree(existing.worktree);
+    operation.signal.throwIfAborted();
     plan.recheck();
     host.tracker.assertSteerTarget(runId, observedTurn, req.itemId);
     if (!model && !effort) {
@@ -307,6 +311,7 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Tool
           return { ok: true, runId, steered: true, turn: observedTurn };
         }
       }
+      operation.signal.throwIfAborted();
       const afterSteer = host.tracker.get(runId, false);
       if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
       if (afterSteer.turns !== observedTurn) return { ok: false, status: 409, error: 'selection_stale' };
@@ -345,7 +350,7 @@ export async function runHandoffFromUi(
   _request?: Request,
 ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
   const source = host.tracker.get(sourceRunId, true);
-  if (!source) return { ok: false, status: 404, error: 'Source run not found' };
+  if (!source || source.resumeBlocked) return { ok: false, status: 404, error: 'Source run not found' };
   const blocker = host.tracker.deliveryBlocker(sourceRunId);
   if (blocker) return { ok: false, status: 409, error: blocker };
   if (host.tracker.requiresOriginalThread(sourceRunId))
@@ -372,16 +377,17 @@ export async function runHandoffFromUi(
   }
   const fingerprint = routingConfigFingerprint(routing);
   try {
+    using operation = host.sessionWork.begin(source.sessionId, sourceRunId);
     const statuses = await host.discovery.probeAll(localCfg, {
       route: { agent: req.targetAgent },
-      signal: host.lifetimeSignal,
+      signal: operation.signal,
       boundAgent: req.targetAgent,
       forceRefresh: true,
     });
     return await host.withWorktreeWrite(sourceRunId, async () => {
       const current = host.tracker.get(sourceRunId, false);
       if (req.shareWorktree && current?.worktree?.status === 'active') await verifyManagedWorktree(current.worktree);
-      return commitHandoff(host, source, owner, req, statuses, fingerprint);
+      return commitHandoff(host, source, owner, req, statuses, fingerprint, operation.signal);
     });
   } catch (error) {
     return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
@@ -395,11 +401,13 @@ async function commitHandoff(
   req: LocalAgentHandoffRequest,
   statuses: LocalAgentStatus[],
   fingerprint: string,
+  signal: AbortSignal,
 ): ReturnType<typeof runHandoffFromUi> {
   const sourceRunId = observed.runId;
   const validateSource = () => {
+    signal.throwIfAborted();
     const source = host.tracker.get(sourceRunId, true);
-    if (!source || source.sessionArchived || host.tracker.deliveryBlocker(sourceRunId) || host.tracker.requiresOriginalThread(sourceRunId))
+    if (!source || source.resumeBlocked || source.sessionArchived || host.tracker.deliveryBlocker(sourceRunId) || host.tracker.requiresOriginalThread(sourceRunId))
       throw new PreparationRefused('Source run is unavailable for handoff.');
     if (source.sessionId !== observed.sessionId || (owner && !host.root(owner)))
       throw new PreparationRefused('The owning session changed');

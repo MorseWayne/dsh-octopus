@@ -1,3 +1,4 @@
+import { SessionBindings } from '../src/adapter/dsh/session-binding.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -504,7 +505,7 @@ test('end-to-end briefs, Plan auto-archive, progressive disclosure directory, co
     calls: [{ type: 'tool-call', id: ToolCallId('p-huge'), name: 'exit_plan_mode',
       arguments: JSON.stringify({ plan: '# Oversize\n' + '计'.repeat(10000) }) }],
   });
-  const incomplete = new SessionContextStore(stateDir).readBrief(String(owner.id), APPROVED_PLAN_BRIEF_NAME)!;
+  const incomplete = new SessionContextStore(stateDir, id => new SessionBindings(h.ctx).namespace(id)).readBrief(String(owner.id), APPROVED_PLAN_BRIEF_NAME)!;
   assert.equal(incomplete.incomplete, true);
   assert.match(incomplete.title, /incomplete/i);
   assert.match(incomplete.content, /split/i);

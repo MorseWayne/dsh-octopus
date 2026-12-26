@@ -1,4 +1,3 @@
-import * as React from 'react';
 
 const ICON_PATHS = {
   chevron: 'm6 9 6 6 6-6', check: 'm5 12 4 4L19 6', reset: 'M4 11a8 8 0 1 1 2 6m-2-6V5m0 6h6',

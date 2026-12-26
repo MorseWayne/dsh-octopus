@@ -24,7 +24,6 @@ import {
   type HostToolOriginHint,
 } from '../../core/host-tool-policy.ts';
 import { redactDelegatedText } from '../../core/delegation-context.ts';
-import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { safeSlice, type LocalPendingQuestion } from '../../core/local-agent-runs.ts';
 import { sanitizeAdditionalReadRoots } from '../sandbox/path-policy.ts';
 import { CoordinatorRegistry } from './coordinator-preset.ts';
@@ -696,21 +695,7 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
           if (!ownerTools.has(original)) withdraw(name);
           continue;
         }
-        const toolsSvc = ctx.tools as unknown as {
-          getRegistration?(n: string, s: unknown): ToolDefinition | undefined;
-          selectRoot?(scope: unknown): { getUnderlying?(n: string, s: unknown): ToolDefinition | undefined } | undefined;
-          get?(n: string, s: unknown): ToolDefinition | undefined;
-          getAll(s: unknown): readonly ToolDefinition[];
-        };
-        let live: ToolDefinition | undefined;
-        if (typeof toolsSvc.getRegistration === 'function') {
-          live = toolsSvc.getRegistration(name, agent);
-        } else {
-          const root = agent ? toolsSvc.selectRoot?.(agent) : undefined;
-          live = typeof root?.getUnderlying === 'function'
-            ? root.getUnderlying(name, agent)
-            : toolsSvc.get ? toolsSvc.get(name, agent) : toolsSvc.getAll(agent).find(def => def.name === name);
-        }
+        const live = ctx.tools.getRegistration(name, agent);
         if (live !== original) withdraw(name);
       }
     } catch { dispose(); } // A lost scope, invalid policy or ambiguous lookup cannot confer permission.
@@ -720,6 +705,9 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
       subscriptions.push(ctx.on('loader/volatile-update', refresh, { global: true }));
       subscriptions.push(ctx.on('tools/change', refresh, { global: true }));
       if (agent) {
+        subscriptions.push(ctx.on('workspace/session-stop', ({ sessionIds }) => {
+          if (sessionIds.includes(agent.id)) dispose();
+        }, { global: true }));
         subscriptions.push(ctx.on('agent/disposed', ({ agent: lost }) => { if (lost === agent) dispose(); }, { global: true }));
         subscriptions.push(ctx.on('session/event', (session,event) => {
           if (agent.session !== session) return;

@@ -32,7 +32,7 @@ const query = (name: string, body: (signal: AbortSignal) => Promise<string>) => 
 
 const policy = () => ({ ...createDefaultHostCapabilitiesConfig(), allowedTools: ['lookup', 'keep'] });
 const effects = (host: NativeHarness) => host.ctx.fiber.getEffects().map(e => e.label).filter(label =>
-  ['ctx.on("tools/change")', 'ctx.on("loader/volatile-update")', 'ctx.on("agent/disposed")', 'ctx.on("session/event")'].includes(label)).sort();
+  ['ctx.on("tools/change")', 'ctx.on("loader/volatile-update")', 'ctx.on("agent/disposed")', 'ctx.on("workspace/session-stop")', 'ctx.on("session/event")'].includes(label)).sort();
 
 for (const id of ['codex', 'agy'] as const) test(id + ' shared bridge narrows direct and on-demand tools across settings updates', { timeout: 5000 }, async t => {
   const host = await NativeHarness.create({}, { mountRouter: false });
@@ -77,7 +77,7 @@ for (const id of ['codex', 'agy'] as const) test(id + ' shared bridge narrows di
   try {
     const bridge = await opened.promise;
     const { call, lazy, list } = client(net, bridge);
-    assert.equal(effects(host).length, before.length + 4);
+    assert.equal(effects(host).length, before.length + 5);
     assert.ok((await list()).includes('web_fetch'));
     const requests = [call('web_fetch'), lazy('lookup')];
     const signals = await Promise.all(entered.map(e => e.promise));
@@ -119,7 +119,7 @@ for (const id of ['codex', 'agy'] as const) test(id + ' shared bridge narrows di
   assert.deepEqual(effects(host), before);
 });
 
-for (const phase of ['wrapper', 'result', 'identity', 'owner'] as const)
+for (const phase of ['wrapper', 'result', 'identity', 'owner', 'stop'] as const)
   test('shared bridge checks live authority at ' + phase + ' and cannot regain it', { timeout: 5000 }, async t => {
     const host = await NativeHarness.create({}, { mountRouter: false });
     t.after(() => host.close());
@@ -145,6 +145,7 @@ for (const phase of ['wrapper', 'result', 'identity', 'owner'] as const)
         unregister();
         owner.ctx.tools.register(query('lookup', async () => { calls++; return 'replacement'; }));
       }
+      if (phase === 'stop') await host.ctx.parallel('workspace/session-stop', { sessionIds: [owner.id] });
       if (phase === 'owner') host.ctx.emit('agent/disposed', { agent: owner } as never);
       const result = await lazy('lookup');
       assert.equal(result.isError, true);
@@ -345,7 +346,7 @@ test('PTC mode uses ctx.tools.getRegistration(name, agent) without falsely revok
   const owner = await host.lead();
   const net = memoryNetwork(t);
   const runtime = {
-    language: 'typescript', isolation: 'in-process-test', programFormat: 'function-body', retainsState: false,
+    language: 'typescript', isolation: 'in-process-test', programFormat: 'scoped-repl', retainsState: true,
     release: async () => {},
     resolve: (r: Record<string, unknown>) => ({ ...r, timeoutMs: 60_000 }),
     run: async () => ({ output: [], outputTruncated: false }),

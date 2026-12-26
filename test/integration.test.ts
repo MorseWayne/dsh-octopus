@@ -124,8 +124,9 @@ test('real PTC registry resolves local delegation directly without smart dispatc
  const {h,root,calls}=await setup(t,{primary:a});
  const {PtcToolRegistry}=await import('@deepseek-ai/dsh-tool-registry-ptc');
  let received;
- const runtime={language:'typescript',isolation:'in-process-test',programFormat:'function-body',retainsState:false,release:async()=>{},
+ const runtime={language:'typescript',isolation:'in-process-test',programFormat:'scoped-repl',retainsState:true,release:async()=>{},
   resolve:r=>({...r,timeoutMs:60_000}),run:async spec=>{
+  assert.equal(spec.stateOwner,root);
   received=await spec.bindings[0].functions.local_agent_delegate(args);
   return {output:[{type:'text',text:JSON.stringify(received)}],outputTruncated:false};
  }};
@@ -135,8 +136,34 @@ test('real PTC registry resolves local delegation directly without smart dispatc
  assert.deepEqual(step.declarations.map(d=>d.name),['run_code']);
  const names=ptc.bindings(root,step).map(d=>d.name);
  assert.ok(names.includes('local_agent_delegate')&&!names.includes('smart_subagent'));
- const out=await h.ctx.tools.execute({agent:root,toolStep:step,signal:h.signals.signal,calls:[{type:'tool-call',id:ToolCallId('program'),name:'run_code',arguments:JSON.stringify({code:'return await tools.local_agent_delegate(args)',description:'local review'})}]});
+ const out=await h.ctx.tools.execute({agent:root,toolStep:step,signal:h.signals.signal,calls:[{type:'tool-call',id:ToolCallId('program'),name:'run_code',arguments:JSON.stringify({code:'await tools.local_agent_delegate(args)',description:'local review'})}]});
  assert.equal(calls.length,1,JSON.stringify(out.results[0].result));assert.equal(received.value.status,'completed');
+});
+test('a nested PTC program sharing the same runtime gets no retained state owner', async t => {
+  const { h, root } = await setup(t);
+  const { PtcToolRegistry } = await import('@deepseek-ai/dsh-tool-registry-ptc');
+  const owners: unknown[] = [];
+  const runtime = {
+    language: 'typescript', isolation: 'in-process-test', programFormat: 'scoped-repl', retainsState: true,
+    release: async () => {}, resolve: req => ({ ...req, timeoutMs: 5000 }),
+    async run(spec) {
+      owners.push(spec.stateOwner);
+      if (owners.length === 1) {
+        await spec.bindings[0].functions.inner_code({ code: '1 + 1', description: 'isolated nested expression' });
+      }
+      return { output: [{ type: 'text', text: 'ok' }], outputTruncated: false };
+    },
+  };
+  const inner = new PtcToolRegistry(root.ctx, { name: 'inner_code', runtime });
+  root.ctx.tools.register(inner.get('inner_code'));
+  const outer = new PtcToolRegistry(root.ctx, { name: 'run_code', runtime });
+  outer.mountRoot();
+  const out = await h.ctx.tools.execute({ agent: root, toolStep: ToolStep.capture(h.ctx.tools, root),
+    signal: h.signals.signal, calls: [{ type: 'tool-call', id: ToolCallId('outer'), name: 'run_code',
+      arguments: JSON.stringify({ code: 'await tools.inner_code({code:"1+1",description:"nested"})', description: 'outer' }) }] });
+  assert.equal(owners.length, 2, JSON.stringify(out.results[0].result));
+  assert.equal(owners[0], root);
+  assert.equal(owners[1], undefined);
 });
 test('DSH Team mode remains the host’s own choice; native tools coexist without Octopus delegation hooks', async t=>{
  const nativeTool=await import('@deepseek-ai/dsh-tool-subagent');
@@ -146,7 +173,8 @@ test('DSH Team mode remains the host’s own choice; native tools coexist withou
  const {TeamService}=await import('@deepseek-ai/dsh-agent-team');
  h.fibers.push(await h.ctx.plugin(SubagentRuntime).await());
  h.fibers.push(await h.ctx.plugin(spawn).await());
- h.fibers.push(await h.ctx.plugin(TeamService,{defaultEnabled:true}).await());
+ const team=await h.ctx.plugin(TeamService,{defaultEnabled:true}).await();
+ h.fibers.push(team);
  h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
  const root=await h.lead('team-coexist');
  const native=h.ctx.tools.get('subagent',root);
@@ -156,6 +184,11 @@ test('DSH Team mode remains the host’s own choice; native tools coexist withou
  t.after(()=>h.close());
  for(const enabled of [true,false,true]){
   await h.ctx.agentTeams.setEnabled(root,enabled,h.signals.signal);
+  const {updateVolatile}=await import('@deepseek-ai/cosmokit');
+  updateVolatile(team.effectiveConfig.defaultEnabled,createVolatile(enabled));
+  const fresh=await h.lead('team-default');
+  assert.equal(h.ctx.agentTeams.isEnabled(fresh),enabled);
+  assert.equal(h.ctx.tools.getAll(fresh).filter(tool=>tool.name==='local_agent_delegate').length,1);
   assert.equal(h.ctx.agentTeams.isEnabled(root),enabled);
   assert.equal(h.ctx.tools.get('subagent',root),native);
   assert.ok(h.ctx.tools.get('local_agent_delegate',root));
@@ -166,6 +199,44 @@ test('DSH Team mode remains the host’s own choice; native tools coexist withou
  assert.ok(child);
  assert.equal(h.ctx.tools.get('local_agent_delegate',child),undefined);
  await activation.dispose();
+});
+test('first-turn fork inherits the completed prefix without inheriting local delegation authority', {timeout: 10000}, async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { SubagentRuntime } = await import('@deepseek-ai/dsh-subagent');
+  const fork = await import('@deepseek-ai/dsh-subagent-fork-in-process');
+  h.fibers.push(await h.ctx.plugin(SubagentRuntime));
+  h.fibers.push(await h.ctx.plugin(fork));
+  await h.reloadRouter();
+  const root = await h.lead('fork-parent');
+  root.ctx.tools.register({ name: 'prefix_probe', description: 'test', parameters: {},
+    execute: async () => 'prefix-result', output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] } });
+  h.adapter.callToolOnNextRequest(root.id, 'prefix_probe');
+  const gate = h.adapter.holdNextRequest(req => req.sessionId === root.id && h.requests(root).length === 2);
+  const running = h.drive(root, 'parent-first-turn');
+  try {
+    await gate.started;
+    const activation = await h.ctx.subagents.startActivation({
+      parent: root, provider: 'fork', name: 'reviewer', label: 'Review', delivery: 'caller',
+      prompt: [{ type: 'text', text: 'child-only-review' }], signal: h.signals.signal,
+    });
+    try {
+      const child = h.ctx.agents.get(activation.childId);
+      assert.ok(child);
+      const prefix = child.session.readonlyView().snapshotEvents().slice(0, child.session.inheritedEventCount);
+      assert.equal(prefix.filter(e => e.type === 'turn/start').length, 1);
+      assert.equal(prefix.filter(e => e.type === 'step/start').length, 1);
+      assert.equal(prefix.filter(e => e.type === 'step/end').length, 1);
+      assert.equal(h.ctx.tools.get('local_agent_delegate', child), undefined);
+      assert.ok(h.ctx.tools.get('local_agent_delegate', root));
+      await activation.result;
+      assert.equal(h.requests(child).length, 1);
+      const messages = JSON.stringify(h.requests(child)[0].messages);
+      assert.equal(messages.split('parent-first-turn').length, 2);
+      assert.match(messages, /prefix-result/);
+      assert.match(messages, /child-only-review/);
+    } finally { await activation.dispose(); }
+  } finally { gate.release(); await running; }
 });
 test('unavailable explicit local pin do not force an alternative model',async t=>{
  const {send,calls}=await setup(t,{primary:a,fallback:b},['codex']);
