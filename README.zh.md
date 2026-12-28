@@ -6,9 +6,9 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/npm/v/dsh-octopus?style=flat-square&color=547DAE&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.9.0"><img src="https://img.shields.io/badge/release-v3.9.0-3B8276?style=flat-square" alt="Release v3.9.0" /></a>
-  <img src="https://img.shields.io/badge/DSH-0.4.0--alpha.2-6E9B90?style=flat-square" alt="DSH 0.4.0-alpha.2" />
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6374A8?style=flat-square" alt="Node.js 24+" />
+  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.10.0"><img src="https://img.shields.io/badge/release-v3.10.0-3B8276?style=flat-square" alt="Release v3.10.0" /></a>
+  <img src="https://img.shields.io/badge/DSH-0.4.0--rc.1-6E9B90?style=flat-square" alt="DSH 0.4.0-rc.1" />
+  <img src="https://img.shields.io/badge/Node.js-24.22.3%2B%20%7C%2026.13.1%2B-6374A8?style=flat-square" alt="Node.js 24.22.3–24.x 或 ≥26.13.1" />
   <img src="https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square" alt="Linux only" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -27,9 +27,9 @@
    dsh plugin --profile web add dsh-octopus
    ```
 
-> **运行环境**：Linux 主机（或 WSL2）· Node.js 24+ · DSH `0.4.0-alpha.2`
+> **运行环境**：Linux 主机（或 WSL2）· Node.js 24.22.3–24.x 或 ≥26.13.1 · DSH `0.4.0-rc.1`
 >
-> 仍使用 DSH `0.4.0-alpha.1` 时，请保留 Octopus `3.8.4`。升级后，无法核实原会话归属的旧任务可查看历史，继续工作需新建任务。
+> DSH `0.4.0-alpha.2` 对应 Octopus `3.9.0`，`alpha.1` 对应 `3.8.4`。升级后，无法核实原会话归属的旧任务可查看历史，继续工作需新建任务。
 
 启用插件并按提示重启刷新 DSH，打开 **调度中心 → 代理与账号** 启用任意一个本机 Agent（**保存修改 → 刷新检测**）即可开始。
 
@@ -87,7 +87,7 @@
 | [架构与发布检查](docs/ARCHITECTURE.md) | 模块边界、内部架构与发布前检查清单 |
 | [安全边界说明](SECURITY.md) | 沙箱隔离边界、凭据保护与 MCP 桥接信任模型 |
 | [OpenCode 接入指南](docs/opencode.zh.md) | OpenCode ACP 接入配置、认证与迁移细节 |
-| [更新日志](CHANGELOG.md) | 版本演进与 [v3.9.0 变更记录](CHANGELOG.md#390---2026-12-26) |
+| [更新日志](CHANGELOG.md) | 版本演进与 [v3.10.0 变更记录](CHANGELOG.md#3100---2026-12-28) |
 
 ---
 
@@ -97,7 +97,7 @@
 ### 从源码安装（贡献者 / 未发布标签）
 
 ```bash
-git clone --depth 1 --branch v3.9.0 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.10.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus && npm ci && npm run build
 dsh plugin --profile web add "link:$PWD"
 ```

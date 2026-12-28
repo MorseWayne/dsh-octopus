@@ -4,6 +4,23 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.0] - 2026-12-28
+
+### Upgrade guidance
+
+**Octopus 3.10.0 requires DSH `0.4.0-rc.1`.** Use Node.js `^24.22.3 || >=26.13.1` on Linux or WSL2. If you use DSH `0.4.0-alpha.2`, keep Octopus `3.9.0` until you upgrade the host.
+
+### Changed
+
+- **Tool usage** now stores worker calls and confirmed AGY tool counts in a dedicated DSH storage domain. Older records remain readable. Reports indicate when data is incomplete.
+- **Task cards** subscribe to individual runs. Updating one task no longer refreshes every card with a known run ID in that conversation.
+- **Tool access** checks the selected registry and native skill mount before sharing a directory. Revoking a mounted directory grant stops the affected turn.
+
+### Fixed
+
+- Reusing a session ID no longer associates historical tasks with the new conversation. The workbench keeps those tasks available for review.
+- Runs under review stay in the live group across snapshots and incremental updates.
+
 ## [3.9.0] - 2026-12-26
 
 ### Upgrade guidance
