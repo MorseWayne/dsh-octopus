@@ -18,7 +18,7 @@ const stateSchema = z.object({
   proposed: stamps,
 });
 type State = z.infer<typeof stateSchema>;
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'octopus-delivery': { kind: 'octopus-delivery'; form: 'notice'; summary: string; versions: Record<string, string> };
   }

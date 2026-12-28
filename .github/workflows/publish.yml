@@ -43,20 +43,33 @@ jobs:
         id: matrix
         run: |
           node --input-type=commonjs <<'NODE'
-          const { engines, peerDependencies } = require('./package.json');
-          const hosts = engines.dsh.split(' || ');
-          if (!hosts.every(v => /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(v)) || new Set(hosts).size !== hosts.length) {
-            throw new Error('Declare an explicit list of distinct host versions so each one can be tested');
-          }
-          for (const [name, range] of Object.entries(peerDependencies)) {
-            if (name.startsWith('@deepseek-ai/dsh-') && range !== engines.dsh) throw new Error(`Mismatched host peer: ${name}`);
-          }
+          const { declaredHosts } = require('./scripts/host-versions.mjs');
+          const hosts = declaredHosts(require('./package.json'));
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, `hosts=${JSON.stringify(hosts)}\n`);
           NODE
       - name: Install locked dependencies from npm
         run: npm ci --ignore-scripts --registry=https://registry.npmjs.org/ --replace-registry-host=always
-      - name: Build and test
-        run: npm run check
+      - name: Prepare the declared CLI, Chromium and Linux sandbox
+        run: |
+          set -eu
+          host=$(node -p "require('./package.json').engines.dsh")
+          npm install --prefix "$RUNNER_TEMP/host" --ignore-scripts --strict-peer-deps --registry=https://registry.npmjs.org/ "@deepseek-ai/dsh@$host"
+          cli="$RUNNER_TEMP/host/node_modules/@deepseek-ai/dsh"
+          echo "DSH_INSTALL_DIR=$cli" >> "$GITHUB_ENV"
+          echo "DSH_TEST_CLI_PACKAGE=$cli/package.json" >> "$GITHUB_ENV"
+          echo "DSH_HOME=$RUNNER_TEMP/test-home" >> "$GITHUB_ENV"
+          command -v google-chrome || command -v chromium
+          command -v bwrap || sudo apt-get install -y bubblewrap
+          bwrap --ro-bind / / --dev /dev --tmpfs /tmp -- true
+      - name: Typecheck, build and verify source and browser coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm run build
+          npm test -- --test-reporter=tap | tee "$RUNNER_TEMP/octopus-tests.tap"
+          grep -Fxq '# skipped 0' "$RUNNER_TEMP/octopus-tests.tap"
+          npm run test:ui
       - name: Pack and check the installable bundle
         run: |
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"

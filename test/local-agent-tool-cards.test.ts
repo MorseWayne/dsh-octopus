@@ -129,6 +129,7 @@ test('failed turns, policy denial, partial deliveries and pending replies stay e
 test('English delegate keeps task and mode in the only collapsed button when both launchers are available', async () => {
   const h = await cards();
   const events: string[] = [];
+  h.exports.observeLocalAgentRunsList().getSnapshot().runs = [{ ...makeRun({ runId: 'lar-card' }), worktree: undefined, readOnly: true }];
   h.exports.bindOctopusLayout({ selectPanel(panel: string) { events.push(panel); } });
   h.exports.registerLocalAgentSidebarOpener((runId: string) => events.push(runId));
   const render = () => h.render('Delegate', { agentLabel: 'Codex', runId: 'lar-card', status: 'completed',

@@ -1,11 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session';
-import type { SessionStateHandle } from '@deepseek-ai/dsh-session-data';
+import type { SessionStateDefinition, SessionStateHandle } from '@deepseek-ai/dsh-session-data';
 import { assertSessionHeadersCompatible } from '@deepseek-ai/dsh-session-query';
 import type {} from '@deepseek-ai/dsh-session-projection-cache';
 import { z } from 'zod';
-import { randomUUID } from 'node:crypto';
 import { PROVIDER_ID, isMirrorToolName } from '../../core/agy-types.ts';
 import { SHOW_TOOLS_NAME } from '../../core/host-tool-policy.ts';
 import type { BridgeDisplay, DisplayCounts, ExposureHistory } from '../../core/lazy-tool-policy.ts';
@@ -13,7 +12,7 @@ import type { ToolSchema } from '@deepseek-ai/dsh-llm';
 import { COORDINATOR_PRESET } from '../../core/coordinator.ts';
 import { HOST_TOOL_NAME_RE } from '../../core/host-tool-policy.ts';
 import type { UsageQuery, UsageReport, UsageCount, UsageRecord, WorkerSource } from '../../core/tool-usage.ts';
-import { verifiedToolsModule } from './reviewed-coverage.ts';
+import { BridgeUsage, bridgeUsage } from './bridge-usage.ts';
 
 const PUBLISHED_RECORD = 'plugin:octopus/bridge-display';
 const WORKER_RECORD = 'plugin:octopus/worker-usage';
@@ -26,39 +25,10 @@ interface WorkerEvent {
   call?: { name: string; time: number; failed: boolean };
 }
 
-declare module '@deepseek-ai/dsh-session/types' {
-  interface PluginRecordMap {
-    [WORKER_RECORD]: WorkerEvent;
-    [PUBLISHED_RECORD]: DisplayCounts;
-  }
-}
-
-/** Worker batches run outside the owner's model log. Use only the owning
- * store's ignorable log records, never model messages or raw MCP payloads. */
+// Old ignorable records are folded only on replay. New facts belong to the
+// optional storage domain, never the host's model surface or session log.
 export function workerUsage(ctx: Context, agent: Agent, executor: string) {
-  try {
-    const store: typeof import('@deepseek-ai/dsh-session-store') | undefined =
-      verifiedToolsModule(ctx)?.('@deepseek-ai/dsh-session-store');
-    if (!store?.appendPluginRecord || !(agent.session instanceof store.Session)) return;
-    const event: WorkerEvent = {
-      source: executor === 'codex' || executor === 'agy' ? executor : 'other',
-      turn: randomUUID(),
-    };
-    const append = (record: WorkerEvent) => {
-      try {
-        if (ctx.agents.get(agent.id) === agent) store.appendPluginRecord(agent.session, WORKER_RECORD, record);
-      } catch { /* Best-effort telemetry must not alter the tool outcome. */ }
-    };
-    let started = false;
-    const start = () => {
-      if (!started) { append(event); started = true; }
-    };
-    return { start, result(name: string, time: number, failed: boolean) {
-      if (isMirrorToolName(name)) return;
-      start();
-      append({ ...event, call: { name, time, failed } });
-    } };
-  } catch { return; }
+  return bridgeUsage(ctx)?.worker(agent, executor === 'codex' || executor === 'agy' ? executor : 'other');
 }
 
 interface Declaration {
@@ -77,10 +47,7 @@ function publishedCounts(display: BridgeDisplay): DisplayCounts {
 
 /** Acknowledges a completed tools/list response, never just a preflight. */
 export function recordPublication(ctx: Context, agent: Agent, display: BridgeDisplay) {
-  const store: typeof import('@deepseek-ai/dsh-session-store') | undefined =
-    verifiedToolsModule(ctx)?.('@deepseek-ai/dsh-session-store');
-  if (store?.appendPluginRecord && agent.session instanceof store.Session && ctx.agents.get(agent.id) === agent)
-    store.appendPluginRecord(agent.session, PUBLISHED_RECORD, publishedCounts(display));
+  bridgeUsage(ctx)?.publish(agent, publishedCounts(display));
 }
 
 type Fact = { engine?: Declaration['engine'] | undefined; time: number; source: UsageRecord['source']; turn: string;
@@ -101,8 +68,8 @@ function withFact(state: UsageState, fact: Fact): UsageState {
 }
 
 function fold(state: UsageState, event: SessionEvent): UsageState {
-  if (String(event.type) === 'agent-preset/selected') {
-    const preset = (event.data as { agentPreset?: string } | undefined)?.agentPreset;
+  if (event.type === 'agent-preset/selected') {
+    const preset = event.data.agentPreset;
     return typeof preset === 'string' ? { ...state, preset } : state;
   }
   if (event.seq < state.inherited || (state.preset && state.preset !== COORDINATOR_PRESET)) return state;
@@ -216,7 +183,7 @@ const proofs = new WeakMap<SessionStateHandle<UsageState>, Map<string, Proof>>()
 
 export async function registerUsageSummary(ctx: Context, handle: SessionStateHandle<UsageState>) {
   if (!ctx.get('sessionProjectionCache')) return;
-  await ctx.sessionData.register({
+  await ctx.get('sessionData')!.register({
     key: summaryKey, stateVersion: 1, stateSchema: summarySchema,
     init: (header: SessionHeader, inherited: number): Summary => ({
       inherited, facts: [], pending: [], ...(header.agentPreset && { preset: header.agentPreset }),
@@ -228,14 +195,14 @@ export async function registerUsageSummary(ctx: Context, handle: SessionStateHan
 
 async function checkpoint(ctx: Context, header: SessionHeader, proof: Proof, signal: AbortSignal) {
   const storage = ctx.get('sessionPersistence');
-  if (!storage || storage.identity !== proof.identity || ctx.sessions.get(header.id)) return;
+  if (!storage || storage.identity !== proof.identity || ctx.get('sessions')?.get(header.id)) return;
   const stat = await storage.stat(header.id, { signal });
   signal.throwIfAborted();
-  if (!stat || stat.revision !== proof.revision || ctx.sessions.get(header.id) ||
+  if (!stat || stat.revision !== proof.revision || ctx.get('sessions')?.get(header.id) ||
       ctx.get('sessionPersistence')?.identity !== proof.identity) return;
   assertSessionHeadersCompatible(header, stat.header);
   if (header.origin !== stat.header.origin || stat.formatStatus === 'migration-required') return;
-  const snapshot = ctx.sessionData.getStatesFromCache(stat.header, [summaryKey]);
+  const snapshot = ctx.get('sessionData')!.getStatesFromCache(stat.header, [summaryKey]);
   const meta = snapshot?.meta[summaryKey];
   if (!snapshot || !meta?.registered || meta.error || meta.stateVersion !== 1 ||
       meta.seq !== proof.seq || snapshot.asOfSeq !== proof.seq) return;
@@ -244,14 +211,22 @@ async function checkpoint(ctx: Context, header: SessionHeader, proof: Proof, sig
   return summary;
 }
 
-export function registerUsage(ctx: Context) {
-  return ctx.get('sessionData')!.register({
-    key: 'octopus.toolUsage',
-    init: (header: SessionHeader, inherited: number): UsageState => ({
-      inherited, pending: new Map(), ...(header.agentPreset && { preset: header.agentPreset }),
-    }),
-    apply: fold,
+export const usageProjection: SessionStateDefinition<'octopus.toolUsage', UsageState> = {
+  key: 'octopus.toolUsage',
+  init: (header: SessionHeader, inherited: number): UsageState => ({
+    inherited, pending: new Map(), ...(header.agentPreset && { preset: header.agentPreset }),
+  }),
+  apply: fold,
+};
+
+export async function registerUsage(ctx: Context) {
+  const handle = await ctx.get('sessionData')!.register(usageProjection);
+  const stats = new BridgeUsage(ctx, agent => {
+    const current = handle.stateOf(agent.session).current;
+    return current?.engine === 'agy' ? current.seq : undefined;
   });
+  await stats.install();
+  return handle;
 }
 
 export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageState>,
@@ -263,7 +238,9 @@ export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageSt
   const counts = new Map<string, UsageCount>();
   const records: UsageRecord[] = [];
   const daily = Array<number>(days).fill(0);
-  function add(sessionId: string, state: UsageState | NonNullable<Summary>) {
+  const stats = bridgeUsage(ctx);
+  function add(header: SessionHeader, state: UsageState | NonNullable<Summary>, live?: object) {
+    const sessionId = header.id;
     const turns = new Set<string>();
     const perTool = new Map<string, Set<string>>();
     function visit(fact: Fact) {
@@ -301,11 +278,13 @@ export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageSt
       for (let item = state.head; item; item = item.prev) visit(item.fact);
       for (const fact of state.pending.values()) visit(fact);
     }
+    if (query.source !== 'main' && (!query.engine || query.engine === 'all') &&
+        !stats?.visit(header, state.inherited, live, visit)) report.partial = true;
     if (turns.size || !days) report.sessions++;
     report.turns += turns.size;
   }
   const { session } = agent;
-  add(session.id, handle.stateOf(session));
+  add(session.header, handle.stateOf(session), session);
   if (days) {
     // Same immutable cwd authorization as DSH's session-query tools. Recheck
     // the exact observation, exclude subagents and don't replay fork prefixes.
@@ -324,7 +303,7 @@ export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageSt
             const summary = await checkpoint(ctx, header, proof, signal).catch(() => undefined);
             signal.throwIfAborted();
             if (summary) {
-              if (summary.preset === COORDINATOR_PRESET) add(header.id, summary);
+              if (summary.preset === COORDINATOR_PRESET) add(header, summary);
               continue;
             }
             cursors?.delete(header.id);
@@ -342,7 +321,7 @@ export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageSt
               if (cursors.size >= 512) cursors.delete(cursors.keys().next().value!);
               cursors.set(header.id, { identity: storage.identity, revision: cut.revision, seq: cut.cursor });
             }
-            if (state.preset === COORDINATOR_PRESET) add(header.id, state);
+            if (state.preset === COORDINATOR_PRESET) add(cut.header, state, ctx.get('sessions')?.get(header.id));
           } finally { cut[Symbol.dispose](); }
         } catch { signal.throwIfAborted(); report.partial = true; }
       }
@@ -361,8 +340,19 @@ export async function readUsage(ctx: Context, handle: SessionStateHandle<UsageSt
 
 // Only two log positions are needed. Do not keep old schemas or scan the session on each refresh.
 export async function exposureHistory(agent: Agent, state: UsageState,
-  preview: (tools: readonly ToolSchema[]) => { display: BridgeDisplay }): Promise<ExposureHistory | undefined> {
-  const { previous, current } = state;
+  preview: (tools: readonly ToolSchema[]) => { display: BridgeDisplay }, ctx?: Context): Promise<ExposureHistory | undefined> {
+  let { previous, current } = state;
+  const publications = ctx ? bridgeUsage(ctx)?.publications(agent) ?? [] : [];
+  const latest = publications[0], prior = publications[1];
+  if (current?.engine === 'agy' && latest?.seq === current.seq) {
+    if (prior?.seq === current.seq) previous = { ...current, ...prior };
+    else if (current.published && JSON.stringify(current.published) !== JSON.stringify(latest.published)) previous = current;
+    current = { ...current, ...latest };
+  }
+  if (previous?.engine === 'agy' && previous.seq !== current?.seq) {
+    const observed = publications.find(p => p.seq === previous?.seq);
+    if (observed) previous = { ...previous, ...observed };
+  }
   if (!previous || !current) return;
   const metrics = async (item: Declaration): Promise<DisplayCounts | undefined> => {
     if (item.published) return { ...item.published, host: item.names.length };

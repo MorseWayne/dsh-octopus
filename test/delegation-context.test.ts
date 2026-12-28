@@ -916,9 +916,13 @@ for (const mountable of [true, false]) {
     if (mountable) {
       const adapter = router.localAgents.adapterRegistry.get('codex');
       Object.defineProperty(adapter, 'manifest', { value: { ...adapter.manifest, supportsAdditionalReadRoots: true } });
-      h.ctx.provide('skills', { list: () => skills.map((path, i) => ({ name: 'skill' + i, description: 'test', path })) } as never);
-      h.ctx.tools.register(defineTool({ name: 'skill', description: 'Load skill', parameters: {},
-        output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'ok' }));
+      const { SkillRegistry } = await import('@deepseek-ai/dsh-skill');
+      h.fibers.push(await h.ctx.plugin(SkillRegistry));
+      h.fibers.push(await h.ctx.plugin(await import('@deepseek-ai/dsh-tool-skill'), {}));
+      for (const [i, path] of skills.entries()) h.ctx.skills.register({
+        name: 'skill' + String(i).padStart(2, '0'), description: 'test', content: 'body', source: 'runtime',
+        resourceBase: { kind: 'directory', path },
+      });
     }
     for (const id of [owner.id, other.id]) store.writeBrief(String(id), 'other.md', '# Discovery\nUNRELATED');
     store.writeBrief(String(owner.id), 'requested.md', content);

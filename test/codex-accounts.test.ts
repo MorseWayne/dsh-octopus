@@ -262,14 +262,20 @@ async function fixture(t: TestContext, ttl?: number) {
     for (const { pid } of (await events()).filter(e => e.method === 'spawn'))
       assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   };
+  // TestContext runs after hooks in registration order. Drain plugin-owned
+  // analytics before removing the directory shared by the host fixture.
+  let host: NativeHarness | undefined;
+  const mountHost = async (routing: ReturnType<typeof createDefaultRoutingConfig>) =>
+    host = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(async () => {
     controller.abort();
+    await host?.close();
     await manager.dispose();
     for (const sock of eventSockets) sock.destroy();
     await new Promise<void>(resolve => eventServer.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   });
-  return { manager, route, command, adapter, mode, events, dir, root, controller, turn, exited };
+  return { manager, route, command, adapter, mode, events, dir, root, controller, turn, exited, mountHost };
 }
 
 test('owner actions validate exact route, Host bridge, bounded body and operation correlation', async t => {
@@ -488,7 +494,7 @@ test('managed Codex exposes only fixed diagnostics and certifies just pre-prompt
 });
 
 async function runtimeFixture(t: TestContext) {
-  const { command, mode, events, dir } = await fixture(t);
+  const { command, mode, events, dir, mountHost } = await fixture(t);
   const routing = createDefaultRoutingConfig();
   const local = createDefaultLocalAgentsConfig();
   local.codexSessionStorage = 'shared';
@@ -496,8 +502,7 @@ async function runtimeFixture(t: TestContext) {
   local.agents.agy.enabled = false;
   local.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled: false };
   routing.localAgents = local;
-  const h = await NativeHarness.create({ routing }, { mountRouter: false });
-  t.after(() => h.close());
+  const h = await mountHost(routing);
   h.ctx.provide('permissionPresets', { current: () => 'auto' });
   const routes = new Map<string, Route>();
   h.ctx.provide('connection', {
@@ -640,14 +645,13 @@ test('runtime owner route → discovery → common selection → real adapter �
 });
 
 test('login refuses a nested stateDir before spawning or creating any credential directory', async t => {
-  const { command, events } = await fixture(t);
+  const { command, events, mountHost } = await fixture(t);
   const routing = createDefaultRoutingConfig();
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
   local.codexSessionStorage = 'shared';
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
-  const h = await NativeHarness.create({ routing }, { mountRouter: false });
-  t.after(() => h.close());
+  const h = await mountHost(routing);
   const routes = new Map<string, Route>();
   h.ctx.provide('connection', { fetch: { register(route: Route) { routes.set(route.path, route); return () => routes.delete(route.path); } } });
   await h.reloadRouter();
@@ -667,7 +671,7 @@ test('login refuses a nested stateDir before spawning or creating any credential
 });
 
 test('image and priority eligibility come from the selected account and are rechecked on the managed connection', async t => {
-  const { command, mode, dir, route, adapter, turn, events } = await fixture(t);
+  const { command, mode, dir, route, adapter, turn, events, mountHost } = await fixture(t);
   await login(route);
   const [{ accountId }] = (await call(route, { action: 'list' })).accounts;
   const image = join(dir, 'image.png');
@@ -677,8 +681,7 @@ test('image and priority eligibility come from the selected account and are rech
   local.codexSessionStorage = 'shared';
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
-  const h = await NativeHarness.create({ routing }, { mountRouter: false });
-  t.after(() => h.close());
+  const h = await mountHost(routing);
   h.routerFiber = await h.ctx.plugin(plugin, { routing, stateDir: dir });
   const lead = await h.lead();
   const delegate = (args: object) => h.tool<{ response: string; runId: string; fastApplied: boolean; accountId?: string }>(

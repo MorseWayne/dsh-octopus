@@ -101,7 +101,7 @@ export async function managementReport(ctx: Context, engine: BridgeReporter,
           report.pending = declared.size !== view.direct.length || view.direct.some(t => !declared.has(t.name));
         }
       }
-      const history = await exposureHistory(agent, state, engine.preview);
+      const history = await exposureHistory(agent, state, engine.preview, ctx);
       if (history) report.history = history;
     } catch { /* An unavailable history must not lock editing. */ }
     if (!isLiveRoot(ctx, agent) || sessionMode(ctx, agent) !== mode) return;

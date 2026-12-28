@@ -8,7 +8,7 @@ import { sessionsRoute, type ManageSessions } from './agent-sessions.ts';
 import { focuses, workloads } from '../../core/reviewed-routing.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import {
-  LOCAL_AGENT_CANCEL_PATH,
+  visibleInSession, LOCAL_AGENT_CANCEL_PATH,
   LOCAL_AGENT_DELETE_PATH,
   LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_IMAGE_PATH,
   type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection,
@@ -49,12 +49,6 @@ const SSE_HEARTBEAT_MS = 20_000;
 const noStore = { 'cache-control': 'no-store' };
 const sseEncoder = new TextEncoder();
 const SSE_PING_FRAME = sseEncoder.encode(': ping\n\n');
-
-// A session-specific stream must apply the same filter as the initial list,
-// including when the user opens a new session reusing an old logical ID.
-function visibleInSession(run: LocalAgentRunSnapshot | undefined, id: string): boolean {
-  return run?.sessionId === id && (!run.resumeBlocked || run.resumeBlocked === 'owner_archived' || run.resumeBlocked === 'owner_stopped');
-}
 
 function encodeSseFrame(event: string, data: unknown): Uint8Array {
   return sseEncoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);

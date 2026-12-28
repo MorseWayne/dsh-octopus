@@ -1,6 +1,6 @@
 // Test the shipped bytes, not a rebuild or a workspace link. Usage:
-// node scripts/test-host-compat.mjs 0.4.0-alpha.2 /path/to/dsh-octopus.tgz
-// node scripts/test-host-compat.mjs --canary 0.4.0-alpha.3 /path/to/dsh-octopus.tgz
+// node scripts/test-host-compat.mjs 0.4.0-rc.1 /path/to/dsh-octopus.tgz
+// node scripts/test-host-compat.mjs --canary 0.4.0-rc.2 /path/to/dsh-octopus.tgz
 // Canary mode re-pins only the packed manifest to an undeclared host so the same
 // built code can be probed early. Its result is a warning, never a release gate.
 import assert from 'node:assert/strict';
@@ -12,11 +12,8 @@ import { devNull, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-// No checkout dependencies are needed to start the probe. Accept a canonical
-// version (including prerelease/build identifiers), never an npm range or tag.
-const num = '(?:0|[1-9][0-9]*)';
-const pre = `(?:${num}|[0-9]*[a-zA-Z-][a-zA-Z0-9-]*)`;
-const exactVersion = new RegExp(`^${num}\\.${num}\\.${num}(?:-${pre}(?:\\.${pre})*)?(?:\\+[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*)?$`);
+import { declaredHosts, exactVersion } from './host-versions.mjs';
+
 const argv = process.argv.slice(2);
 const canary = argv[0] === '--canary';
 if (canary) argv.shift();
@@ -31,6 +28,7 @@ const isDsh = name => name.startsWith('@deepseek-ai/dsh-');
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
 const tempParent = realpathSync(tmpdir());
 const dir = mkdtempSync(join(tempParent, 'octopus-compat-'));
+let stageName = 'manifest';
 try {
   const packed = join(dir, 'bundle.tgz');
   copyFileSync(artifact, packed);
@@ -39,12 +37,7 @@ try {
   }));
   let manifest = readPackedManifest();
   assert.equal(manifest.name, pkg);
-  let supported = manifest.engines.dsh.split('||').map(s => s.trim());
-  assert.ok(supported.every(v => exactVersion.test(v)) && new Set(supported).size === supported.length,
-    'Packed engines.dsh must explicitly enumerate distinct exact versions');
-  for (const [name, range] of Object.entries(manifest.peerDependencies)) {
-    if (isDsh(name)) assert.equal(range, manifest.engines.dsh, `Mismatched packed host peer: ${name}`);
-  }
+  let supported = declaredHosts(manifest);
   if (canary) {
     const stage = join(dir, 'canary');
     mkdirSync(stage);
@@ -72,8 +65,11 @@ try {
   const registry = 'https://registry.npmjs.org/';
   const userConfig = join(dir, 'user.npmrc');
   writeFileSync(userConfig, `registry=${registry}\n@deepseek-ai:registry=${registry}\nstrict-peer-deps=true\nlegacy-peer-deps=false\nforce=false\n`);
+  stageName = 'strict dependency resolution';
+  console.log('Host peers:', { host, cordis: deps['@deepseek-ai/cordis'], schemastery: deps['@deepseek-ai/schemastery'] });
   execFileSync('npm', ['install', '--ignore-scripts', '--strict-peer-deps', '--no-audit', '--no-fund', `--userconfig=${userConfig}`, `--registry=${registry}`],
     { cwd: dir, stdio: 'inherit' });
+  stageName = 'package integrity and service identity';
   const lock = json(join(dir, 'package-lock.json')).packages;
   const integrity = 'sha512-' + createHash('sha512').update(readFileSync(packed)).digest('base64');
   assert.equal(lock[`node_modules/${pkg}`].integrity, integrity, 'Must install the supplied tarball unchanged');
@@ -93,6 +89,7 @@ try {
     assert.equal(lock[`node_modules/${name}`]?.version, host, `Missing root Host dependency: ${name}`);
     assert.equal(pluginRequire.resolve(name), localRequire.resolve(name), `Split Host service resolution: ${name}`);
   }
+  stageName = 'host compatibility gate';
   const { getDshRuntimeVersion, evaluatePluginCompatibility } = await import(pathToFileURL(localRequire.resolve('@deepseek-ai/dsh-app-boot')).href);
   assert.equal(getDshRuntimeVersion(), host);
   assert.equal(evaluatePluginCompatibility(manifest), undefined, 'The actual Host gate must accept without an exemption');
@@ -104,6 +101,7 @@ try {
 
   // The client is a DSH loader module, not a standalone page. Smoke-test both
   // registration keys and cleanup; this does not claim to render the browser UI.
+  stageName = 'client registration';
   let client;
   globalThis.window = { __ModuleLoader__: { load({ id, factory }) {
     assert.equal(id, pkg); client = factory(localRequire);
@@ -144,6 +142,7 @@ try {
 
   const tests = [
     'integration.test.ts',
+    'tool-usage.test.ts',
     'workspace-session-stop.test.ts',
     'host-job-contract.test.ts',
     'session-search.test.ts',
@@ -157,8 +156,9 @@ try {
     const coverage = await import(pathToFileURL(join(installed, 'lib/adapter/dsh/reviewed-coverage.js')).href);
     assert.equal(coverage.VERIFIED_DSH, host);
   }
-  mkdirSync(join(dir, 'test'));
-  for (const file of ['helpers.ts', ...tests]) copyFileSync(join(repo, 'test', file), join(dir, 'test', file));
+  stageName = 'host integration tests';
+  mkdirSync(join(dir, 'test', 'fixtures'), { recursive: true });
+  for (const file of ['helpers.ts', 'fixtures/bridge-network.ts', ...tests]) copyFileSync(join(repo, 'test', file), join(dir, 'test', file));
   copyFileSync(join(repo, 'scripts', 'packed-test-imports.mjs'), join(dir, 'packed-test-imports.mjs'));
   console.log(`Testing ${pkg}@${manifest.version} (${integrity}) against real DSH ${host}: ${tests.length} suites`);
   execFileSync(process.execPath, ['--experimental-strip-types', '--import', './packed-test-imports.mjs', '--test', ...tests.map(file => `test/${file}`)], {
@@ -167,6 +167,9 @@ try {
       DSH_INSTALL_DIR: dirname(localRequire.resolve('@deepseek-ai/dsh/package.json')), DSH_HOME: join(dir, 'test-home') },
     stdio: 'inherit',
   });
+} catch (error) {
+  console.error(`DSH ${host} ${canary ? 'canary' : 'release'} failed during ${stageName}`);
+  throw error;
 } finally {
   assert.equal(dirname(realpathSync(dir)), tempParent);
   assert.ok(basename(dir).startsWith('octopus-compat-'));

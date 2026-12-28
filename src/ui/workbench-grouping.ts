@@ -1,4 +1,4 @@
-import { canClearSettledRun, isLocalAgentRunLive, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
+import { compareLocalAgentRuns, visibleInSession, canClearSettledRun, isLocalAgentRunLive, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 import { isRunPendingMerge } from './worktree-state.ts';
 
 export interface WorkbenchSessionInfo { retainedBy?: { mainView?: number }; title?: string; displayTitle?: string; cwd?: string; running?: boolean; updatedAt?: number }
@@ -26,10 +26,16 @@ export function matchesWorkbenchSearch(run: LocalAgentRunSnapshot, sessionTitle:
     || Boolean(run.evidence?.changedFiles?.some(path => path.toLocaleLowerCase().replaceAll('\\', '/').includes(pathNeedle)));
 }
 
+export function workbenchGroupKey(run: LocalAgentRunSnapshot): string {
+  if (!run.sessionId) return '__direct__';
+  // An old run must not inherit a replacement session's display title or bulk actions.
+  return visibleInSession(run, run.sessionId) ? run.sessionId : '\0history:' + run.runId;
+}
+
 export function groupWorkbenchRuns(runs: readonly LocalAgentRunSnapshot[], sessionsById?: WorkbenchSessions, options: WorkbenchGroupingOptions = {}): WorkbenchSessionGroup[] {
   const buckets = new Map<string, LocalAgentRunSnapshot[]>();
   for (const run of runs) {
-    const key = run.sessionId || '__direct__';
+    const key = workbenchGroupKey(run);
     const bucket = buckets.get(key) ?? [];
     bucket.push(run);
     buckets.set(key, bucket);
@@ -40,19 +46,14 @@ export function groupWorkbenchRuns(runs: readonly LocalAgentRunSnapshot[], sessi
     const cwd = items.find(run => run.cwd)?.cwd;
     const base = cwd?.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
     const shortId = key.replace(/^session-/, '').slice(0, 6);
-    const title = key === '__direct__' ? (zh ? '工作台直派' : 'Direct workbench')
+    const history = key.startsWith('\0history:');
+    const title = history ? (zh ? '历史任务' : 'Historical task') + ' · ' + (items[0]?.sessionTitle || base || items[0]?.runId)
+      : key === '__direct__' ? (zh ? '工作台直派' : 'Direct workbench')
       : sessionsById?.[key]?.displayTitle?.trim() || sessionsById?.[key]?.title?.trim()
         || (base ? `${base} · ${shortId}` : `${zh ? '会话' : 'Session'} ${shortId}`);
     const matched = items.filter(run => matchesWorkbenchSearch(run, title, options.query ?? ''));
     if (!matched.length) continue;
-    matched.sort((a, b) => {
-      const aLive = isLocalAgentRunLive(a.phase), bLive = isLocalAgentRunLive(b.phase);
-      if (aLive !== bLive) return aLive ? -1 : 1;
-      const diff = aLive
-        ? b.startedAt - a.startedAt
-        : (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
-      return diff || a.runId.localeCompare(b.runId);
-    });
+    matched.sort(compareLocalAgentRuns);
     const liveRuns = matched.filter(run => isLocalAgentRunLive(run.phase));
     const liveCount = liveRuns.length;
     const sortAnchor = liveCount > 0
@@ -63,7 +64,7 @@ export function groupWorkbenchRuns(runs: readonly LocalAgentRunSnapshot[], sessi
         key, title, runs: matched, totalCount: matched.length,
         liveCount,
         pendingMergeCount: matched.filter(run => isRunPendingMerge(run)).length,
-        settledDeletableIds: matched.filter(canClearSettledRun).map(run => run.runId),
+        settledDeletableIds: history ? [] : matched.filter(canClearSettledRun).map(run => run.runId),
         hasUnread: matched.some(run => options.unreadIds?.has(run.runId)),
         latestActivityAt: Math.max(...matched.map(run => run.finishedAt ?? run.updatedAt ?? run.startedAt)),
         ...(cwd ? { cwd } : {}),

@@ -62,7 +62,7 @@ function fixture(t: TestContext, { ignoreEffort = false } = {}) {
     }))
     assert.ok(chunks.some(c => c.type === 'finish' && c.reason.kind === 'stop'), JSON.stringify(chunks))
   }
-  return { accounts, pool, menu, efforts, chat, prompts: () => readFileSync(log, 'utf8').split('\n').filter(Boolean) }
+  return { accounts, pool, menu, efforts, chat, adapter, prompts: () => readFileSync(log, 'utf8').split('\n').filter(Boolean) }
 }
 
 test('AGY main menu and call preparation expose the union despite a preferred account', async t => {
@@ -144,4 +144,58 @@ test('AGY strict binding limits advertised efforts and forbids fallback to a cap
   await assert.rejects(chat('gemini-pro', 'low'), /严格|low/)
   await assert.rejects(chat('gpt-exclusive', 'high'), /gpt-exclusive/)
   assert.deepEqual(prompts(), ['acct-a/gemini-pro/high'])
+})
+
+test('AGY compaction forwards the host effort without choosing another model or inferring an effort', async t => {
+  const { adapter, pool } = fixture(t)
+  const received: { model?: string; effort?: string; purpose?: string }[] = []
+  t.mock.method(pool, 'runAuxiliaryPrompt', async input => {
+    received.push(input)
+    return { stopReason: 'end_turn' }
+  })
+  for (const effort of [ReasoningEffortId('high'), undefined]) {
+    await Array.fromAsync(adapter.stream({
+      provider: PROVIDER_ID, model: 'gemini-pro', purpose: 'compaction',
+      ...(effort && { reasoningEffort: effort }), sessionId: SessionId('main'),
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Summarize' }] }],
+    }))
+  }
+  assert.deepEqual(received.map(({purpose,model,effort}) => [purpose,model,effort]), [
+    ['compaction','gemini-pro','high'], ['compaction','gemini-pro',undefined],
+  ])
+})
+
+test('installed DSH compaction only inherits supported effort from an identical route', {
+  skip: !process.env.DSH_TEST_CLI_PACKAGE && 'Set DSH_TEST_CLI_PACKAGE to the installed CLI package.json',
+}, async () => {
+  // The summarizer is shipped as source, not a runtime subpath. Compile the
+  // installed implementation for this contract test without linking it in production.
+  const { createRequire } = await import('node:module')
+  const { build } = await import('esbuild')
+  const host = createRequire(process.env.DSH_TEST_CLI_PACKAGE!)
+  const entry = host.resolve('@deepseek-ai/dsh-compaction-basic/src/summarizer.ts')
+  const compiled = await build({ entryPoints: [entry], format: 'cjs', platform: 'node',
+    packages: 'external', bundle: true, write: false })
+  const mod = { exports: {} as any }
+  new Function('module', 'require', compiled.outputFiles[0]!.text)(mod, createRequire(entry))
+  const observed: unknown[] = []
+  const target = { provider: PROVIDER_ID, model: 'gemini-pro' }
+  const ctx = { llm: {
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'high' }] } }),
+    async *stream(options: { purpose: string; reasoningEffort?: string }) {
+      assert.equal(options.purpose, 'compaction')
+      observed.push(options.reasoningEffort)
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'summary' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'summary' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  } }
+  for (const override of [{}, { provider: 'other' }, { model: 'other' }, { reasoningEffort: 'unsupported' }]) {
+    const config = { ...target, reasoningEffort: 'high', ...override }
+    const session = { id: 'test', requestHeader: () => ({ config }), toolHistory: () => [] }
+    await mod.exports.summarizeWithLlm(ctx, { summarizationProvider: '', summarizationModel: '', maxTokens: 1024,
+      minSummaryTokens: 128 }, { messages: [], inputTokens: 0 }, { session }, target)
+  }
+  assert.deepEqual(observed, ['high', undefined, undefined, undefined])
 })

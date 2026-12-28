@@ -127,7 +127,7 @@ export interface HandoffQueueHost {
     execute: (signal: AbortSignal) => Promise<CompletedLocalTurn>,
     dispose: () => Promise<void>,
   ): Promise<CompletedLocalTurn>;
-  openTurnBridge(executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
+  openTurnBridge(signal: AbortSignal, executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
     cwd: string, readOnly: boolean, explicit: undefined, approval: DelegatedApprovalPolicy, constraints: TaskConstraints,
     step: undefined, bound: BoundTurnContext | undefined, parentWorkspace: string | undefined): Promise<{
       bridge: LocalAgentBridgeBinding | undefined;
@@ -486,7 +486,7 @@ async function commitHandoff(
   const result = host.tracker.turnResult(sourceRunId, source.turns ?? 1, true);
   const evidence = await recoveryEvidence(source, result?.response ?? source.response ?? source.responsePreview);
   const fastOpts = host.resolveCodexFastOptions(req.targetAgent, localCfg, targetStatus, chosenModel, selection.accountId);
-  const opened = await host.openTurnBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite,
+  const opened = await host.openTurnBridge(signal, req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite,
     undefined, approvalPolicy, constraints, undefined, binding.bound, worktree?.repoRoot ?? effectiveCwd);
   let admitted: string | undefined;
   try {

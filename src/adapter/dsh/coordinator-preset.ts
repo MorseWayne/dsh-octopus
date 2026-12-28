@@ -1,3 +1,4 @@
+import { selectedRoot, childLayer } from './host-tool-probes.ts';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
@@ -113,15 +114,8 @@ const isShell = (name: string) => name === 'bash' || name === 'pwsh';
 const isEdit = (name: string) => name === 'write' || name === 'edit' || name === 'apply_patch';
 const rootTools = new Set(['read', 'glob', 'grep', 'ask_user_question', 'exit_plan_mode', 'todo_write']);
 
-// rc.4's public registry returns the filtered definitions, but cannot distinguish
-// an unrestricted inherited tool from one explicitly granted to this child.
-// Read only the exact child layer. A missing layer grants no tools.
-type ChildToolLayer = {
-  restrictions: { values(): Iterable<{ allow?: ReadonlySet<string>; deny?: ReadonlySet<string> }> };
-  admits(name: string): boolean;
-  candidate(name: string, scope: Agent): unknown;
-};
-
+// Public registration lookup alone cannot distinguish an inherited tool
+// from an explicit child allow-list entry.
 function childToolAllowed(tool: ToolDefinition, planning: boolean): boolean {
   const seen = new Set<ToolDefinition>();
   for (let entry: ToolDefinition | undefined = tool; entry; entry = entry.origin) {
@@ -157,8 +151,7 @@ export class CoordinatorRegistry extends NativeToolRegistry {
     if (!root || agent.model.current()?.provider === AGY_PROVIDER_ID) return [];
     const planning = coordinatorPlanActive(this.ctx, agent) || coordinatorPlanActive(this.ctx, root);
     try {
-      const tools = this.ctx.tools as unknown as { layers: { peek(scope: Agent): ChildToolLayer | undefined } };
-      const layer = tools.layers.peek(agent);
+      const layer = childLayer(this.ctx, agent);
       if (!layer || typeof layer.candidate !== 'function' || typeof layer.admits !== 'function') return [];
       const filters = [...layer.restrictions.values()];
       if (filters.some(({ allow, deny }) => (allow !== undefined && !(allow instanceof Set))
@@ -175,7 +168,7 @@ export class CoordinatorRegistry extends NativeToolRegistry {
       const tool = super.get(name, agent);
       return tool && allowed(tool) ? [tool] : [];
     } catch {
-      // Incompatible rc.4 internals must not strand a turn during ToolStep.capture.
+      // Incompatible host internals must not strand a turn during ToolStep.capture.
       return [];
     }
   }
@@ -265,16 +258,8 @@ export function guardCoordinatorTool(ctx: Context, exec: ToolExecution, protecte
 // A scoped host view must never silently shadow a deployment's execution-host
 // registry. DSH currently exposes the selected registries only on ToolsService.
 export function coordinatorView(ctx: Context, agent: Agent): CoordinatorRegistry | undefined {
-  const tools = ctx.tools as unknown as {
-    selectRoot(scope?: object): object;
-    selectBaseRoot(scope?: object): object;
-  };
-  try {
-    const view = tools.selectRoot(agent);
-    return view instanceof CoordinatorRegistry && tools.selectRoot() === tools.selectBaseRoot() ? view : undefined;
-  } catch {
-    return undefined;
-  }
+  const view = selectedRoot(ctx, agent, true);
+  return view instanceof CoordinatorRegistry ? view : undefined;
 }
 
 export function apply(ctx: Context) {

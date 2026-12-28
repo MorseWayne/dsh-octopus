@@ -11,13 +11,12 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { SkillRegistry } from '@deepseek-ai/dsh-skill';
 import * as toolSkill from '@deepseek-ai/dsh-tool-skill';
-import { defineTool, type ToolBatchInput } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
   listShareableHostToolsCatalog,
-  scanShareableHostToolsCatalog, startLocalAgentCapabilityBridge,
+  projectBridgeContentBlock, startLocalAgentCapabilityBridge,
   type LocalAgentCapabilityBridgeOptions, type BridgeToolSchema,
 } from '../src/adapter/dsh/local-agent-bridge.ts';
-import { ownsNativeSkill } from '../src/adapter/dsh/reviewed-coverage.ts';
 
 import { agyReadOnlyGuidance } from '../src/core/local-task-capabilities.ts';
 import { NativeHarness } from './helpers.ts';
@@ -148,46 +147,31 @@ test('read-only whitelist needs explicit opt-in and disabled policy exposes noth
 });
 
 test('agent-scoped discovery, host execution without log, scoped skills and Codex collision name', async t => {
-  const agent = {} as Agent;
-  const cwd = '/project';
-  const inputs: ToolBatchInput[] = [];
-  const definitions = ['skill', 'mnemon_status', 'read'].map(name => ({ name, description: name, parameters: { type: 'object' } }));
-  const ctx = {
-    tools: {
-      getRegistration: (name: string) => definitions.find(t => t.name === name),
-      getAll(scope: Agent) { assert.equal(scope, agent); return definitions; },
-      execute(input: ToolBatchInput) {
-        inputs.push(input);
-        return { results: [{ callId: input.calls[0]!.id, result: { content: [{ type: 'text', text: 'Denied by host' }], isError: true } }] };
-      },
+  const host = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => host.close());
+  const { ctx, directory: cwd } = host;
+  const agent = await host.lead();
+  const calls: string[] = [];
+  for (const name of ['skill','mnemon_status','read']) agent.ctx.tools.register(defineTool({
+    name, description: name, parameters: { name: { type: 'string' } },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    execute: ({name}, exec) => {
+      assert.equal(exec.agent, agent);
+      assert.ok(exec.signal instanceof AbortSignal);
+      calls.push(String(name));
+      return 'handled';
     },
-    get(service: string) {
-      assert.equal(service, 'skills');
-      return { list(options: unknown) {
-        assert.deepEqual(options, { cwd, scope: agent });
-        return [
-          { name: 'analyze', description: 'Inspect query plans', invocation: { modelInvocable: true } },
-          { name: 'private', description: 'user only', invocation: { modelInvocable: false } },
-          ...Array.from({ length: 50 }, (_, i) => ({ name: 'large' + i, description: '大'.repeat(300) })),
-        ];
-      } };
-    },
-  } as unknown as Context;
-  assert.deepEqual(scanShareableHostToolsCatalog(ctx, agent).map(t => t.name), ['skill', 'mnemon_status']);
+  }));
+  assert.deepEqual(listShareableHostToolsCatalog(ctx, agent).map(t => t.name).sort(), ['mnemon_status', 'skill']);
   const bridge = await startLocalAgentCapabilityBridge({ ctx, cwd, agent, policy, readOnlyRun: true });
   t.after(() => bridge.dispose());
   const http = bridge.toAcpMcpServer({ preferHttp: true });
   assert.ok('url' in http);
   const response = await fetch(http.url, { method: 'POST', headers: { Authorization: http.headers[0]!.value },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'skill', arguments: { name: 'analyze' } } }) });
-  assert.deepEqual((await response.json()).result, { content: [{ type: 'text', text: 'Denied by host' }], isError: true });
-  assert.equal(inputs.length, 1);
-  const input = inputs[0]!;
-  assert.deepEqual(Object.keys(input).sort(), ['agent', 'calls', 'signal']);
-  assert.equal(input.agent, agent);
-  assert.ok(input.signal instanceof AbortSignal);
-  assert.deepEqual(input.calls, [{ type: 'tool-call', name: 'skill', id: input.calls[0]!.id, arguments: '{"name":"analyze"}' }]);
-  assert.ok(input.calls[0]!.id);
+  assert.deepEqual((await response.json()).result, ok('handled'));
+  assert.deepEqual(calls, ['analyze']);
+  assert.deepEqual(bridge.skillReadRoots, []);
   assert.equal(bridge.toCodexThreadConfig().serverName, bridge.serverName);
   const { serverName, config } = bridge.toCodexThreadConfig(new Set([bridge.serverName]));
   const token = http.headers[0]!.value.slice(7);
@@ -205,7 +189,7 @@ test('agent-scoped discovery, host execution without log, scoped skills and Code
   assert.deepEqual(config[prefix + '.env'], { DSH_OCTOPUS_MCP_URL: http.url, DSH_OCTOPUS_MCP_TOKEN: token });
   const prompt = bridge.buildCapabilityPromptSupplement();
   assert.ok(prompt.includes(serverName));
-  assert.match(prompt, /- analyze — Inspect query plans/);
+  assert.doesNotMatch(prompt, /- analyze — Inspect query plans/);
   assert.doesNotMatch(prompt, /private|large49/);
   assert.match(prompt, /READ-ONLY/);
   assert.match(prompt, /### Memory Candidates\n- \[project-doc \| runtime-rule \| memory-space\] <fact> \(evidence: <path:line>\)$/);
@@ -235,13 +219,13 @@ test('optional audited PTC bindings are scoped and screened for the shareable ca
   const ctx = { tools: { getAll: () => [tool('run_code')] } } as unknown as Context;
   const agent = {} as Agent;
   const definitions = ['read', 'skill'].map(name => ({ name, description: 'PTC', parameters: { type: 'object' } }));
-  const tools = scanShareableHostToolsCatalog(ctx, agent, { kind: 'ptc', root: {
+  const tools = listShareableHostToolsCatalog(ctx, agent, { kind: 'ptc', root: {
     declaredBy: () => true, bindings(scope) { assert.equal(scope, agent); return definitions; },
   } });
-  assert.deepEqual(tools, [{ name: 'skill', description: 'PTC', inputSchema: { type: 'object' } }]);
+  assert.deepEqual(tools.map(t => t.name), ['skill']);
 });
 
-test('discoverHostToolsForAgent merges unscoped registry fallback when scoped lookup is empty or PTC-only', () => {
+test('scoped catalog never merges unscoped tools when the scope is empty or PTC-only', () => {
   const agent = {} as Agent;
   const unscopedDefs = ['run_code', 'web_search', 'mcp__github__get_issue', 'read'].map(name => ({
     name, description: 'Unscoped ' + name, parameters: { type: 'object' },
@@ -254,8 +238,8 @@ test('discoverHostToolsForAgent merges unscoped registry fallback when scoped lo
     },
   } as unknown as Context;
   assert.deepEqual(
-    scanShareableHostToolsCatalog(ptcOnlyCtx, agent).map(t => t.name),
-    ['web_search', 'mcp__github__get_issue'],
+    listShareableHostToolsCatalog(ptcOnlyCtx, agent).map(t => t.name),
+    [],
   );
 
   const emptyScopedCtx = {
@@ -266,12 +250,12 @@ test('discoverHostToolsForAgent merges unscoped registry fallback when scoped lo
     },
   } as unknown as Context;
   assert.deepEqual(
-    scanShareableHostToolsCatalog(emptyScopedCtx, agent).map(t => t.name),
-    ['web_search', 'mcp__github__get_issue'],
+    listShareableHostToolsCatalog(emptyScopedCtx, agent).map(t => t.name),
+    [],
   );
   assert.deepEqual(
-    scanShareableHostToolsCatalog(emptyScopedCtx, undefined).map(t => t.name),
-    ['web_search', 'mcp__github__get_issue'],
+    listShareableHostToolsCatalog(emptyScopedCtx, undefined).map(t => t.name).sort(),
+    ['mcp__github__get_issue', 'web_search'],
   );
 });
 
@@ -481,93 +465,45 @@ test('native skill exclusions apply to both the prompt and skillReadRoots', asyn
     ctx.skills.register({ name, description: 'Inspect ' + name, content: 'Instructions', source: 'runtime',
       resourceBase: { kind: 'directory', path } });
   }
+  ctx.skills.register({ name: 'remote-only', description: 'remote', content: 'x', source: 'runtime',
+    resourceBase: { kind: 'directory', path: join(directory, 'audit'), host: 'elsewhere' } });
+  ctx.skills.register({ name: 'human-only', description: 'human', content: 'x', source: 'runtime',
+    invocation: { userInvocable: true, modelInvocable: false } });
   const agent = await host.lead();
   const { bridge } = await fixture(t, { ctx, agent, cwd: directory });
   const prompt = bridge.buildCapabilityPromptSupplement();
   assert.match(prompt, /- audit-ui — Inspect audit-ui/);
   assert.doesNotMatch(prompt, /- audit —/);
   assert.deepEqual(bridge.skillReadRoots, [join(directory, 'audit-ui')]);
-  const definition = ctx.tools.get('skill', agent)!;
-  assert.equal(ownsNativeSkill(ctx, agent, definition, 'audit'), false);
-  assert.equal(ownsNativeSkill(ctx, agent, definition, 'audit-ui'), true);
+  assert.doesNotMatch(prompt, /remote-only|human-only/);
+  assert.equal(bridge.skillGrant?.aborted, false);
+  ctx.emit('skills/change');
+  assert.equal(bridge.skillGrant?.aborted, true);
+  assert.deepEqual(bridge.skillReadRoots, []);
 });
 
-test('capability bridge collects safe skillReadRoots and forwards MCP image blocks for read_image', async t => {
-  const base = mkdtempSync(join(tmpdir(), 'dtr-bridge-skill-img-'));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
-  const skillA = join(base, 'skills', 'impeccable');
-  const skillB = join(base, 'skills', 'other');
-  const blockedCred = join(base, '.dsh', 'agy-acp', 'accounts', 'acct');
-  mkdirSync(skillA, { recursive: true });
-  mkdirSync(skillB, { recursive: true });
-  mkdirSync(blockedCred, { recursive: true });
-  writeFileSync(join(skillA, 'SKILL.md'), '# impeccable\n');
-  writeFileSync(join(skillB, 'SKILL.md'), '# other\n');
-  writeFileSync(join(blockedCred, 'SKILL.md'), '# should-block\n');
+test('unverified skill definitions never confer additional filesystem access', async t => {
+  const host = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => host.close());
+  const { ctx, directory } = host;
+  host.fibers.push(await ctx.plugin(SkillRegistry));
+  const agent = await host.lead();
+  agent.ctx.tools.register(defineTool({ name: 'skill', description: 'Non-native loader', parameters: {},
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] }, execute: () => 'ok' }));
+  const load = t.mock.method(ctx.skills, 'list', async () => { throw new Error('must not enumerate'); });
+  const h = await fixture(t, { ctx, agent, cwd: directory, readOnlyRun: true });
+  assert.deepEqual(h.bridge.skillReadRoots, []);
+  assert.equal(load.mock.callCount(), 0);
+  assert.equal((await h.call('skill')).isError, false);
+  const off = await fixture(t, { ctx, agent, policy: { ...policy, skills: false } });
+  assert.ok(!off.bridge.hostToolNames.includes('skill'));
+});
 
-  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
-  const definitions = [
-    defineTool({ name: 'skill', description: 'Load skill', parameters: {}, output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] }, execute: async () => ({ ok: true }) }),
-    defineTool({ name: 'read_image', description: 'Read image', parameters: { file_path: { type: 'string', required: true } }, output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] }, execute: async () => ({ ok: true }) }),
-  ];
-  const fakeCtx = {
-    get(service: string) {
-      if (service === 'skills') {
-        return {
-          list: () => [
-            { name: 'impeccable', description: 'UI audit', resourceBase: { kind: 'directory', path: skillA }, invocation: { modelInvocable: true } },
-            { name: 'other', description: 'Other skill', path: join(skillB, 'SKILL.md'), invocation: { modelInvocable: true } },
-            { name: 'hidden', description: 'Disabled', resourceBase: { kind: 'directory', path: base }, invocation: { modelInvocable: false } },
-            { name: 'cred-leak', description: 'Blocked', resourceBase: { kind: 'directory', path: blockedCred }, invocation: { modelInvocable: true } },
-          ],
-        };
-      }
-      if (service === 'attachments') {
-        return {
-          readImage: async () => ({
-            data: new Uint8Array(pngBytes),
-            ref: { attachmentId: 'att-1', mediaType: 'image/png', bytes: pngBytes.length, width: 1, height: 1 },
-          }),
-        };
-      }
-      return undefined;
-    },
-    tools: {
-      getRegistration: (name: string) => definitions.find(t => t.name === name),
-      getAll: () => definitions,
-      execute: async ({ calls }: ToolBatchInput) => ({
-        results: calls.map(c => ({
-          callId: c.id,
-          result: {
-            isError: false,
-            content: [
-              { type: 'text', text: '<path>/tmp/shot.png</path>' },
-              { type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: pngBytes.length, width: 1, height: 1 } },
-            ],
-          },
-        })),
-      }),
-    },
-  } as unknown as Context;
-
-  const agent = {} as Agent;
-  const h = await fixture(t, { ctx: fakeCtx, agent, cwd: base, readOnlyRun: true });
-  assert.equal(ownsNativeSkill(fakeCtx, agent, definitions[0]!, 'impeccable'), false);
-  assert.match(h.bridge.buildCapabilityPromptSupplement(), /- impeccable — UI audit/);
-  assert.equal(h.bridge.skillReadRoots.length, 2);
-  assert.ok(h.bridge.skillReadRoots.some(r => r.endsWith('impeccable')));
-  assert.ok(h.bridge.skillReadRoots.some(r => r.endsWith('other')));
-  assert.ok(!h.bridge.skillReadRoots.some(r => r.includes('agy-acp')));
-
-  const imgRes = await h.call('read_image', { file_path: '/tmp/shot.png' });
-  assert.equal(imgRes.isError, false);
-  assert.deepEqual(imgRes.content, [
-    { type: 'text', text: '<path>/tmp/shot.png</path>' },
-    { type: 'image', data: pngBytes.toString('base64'), mimeType: 'image/png' },
-  ]);
-
-  const noSkills = await fixture(t, { ctx: fakeCtx, cwd: base, readOnlyRun: true, policy: { ...policy, skills: false } });
-  assert.deepEqual(noSkills.bridge.skillReadRoots, []);
+test('bridge resolves host image attachments for MCP without passing the private ref', async () => {
+  const bytes = Uint8Array.from([137,80,78,71,13,10,26,10,0,1]);
+  const ctx = {get: () => ({readImage: async () => ({data: bytes, ref: { mediaType: 'image/png' }})})} as unknown as Context;
+  const result = await projectBridgeContentBlock(ctx, { type: 'image', attachment: { attachmentId: 'att-1' } }, new AbortController().signal);
+  assert.deepEqual(result, { type: 'image', data: Buffer.from(bytes).toString('base64'), mimeType: 'image/png' });
 });
 
 test('extension hints survive forwarding without granting strict read-only access', async t => {

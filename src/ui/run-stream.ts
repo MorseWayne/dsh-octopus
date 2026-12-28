@@ -1,4 +1,4 @@
-import type { LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
+import { compareLocalAgentRuns, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 
 export interface SseCallbacks {
   onEvent: (event: string, data: unknown) => void;
@@ -77,18 +77,6 @@ export async function readSse(
   }
 }
 
-function sortRunsLikeServer(runs: LocalAgentRunSnapshot[]): LocalAgentRunSnapshot[] {
-  return [...runs].sort((a, b) => {
-    const aLive = a.phase === 'selecting' || a.phase === 'running';
-    const bLive = b.phase === 'selecting' || b.phase === 'running';
-    if (aLive !== bLive) return aLive ? -1 : 1;
-    const diff = aLive
-      ? b.startedAt - a.startedAt
-      : (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
-    return diff || a.runId.localeCompare(b.runId);
-  });
-}
-
 // The worker and each page reduce deltas identically. Only new subscribers
 // receive the complete list, subsequent messages carry individual changes.
 export function reduceRunList(
@@ -102,6 +90,6 @@ export function reduceRunList(
   const next = row?.run;
   if ((event === 'upsert' || event === 'update') && next && typeof next.runId === 'string') {
     const idx = prev.findIndex(r => r.runId === next.runId);
-    return sortRunsLikeServer(idx < 0 ? [next, ...prev] : prev.map((r, i) => i === idx ? next : r));
+    return (idx < 0 ? [next, ...prev] : prev.map((r, i) => i === idx ? next : r)).sort(compareLocalAgentRuns);
   }
 }

@@ -32,7 +32,7 @@ const query = (name: string, body: (signal: AbortSignal) => Promise<string>) => 
 
 const policy = () => ({ ...createDefaultHostCapabilitiesConfig(), allowedTools: ['lookup', 'keep'] });
 const effects = (host: NativeHarness) => host.ctx.fiber.getEffects().map(e => e.label).filter(label =>
-  ['ctx.on("tools/change")', 'ctx.on("loader/volatile-update")', 'ctx.on("agent/disposed")', 'ctx.on("workspace/session-stop")', 'ctx.on("session/event")'].includes(label)).sort();
+  ['ctx.on("skills/change")', 'ctx.on("tools/change")', 'ctx.on("loader/volatile-update")', 'ctx.on("agent/disposed")', 'ctx.on("workspace/session-stop")', 'ctx.on("session/event")'].includes(label)).sort();
 
 for (const id of ['codex', 'agy'] as const) test(id + ' shared bridge narrows direct and on-demand tools across settings updates', { timeout: 5000 }, async t => {
   const host = await NativeHarness.create({}, { mountRouter: false });
@@ -207,9 +207,11 @@ test('a failed skill catalog load releases the shared bridge listeners', async t
   const host = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => host.close());
   const owner = await host.lead();
-  owner.ctx.tools.register(query('skill', async () => 'unused'));
+  const { SkillRegistry } = await import('@deepseek-ai/dsh-skill');
+  host.fibers.push(await host.ctx.plugin(SkillRegistry));
+  host.fibers.push(await host.ctx.plugin(await import('@deepseek-ai/dsh-tool-skill'), {}));
   const before = effects(host);
-  host.ctx.provide('skills', { list() { throw new Error('catalog failed'); } } as never);
+  t.mock.method(host.ctx.skills, 'list', async () => { throw new Error('catalog failed'); });
   await assert.rejects(startLocalAgentCapabilityBridge({ ctx: host.ctx, agent: owner, policy: policy(), readOnlyRun: true }),
     /catalog failed/);
   assert.deepEqual(effects(host), before);
@@ -373,4 +375,41 @@ test('PTC mode uses ctx.tools.getRegistration(name, agent) without falsely revok
   // Actually unregistering the underlying tool revokes it promptly.
   unregisterLookup();
   assert.equal((await lazy('lookup')).isError, true);
+});
+
+test('an unrecognized root cannot publish bindings through method names alone', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const agent = await h.lead();
+  let inspected = false;
+  agent.ctx.tools.setRoot({
+    getAll: () => [], get: () => undefined, include: () => () => {},
+    bindings() { inspected = true; return []; },
+  } as never);
+  await assert.rejects(startLocalAgentCapabilityBridge({
+    ctx: h.ctx, agent, policy: policy(), readOnlyRun: true,
+  }), /Cannot verify/);
+  assert.equal(inspected, false);
+});
+
+test('stopping a session interrupts native skill discovery before granting any directory', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const { SkillRegistry } = await import('@deepseek-ai/dsh-skill');
+  h.fibers.push(await h.ctx.plugin(SkillRegistry));
+  h.fibers.push(await h.ctx.plugin(await import('@deepseek-ai/dsh-tool-skill'), {}));
+  const owner = await h.lead();
+  const entered = Promise.withResolvers<AbortSignal>();
+  t.mock.method(h.ctx.skills, 'list', ({ signal }) => new Promise((_, reject) => {
+    entered.resolve(signal);
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  const before = effects(h);
+  const pending = startLocalAgentCapabilityBridge({ ctx: h.ctx, agent: owner, policy: policy(), readOnlyRun: true });
+  const signal = await entered.promise;
+  const rejected = assert.rejects(pending, { name: 'AbortError' });
+  await h.ctx.parallel('workspace/session-stop', { sessionIds: [owner.id] });
+  await rejected;
+  assert.ok(signal.aborted);
+  assert.deepEqual(effects(h), before);
 });

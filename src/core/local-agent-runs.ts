@@ -699,6 +699,19 @@ export function isLocalAgentRunLive(phase: LocalAgentRunPhase): boolean {
   return phase === 'selecting' || phase === 'reviewing' || phase === 'running';
 }
 
+/** Display scope only. Server operations still validate the live session binding. */
+export function visibleInSession(run: LocalAgentRunSnapshot | undefined, id: string): boolean {
+  return run?.sessionId === id && (run.resumeBlocked === undefined ||
+    run.resumeBlocked === 'owner_archived' || run.resumeBlocked === 'owner_stopped');
+}
+
+export function compareLocalAgentRuns(a: LocalAgentRunSnapshot, b: LocalAgentRunSnapshot): number {
+  const live = isLocalAgentRunLive(a.phase), otherLive = isLocalAgentRunLive(b.phase);
+  if (live !== otherLive) return live ? -1 : 1;
+  const diff = live ? b.startedAt - a.startedAt : (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
+  return diff || a.runId.localeCompare(b.runId);
+}
+
 export function isLocalAgentRunInWorkingSet(run: LocalAgentRunSnapshot): boolean {
   return !run.sessionArchived && hasOutstandingLocalAgentWork(run);
 }

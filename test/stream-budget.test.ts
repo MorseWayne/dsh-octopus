@@ -5,7 +5,7 @@ import { loadUiModule } from './fixtures/ui-bundle.ts';
 import { makeRun } from './fixtures/opencode-ui.ts';
 
 const source = `
-  export { observeLocalAgentRunsList, useLocalAgentRunDetail } from './src/ui/local-agent-runs-client.ts';
+  export { observeLocalAgentRunsList, useRunSummary, useLocalAgentRunDetail } from './src/ui/local-agent-runs-client.ts';
   export { createStatusStore } from './src/ui/store/agy/status-store.ts';
 `;
 
@@ -35,6 +35,7 @@ async function setup() {
       return Response.json(runId ? { run: makeRun({ runId }) } : { runs: [] });
     },
   }, { react: {
+    useSyncExternalStore: (_subscribe: unknown, get: () => unknown) => get(),
     useMemo: (create: () => unknown) => create(),
     useState: (create: () => unknown) => [create(), () => {}],
     useEffect: (effect: () => () => void) => effects.push(effect()),
@@ -172,4 +173,29 @@ test('background list checks stop on visibility restore and final unsubscribe', 
   await tick();
   assert.equal(h.reads.length, 1);
   assert.deepEqual(h.active(), []);
+});
+
+test('scoped projections hide stale owners, index only the selected card and sort reviewing as live', async t => {
+  const h = await setup();
+  const all = h.api.observeLocalAgentRunsList();
+  const scoped = h.api.observeLocalAgentRunsList('a');
+  t.after(scoped.subscribe(() => {}));
+  const send = h.streams[0]!.send;
+  const phases = ['owner_mismatch','owner_unavailable','owner_deleted','legacy_unverified','owner_stopped','owner_archived','future'];
+  const completed = makeRun({ sessionId: 'a', runId: 'completed', phase: 'completed', startedAt: 2, finishedAt: 5 });
+  send('snapshot', { runs: [completed, ...phases.map(reason => ({ ...completed, runId: reason, resumeBlocked: reason }))] });
+  await tick();
+  assert.equal(all.getSnapshot().runs.length, 8);
+  assert.deepEqual(Array.from(scoped.getSnapshot().runs, (r: any) => r.runId), ['completed','owner_stopped','owner_archived']);
+  assert.equal(h.api.useRunSummary('owner_deleted', 'a', () => completed), undefined);
+  assert.equal(h.api.useRunSummary('completed', 'b'), undefined);
+  const card = h.api.useRunSummary('completed', 'a');
+  send('upsert', { run: { ...completed, runId: 'review', startedAt: 1, phase: 'reviewing' } });
+  await tick();
+  assert.equal(scoped.getSnapshot().runs[0].runId, 'review');
+  assert.equal(h.api.useRunSummary('completed', 'a'), card);
+  send('upsert', { run: { ...completed, resumeBlocked: 'owner_mismatch' } });
+  await tick();
+  assert.equal(h.api.useRunSummary('completed', 'a'), undefined);
+  assert.equal(h.api.useRunSummary('completed').resumeBlocked, 'owner_mismatch');
 });

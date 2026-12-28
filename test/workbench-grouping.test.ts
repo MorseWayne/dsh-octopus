@@ -83,3 +83,14 @@ test('running and settled session order stays stable when streaming or metadata 
   ]).map(g => g.key);
   assert.deepEqual(order2, order1);
 });
+
+test('a replacement session cannot rename or bulk clear a prior instance', () => {
+  const old = run('old', { sessionId: 'same', resumeBlocked: 'owner_deleted' });
+  const fresh = run('new', { sessionId: 'same' });
+  const groups = groupWorkbenchRuns([old, fresh], { same: { title: 'new name' } });
+  assert.equal(groups.length, 2);
+  const historical = groups.find(g => g.runs.includes(old))!;
+  assert.doesNotMatch(historical.title, /new name/);
+  assert.deepEqual(historical.settledDeletableIds, []);
+  assert.deepEqual(groups.find(g => g.key === 'same')?.settledDeletableIds, ['new']);
+});

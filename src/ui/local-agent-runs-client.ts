@@ -24,7 +24,7 @@ import {
   type WorktreeStorageSnapshot,
   type WorktreeCleanupRequest, type WorktreeCleanupResult,
   type SmartCleanupVerdict,
-  isLocalAgentRunLive,
+  visibleInSession, isLocalAgentRunLive,
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
   type LocalAgentRunSnapshot, type LocalAgentDetailPatch, type DiscardPin,
@@ -750,6 +750,44 @@ class RunsListChannel {
 // Cache each projection so useSyncExternalStore can compare it by identity.
 const allRuns = new RunsListChannel();
 
+// One lazy index per immutable list, shared by cards, activities and the dock.
+// The weak key allows old snapshots to be collected after the last reader leaves.
+const indexes = new WeakMap<readonly LocalAgentRunSnapshot[], {
+  byId: Map<string, LocalAgentRunSnapshot>;
+  sessions: Map<string, LocalAgentRunSnapshot[]>;
+}>();
+
+function indexRuns(runs: readonly LocalAgentRunSnapshot[]) {
+  let index = indexes.get(runs);
+  if (index) return index;
+  index = { byId: new Map(), sessions: new Map() };
+  for (const run of runs) {
+    index.byId.set(run.runId, run);
+    const id = run.sessionId;
+    if (!id || !visibleInSession(run, id)) continue;
+    const bucket = index.sessions.get(id);
+    if (bucket) bucket.push(run);
+    else index.sessions.set(id, [run]);
+  }
+  indexes.set(runs, index);
+  return index;
+}
+
+/** An explicit ID never falls back to a similar call. Scope checks also apply
+ * to the selected row, since the workbench retains historical records. */
+export function useRunSummary(runId?: string, sessionId?: string,
+  fallback?: (runs: readonly LocalAgentRunSnapshot[]) => LocalAgentRunSnapshot | undefined) {
+  const read = () => {
+    const index = indexRuns(allRuns.getSnapshot().runs);
+    if (runId) {
+      const run = index.byId.get(runId);
+      return sessionId && !visibleInSession(run, sessionId) ? undefined : run;
+    }
+    if (sessionId) return fallback?.(index.sessions.get(sessionId) ?? EMPTY_RUNS);
+  };
+  return React.useSyncExternalStore(allRuns.subscribe, read, read);
+}
+
 export function observeLocalAgentRunsList(sessionId?: string): {
   getSnapshot: () => LocalAgentRunsState;
   refresh: () => Promise<void>;
@@ -762,7 +800,7 @@ export function observeLocalAgentRunsList(sessionId?: string): {
     getSnapshot() {
       const next = allRuns.getSnapshot();
       if (source !== next) {
-        const runs = next.runs.filter(run => run.sessionId === sessionId);
+        const runs = indexRuns(next.runs).sessions.get(sessionId) ?? EMPTY_RUNS;
         if (!source || next.loading !== source.loading || next.error !== source.error ||
             runs.length !== view.runs.length || runs.some((run, i) => run !== view.runs[i])) {
           view = { ...next, runs };

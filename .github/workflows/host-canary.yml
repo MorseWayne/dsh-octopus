@@ -41,8 +41,8 @@ jobs:
           tags=$(npm view @deepseek-ai/dsh-app-boot dist-tags --json --registry=https://registry.npmjs.org/)
           TAGS="$tags" node --input-type=commonjs <<'NODE'
           const semver = require('semver');
-          const { engines } = require('./package.json');
-          const declared = engines.dsh.split('||').map(v => v.trim());
+          const { declaredHosts } = require('./scripts/host-versions.mjs');
+          const declared = declaredHosts(require('./package.json'));
           const requested = process.env.REQUESTED?.trim();
           const tags = JSON.parse(process.env.TAGS);
           const host = requested || semver.rsort([tags.latest, tags.next].filter(v => semver.valid(v)))[0];

@@ -9,7 +9,7 @@ import { planCoordinatorBridge, previewCoordinatorBridge, bridgeSummary } from '
 import { ReverseMcpBridge, SchemaBudgetExceeded } from '../src/adapter/engines/agy/mcp/server.ts';
 import { coordinatorPreferences, managementReport } from '../src/adapter/dsh/tool-management.ts';
 import { localAgentHostToolsRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
-import { exposureHistory, registerUsage } from '../src/adapter/dsh/tool-usage.ts';
+import { exposureHistory, usageProjection } from '../src/adapter/dsh/tool-usage.ts';
 import { fetchToolExposure } from '../src/ui/host-tools-client.ts';
 import * as coordinator from '../src/adapter/dsh/coordinator-preset.ts';
 import { memoryNetwork } from './fixtures/bridge-network.ts';
@@ -131,7 +131,7 @@ test('native-only legacy settings require opt-in. AGY preview never activates, g
 });
 
 test('mirror calls in either generation never contribute to tool usage', () => {
-  const fold = registerUsage({ get: () => ({ register: (value: unknown) => value }) } as never) as any;
+  const fold = usageProjection as any;
   const initial = fold.init({ agentPreset: COORDINATOR_PRESET }, 0);
   for (const name of ['octopus_agy_tool', 'agy_acp_tool']) {
     const call = { name, turn: 1, step: 1, callId: 'fixture' };
@@ -142,7 +142,7 @@ test('mirror calls in either generation never contribute to tool usage', () => {
 });
 
 test('the 31 to 52 AGY history change is a replay, not 21 direct declarations', async () => {
-  const fold = registerUsage({ get: () => ({ register: (value: unknown) => value }) } as never) as any;
+  const fold = usageProjection as any;
   const before = [...base, ...Array.from({length: 20}, (_, i) => tool('plugin_' + i))];
   const after = [...before, ...Array.from({length: 21}, (_, i) => tool('added_' + i))];
   const events = [before, after, after].map((tools, seq) => ({ seq, time: 100 + seq, type: 'request/header',

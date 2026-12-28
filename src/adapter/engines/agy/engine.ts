@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { AuxiliaryModel } from '@deepseek-ai/dsh-auxiliary-model'
 import type { ConfigureCall, GenerateOptions, LlmCallConfig, LlmModelInfo, LlmProviderInfo, PreparedLlmCall, StreamChunk } from '@deepseek-ai/dsh-llm'
-import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { maskProxyUrlForDisplay, validateProxyUrl } from '../../../core/agy-account-validation.ts'
 import { resolveConfig } from '../../../core/agy-config.ts'
 import {
@@ -616,7 +615,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   }
 
   const boundaryEvents = new Set(['sandbox/mode', 'approval/policy', 'permission/preset'])
-  ctx.on('session/event' as never, ((session: { id: string }, event: { type: string; data?: { turn?: number } }) => {
+  ctx.on('session/event', (session, event) => {
     if (event.type === 'agent-preset/selected') {
       invalidateMcpToolCatalog()
       pool.policyChanged(session.id)
@@ -627,17 +626,17 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     } else if (boundaryEvents.has(event.type)) pool.policyChanged(session.id)
     else if (event.type === 'turn/start' && typeof event.data?.turn === 'number') runs.beginHostTurn(session.id, event.data.turn)
     else if (event.type === 'turn/end' && typeof event.data?.turn === 'number') runs.endHostTurn(session.id, event.data.turn)
-  }) as never, { global: true })
+  }, { global: true })
   ctx.on('workspace/session-stop', ({ sessionIds }) => {
     for (const id of new Set(sessionIds)) {
       runs.closeOwnerTurn(id)
       pool.evictSession(id)
     }
   }, { global: true })
-  ctx.on('session/disposed' as never, ((session: { id: string }) => {
+  ctx.on('session/disposed', session => {
     runs.closeOwnerTurn(session.id)
     pool.evictSession(session.id)
-  }) as never, { global: true })
+  }, { global: true })
   multiAccountPool.on('change', () => {
     pool.notifyStatusChange()
   })
@@ -708,8 +707,8 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
       log(`registered provider route: ${PROVIDER_ID}`)
       if (typeof llm.stream === 'function') {
         ctx.on(
-          'llm/stream' as never,
-          ((options: GenerateOptions<string>, next: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> => {
+          'llm/stream',
+          (options, next) => {
             const isAgyTarget =
               options.provider === PROVIDER_ID ||
               (typeof options.model === 'string' && options.model.startsWith(`${PROVIDER_ID}/`))
@@ -724,7 +723,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
               })
             }
             return next()
-          }) as never,
+          },
           { global: true },
         )
       }
@@ -754,35 +753,35 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
       toolsStillVisible: agent => tools.get(MIRROR_TOOL_NAME, agent) === mirror && tools.get(READ_HISTORY_TOOL_NAME, agent) === reader,
       warn: () => log('Skipped read history excerpts: session history or retrieval capability could not be verified.'),
     })
-    const stopAssembly = sub.on('system-prompt/assemble' as never,
-      ((_presentation: unknown, context: Parameters<typeof historyGate.observe>[0], next: () => Promise<unknown>) => {
+    const stopAssembly = sub.on('system-prompt/assemble',
+      (_presentation, context, next) => {
         historyGate.observe(context)
         return next()
-      }) as never, { global: true })
-    const stopPrune = sub.on('agent/pre-step' as never,
-      (async (step: Parameters<typeof historyGate.before>[0] & Parameters<typeof shellRecovery.observe>[0], next: () => Promise<unknown>) => {
+      }, { global: true })
+    const stopPrune = sub.on('agent/pre-step',
+      async (step, next) => {
         if (step.modelSelection?.provider === PROVIDER_ID) shellRecovery.observe(step)
         await historyGate.before(step)
         return next()
-      }) as never, { global: true, prepend: true })
+      }, { global: true, prepend: true })
     const unlisten = sub.on(
-      'tools/pre-execute' as never,
-      (async (exec: ToolExecution, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> => {
+      'tools/pre-execute',
+      async (exec, next) => {
         if (cfg.enabled && exec.name === MIRROR_TOOL_NAME && exec.definition === mirror) return { kind: 'allow' }
         return next()
-      }) as never,
+      },
       { prepend: true, global: true },
     )
 
     bridgeTools = tools
     invalidateMcpToolCatalog()
     const unlistenChange = sub.on(
-      'tools/change' as never,
-      (() => {
+      'tools/change',
+      () => {
         toolRevision++
         invalidateMcpToolCatalog()
         pool.notifyStatusChange()
-      }) as never,
+      },
       { global: true },
     )
     pool.notifyStatusChange()

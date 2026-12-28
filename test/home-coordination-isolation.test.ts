@@ -448,7 +448,7 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
   const owner = {
     id: 'main-root',
     ctx,
-    session: { id: 'main-root', header: { cwd: fakeHome, agentPreset: COORDINATOR_PRESET } },
+    session: { id: 'main-root', inheritedEventCount: 0, header: { id: 'main-root', createdAt: 1, isSeeded: false, cwd: fakeHome, agentPreset: COORDINATOR_PRESET } },
   } as unknown as Agent;
 
   const sampleTool = defineTool({
@@ -470,12 +470,13 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
   ctx.provide('sandboxPolicy' as never, {
     resolve: () => ({ sessionId: 'main-root', mode: 'workspace-write', workspaceRoot: sessionCwd }),
   } as never);
-  ctx.provide('tools' as never, {
-    getRegistration: (name: string) => name === sampleTool.name ? sampleTool : undefined,
-    getAll: () => [sampleTool],
-    get: (name: string) => (name === sampleTool.name ? sampleTool : undefined),
-    execute: async () => ({ results: [{ result: { isError: false, output: 'ok' } }] }),
-  } as never);
+  await ctx.plugin((await import('@deepseek-ai/dsh-session-store')).SessionStore);
+  await ctx.plugin((await import('@deepseek-ai/dsh-session-data-persisted')).default);
+  await ctx.plugin((await import('@deepseek-ai/dsh-session-projection')).SessionProjectionRegistry);
+  await ctx.plugin((await import('@deepseek-ai/dsh-system-prompt')).SystemPrompt);
+  await ctx.plugin((await import('@deepseek-ai/dsh-tools')).ToolsService);
+  await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native'));
+  ctx.tools.register(sampleTool);
   ctx.provide('octopusProtectedRoots', () => opts);
 
   const localCfg = {
@@ -528,6 +529,7 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
   // instead of failing on the `.dsh/.../worktrees/...` hidden checkout path.
   const openTurnBridge = (tools as unknown as {
     openTurnBridge(
+      signal: AbortSignal,
       executor: 'codex',
       owner: Agent,
       localCfg: ReturnType<typeof createDefaultLocalAgentsConfig>,
@@ -543,7 +545,7 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
   }).openTurnBridge.bind(tools);
 
   const opened = await openTurnBridge(
-    'codex',
+    t.signal, 'codex',
     owner,
     localCfg,
     worktreeDir,
@@ -568,7 +570,7 @@ test('delegation preflight preserves normal project cwd traversal, rejects broad
   const handoffHost = (tools as unknown as { handoffQueueHost(): HandoffQueueHost }).handoffQueueHost();
   const handoffToolCount = async (repoRoot?: string) => {
     const turn = await handoffHost.openTurnBridge(
-      'codex', owner, localCfg, worktreeDir, false, undefined, 'auto', {}, undefined, undefined, repoRoot,
+      t.signal, 'codex', owner, localCfg, worktreeDir, false, undefined, 'auto', {}, undefined, undefined, repoRoot,
     );
     try {
       return turn.bridge?.toolNames?.length ?? 0;

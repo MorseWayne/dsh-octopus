@@ -115,6 +115,10 @@ export class LazyToolRegistry implements ToolRegistry {
     return this.entries.getAll(scope)
   }
 
+  workerTools(agent: Agent) {
+    return this.entries.getAll(agent).filter(tool => resolveDirectToolExposure(tool.name, this.policy) !== 'off')
+  }
+
   /** Inspect one underlying registered tool without lazy folding. */
   getUnderlying(toolName: string, scope?: ScopeKey): ToolDefinition | undefined {
     return this.entries.get(toolName, scope)

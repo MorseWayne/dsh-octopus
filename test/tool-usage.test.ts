@@ -132,7 +132,7 @@ test('switching the main model separates native and AGY counts without counting 
     assert.equal(single.details?.records[0]?.engine, engine);
   }
   assert.equal((await read('all')).tools[0]?.calls, 2);
-  const history = await exposureHistory(owner, handle.stateOf(owner.session), previewCoordinatorBridge);
+  const history = await exposureHistory(owner, handle.stateOf(owner.session), previewCoordinatorBridge, ctx);
   assert.equal(history?.replay, false);
   assert.equal(history?.previousEngine, 'native');
   assert.equal(history?.engine, 'agy');
@@ -158,6 +158,9 @@ test('only proven cold checkpoints serve aggregate usage, while details, changed
     agentOptions: route('strong') });
   h.adapter.callToolOnNextRequest(id, name, { q: 'private query' });
   await h.drive(worker.agent, 'go');
+  const { workerUsage } = await import('../src/adapter/dsh/tool-usage.ts');
+  const bridge = workerUsage(ctx, worker.agent, 'codex')!;
+  bridge.result('external_search', Date.now(), false);
   await ctx.sessionProjectionCache.write(worker.agent.session);
   const summary = ctx.sessionData.getStatesFromCache(worker.agent.session.header, ['octopus.usageSummary']);
   assert.ok(summary);
@@ -168,6 +171,7 @@ test('only proven cold checkpoints serve aggregate usage, while details, changed
   const observe = t.mock.method(ctx.sessionQuery, 'observeSession');
   const first = await read('7');
   assert.equal(first.tools[0]?.success, 1);
+  assert.equal(first.tools.find(row => row.name === 'external_search')?.success, 1);
   assert.equal(observe.mock.callCount(), 1);
   assert.deepEqual(await read('30'), first);
   assert.equal(observe.mock.callCount(), 1);
@@ -184,4 +188,75 @@ test('only proven cold checkpoints serve aggregate usage, while details, changed
   await reopened.dispose();
   assert.equal((await read('7')).tools[0]?.success, 2);
   assert.equal(observe.mock.callCount(), 4);
+});
+
+test('official domain stores compact bridge pages without appending DSH events, reopens and deletes by binding', async t => {
+  const { bridgeUsage } = await import('../src/adapter/dsh/bridge-usage.ts');
+  const { SessionBindings } = await import('../src/adapter/dsh/session-binding.ts');
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const ctx = h.ctx;
+  const root = await h.tempDir();
+  h.fibers.push(await ctx.plugin((await import('@deepseek-ai/dsh-storage')).default));
+  h.fibers.push(await ctx.plugin(await import('@deepseek-ai/dsh-storage-json'), { root }));
+  h.fibers.push(await ctx.plugin(await import('@deepseek-ai/dsh-storage-domain'), { backend: 'json' }));
+  const owner = await h.lead();
+  await h.drive(owner, 'private seed');
+  const binding = new SessionBindings(ctx).capture(owner.id)!;
+  assert.ok(binding);
+  const before = await owner.session.readEvents();
+  const mount = async () => {
+    let stats!: NonNullable<ReturnType<typeof bridgeUsage>>;
+    let read!: (offset?: number) => ReturnType<typeof readUsage>;
+    const fiber = await ctx.plugin({ name: 'test-usage', inject: ['agents'], async apply(child: typeof ctx) {
+      const handle = await registerUsage(child);
+      stats = bridgeUsage(child)!;
+      read = (offset = 0) => readUsage(child, handle, owner,
+        { source: 'codex', name, range: 'session', offset }, h.signals.signal);
+    } });
+    return { stats, fiber, read };
+  };
+  const first = await mount();
+  const a = first.stats.worker(owner, 'codex')!;
+  const b = first.stats.worker(owner, 'codex')!;
+  b.start();
+  const start = Date.now() - 512;
+  for (let i = 0; i < 260; i++) a.result(name, start + i, i % 2 === 0);
+  const stats = await first.read(250);
+  assert.equal(stats.turns, 2);
+  assert.equal(stats.tools[0]?.calls, 260);
+  assert.equal(stats.tools[0]?.failed, 130);
+  assert.equal(stats.details?.records.length, 10);
+  assert.equal(stats.partial, false);
+  assert.deepEqual(await owner.session.readEvents(), before);
+  await first.fiber.dispose();
+  const second = await mount();
+  assert.deepEqual(await second.read(250), stats);
+  const other = { ...binding, header: { ...binding.header, createdAt: binding.header.createdAt + 1 } };
+  second.stats.forget(other);
+  assert.deepEqual(await second.read(250), stats);
+  const stale = second.stats.worker(owner, 'agy')!;
+  stale.start();
+  second.stats.forget(binding);
+  stale.result(name, Date.now(), false);
+  await second.fiber.dispose();
+  const third = await mount();
+  assert.equal((await third.read()).turns, 0);
+  await third.fiber.dispose();
+});
+
+test('an unavailable optional domain leaves main statistics intact and reports partial worker data', async t => {
+  const { workerUsage } = await import('../src/adapter/dsh/tool-usage.ts');
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  const ctx = h.ctx;
+  const owner = await h.lead();
+  const handle = await registerUsage(ctx);
+  workerUsage(ctx, owner, 'codex')!.result(name, Date.now(), false);
+  const read = (source: 'main' | 'codex') => readUsage(ctx, handle, owner,
+    { source, range: 'session' }, h.signals.signal);
+  assert.equal((await read('main')).partial, false);
+  const workers = await read('codex');
+  assert.equal(workers.partial, true);
+  assert.equal(workers.tools[0]?.success, 1);
 });

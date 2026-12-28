@@ -11,7 +11,7 @@ import { formatLocalAgentLabel, isLocalAgentId } from '../core/local-agents.ts';
 import {
   canOpenLocalAgentRunInSidebar,
   openLocalAgentRunInSidebar,
-  useLocalAgentRuns,
+  useRunSummary,
 } from './local-agent-runs-client.ts';
 import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import { WorktreeHistory } from './WorktreeMergeNotice.tsx';
@@ -325,14 +325,10 @@ function ChevronSvg({ open }: { open: boolean }) {
 
 function findMatchingRun(
   runs: readonly LocalAgentRunSnapshot[],
-  runId: string | undefined,
   callId: string | undefined,
   description: string | undefined,
   running: boolean,
 ): LocalAgentRunSnapshot | undefined {
-  if (runId) {
-    return runs.find(r => r.runId === runId);
-  }
   if (callId) {
     const byCall = runs.find(r => r.callId === callId);
     if (byCall) return byCall;
@@ -412,12 +408,12 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const toolStylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
   const { t, sessionId, phase, block, useDisclosure, openFile } = props;
   const { expanded, toggle } = useDisclosure();
-  const { runs } = useLocalAgentRuns(sessionId);
+
 
   const args = readBlockArgs(props);
   const rawResult = readResultText(props);
   const toolError = phase === 'result' && (block.isError === true || !!block.error);
-  // DSH alpha.4 prefixes thrown tool messages in the text block.
+  // Thrown tool errors may carry a text prefix before the JSON receipt.
   const data = parseJsonObject(toolError ? rawResult?.replace(/^Error: /, '') : rawResult);
   const isError = toolError || data?.ok === false || data?.status === 'failed';
 
@@ -431,9 +427,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     : (typeof args.resume_run_id === 'string' && args.resume_run_id.trim() ? args.resume_run_id.trim() : undefined);
   const blockCallId = block.callId ?? block.call?.callId ?? block.id ?? block.call?.id;
   const runningCall = phase === 'preparing' || phase === 'start';
-  const match = findMatchingRun(runs, resultRunId, blockCallId, description, runningCall);
+  const match = useRunSummary(resultRunId, sessionId, runs => findMatchingRun(runs, blockCallId, description, runningCall));
   const ownedRun = match?.sessionId === sessionId ? match : undefined;
-  const effectiveRunId = match && !ownedRun ? undefined : resultRunId ?? ownedRun?.runId;
+  const effectiveRunId = ownedRun?.runId;
 
   const status = typeof data?.status === 'string' ? data.status : undefined;
   const isBackground = status === 'background' || (!status && args.run_in_background !== false);

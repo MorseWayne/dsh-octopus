@@ -14,7 +14,7 @@ import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, 
 import { dirname, join, resolve, sep } from 'node:path';
 import type { DelegatedContextSummary } from '../../core/delegation-context.ts';
 import {
-  finalWorktreeReceipt,
+  compareLocalAgentRuns, visibleInSession, finalWorktreeReceipt,
   canResumeLocalAgentRun,
   isWorktreeClosedForResume, pendingPublication, hasPublicationJournal, hasCheckoutBackups,
   isEmptyCleanedWorktree,
@@ -2062,18 +2062,19 @@ export class LocalAgentRunTracker {
     for (const rec of this.records.values()) {
       if (!matches(rec.snapshot)) continue;
       const item = this.view(rec, false);
-      if (!scoped || !item.resumeBlocked || item.resumeBlocked === 'owner_stopped' || item.resumeBlocked === 'owner_archived') items.push(item);
+      if (!scoped || (item.sessionId && visibleInSession(item, item.sessionId))) items.push(item);
     }
-    items.sort((a, b) => {
-      const aLive = isLocalAgentRunLive(a.phase);
-      const bLive = isLocalAgentRunLive(b.phase);
-      if (aLive !== bLive) return aLive ? -1 : 1;
-      const diff = aLive
-        ? b.startedAt - a.startedAt
-        : (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
-      return diff || a.runId.localeCompare(b.runId);
-    });
-    return items;
+    return items.sort(compareLocalAgentRuns);
+  }
+
+  /** A binding can change without any edit to a retained run. */
+  refreshOwners(ids: ReadonlySet<string>): void {
+    if (!this.listeners.size || this.disposed) return;
+    const changes: LocalAgentTrackerChange[] = [];
+    for (const [runId, { snapshot: { sessionId } }] of this.records) {
+      if (sessionId && ids.has(sessionId)) changes.push({ type: 'upsert', runId, sessionId });
+    }
+    if (changes.length) this.dispatchChange(changes.length === 1 ? changes[0]! : { ...changes[0]!, batch: changes });
   }
 
   private keepSession(run: LocalAgentRunSnapshot) {

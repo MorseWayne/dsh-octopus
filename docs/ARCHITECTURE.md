@@ -1,6 +1,6 @@
 # DSH Octopus 本地派单架构
 
-DSH 0.4.0-alpha.2 提供主会话、工具执行、权限和设置。Octopus 仅向本地适配器派单。DSH 自带 Team 模式由宿主管理，插件不会创建看板任务或改写宿主委派。
+DSH 0.4.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向本地适配器派单。DSH 自带 Team 模式由宿主管理，插件不会创建看板任务或改写宿主委派。
 
 > 架构决策与分层守卫索引：安全与执行底座见 [ADR-0001](architecture/execution-foundation-adr.md)；分层治理、通用 ACP 适配与前端单轨统一见 [ADR-0002](architecture/platform-evolution-adr.md)（静态约束由 [layering.test.ts](../test/layering.test.ts) 守护）。历史横向对比快照见 [2026-12 多 Agent 工作台调研快照](research/2026-12-multi-agent-orchestrator-landscape.zh.md)（`verified_at: 2026-12-16`，**选型或升级前须按文档锚点复核上游最新状态**）。
 
@@ -17,10 +17,12 @@ DSH 0.4.0-alpha.2 提供主会话、工具执行、权限和设置。Octopus 仅
 
 - [总控注册表](../src/adapter/dsh/coordinator-preset.ts)在系统提示词组装时按 DSH 的 `ToolStep` 固定可共享定义。共享桥按当前作用域、原始定义身份及实时共享策略重新校验，展示偏好不参与任务指纹。
 - [展示策略](../src/core/lazy-tool-policy.ts)供设置草稿和总控共用。手动按需激活跟随 `turnBoundaryOf` 返回的轮次，工具执行与审批继续由 DSH 负责。
-- [调用统计](../src/adapter/dsh/tool-usage.ts)用 `sessionData` 增量汇总事件。共享桥向所属会话追加可忽略的调用元数据。通过同源设置路由按需读取，跨会话使用 `sessionQuery` 的目录过滤和只读观察，跳过继承事件，读取完成后释放观察对象。
+- [调用统计](../src/adapter/dsh/tool-usage.ts)用 `sessionData` 增量汇总事件。旧版可忽略记录只读。共享桥和 AGY 发布计数使用 [DSH 存储领域](architecture/bridge-usage-adr.md)，不再追加会话事件。通过同源设置路由按需读取，跨会话使用 `sessionQuery` 的目录过滤和只读观察，跳过继承事件，读取完成后释放观察对象。
 
 - [统一管理](../src/adapter/dsh/tool-management.ts)从已注册工具生成只读清单。会话工具只能按当前所有者作用域查询，目录和草稿不参与授权。前端复用设置草稿和版本冲突保护。预览使用同源 `POST /api/octopus/host-tools?exposure=…`，只返回摘要。
 - [AGY 预检和预览](../src/adapter/engines/agy/mcp/display.ts)使用相同的 MCP 声明和预算计算。每次新请求按最终直接声明判断是否可以复用空闲连接。桥接成功响应 `tools/list` 后记录发布摘要。目录更新沿用提示词更新路径。现有 ACP 权限策略和运行时工具身份校验继续独立执行。
+
+[宿主探针](../src/adapter/dsh/host-tool-probes.ts)只在已审查的 DSH 版本读取工具层与注册表。总控、PTC、原生及显式启用的 Lazy 注册表按身份分类，预演和派单共用候选来源。未知挂载不提供额外技能目录。审批后重验定义，技能读取授权失效时中止使用该授权的执行。
 
 ## 手动合入与恢复
 
@@ -64,6 +66,8 @@ DSH 0.4.0-alpha.2 提供主会话、工具执行、权限和设置。Octopus 仅
 
 详见 [ADR-0003](architecture/session-binding-adr.md)。任务私有记录与原始 DSH 存储和会话头绑定。工作台会保留独立的历史记录，在来源不匹配、已删除、未加载或缺乏旧版身份依据时说明原因并阻止续聊。恢复已有任务需打开原存储和原会话。无法确认的旧任务可查阅历史并由用户另行发起新任务，保留现场供人工验收。
 
+共用列表流在页面内按快照建立任务和会话索引。已知 runId 的卡片只订阅命中的记录。会话列表、增量更新和面板共用相同的归属规则。原所有者不可用或不匹配时，工作台单独展示历史记录，不继承新会话的标题和批量清理操作。展示过滤不能代替执行时的归属核验。
+
 工作台的本地筛选不依赖 DSH 全文索引。宿主提供 `sessions.searchStream` 时可显式勾选“同时搜索 DSH 主会话”，只合并当前工作台已有且归属可核验的关联任务，不显示来自其他会话的片段。取消、切换查询或服务卸载后丢弃旧结果。设置直达优先保留现有工作台和内联入口，缺少对应入口时允许使用原生设置导航。
 
 ## 工具统计与验证
@@ -84,12 +88,13 @@ DSH 0.4.0-alpha.2 提供主会话、工具执行、权限和设置。Octopus 仅
 export DSH_HOME="$(mktemp -d)"
 export DSH_INSTALL_DIR="$(npm root -g)/@deepseek-ai/dsh"
 export DSH_TEST_CLI_PACKAGE="$DSH_INSTALL_DIR/package.json"
+npm run typecheck
 npm run check
 npm run test:ui
 npm pack --ignore-scripts --pack-destination "$DSH_HOME"
-node scripts/test-host-compat.mjs 0.4.0-alpha.2 "$DSH_HOME"/dsh-octopus-*.tgz
+node scripts/test-host-compat.mjs 0.4.0-rc.1 "$DSH_HOME"/dsh-octopus-*.tgz
 ```
 
-- **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 先跑完整源码测试，再在 `engines.dsh` 列出的每个版本上安装同一个打包产物，检查宿主兼容性、客户端插槽与宿主集成用例。PR、发布标签和手动触发运行宿主兼容检查。
-- **提前预警**：[host-canary.yml](<../.github/workflows/host-canary.yml>) 每天构建后跑快速层，再将打包产物安装到待测版本上验证。仅对未声明的宿主版本临时改写清单。预警结果不影响发布。
+- **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 先运行类型检查、构建、完整源码测试和 Chrome 离线测试，核对目标 CLI、bwrap 和跳过项，再在 `engines.dsh` 列出的每个版本上安装同一个打包产物，检查宿主兼容性、客户端插槽与宿主集成用例。PR、发布标签和手动触发运行宿主兼容检查。
+- **提前预警**：[host-canary.yml](<../.github/workflows/host-canary.yml>) 每天构建后跑快速层，再将打包产物安装到待测版本上验证。仅对未声明的宿主版本临时改写清单。按依赖解析、服务身份、宿主准入、客户端和运行时阶段报告失败。预警结果不影响发布。
 - **验证边界**：源代码、自动化 fixture、真实 Web 上的本地派单与正式发布是不同的验证层级。本说明描述源码契约，不表示已经在实际账号中跑通完整付费复核、真实派单或上线。

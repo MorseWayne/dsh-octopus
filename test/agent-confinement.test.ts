@@ -205,7 +205,7 @@ test('buildSafeWorktreeGitBindArgs only binds worktree admin, objects, and octop
   assert.ok(!codexDirs.includes(join(octoLayout.commonDir, 'config')));
 });
 
-test('Linux read-only confinement refuses non-bwrap backends and DSH version guard accepts 0.4.x upgrades', async () => {
+test('Linux read-only confinement refuses non-bwrap backends and private probes only recognize the reviewed release', async () => {
   if (process.platform === 'linux') {
     const confinement = createAgentConfinement({
       hostSandbox: {
@@ -221,18 +221,9 @@ test('Linux read-only confinement refuses non-bwrap backends and DSH version gua
       /requires Linux bwrap for credential masking/,
     );
   }
-  assert.equal(isCompatibleDshVersion('0.4.0-alpha.1'), true);
-  assert.equal(isCompatibleDshVersion('0.4.0-alpha.2-invalid'), false);
-  assert.equal(isCompatibleDshVersion('0.4.0-alpha.2'), true);
-  assert.equal(isCompatibleDshVersion('0.4.0-beta.1'), true);
   assert.equal(isCompatibleDshVersion('0.4.0-rc.1'), true);
-  assert.equal(isCompatibleDshVersion('0.4.0'), true);
-  assert.equal(isCompatibleDshVersion('0.4.3'), true);
-  assert.equal(isCompatibleDshVersion('0.4.0-alpha.0'), false);
-  assert.equal(isCompatibleDshVersion('0.3.0-rc.4'), false);
-  assert.equal(isCompatibleDshVersion('0.3.0'), false);
-  assert.equal(isCompatibleDshVersion('0.5.0'), false);
-  assert.equal(isCompatibleDshVersion('0.2.9'), false);
+  for (const version of ['0.4.0-alpha.2', '0.4.0-rc.2', '0.4.0', '0.4.3', '0.4.0-rc.1-invalid', '0.5.0', undefined])
+    assert.equal(isCompatibleDshVersion(version), false);
 });
 
 test('Seatbelt confinement rejects workspaces inside protected account storage', async t => {

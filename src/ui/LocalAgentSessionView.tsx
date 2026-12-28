@@ -25,7 +25,7 @@ import {
   openLocalAgentRunInSidebar,
   parseLocalAgentRunAddress,
   useLocalAgentRunDetail,
-  useLocalAgentRuns,
+  useRunSummary,
 } from './local-agent-runs-client.ts';
 import { availableModelEfforts } from '../core/local-agents.ts';
 import { displayAccount } from './account-options.ts';
@@ -51,7 +51,7 @@ export interface LocalAgentSidebarTabProps {
 export function LocalAgentSessionTabTitle({ t, useTabInfo }: LocalAgentSidebarTabProps) {
   const { tab } = useTabInfo();
   const runId = parseLocalAgentRunAddress(tab.contentId);
-  const run = useLocalAgentRuns().runs.find(item => item.runId === runId);
+  const run = useRunSummary(runId);
   const label = run?.sessionTitle || run?.description
     || (run?.agent ? formatLocalAgentLabel(run.agent) : t('localAgentsPanelSectionTitle'));
   return (

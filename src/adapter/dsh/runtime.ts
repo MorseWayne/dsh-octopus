@@ -1,3 +1,4 @@
+import type {} from '@deepseek-ai/dsh-agent-preset-registry';
 import { OctopusAnalyticsStore } from './analytics-store.ts';
 import { installDeliveryContext } from './delivery-context.ts';
 import { previewCoordinatorBridge } from '../engines/agy/mcp/display.ts';
@@ -257,6 +258,14 @@ export class OctopusRouter {
       ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
       ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
     });
+    // Install before startup can suspend or fail. Cancel at unload entry,
+    // then let effect cleanup wait for the very same shutdown as manual stop.
+    const unload = ctx.fiber.signal;
+    const stop = () => { void this.stop().catch(() => {}); };
+    ctx.effect(() => {
+      unload.addEventListener('abort', stop, { once: true, signal: this.providerLifetime.signal });
+      return () => this.stop();
+    }, 'octopus.cleanup');
     if (this.agyEngine.active) {
       const agyPool = this.agyEngine.pool;
       lastAgyHealth = agyHealthFingerprint(agyPool);
@@ -453,7 +462,7 @@ export class OctopusRouter {
     this.ctx.on('agent/disposed', ({agent}) => this.localAgents.forget(agent));
     this.ctx.on('loader/volatile-update', () => this.localAgents.refreshVisibility('config'));
     this.ctx.on('session/event', (session,event) => {
-      if (String(event.type) === 'agent-preset/selected') {
+      if (event.type === 'agent-preset/selected') {
         const agent = this.ctx.agents.get(session.id);
         if (agent?.session === session) this.localAgents.refresh(agent);
       }
@@ -473,7 +482,6 @@ export class OctopusRouter {
         this.ctx.logger?.warn?.(`Could not archive approved plan brief: ${err instanceof Error ? err.message : String(err)}`);
       }
     });
-    this.ctx.effect(() => () => this.stop(), 'octopus.cleanup');
     this.localAgents.refreshVisibility('startup');
   }
   private shutdown?: Promise<void>;

@@ -19,6 +19,8 @@ export type { LocalAgentStreamEvent } from '../../core/local-agent-runs.ts';
 export interface LocalAgentBridgeBinding {
   readonly hostToolNames?: readonly string[];
   startUsage?(): void;
+  readonly skillGrant?: AbortSignal;
+  checkGrants?(): void;
   /** Withdraw shared tools immediately when the turn is cancelled, before runner teardown. */
   revoke?(): void;
   /** Latest structured question recorded via `ask_coordinator` during this turn, if any. */

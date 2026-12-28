@@ -27,7 +27,9 @@ import { redactDelegatedText } from '../../core/delegation-context.ts';
 import { safeSlice, type LocalPendingQuestion } from '../../core/local-agent-runs.ts';
 import { sanitizeAdditionalReadRoots } from '../sandbox/path-policy.ts';
 import { CoordinatorRegistry } from './coordinator-preset.ts';
-import { nativeSkillExcludedNames, verifiedToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
+import { hostToolCoverage, type AuditedRoot, type HostToolCoverage } from './reviewed-coverage.ts';
+import { nativeSkillMount, verifiedToolsModule } from './host-tool-probes.ts';
+import { LazyToolRegistry } from './lazy-tool-registry.ts';
 import { resolveStdioBridgeInvocation } from './local-agent-stdio-bridge.ts';
 
 export { resolveStdioBridgeInvocation };
@@ -74,7 +76,8 @@ export interface LocalAgentCapabilityBridgeOptions {
   ctx?: Context;
   agent?: Agent;
   cwd?: string;
-  auditedRoot?: AuditedRoot;
+  coverage?: HostToolCoverage;
+  preparationSignal?: AbortSignal;
   executor?: string;
   policy: BridgeHostCapabilitiesPolicy;
   /** Undefined from the live reader means the turn has lost its authority. */
@@ -383,7 +386,7 @@ function resolveFunctionOriginsBatch(fns: readonly Function[]): void {
   }
 }
 
-function collectHostToolDefinitions(ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot, fallback = true) {
+function collectHostToolDefinitions(ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot) {
   // Settings can offer unselected tools even when they are currently folded.
   // The dispatch path uses only the original DSH step and its live registrations.
   if (agent && auditedRoot?.root instanceof CoordinatorRegistry) {
@@ -394,42 +397,13 @@ function collectHostToolDefinitions(ctx: Context, agent?: Agent, auditedRoot?: A
   if (definitions.length === 1 && definitions[0]?.name === 'run_code' && auditedRoot?.kind === 'ptc') {
     definitions = auditedRoot.root.bindings(agent);
   }
-  if (fallback && (definitions.length === 0 || (definitions.length === 1 && definitions[0]?.name === 'run_code'))) {
-    try {
-      const unscoped = ctx.tools.getAll();
-      if (unscoped.length > 0) {
-        const seen = new Set(definitions.map(def => def.name));
-        const merged = [...definitions];
-        for (const def of unscoped) {
-          if (!seen.has(def.name)) {
-            seen.add(def.name);
-            merged.push(def);
-          }
-        }
-        definitions = merged;
-      }
-    } catch {
-      // Unscoped lookup is best-effort when an agent-scoped registry is empty or PTC-only.
-    }
-  }
   return definitions;
-}
-
-export function discoverHostToolsForAgent(ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot): BridgeToolSchema[] {
-  return collectHostToolDefinitions(ctx, agent, auditedRoot).map(def => {
-    const { name, description, parameters } = projectToolSchema(def, false);
-    return { name, description, inputSchema: parameters };
-  });
-}
-
-export function scanShareableHostToolsCatalog(ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot) {
-  return discoverHostToolsForAgent(ctx, agent, auditedRoot).filter(tool => shareable(tool.name));
 }
 
 export function listShareableHostToolsCatalog(
   ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot, options?: { resolveOrigins: boolean },
 ): HostToolCatalogItem[] {
-  return classifyCatalog(collectHostToolDefinitions(ctx, agent, auditedRoot, false), options);
+  return classifyCatalog(collectHostToolDefinitions(ctx, agent, auditedRoot), options);
 }
 
 /** The settings inventory is never an authorization source. Deduplicate before
@@ -439,7 +413,7 @@ export function installedHostToolsCatalog(ctx: Context, owners: Agent[], rootFor
   const byName = new Map<string, ToolDefinition>();
   for (const owner of [undefined, ...owners.sort((a, b) => String(a.id).localeCompare(String(b.id)))]) {
     try {
-      const defs = collectHostToolDefinitions(ctx, owner, owner && rootFor(owner), false);
+      const defs = collectHostToolDefinitions(ctx, owner, owner && rootFor(owner));
       for (const def of defs) if (!byName.has(def.name)) byName.set(def.name, def);
     } catch { /* A disposing session must not hide other sessions' tools. */ }
   }
@@ -485,7 +459,7 @@ type AttachmentReader = {
 function textResult(text: string, isError = false): BridgeToolResult {
   return { content: [{ type: 'text', text }], isError };
 }
-async function projectBridgeContentBlock(
+export async function projectBridgeContentBlock(
   ctx: Context,
   block: Record<string, unknown>,
   signal: AbortSignal,
@@ -517,7 +491,7 @@ async function projectBridgeContentBlock(
   return { type: 'text', text: JSON.stringify(block) };
 }
 async function executeHost(ctx: Context, agent: Agent | undefined, name: string, args: Fields, signal: AbortSignal,
-  executeBatch = (input: ToolBatchInput) => ctx.tools.execute(input)): Promise<BridgeToolResult> {
+  executeBatch: (input: ToolBatchInput) => Promise<ToolBatchResult>): Promise<BridgeToolResult> {
   const id = ToolCallId(randomUUID());
   const batch = await executeBatch({
     calls: [{ type: 'tool-call', id, name, arguments: JSON.stringify(args ?? {}) }],
@@ -532,26 +506,25 @@ async function executeHost(ctx: Context, agent: Agent | undefined, name: string,
   return { content: content.length > 0 ? content : [{ type: 'text', text: '' }], isError: Boolean(outcome.isError) };
 }
 
-type HostSkill = BridgeSkillSummary & {
-  path?: string;
-  resourceBase?: { kind?: string; path?: string };
-  modelInvocable?: boolean;
-  invocation?: { modelInvocable?: boolean };
-};
-async function skillCatalog(ctx: Context | undefined, agent: Agent | undefined, cwd: string, skillDefinition: ToolDefinition | undefined) {
-  const service = ctx?.get?.('skills') as {
-    list(options: { cwd: string; scope?: Agent }): MaybePromise<readonly HostSkill[]>;
-  } | undefined;
-  const entries = await service?.list({ cwd, ...(agent ? { scope: agent } : {}) }) ?? [];
-  const excluded = ctx && agent && skillDefinition ? nativeSkillExcludedNames(ctx, agent, skillDefinition) : undefined;
+async function skillCatalog(ctx: Context, agent: Agent, cwd: string, definition: ToolDefinition, signal: AbortSignal) {
+  const mount = nativeSkillMount(ctx, agent, definition);
   const lines: string[] = [];
   const rawRoots: string[] = [];
+  if (!mount) return { lines, readRoots: [] };
+  const skills = ctx.get('skills');
+  if (!skills) return { lines, readRoots: [] };
+  const entries = await skills.list({ cwd, scope: agent, signal });
+  signal.throwIfAborted();
+  const current = nativeSkillMount(ctx, agent, definition);
+  if (mount.fiber !== current?.fiber) return { lines, readRoots: [] };
   let bytes = 0;
   for (const entry of entries) {
-    if (excluded?.has(entry.name) || entry.invocation?.modelInvocable === false || entry.modelInvocable === false) continue;
-    if (entry.resourceBase?.kind === 'directory' && typeof entry.resourceBase.path === 'string' && isAbsolute(entry.resourceBase.path)) {
-      rawRoots.push(entry.resourceBase.path);
-    } else if (typeof entry.path === 'string' && isAbsolute(entry.path)) {
+    if (!mount.allows(entry) || !current.allows(entry)) continue;
+    const base = entry.resourceBase;
+    if (base?.kind === 'directory' && base.host !== undefined) continue;
+    if (base?.kind === 'directory' && isAbsolute(base.path)) {
+      rawRoots.push(base.path);
+    } else if (!base && entry.path && isAbsolute(entry.path)) {
       rawRoots.push(basename(entry.path).toLowerCase() === 'skill.md' ? dirname(entry.path) : entry.path);
     }
     const line = `- ${entry.name} — ${entry.description}`.replace(/\s+/g, ' ').slice(0, 160);
@@ -561,7 +534,14 @@ async function skillCatalog(ctx: Context | undefined, agent: Agent | undefined, 
       lines.push(line);
     }
   }
-  return { lines, readRoots: sanitizeAdditionalReadRoots(rawRoots, cwd, 64) };
+  return {
+    lines, readRoots: sanitizeAdditionalReadRoots(rawRoots, cwd, 64),
+    stillMounted() {
+      const live = nativeSkillMount(ctx, agent, definition);
+      return live?.fiber === current.fiber && live.excluded.size === current.excluded.size &&
+        [...current.excluded].every(name => live.excluded.has(name));
+    },
+  };
 }
 
 const DISCOVERY_ANNOTATIONS: BridgeToolAnnotations = Object.freeze({
@@ -597,28 +577,24 @@ function schemaCost(tool: BridgeToolSchema) { return Buffer.byteLength(JSON.stri
 
 /** A preview and the actual bridge must use the same scoped source. Never use
  * the settings catalog's unscoped fallback for either. */
-function bridgeDefinitions(ctx: Context, agent?: Agent, step?: ToolStep): readonly ToolDefinition[] {
-  const svc = ctx.tools as unknown as {
-    selectRoot?(scope: Agent): unknown;
-  };
-  const root = agent && svc.selectRoot?.(agent);
-  if (agent && root instanceof CoordinatorRegistry) return root.workerTools(agent, step);
-  const dynamicRoot = root as {
-    getAllUnderlying?(s: Agent): readonly ToolDefinition[];
-    bindings?(scope?: Agent, toolStep?: ToolStep): readonly ToolDefinition[];
-  } | undefined;
-  // Standard lazy roots have separate bindings outside the model's direct declarations.
-  if (agent && typeof dynamicRoot?.getAllUnderlying === 'function') return dynamicRoot.getAllUnderlying(agent);
-  // PTC roots expose only `run_code` via getAll(), while underlying tools live in bindings().
-  if (agent && typeof dynamicRoot?.bindings === 'function') return dynamicRoot.bindings(agent, step);
-  const defs = ctx.tools.getAll(agent);
-  return step ? defs.filter(def => step.agent === agent && step.declares(def)) : defs;
+function bridgeDefinitions(ctx: Context, agent: Agent, audited: AuditedRoot, step?: ToolStep): readonly ToolDefinition[] {
+  if (step && step.agent !== agent) return [];
+  if (audited.kind === 'ptc') {
+    if (step && !audited.root.declaredBy(step)) return [];
+    return audited.root.bindings(agent, step);
+  }
+  const root = audited.root;
+  if (root instanceof CoordinatorRegistry) return root.workerTools(agent, step);
+  const defs = root instanceof LazyToolRegistry ? root.workerTools(agent) : ctx.tools.getAll(agent);
+  return step ? defs.filter(def => step.declares(def)) : defs;
 }
 
 export function previewBridgeTools(ctx: Context, agent: Agent, policy: BridgeHostCapabilitiesPolicy,
-  readOnlyRun: boolean, strictReadOnly = false): string[] {
+  readOnlyRun: boolean, strictReadOnly = false, coverage = hostToolCoverage(ctx)): string[] {
   if (!policy.enabled) return [];
-  const names = bridgeDefinitions(ctx, agent).map(tool => tool.name).filter(shareable);
+  const audited = coverage.auditedRoot?.(agent);
+  if (!audited || !verifiedToolsModule(ctx)) return [];
+  const names = bridgeDefinitions(ctx, agent, audited).map(tool => tool.name).filter(shareable);
   return [...resolvePermittedBridgeToolNames(names, policy, readOnlyRun, strictReadOnly)].sort();
 }
 
@@ -654,15 +630,13 @@ function lazyToolNames(lazy: ReadonlyMap<string, BridgeToolSchema>): string {
 
 /** A lost grant stays lost for this turn, even if the same name is selected again. */
 function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: ReturnType<typeof selectTools>,
-  definitions: ReadonlyMap<string, ToolDefinition>, onRevokeAll?: () => void) {
+  definitions: ReadonlyMap<string, ToolDefinition>, audited: AuditedRoot | undefined, onRevokeAll?: () => void) {
   const { ctx, agent, lifetime } = options;
   const { eager, lazy } = tools;
   const grants = new Map([...eager.keys(), ...lazy.keys()].map(name => [name, new AbortController()]));
   const subscriptions: (() => void)[] = [];
-  const coordinator = agent && ctx && (ctx.tools as unknown as {
-    selectRoot?(s: Agent): object;
-  }).selectRoot?.(agent);
   let revokedAll = false;
+  let verifyMount: (() => boolean) | undefined;
   const withdraw = (name: string) => {
     const grant = grants.get(name);
     grants.delete(name);
@@ -685,25 +659,30 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
         return dispose();
       if (!grants.size) return;
       const permitted = resolvePermittedBridgeToolNames(grants.keys(), policy, options.readOnlyRun, options.strictReadOnly);
-      const ownerTools = agent && coordinator instanceof CoordinatorRegistry
-        ? new Set(coordinator.workerTools(agent, options.originatingStep)) : undefined;
+      if (audited && (!ctx || !agent || options.coverage?.auditedRoot?.(agent)?.root !== audited.root)) return dispose();
+      const ownerTools = ctx && agent && audited
+        ? new Set(bridgeDefinitions(ctx, agent, audited, options.originatingStep)) : undefined;
       for (const name of grants.keys()) {
         if (!permitted.has(name)) { withdraw(name); continue; }
         const original = definitions.get(name);
         if (!original || !ctx) continue;
-        if (ownerTools) {
-          if (!ownerTools.has(original)) withdraw(name);
-          continue;
-        }
-        const live = ctx.tools.getRegistration(name, agent);
-        if (live !== original) withdraw(name);
+        if (!ownerTools?.has(original) || ctx.tools.getRegistration(name, agent) !== original) withdraw(name);
       }
     } catch { dispose(); } // A lost scope, invalid policy or ambiguous lookup cannot confer permission.
   };
+  const refreshMount = () => {
+    refresh();
+    try {
+      if (grants.has('skill') && verifyMount && !verifyMount()) withdraw('skill');
+    } catch { withdraw('skill'); }
+  };
   try {
     if (ctx?.on) {
-      subscriptions.push(ctx.on('loader/volatile-update', refresh, { global: true }));
-      subscriptions.push(ctx.on('tools/change', refresh, { global: true }));
+      subscriptions.push(ctx.on('loader/volatile-update', refreshMount, { global: true }));
+      subscriptions.push(ctx.on('tools/change', refreshMount, { global: true }));
+      // A running process cannot unmount paths. Invalidate its directory grant
+      // when the skill registry changes and let the owner stop the confined turn.
+      if (grants.has('skill')) subscriptions.push(ctx.on('skills/change', () => withdraw('skill'), { global: true }));
       if (agent) {
         subscriptions.push(ctx.on('workspace/session-stop', ({ sessionIds }) => {
           if (sessionIds.includes(agent.id)) dispose();
@@ -720,7 +699,11 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
     lifetime?.addEventListener('abort', dispose, { once: true });
     refresh();
   } catch (error) { dispose(); throw error; }
-  return { refresh, dispose, signal: (name: string) => grants.get(name)?.signal };
+  return {
+    refresh, dispose, signal: (name: string) => grants.get(name)?.signal,
+    watchMount(verify: () => boolean) { verifyMount = verify; },
+    beforeLaunch: refreshMount,
+  };
 }
 
 function isObject(value: unknown): value is Fields {
@@ -763,15 +746,18 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   const policy = { ...options.policy, allowedTools: [...options.policy.allowedTools] };
   const limit = options.maxConcurrentCalls ?? 8;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid bridge concurrency limit');
-  if (policy.enabled && !ctx && (!options.listTools || !options.callTool)) throw new Error('Expected DSH context or tool callbacks');
-  const host = ctx && !options.listTools && typeof ctx.tools?.get === 'function' ? verifiedToolsModule(ctx) : undefined;
+  if (policy.enabled && (options.listTools ? !options.callTool : !ctx)) throw new Error('Expected DSH context or tool callbacks');
+  const coverage = ctx && !options.listTools ? options.coverage ?? hostToolCoverage(ctx) : undefined;
+  const audited = agent ? coverage?.auditedRoot?.(agent) : undefined;
+  const host = ctx && audited ? verifiedToolsModule(ctx) : undefined;
   const pipelineApi: typeof import('@deepseek-ai/dsh-tools/pipeline') | undefined = host?.('@deepseek-ai/dsh-tools/pipeline');
   let tools: readonly BridgeToolSchema[] = [];
   const definitions = new Map<string, ToolDefinition>();
   if (policy.enabled && options.listTools) {
     tools = await options.listTools();
   } else if (policy.enabled) {
-    const allDefs = bridgeDefinitions(ctx!, agent, options.originatingStep);
+    if (!ctx || !agent || !audited || !pipelineApi) throw new Error('Cannot verify the selected DSH tool registry.');
+    const allDefs = bridgeDefinitions(ctx, agent, audited, options.originatingStep);
     tools = allDefs.map(def => {
       definitions.set(def.name, def);
       const { name, description, parameters } = projectToolSchema(def, false);
@@ -782,11 +768,18 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   const selected = selectTools(tools, policy, options.readOnlyRun, options.strictReadOnly);
   const { eager, lazy } = selected;
   let askActive = Boolean((options.enableAskCoordinator || options.onAskCoordinator) && policy.enabled);
-  const shared = watchSharedTools(options, selected, definitions, () => { askActive = false; });
+  const shared = watchSharedTools(coverage ? { ...options, coverage } : options, selected, definitions, audited,
+    () => { askActive = false; });
   const hasTool = (name: string) => eager.has(name) || lazy.has(name);
-  const skillInfo = hasTool('skill') ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd(), definitions.get('skill'))
-    .catch(error => { shared?.dispose(); throw error; }) : { lines: [], readRoots: [] };
-  shared?.refresh();
+  const skillGrant = shared.signal('skill');
+  const skill = definitions.get('skill');
+  const skillInfo = ctx && agent && skillGrant && skill
+    ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd(), skill, options.preparationSignal
+      ? AbortSignal.any([skillGrant, options.preparationSignal]) : skillGrant)
+      .catch(error => { shared.dispose(); throw error; })
+    : { lines: [], readRoots: [] };
+  if (skillInfo.stillMounted) shared.watchMount(skillInfo.stillMounted);
+  shared.beforeLaunch();
   const skills = skillInfo.lines;
   let recordedQuestion: LocalPendingQuestion | undefined;
   const hostToolNames = [...eager.keys(), ...lazy.keys()].sort();
@@ -799,7 +792,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   // Use the owning ToolsService's native batch pipeline. Its lookup runs again
   // immediately before the body, after approval, guards and async around-wrappers.
   let scopedBatch: ((input: ToolBatchInput) => Promise<ToolBatchResult>) | undefined;
-  if (pipelineApi && shared) {
+  if (pipelineApi && ctx) {
     const source: ConstructorParameters<typeof ToolExecutionPipeline>[1] = {
       get(name, scope, original) {
         if (scope !== agent || original !== undefined) return undefined;
@@ -807,10 +800,12 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
         return hasTool(name) ? definitions.get(name) : undefined;
       },
     };
-    scopedBatch = input => pipelineApi.executeToolBatch(input, new pipelineApi.ToolExecutionPipeline(ctx!, source));
+    scopedBatch = input => pipelineApi.executeToolBatch(input, new pipelineApi.ToolExecutionPipeline(ctx, source));
   }
-  const callTool: NonNullable<typeof options.callTool> = options.callTool ?? ((name, args, signal) =>
-    executeHost(ctx!, agent, name, args, signal, scopedBatch));
+  const callTool: NonNullable<typeof options.callTool> = options.callTool ?? ((name, args, signal) => {
+    if (!ctx || !scopedBatch) return textResult('Verified DSH pipeline unavailable', true);
+    return executeHost(ctx, agent, name, args, signal, scopedBatch);
+  });
   const bearer = Buffer.from('Bearer ' + randomBytes(32).toString('hex'));
   const serverName = options.serverName ?? 'dsh_octopus';
   let configuredName = serverName;
@@ -882,7 +877,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
     const startedAt = Date.now();
     let failed = true;
     try {
-      const grant = shared?.signal(tool.name);
+      const grant = shared.signal(tool.name);
       const signal = grant ? AbortSignal.any([controller.signal, grant]) : controller.signal;
       const result = await callTool(tool.name, args, signal);
       failed = signal.aborted || result.isError;
@@ -930,11 +925,11 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
       }
       case 'ping': result = {}; break;
       case 'tools/list':
-        shared?.refresh();
+        shared.refresh();
         result = { tools: currentList() };
         break;
       case 'tools/call': {
-        shared?.refresh();
+        shared.refresh();
         const args = params.arguments === undefined ? {} : params.arguments;
         if ((lazy.size || eager.size) && params.name === 'dsh_discover_tools' && isObject(args)) {
           const discoverable = lazy.size
@@ -946,7 +941,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
         const target = params.name === 'dsh_call_tool' && isObject(args) ? args.name : params.name;
         result = await call(params, res);
         // The body (or attachment projection) may settle after withdrawal, including by throwing.
-        shared?.refresh();
+        shared.refresh();
         if (shared && typeof target === 'string' && initiallyGranted.has(target) && !(askActive && target === 'ask_coordinator') && !hasTool(target))
           result = textResult('DSH tool authorization withdrawn', true);
         break;
@@ -964,14 +959,14 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
-  }).catch(error => { shared?.dispose(); throw error; });
+  }).catch(error => { shared.dispose(); throw error; });
   const address = server.address();
   if (!address || typeof address === 'string') {
-    shared?.dispose();
+    shared.dispose();
     server.close();
     throw new Error('Missing bridge TCP address');
   }
-  shared?.refresh();
+  shared.refresh();
   const url = `http://127.0.0.1:${address.port}/mcp`;
   const environment = () => ({ DSH_OCTOPUS_MCP_URL: url, DSH_OCTOPUS_MCP_TOKEN: bearer.toString().slice(7) });
   let closing: Promise<void> | undefined;
@@ -983,21 +978,23 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
 
   const revoke = () => {
     if (lifetime.signal.aborted) return;
-    shared?.dispose();
+    shared.dispose();
     lifetime.abort();
     bearer.fill(0);
     for (const controller of active.values()) controller.abort();
   };
 
   return {
-    ...(shared && { revoke }),
+    revoke,
     ...(usage && { startUsage: usage.start }),
     pendingQuestion: () => recordedQuestion,
     serverName,
     url,
     toolNames: currentList().map(tool => tool.name),
     lazyToolNames: [...lazy.keys()],
-    skillReadRoots: hasTool('skill') ? skillInfo.readRoots : [],
+    get skillReadRoots() { return hasTool('skill') ? skillInfo.readRoots : []; },
+    ...(skillGrant && skillInfo.readRoots.length && hasTool('skill') ? { skillGrant } : {}),
+    checkGrants: shared.beforeLaunch,
     hostToolNames,
     hostToolsCount: hostToolNames.length,
     listedToolsCount: currentList().length,

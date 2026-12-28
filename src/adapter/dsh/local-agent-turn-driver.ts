@@ -11,7 +11,7 @@ import type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
 export { resultPage };
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'octopus-local-result': {
       kind: 'octopus-local-result'; form: 'notice'; summary: string; runId: string; turn: number;

@@ -8,7 +8,7 @@ import { effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, 
   localTurnWriteBoundary, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
 import { localModelOptions } from './route-models.ts';
 import {
-  isLocalAgentRunInWorkingSet,
+  visibleInSession, isLocalAgentRunInWorkingSet,
   isLocalAgentRunLive,
   type LocalAgentPreviewSelection,
   type LocalAgentPreviewRequest,
@@ -35,7 +35,7 @@ import type { Translate } from './settings-copy.ts';
 import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
 import type { OctopusTab } from './octopus-navigation.ts';
 import { workbenchStyles } from './octopus-styles.ts';
-import { formatCompactRelativeTime, groupWorkbenchRuns, type WorkbenchSessionGroup, type WorkbenchSessions } from './workbench-grouping.ts';
+import { formatCompactRelativeTime, groupWorkbenchRuns, workbenchGroupKey, type WorkbenchSessionGroup, type WorkbenchSessions } from './workbench-grouping.ts';
 import {
   clampRailWidth,
   RAIL_DEFAULT_WIDTH,
@@ -705,7 +705,8 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
   );
   const currentSessions = Object.entries(sessionsById ?? {}).filter(([, session]) => (session.retainedBy?.mainView ?? 0) > 0);
   const currentSession = currentSessions.length === 1 ? currentSessions[0]![0] : undefined;
-  const fallback = (currentSession ? filteredRuns.find(run => run.sessionId === currentSession) : undefined) ?? filteredRuns[0];
+  const fallback = (currentSession ? filteredRuns.find(run => visibleInSession(run, currentSession)) : undefined)
+    ?? filteredRuns.find(run => !run.sessionId || visibleInSession(run, run.sessionId));
   // An automatically opened direct task is already marked read. Keep its
   // detail mounted when it finishes, without changing the next task's owner.
   const [directDetail, setDirectDetail] = React.useState<string>();
@@ -729,7 +730,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     located.current = navigation;
     if (!filteredRuns.includes(run)) setFilter(scopes.current.includes(run) ? 'current' : 'all');
     if (query && !groups.some(group => group.runs.includes(run))) setQuery('');
-    const key = run.sessionId || '__direct__';
+    const key = workbenchGroupKey(run);
     if (collapsed[key]) setCollapsed(prev => ({ ...prev, [key]: false }));
   }, [navigation, activeTab, selectedRunId, scopes, filteredRuns, query, groups, collapsed]);
   const changeFilter = (next: TaskFilter) => {

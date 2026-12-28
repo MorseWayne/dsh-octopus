@@ -1,4 +1,4 @@
-import { fixtureAgyAdapter } from './helpers.ts';
+import { NativeHarness, fixtureAgyAdapter } from './helpers.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -84,7 +84,6 @@ function makeRichFakeContext(rootAgent: { id: string; session: { header: { cwd?:
     }),
   ];
 
-  const executedLogs: Array<{ name: string; args: unknown; hasLog: boolean }> = [];
   const ctx = {
     agents: {
       get: (id: unknown) => (String(id) === rootAgent.id ? rootAgent : undefined),
@@ -109,22 +108,6 @@ function makeRichFakeContext(rootAgent: { id: string; session: { header: { cwd?:
       },
       getRegistration: (name: string) => hostTools.find(t => t.name === name),
       getAll: () => hostTools,
-      execute: async (batch: { calls: ReadonlyArray<{ id: unknown; name: string; arguments: string }>; log?: unknown }) => {
-        const results = [];
-        for (const call of batch.calls) {
-          const parsedArgs = JSON.parse(call.arguments) as Record<string, unknown>;
-          executedLogs.push({ name: call.name, args: parsedArgs, hasLog: batch.log !== undefined });
-          const found = hostTools.find(t => t.name === call.name);
-          if (!found) {
-            results.push({ callId: call.id, result: { content: [{ type: 'text', text: 'not found' }], isError: true } });
-            continue;
-          }
-          const rawOut = await (found.execute as (a: unknown, e: unknown) => Promise<unknown>)(parsedArgs, {});
-          const textVal = typeof rawOut === 'string' ? rawOut : JSON.stringify(rawOut);
-          results.push({ callId: call.id, result: { content: [{ type: 'text', text: textVal }], isError: false } });
-        }
-        return { results, additionalContexts: [], concluded: false };
-      },
     },
   };
 
@@ -136,7 +119,7 @@ function makeRichFakeContext(rootAgent: { id: string; session: { header: { cwd?:
     throw new Error(`Tool ${name} not registered`);
   };
 
-  return { ctx: ctx as never, executedLogs, getRegisteredTool };
+  return { ctx: ctx as never, getRegisteredTool };
 }
 
 describe('structured protocol integration: capability bridge, Fast mode, live steer & preflight', () => {
@@ -257,7 +240,7 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     }
   });
 
-  test('end-to-end Codex app-server turn wires Fast mode (priority), live in-place steer, and DSH MCP capability bridge', posix, async () => {
+  test('end-to-end Codex app-server turn wires Fast mode (priority), live in-place steer, and DSH MCP capability bridge', posix, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'dtr-e2e-codex-'));
     try {
       const fakeCodex = join(dir, 'fake-codex');
@@ -332,8 +315,20 @@ createInterface({ input: process.stdin }).on('line', async line => {
         { mode: 0o755 },
       );
 
-      const rootAgent = { id: 'sess-e2e-codex', status: 'idle', followup: () => {}, inject: () => {}, session: { header: { cwd: dir } } };
-      const { ctx, executedLogs, getRegisteredTool } = makeRichFakeContext(rootAgent);
+      const host = await NativeHarness.create({}, { mountRouter: false });
+      t.after(() => host.close());
+      const { ctx } = host;
+      const rootAgent = await host.lead('sess-e2e-codex');
+      const queries: string[] = [];
+      ctx.tools.register(defineTool({
+        name: 'mnemon_recall', description: 'Read-only memory',
+        parameters: { query: { type: 'string', required: true } },
+        output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+        execute: async args => {
+          queries.push(String(args.query));
+          return 'recalled:' + args.query;
+        },
+      }));
       const routing = createDefaultRoutingConfig();
       routing.localAgents = {
         ...createDefaultLocalAgentsConfig(),
@@ -365,10 +360,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
       });
       const tracker = new LocalAgentRunTracker();
       const localTools = new LocalAgentTools(ctx, { config: () => routing, root: () => true }, { discovery, tracker });
+      t.after(() => localTools.dispose());
       localTools.install();
-      localTools.refresh(rootAgent as never);
-
-      const delegate = getRegisteredTool(LOCAL_AGENT_DELEGATE_TOOL);
+      localTools.refresh(rootAgent);
+      const delegate = ctx.tools.get(LOCAL_AGENT_DELEGATE_TOOL, rootAgent)!;
       const bg = await delegate.execute(
         {
           category: 'scout',
@@ -423,9 +418,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
       assert.equal(parsedReport.hasDevInstructions, true);
       assert.deepEqual(parsedReport.steeredTexts, ['Focus on memory bridge']);
       assert.equal(parsedReport.bridgeOut, 'recalled:architecture');
-      assert.equal(executedLogs.length, 1);
-      assert.equal(executedLogs[0]?.name, 'mnemon_recall');
-      assert.equal(executedLogs[0]?.hasLog, false, 'Bridge execution must omit parent session step log');
+      assert.deepEqual(queries, ['architecture']);
+      assert.ok(!(await rootAgent.session.readEvents()).some(event =>
+        event.type === 'tool/call' && event.data.name === 'mnemon_recall'), 'Worker calls must not enter the parent log');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -1012,11 +1012,15 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       const inspectRunId = parseInspectRunId(args.inspect_run_id);
 
       const runInBackground = args.run_in_background ?? true;
-      const originatingStep = exec.toolStep && exec.toolStep.agent === caller && typeof exec.token === 'symbol' &&
-        exec.definition && exec.definition === host.registry.get(LOCAL_AGENT_DELEGATE_TOOL, caller) &&
-        exec.toolStep.declares(exec.definition) ? exec.toolStep : undefined;
-      if (coordinator && exec.toolStep && !originatingStep)
-        throw new PreparationRefused('Delegation no longer belongs to the declaring coordinator step.');
+      const originatingStep = exec.toolStep;
+      if (originatingStep) {
+        const root = host.coverage?.auditedRoot?.(caller);
+        const definition = host.registry.get(LOCAL_AGENT_DELEGATE_TOOL, caller);
+        if (originatingStep.agent !== caller || typeof exec.token !== 'symbol' || !definition || exec.definition !== definition ||
+          !(originatingStep.declares(definition) || (root?.kind === 'ptc' && root.root.declaredBy(originatingStep)
+            && root.root.bindings(caller, originatingStep).includes(definition))))
+          throw new PreparationRefused('Delegation no longer belongs to the declaring step.');
+      }
       const rawReadPaths = args.read_paths;
       const rawImagePaths = args.image_paths;
       const boundAgent = requestedAgent ?? (resumeRunId && host.tracker.get(resumeRunId, false)?.agent);

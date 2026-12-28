@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { isLocalAgentRunLive, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
+import { visibleInSession, isLocalAgentRunLive, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 
 const SEEN_STORAGE_KEY = 'dtr:local-agent-seen:v1';
 const SOUND_STORAGE_KEY = 'dtr:local-agent-sound:v1';
@@ -110,6 +110,10 @@ export class LocalAgentUnreadTracker {
 
     for (const run of runs) {
       if (sessionId && run.sessionId !== sessionId) continue;
+      if (run.sessionId && !visibleInSession(run, run.sessionId)) {
+        this.seenLive.delete(run.runId);
+        continue;
+      }
       presentIds.add(run.runId);
       if (isLocalAgentRunLive(run.phase)) {
         this.seenLive.add(run.runId);
