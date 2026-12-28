@@ -380,6 +380,23 @@ const CLASSIFICATION_ORDER: Readonly<Record<WorktreeStorageClassification, numbe
 
 // Bound subprocess fan-out and keep directory order deterministic. Drain all
 // workers before releasing any caller's storage locks, including on failure.
+// Session rows need byte counts only. Never inspect unregistered paths or mint cleanup tokens.
+export async function sessionWorktreeSizes(base: string, rows: readonly {
+  runId: string; worktreePath?: string; worktreeStatus?: string;
+}[]) {
+  const paths = new Map<string, string>();
+  for (const row of rows) {
+    const path = row.worktreePath;
+    if (!path || row.worktreeStatus === 'handed_off' || dirname(path) !== base || resolve(path) !== path) continue;
+    paths.set(path, row.runId);
+  }
+  const items = await mapStorage([...paths], async ([path, runId]) => {
+    if (!(await lstat(path).catch(() => undefined))?.isDirectory()) return;
+    return { runId, sizeBytes: await computeDirectorySizeBytesAsync(path) };
+  });
+  return { items: items.filter(item => item !== undefined), scannedAt: Date.now() };
+}
+
 async function mapStorage<T, R>(values: T[], visit: (value: T) => Promise<R>): Promise<R[]> {
   const result = new Array<R>(values.length);
   let next = 0;
@@ -479,7 +496,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
     } catch { /* unreadable baseDir */ }
     const repos: OrphanRepositories = new Map();
     const dirs = entries.filter(entry => !entry.isSymbolicLink() && entry.isDirectory() && !entry.name.startsWith('.manual-cleanup-'));
-    const rows = await mapStorage(dirs, async (entry): Promise<WorktreeStorageItem> => {
+    const rows = await mapStorage(dirs, async (entry): Promise<WorktreeStorageItem | undefined> => {
       const dirName = entry.name;
       const dirPath = join(baseDir, dirName);
       const resolvedPath = resolve(dirPath);
@@ -491,6 +508,8 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
       const dirMtime = dirStat ? Math.round(dirStat.mtimeMs) : scannedAt;
 
       const run = byPath.get(resolvedPath);
+      if (options.orphanCutoff !== undefined && (run || !dirStat || dirMtime > options.orphanCutoff ||
+          options.incomplete || options.retained?.has(dirPath))) return;
       if (run?.worktree) {
         const wt = run.worktree;
         const baseItem = {
@@ -558,11 +577,12 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
         };
       }
     });
-    items.push(...rows);
+    items.push(...rows.filter(row => row !== undefined));
   }
 
   // Surface settled active runs whose directory is already missing from disk so callers can reconcile/clean them.
   for (const run of options.runs) {
+    if (options.orphanCutoff !== undefined) break;
     const wt = run.worktree;
     if (!wt || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) continue;
     const resolvedPath = resolve(wt.path);
@@ -599,7 +619,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
     if (item.runId && options.cold?.has(item.runId)) item.cold = true;
     if (options.incomplete) item.protectedReason = 'history_unavailable';
     else if (!item.runId && options.retained?.has(item.path)) item.protectedReason = 'retained_by_user';
-    if (item.protectedReason) item.safeToAutoClean = false;
+    if (item.protectedReason || options.summaryOnly) item.safeToAutoClean = false;
   }
   await mapStorage(items.filter(item => item.safeToAutoClean), async item => {
     try {
@@ -624,7 +644,8 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
   });
   await mapStorage(items, async item => {
     if (item.classification === 'missing') return;
-    const eligible = !item.protectedReason && (!item.runId || !unverified.has(item.runId)) && currentStorageOwner(item, options.runs);
+    if (options.orphanCutoff !== undefined && !item.safeToAutoClean) return;
+    const eligible = !options.summaryOnly && !item.protectedReason && (!item.runId || !unverified.has(item.runId)) && currentStorageOwner(item, options.runs);
     const index = eligible ? await storageIndex(item).catch(() => undefined) : undefined;
     const { sizeBytes, digest } = await storageInventory(item.path, index);
     item.sizeBytes = sizeBytes;

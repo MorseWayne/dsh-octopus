@@ -215,9 +215,12 @@ for (const [name, options] of Object.entries({
 
 for (const mode of ['archived','missing','busy']) test('resume recovery: ' + mode, async t => {
   const f = await fixture(t, mode);
-  const run = f.run({ resumeThreadId:'old', developerInstructions:'rules', policyUpdateNotice:'policy', fallbackHistoryPrompt:'history plus hello' });
+  const fallback = t.mock.fn(async () => 'history plus hello');
+  const run = f.run({ resumeThreadId:'old', developerInstructions:'rules', policyUpdateNotice:'policy',
+    fallbackHistoryPrompt:'base only', resolveFallbackHistory: fallback });
   if (mode === 'busy') await assert.rejects(run,/active writer/);
   else assert.equal((await run).continuationMode, mode === 'missing' ? 'restarted_with_history' : 'resumed');
+  assert.equal(fallback.mock.callCount(), mode === 'missing' ? 1 : 0);
   const calls = (await f.frames()).slice(3);
   assert.deepEqual(calls.map(c => c.method), mode === 'busy' ? ['thread/resume']
     : mode === 'missing' ? ['thread/resume','thread/start','turn/start'] : ['thread/resume','thread/unarchive','thread/resume','turn/start']);

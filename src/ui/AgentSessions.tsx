@@ -22,7 +22,7 @@ type Props = {
   t: Translate; runs: readonly LocalAgentRunSnapshot[]; refresh: () => void;
   localAgentsConfig?: LocalAgentsConfig | undefined;
   sessionsById?: WorkbenchSessions | undefined;
-  storageView?: Pick<ReturnType<typeof createWorktreeStorageView>, 'cached' | 'load'> | undefined;
+  storageView?: Pick<ReturnType<typeof createWorktreeStorageView>, 'cached' | 'sizes'> | undefined;
 };
 type Dialog = { kind: 'actions' | 'rename' | 'nativeArchive'; row: SessionRow }
   | { kind: 'forget' | 'batchForget'; items: SessionRow[]; label?: string };
@@ -78,7 +78,7 @@ function receipt(t: Translate, batch: SessionBatchResult) {
 
 function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: Dialog) {
   const [rows, setRows] = React.useState(() => runs.map(sessionSummary));
-  const [storage, setStorage] = React.useState(() => storageView?.cached());
+  const [storage, setStorage] = React.useState<{ items: { runId?: string; sizeBytes: number }[] } | undefined>(() => storageView?.cached());
   const [revision, reload] = React.useState(0);
   const [dialog, setDialog] = React.useState<Dialog | undefined>(initialDialog);
   const [pendingNative, setPendingNative] = React.useState<NativePending[]>([]);
@@ -89,8 +89,8 @@ function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: D
   React.useEffect(() => {
     if (!storageView) return;
     let active = true;
-    void storageView.load().then(result => {
-      if (active) setStorage(result.ok ? result.snapshot : undefined);
+    void storageView.sizes().then(result => {
+      if (active) setStorage(result);
     });
     return () => { active = false; };
   }, [storageView, revision]);

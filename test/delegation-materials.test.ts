@@ -243,8 +243,7 @@ test('t1 evidence survives actual 32-turn eviction without copying private or li
     evidence: { approvalPolicy: 'auto', writeBoundary: 'read-only', changedFiles: [], changedFilesTruncated: true } });
   const snapshot = { sessionId: 'A', runId, category: 'deep', description: 'task ' + secret,
     worktree: { branch: 'live-branch', status: 'active' }, evidence: { changedFiles: ['later.ts'] } };
-  const source = { getForSession: () => ({ snapshot, archived: true }), listWorkingSet: () => [],
-    turnResultForSession: () => ({ result: history.get(1) }) };
+  const source = { sessionResults: () => ({ snapshot, archived: true, read: () => history.get(1) }), listWorkingSet: () => [] };
   const bound = bindTurnDelegatedContext('A', source as never, store, { contextFromRuns: [{ runId, turn: 1 }] });
   const pinned = pinTurnMaterials('A', bound)!;
   const serialized = JSON.stringify(pinned);

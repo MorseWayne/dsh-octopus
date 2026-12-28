@@ -105,6 +105,7 @@ export interface AnalyticsAgySummary {
 }
 
 export interface AnalyticsWorkspaceHealth {
+  scannedAt?: number;
   worktreesAvailable: boolean;
   worktreeCount: number;
   worktreeBytes: number;

@@ -25,6 +25,7 @@ import { mapQuotaGroupsToFamilies, requireFileCredentialMode } from './account-q
 import { selectOption, values } from './model-catalog.ts'
 import { cancelled, type FilePolicy, type SessionPolicy } from './permission-manager.ts'
 import {
+  estimatedAgyBudget,
   canFallbackFromResumeToLoad,
   canReplaceUnrestorableSession,
   findCurrentOption,
@@ -57,7 +58,7 @@ export interface DelegatedRunnerHost {
       additionalReadRoots?: readonly string[] | undefined
       hostFullAccess?: boolean | undefined
     },
-  ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void> }>
+  ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void>; compactOverride?: boolean }>
   selectAdvertisedModel(
     client: AcpClient,
     setup: SessionNewResult,
@@ -225,8 +226,10 @@ export async function runAgyDelegatedPrompt(
       } catch (err) {
         if (options.requireOriginalThread || !options.fallbackPrompt || !canReplaceUnrestorableSession(err)) throw err
         validate()
+        restartPrompt = await options.resolveFallbackPrompt?.() ?? options.fallbackPrompt
+        signal.throwIfAborted()
+        validate()
         setup = await client.sessionNew(params)
-        restartPrompt = options.fallbackPrompt
       }
     } else setup = await client.sessionNew(params)
     if (typeof setup.sessionId !== 'string' || !/^[\w-]{1,160}$/.test(setup.sessionId)) throw new Error('Invalid ACP session identity')
@@ -295,7 +298,11 @@ export async function runAgyDelegatedPrompt(
         if (stage === 'prompt execution' && (update.sessionUpdate === 'agent_message_chunk' ||
             update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'tool_call' ||
             update.sessionUpdate === 'tool_call_update')) options.onPhase?.('activity')
-        options.onUpdate?.(update)
+        const budget = update.sessionUpdate === 'usage_update'
+          ? estimatedAgyBudget(actualModel, update.size, launched.compactOverride) : undefined
+        if (budget && options.onUsage && update.sessionUpdate === 'usage_update' && typeof update.used === 'number') {
+          options.onUsage({ contextTokens: update.used, contextWindow: 1_048_576, estimatedBudget: budget })
+        } else options.onUpdate?.(update)
       }
     })
     stage = 'prompt execution'

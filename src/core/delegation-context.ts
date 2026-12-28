@@ -22,7 +22,8 @@ export const MAX_BRIEF_TITLE_CHARS = 120;
 
 /** Inline prompt budgets for `[Delegated Context]` (full originals remain readable via mounted files). */
 export const MAX_SINGLE_RUN_CONTEXT_BYTES = 10_240;
-export const MAX_SINGLE_BRIEF_INLINE_BYTES = 12_288;
+const MOUNTED_RUN_PREVIEW_BYTES = 1_536;
+const MOUNTED_BRIEF_PREVIEW_BYTES = 3_072;
 export const MAX_TOTAL_DELEGATED_CONTEXT_BYTES = 20_480;
 export const MAX_DIRECTORY_BRIEFS = 8;
 export const MAX_DIRECTORY_RUNS = 8;
@@ -422,13 +423,16 @@ function formatSizeLabel(bytes: number): string {
   return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
 }
 
-function formatTaskReportLines(report: LocalTaskReport): string[] {
+function formatTaskReportLines(report: LocalTaskReport, prioritizeGaps = false): string[] {
   const lines = [`- Reported outcome: ${report.outcome}`];
   if (report.tests) {
     const { passed, failed, skipped } = report.tests;
     lines.push(`- Reported tests: ${passed} passed, ${failed} failed, ${skipped} skipped`);
   }
   if (report.summary?.trim()) lines.push(`- Summary: ${redactDelegatedText(report.summary.trim())}`);
+  if (prioritizeGaps && report.gaps?.length) {
+    lines.push('- Gaps / unverified:', ...report.gaps.map(gap => '  - ' + redactDelegatedText(gap)));
+  }
   if (report.evidence?.length) {
     lines.push('- Evidence:');
     for (const item of report.evidence) {
@@ -438,7 +442,7 @@ function formatTaskReportLines(report: LocalTaskReport): string[] {
   if (report.changedFiles?.length) {
     lines.push(`- Reported changed files: ${report.changedFiles.map(redactDelegatedText).join(', ')}`);
   }
-  if (report.gaps?.length) {
+  if (!prioritizeGaps && report.gaps?.length) {
     lines.push('- Gaps / unverified:');
     for (const gap of report.gaps) {
       lines.push(`  - ${redactDelegatedText(gap)}`);
@@ -455,11 +459,14 @@ function formatChangedFiles(files: readonly string[] | undefined, truncated = fa
 
 /** Both the standalone file and the inline fallback carry the same completed-turn evidence. */
 function formatRunEvidence(run: ResolvedRunContext, standalone: boolean): string {
-  const lines = [formatChangedFiles(run.changedFiles, run.changedFilesTruncated)];
+  const mounted = !standalone && !!run.mountedPath;
+  const files = formatChangedFiles(run.changedFiles, run.changedFilesTruncated);
+  const lines = mounted ? [] : [files];
   if (run.taskReport) {
     if (standalone) lines.push('', '## Task Report');
-    lines.push(...formatTaskReportLines(run.taskReport));
+    lines.push(...formatTaskReportLines(run.taskReport, mounted));
   }
+  if (mounted) lines.push(files);
   const body = redactDelegatedText(run.response).trim();
   if (body) {
     if (standalone) lines.push('', '## Response');
@@ -604,7 +611,7 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
   for (const [i, brief] of briefs.entries()) {
     const path = brief.mountedPath;
     chunks.push(`${i ? '\n\n' : '\n'}#### Brief \`${brief.name}\` (v${brief.version})${path ? ` — full file: \`${path}\`` : ''}`);
-    addAttachment(redactDelegatedText(brief.content), MAX_SINGLE_BRIEF_INLINE_BYTES, path);
+    addAttachment(redactDelegatedText(brief.content), MOUNTED_BRIEF_PREVIEW_BYTES, path);
   }
   if (runs.length) chunks.push('\n\n### Upstream Run Evidence');
   for (const [i, run] of runs.entries()) {
@@ -620,7 +627,7 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
       chunks.push(`\n> Upstream worktree branch: \`${run.worktreeBranch}\`.`);
     }
     if (run.mountedPath) chunks.push(`\nFull report file: \`${run.mountedPath}\``);
-    addAttachment(formatRunEvidence(run, false), MAX_SINGLE_RUN_CONTEXT_BYTES, run.mountedPath);
+    addAttachment(formatRunEvidence(run, false), MOUNTED_RUN_PREVIEW_BYTES, run.mountedPath);
   }
 
   const requiredBytes = Buffer.byteLength(chunks.join(''));
@@ -628,6 +635,15 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
   const label = hasUnmounted ? '[Delegated Context] including full inline copies of unmounted attachments' : '[Delegated Context]';
   checkBudget(label, requiredBytes, MAX_TOTAL_DELEGATED_CONTEXT_BYTES);
   let remaining = MAX_TOTAL_DELEGATED_CONTEXT_BYTES - requiredBytes;
+  // Keep the real requests and their source labels ahead of optional previews.
+  const parentSession = input.parentSession;
+  const excerpt = redactDelegatedText(parentSession?.excerpt ?? '').trim();
+  const parentHeading = '\n\n### Main Session Context (auto-shared from coordinator)';
+  const parentLine = excerpt && Buffer.byteLength(excerpt) <= MAX_PARENT_SESSION_INLINE_BYTES
+    ? parentHeading + '\n' + excerpt : '';
+  const reserve = Buffer.byteLength(parentLine);
+  const reserved = reserve <= remaining ? reserve : 0;
+  remaining -= reserved;
   // Fill small previews first and share the rest evenly. For competing large
   // previews, use whole KiB shares so residual space can carry discovery entries.
   previews.sort((a, b) => a.bytes - b.bytes);
@@ -649,18 +665,16 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
     return true;
   }
 
-  const parentSession = input.parentSession;
-  let hasParentSession = false;
+  if (reserved) chunks.push(parentLine);
+  let hasParentSession = !!reserved;
   let parentSessionMounted = false;
   function addParentLine(line: string): boolean {
-    const heading = hasParentSession ? '' : '\n\n### Main Session Context (auto-shared from coordinator)';
+    const heading = hasParentSession ? '' : parentHeading;
     if (!appendOptional(`${heading}\n${line}`)) return false;
     hasParentSession = true;
     return true;
   }
   if (parentSession) {
-    const excerpt = redactDelegatedText(parentSession.excerpt).trim();
-    if (excerpt && Buffer.byteLength(excerpt) <= MAX_PARENT_SESSION_INLINE_BYTES) addParentLine(excerpt);
     if (parentSession.mountedPath) {
       parentSessionMounted = addParentLine(`- Main session projection (from ${parentSession.turnCount} message${parentSession.turnCount === 1 ? '' : 's'}, may be truncated): \`${parentSession.mountedPath}\``);
     }

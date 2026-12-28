@@ -10,6 +10,7 @@ const text = () => Schema.string().pattern(/\S/);
 export const Config = Schema.object({
   routing: Schema.any().volatile(), stateDir: text(), agyAcp: Schema.dict(Schema.any()),
   localAgentExecution: Schema.object({
+    maxConcurrentTotal: Schema.natural().default(0),
     maxConcurrentPerSession: Schema.natural().min(1).default(DEFAULT_LOCAL_EXECUTION.maxConcurrentPerSession),
     wakeOnResult: Schema.boolean().default(DEFAULT_LOCAL_EXECUTION.wakeOnResult),
   }),

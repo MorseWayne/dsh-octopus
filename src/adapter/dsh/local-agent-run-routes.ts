@@ -43,7 +43,7 @@ import type { ContextRunRef } from '../../core/delegation-context.ts';
 import type { LocalAgentRunTracker, LocalAgentTrackerChange } from './local-agent-tracker.ts';
 
 type RunRouteTracker = Pick<LocalAgentRunTracker, 'get' | 'list' | 'subscribe' | 'cancel' | 'readImage' | 'flushToDisk'>
-  & Partial<Pick<LocalAgentRunTracker, 'turnTelemetry' | 'turnResult'>>;
+  & Partial<Pick<LocalAgentRunTracker, 'turnTelemetry' | 'turnOutput'>>;
 
 const SSE_HEARTBEAT_MS = 20_000;
 const noStore = { 'cache-control': 'no-store' };
@@ -128,6 +128,7 @@ interface SseClient {
   runId?: string | undefined;
   sessionId?: string | undefined;
   deltaMode: boolean;
+  omitEvents: boolean;
   detailCursor?: DetailDeltaCursor | undefined;
   defer: (change: LocalAgentTrackerChange) => boolean;
   sendBytes: (frame: Uint8Array) => void;
@@ -170,7 +171,8 @@ class TrackerSseHub {
     let detailSnapshot: LocalAgentRunSnapshot | undefined | null = null;
     let detailFullFrame: Uint8Array | undefined;
     let detailNotFoundFrame: Uint8Array | undefined;
-    let listDeltaFrame: Uint8Array | undefined;
+    const listDeltas = new Map<boolean, Uint8Array>();
+    let deletion: Uint8Array | undefined;
     const listSnapshotFrames = new Map<string, Uint8Array>();
 
     const getDetailSnapshot = () => {
@@ -203,28 +205,30 @@ class TrackerSseHub {
           !change.batch?.some(item => item.sessionId === client.sessionId)) continue;
       if (!only && client.defer(change)) continue;
       if (client.deltaMode && !change.batch) {
-        if (client.sessionId && change.type !== 'delete' && !visibleInSession(this.tracker.get(change.runId, false), client.sessionId)) {
+        if (client.sessionId && change.type !== 'delete' && !visibleInSession(this.tracker.get(change.runId, false, true), client.sessionId)) {
           client.sendBytes(encodeSseFrame('delete', { runId: change.runId }));
           continue;
         }
         if (change.type === 'delete') {
-          listDeltaFrame ??= encodeSseFrame('delete', { runId: change.runId });
-          client.sendBytes(listDeltaFrame);
+          deletion ??= encodeSseFrame('delete', { runId: change.runId });
+          client.sendBytes(deletion);
         } else {
+          let listDeltaFrame = listDeltas.get(client.omitEvents);
           if (!listDeltaFrame) {
-            const run = this.tracker.get(change.runId, false);
+            const run = this.tracker.get(change.runId, false, client.omitEvents);
             if (!run) continue;
             listDeltaFrame = encodeSseFrame('upsert', { run });
+            listDeltas.set(client.omitEvents, listDeltaFrame);
           }
           client.sendBytes(listDeltaFrame);
         }
         continue;
       }
 
-      const key = client.sessionId ?? '';
+      const key = Number(client.omitEvents) + (client.sessionId ?? '');
       let frame = listSnapshotFrames.get(key);
       if (!frame) {
-        frame = encodeSseFrame('snapshot', { runs: this.tracker.list(client.sessionId) });
+        frame = encodeSseFrame('snapshot', { runs: this.tracker.list(client.sessionId, client.omitEvents) });
         listSnapshotFrames.set(key, frame);
       }
       client.sendBytes(frame);
@@ -299,7 +303,8 @@ export interface LocalAgentRouteActions {
   diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
   manualMerge?: (input: ManualMergeRequest, signal?: AbortSignal) => Promise<ManualMergeResult>;
   discard?: (runId: string, turn?: number, token?: string, signal?: AbortSignal) => Promise<{ ok: true; pin?: DiscardPin; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
-  worktrees?: () => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
+  worktreeSizes?: () => Promise<{ items: { runId: string; sizeBytes: number }[]; scannedAt: number }>;
+  worktrees?: (scope?: 'trees') => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
   reconcileWorktrees?: (options?: { runId?: string; autoClean?: boolean }) => Promise<
     | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
     | { ok: false; status: number; error: string }
@@ -330,19 +335,17 @@ export function localAgentRunsRoute(tracker: RunRouteTracker) {
           return Response.json({ error: 'invalid_turn' }, { status: 400, headers: noStore });
         }
         if (includeResult) {
-          const result = tracker.turnResult?.(runId, turn, true);
-          if (!result) {
+          const output = tracker.turnOutput?.(runId, turn);
+          if (!output) {
             return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
           }
+          const { result, archived, telemetry } = output;
           if (result.response === undefined && result.error === undefined && Boolean(result.persistenceWarning)) {
             return Response.json(
               { error: 'not_found', persistenceWarning: result.persistenceWarning },
               { status: 404, headers: noStore },
             );
           }
-          const hot = tracker.get(runId, false);
-          const archived = hot ? Boolean(hot.sessionArchived) : true;
-          const telemetry = tracker.turnTelemetry?.(runId, turn, true);
           const totalChars = typeof result.response === 'string' ? result.response.length : 0;
           const totalBytes = typeof result.response === 'string' ? Buffer.byteLength(result.response, 'utf8') : 0;
           return Response.json({
@@ -369,7 +372,7 @@ export function localAgentRunsRoute(tracker: RunRouteTracker) {
         return Response.json({ run }, { headers: noStore });
       }
       const sessionId = params.get('sessionId')?.trim() || undefined;
-      return Response.json({ runs: tracker.list(sessionId) }, { headers: noStore });
+      return Response.json({ runs: tracker.list(sessionId, params.get('omitEvents') === '1') }, { headers: noStore });
     },
   };
 }
@@ -391,6 +394,7 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
         return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
       }
 
+      const omitEvents = params.get('omitEvents') === '1';
       const compact = params.get('delta') === '2';
       const deltaMode = compact || params.get('delta') === '1';
       let client: SseClient;
@@ -458,10 +462,10 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
             if (deltaMode) detailCursor = initDetailDeltaCursor(run, compact);
             sendBytes(encodeSseFrame('snapshot', { run, ...(compact && { seq: 0 }) }));
           } else {
-            sendBytes(encodeSseFrame('snapshot', { runs: tracker.list(sessionId) }));
+            sendBytes(encodeSseFrame('snapshot', { runs: tracker.list(sessionId, omitEvents) }));
           }
 
-          client = { runId, sessionId, deltaMode, detailCursor, defer, sendBytes };
+          client = { runId, sessionId, omitEvents, deltaMode, detailCursor, defer, sendBytes };
           unsubscribe = hub.add(client);
 
           heartbeat = setInterval(() => {
@@ -479,7 +483,7 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
           if (closed || (controller.desiredSize ?? 0) <= 0) return;
           if (resetList) {
             resetList = false;
-            client.sendBytes(encodeSseFrame('snapshot', { runs: tracker.list(sessionId) }));
+            client.sendBytes(encodeSseFrame('snapshot', { runs: tracker.list(sessionId, omitEvents) }));
             return;
           }
           const change = pending.values().next().value;
@@ -981,7 +985,9 @@ function localAgentWorktreesRoute(actions: LocalAgentRouteActions) {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
       try {
-        const result = await actions.worktrees();
+        const scope = new URL(request.url).searchParams.get('scope');
+        if (scope === 'sizes' && actions.worktreeSizes) return Response.json(await actions.worktreeSizes(), { headers: noStore });
+        const result = await actions.worktrees(scope === 'trees' ? 'trees' : undefined);
         if (!result.ok) {
           return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
         }

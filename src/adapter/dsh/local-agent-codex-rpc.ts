@@ -738,9 +738,10 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
             continue;
           }
           if (req.requireOriginalThread || !req.fallbackHistoryPrompt || !/no rollout found|(?:thread|session|rollout)\b.*(?:not found|does not exist)|unknown thread/i.test(err.message)) throw err;
+          prompt = await req.resolveFallbackHistory?.() ?? req.fallbackHistoryPrompt;
+          req.signal.throwIfAborted();
           opened = await start();
           continuationMode = 'restarted_with_history';
-          prompt = req.fallbackHistoryPrompt;
           break;
         }
       }

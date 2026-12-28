@@ -95,6 +95,7 @@ import { syncAgyHostConfig } from './host-config.ts'
 import { matchesBindingAccount } from './session-index.ts'
 import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
+import { estimatedAgyBudget } from './session-pool-helpers.ts'
 import { computeSystemPromptBlockHashes } from './prompt-hashes.ts'
 import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
@@ -783,6 +784,7 @@ export class AcpSessionPool extends EventEmitter {
       ...(s.mcpTransport ? { mcpTransport: s.mcpTransport } : {}),
       contextUsed: s.contextUsed,
       contextSize: s.contextSize,
+      estimatedBudget: estimatedAgyBudget(s.currentModel, s.contextSize, s.compactOverride),
       lastActiveAt: s.lastActiveAt,
     }))
     const liveLabels = new Map(accounts.map(a => [a.id, a.label]))
@@ -1076,7 +1078,7 @@ export class AcpSessionPool extends EventEmitter {
       additionalReadRoots?: readonly string[] | undefined
       hostFullAccess?: boolean | undefined
     },
-  ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void>; isolated?: { cwd: string; env: NodeJS.ProcessEnv } }> {
+  ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void>; compactOverride: boolean; isolated?: { cwd: string; env: NodeJS.ProcessEnv } }> {
     if (typeof account === 'string') this.assertAccountEnabled(account)
     const bin = delegation?.bin ?? (typeof account === 'string' ? this.deps.resolveBin() : account.pendingEnterpriseBin)
     if (!bin) throw new Error('agy binary not found — install Antigravity CLI first')
@@ -1200,7 +1202,8 @@ export class AcpSessionPool extends EventEmitter {
         }
       }
       signal.throwIfAborted()
-      return { client, initResult, closed: closed.promise, ...(isolated && { isolated }) }
+      return { client, initResult, closed: closed.promise,
+        compactOverride: childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE !== undefined, ...(isolated && { isolated }) }
     } catch (err) {
       client.dispose()
       if (delegation || coordinator) await closed.promise
@@ -1565,6 +1568,7 @@ export class AcpSessionPool extends EventEmitter {
         appliedCompactionId,
         contextUsed: null,
         contextSize: 0,
+        compactOverride: launched.compactOverride,
         lastActiveAt: Date.now(),
       }
       if (selectedOptions?.length) {

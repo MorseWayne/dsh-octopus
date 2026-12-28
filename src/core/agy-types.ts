@@ -300,6 +300,7 @@ export interface SessionSummary {
   mcpTransport?: 'http' | 'stdio' | 'none'
   contextUsed: number | null
   contextSize: number
+  estimatedBudget?: number | undefined
   lastActiveAt: number
 }
 

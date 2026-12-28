@@ -1,3 +1,4 @@
+import { useVisibleTime } from './features/runs/visible-time.ts';
 import * as React from 'react';
 import {
   formatRunDuration,
@@ -283,12 +284,7 @@ const LiveRunElapsed = React.memo(function LiveRunElapsed({
   durationMs?: number | undefined;
   live: boolean;
 }) {
-  const [now, setNow] = React.useState(() => Date.now());
-  React.useEffect(() => {
-    if (!live) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [live]);
+  const now = useVisibleTime(live);
   return <>{formatRunDuration(durationMs ?? Math.max(0, (finishedAt ?? now) - startedAt))}</>;
 });
 

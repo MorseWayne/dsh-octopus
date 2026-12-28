@@ -312,3 +312,21 @@ test('run totals outlive the 32-turn history window and incomplete legacy snapsh
   tracker.finish(custom, { phase: 'completed', usage: { inputTokens: 8, cachedReadTokens: 5 } });
   assert.equal(tracker.sessions().find(row => row.runId === custom)?.totalTokens, undefined);
 });
+
+test('Neon display budget is distinct from reported ACP capacity and token totals', async () => {
+  const { estimatedAgyBudget } = await import('../src/adapter/engines/agy/runtime/session-pool-helpers.ts');
+  const { formatSessionTelemetry } = await import('../src/ui/features/runs/session-format.ts');
+  const size = 1_048_576;
+  const estimatedBudget = estimatedAgyBudget('gemini-4-neon-high', size, false);
+  assert.equal(estimatedBudget, 512_000);
+  for (const override of [true, undefined]) assert.equal(estimatedAgyBudget('gemini-4-neon', size, override), undefined);
+  assert.equal(estimatedAgyBudget('gateway/gemini-4-neon', size, false), undefined);
+  assert.equal(estimatedAgyBudget('gemini-4-neon', 600000, false), undefined);
+  const live = turnTelemetry('agy', 1, { contextTokens: 488921, contextWindow: size, estimatedBudget });
+  const latest = turnTelemetry('agy', 1, { inputTokens: 100, outputTokens: 30, totalTokens: 130 }, live)!;
+  assert.equal(latest.contextWindow, size);
+  assert.equal(latest.total, 130);
+  const display = formatSessionTelemetry({ cumulative: {}, precision: 'partial', latest }, true);
+  assert.equal(display.context, '估算 95%');
+  assert.equal(turnTelemetry('agy', 1, { contextWindow: 600000 }, latest)?.estimatedBudget, undefined);
+});

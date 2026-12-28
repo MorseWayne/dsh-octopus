@@ -457,6 +457,9 @@ export function AgySessionsTab({
                     {s.contextUsed != null
                       ? `${formatCompactTokens(s.contextUsed)} / ${formatCompactTokens(s.contextSize)}`
                       : t('待上报', 'Pending')}
+                    {s.estimatedBudget && <div className="oct-ds-hint">
+                      {t('预计自动压缩阈值', 'Estimated compaction threshold')} {formatCompactTokens(s.estimatedBudget)}
+                    </div>}
                   </td>
                   <td className="oct-ds-num">{formatShortTime(s.lastActiveAt)}</td>
                   <td>

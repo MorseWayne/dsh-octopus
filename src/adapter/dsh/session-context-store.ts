@@ -15,7 +15,6 @@ import { basename, join, resolve, sep } from 'node:path';
 import {
   APPROVED_PLAN_BRIEF_NAME,
   extractFirstHeadingOrSummary,
-  formatPriorRunProjectionMarkdown,
   MAX_BRIEF_TITLE_CHARS,
   MAX_DIRECTORY_BRIEFS,
   MAX_DIRECTORY_RUNS,
@@ -34,7 +33,6 @@ import { isLocalAgentRunInWorkingSet, type LocalAgentRunSnapshot } from '../../c
 import { sha256 } from '../../core/sha256.ts';
 import type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
-const MAX_PROJECTED_RUNS_PER_SESSION = 24;
 const INDEX_VERSION = 2;
 
 interface BriefEntry extends SessionBriefMeta {
@@ -67,7 +65,7 @@ function readPrivateFile(path: string, limit: number) {
 
 export interface SessionRunSource {
   listWorkingSet(sessionId: string): LocalAgentRunSnapshot[];
-  turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined;
+  latestCompleted(runId: string, maxTurn: number): LocalAgentTurnResult | undefined;
 }
 
 function sessionHash(sessionId: string): string {
@@ -98,20 +96,6 @@ function ensurePrivateDir(dirPath: string): string {
     throw new PreparationRefused('Session context directory is invalid.');
   }
   return realpathSync.native(dirPath);
-}
-
-function latestCompletedTurnForRun(
-  run: LocalAgentRunSnapshot,
-  tracker: Pick<SessionRunSource, 'turnResult'>,
-): { turn: number; result: LocalAgentTurnResult } | undefined {
-  const maxTurn = Math.max(1, run.turns ?? 1);
-  for (let t = maxTurn; t >= 1; t--) {
-    const res = tracker.turnResult(run.runId, t);
-    if (res?.status === 'completed' && res.turn === t && res.runId === run.runId) {
-      return { turn: t, result: res };
-    }
-  }
-  return undefined;
 }
 
 const INCOMPLETE_PLAN = 'Incomplete approved plan exceeds 28 KiB. Split the plan into smaller briefs and attach them explicitly.';
@@ -206,11 +190,9 @@ export class SessionContextStore {
   private readonly rootDir: string | undefined;
   private readonly memory = new Map<string, Map<string, StoredBrief>>();
   private readonly blockedPlans = new Set<string>();
-  private readonly projectedStamps = new Map<string, Map<string, string>>();
 
   forgetSession(id: string): void {
     this.memory.delete(id);
-    this.projectedStamps.delete(id);
     for (const key of this.blockedPlans) if (JSON.parse(key)[0] === id) this.blockedPlans.delete(key);
   }
 
@@ -478,45 +460,6 @@ export class SessionContextStore {
     }
   }
 
-  /** Ensure a specific completed run turn is projected to disk and return its canonical path (if stateDir exists). */
-  ensureRunProjection(
-    sessionId: string,
-    run: LocalAgentRunSnapshot,
-    turn: number,
-    result: LocalAgentTurnResult,
-  ): { path?: string; bytes: number } {
-    if (run.sessionId !== sessionId || result.turn !== turn) {
-      throw new PreparationRefused('Run projection does not match this session and turn.');
-    }
-    const markdown = formatPriorRunProjectionMarkdown(completedRunContext(run, result));
-    const bytes = Buffer.byteLength(markdown, 'utf8');
-    const base = this.sessionRootPath(sessionId);
-    if (!base) return { bytes };
-
-    ensurePrivateDir(this.rootDir!);
-    const stamps = this.projectedStamps.get(this.namespace(sessionId)) ?? new Map<string, string>();
-    this.projectedStamps.set(this.namespace(sessionId), stamps);
-    const filename = `${run.runId}-t${turn}.md`;
-    const stamp = sha256(markdown);
-    const runsDir = ensurePrivateDir(join(ensurePrivateDir(base), 'runs'));
-    const filePath = join(runsDir, filename);
-    if (stamps.get(filename) !== stamp || !existsSync(filePath)) {
-      atomicWritePrivate(filePath, markdown);
-      stamps.set(filename, stamp);
-      // Keep the private convenience cache bounded only on writes, never on list or preflight.
-      const cached = readdirSync(runsDir).filter(name => /^lar-[a-f0-9]{12}-t\d+\.md$/.test(name));
-      if (cached.length > MAX_PROJECTED_RUNS_PER_SESSION) {
-        const oldest = cached.map(name => ({ name, time: lstatSync(join(runsDir, name)).mtimeMs }))
-          .sort((a, b) => a.time - b.time);
-        for (const { name } of oldest.filter(item => item.name !== filename).slice(0, cached.length - MAX_PROJECTED_RUNS_PER_SESSION)) {
-          rmSync(join(runsDir, name), { force: true });
-          stamps.delete(name);
-        }
-      }
-    }
-    return { path: realpathSync.native(filePath), bytes };
-  }
-
   /** Discovery metadata only. Looking up a directory never writes, grants, or prunes files. */
   buildDirectory(
     sessionId: string,
@@ -531,13 +474,13 @@ export class SessionContextStore {
         run.runId !== options?.excludeRunId && !options?.attached?.has(run.runId))
       .sort((a, b) => (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt));
     for (const run of candidates) {
-      const latest = latestCompletedTurnForRun(run, tracker);
+      const latest = tracker.latestCompleted(run.runId, run.turns ?? 1);
       if (!latest) continue;
       runs.push({
         runId: run.runId,
         turn: latest.turn,
         category: run.category,
-        title: extractFirstHeadingOrSummary(latest.result.taskReport?.summary?.trim() || run.description, 100),
+        title: extractFirstHeadingOrSummary(latest.taskReport?.summary?.trim() || run.description, 100),
         ...(run.worktree?.branch && { worktreeBranch: run.worktree.branch }),
         ...(run.worktree?.status === 'active' && { unmerged: true }),
       });

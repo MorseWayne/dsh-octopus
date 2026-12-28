@@ -245,17 +245,17 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
     if (turn !== undefined && (!Number.isSafeInteger(turn) || turn < 1)) {
       throw new PreparationRefused('Expected a positive turn number');
     }
-    const found = host.tracker.getForSession(sessionId, runId, true);
+    const found = host.tracker.sessionResults(sessionId, runId);
     if (!found) throw new PreparationRefused('Local agent run not found in this session');
     const effectiveTurn = turn ?? (found.snapshot.turns ?? 1);
-    const saved = host.tracker.turnResultForSession(sessionId, runId, effectiveTurn, true);
+    const saved = found.read(effectiveTurn);
     if (saved) {
-      const page = formatResultPage(saved.result, options.offset ?? 0, {
-        budgetBytes: saved.archived ? Math.max(1, options.budgetBytes - 16) : options.budgetBytes,
+      const page = formatResultPage(saved, options.offset ?? 0, {
+        budgetBytes: found.archived ? Math.max(1, options.budgetBytes - 16) : options.budgetBytes,
         ...(options.view ? { view: options.view } : {}),
         ...(options.limit !== undefined ? { limit: options.limit } : {}),
       });
-      return saved.archived ? { ...page, archived: true } : page;
+      return found.archived ? { ...page, archived: true } : page;
     }
     if (!found.archived && (found.snapshot.turns ?? 1) === effectiveTurn && isLocalAgentRunLive(found.snapshot.phase)) {
       return formatLiveResult(found.snapshot, runId, effectiveTurn, options.budgetBytes);

@@ -59,7 +59,7 @@ test('all sessions share one list and scoped snapshots retain identity on unrela
   t.after(() => dispose.forEach(off => off()));
   assert.equal(h.streams.length, 1);
   const list = h.streams[0]!;
-  assert.equal(list.url.search, '?delta=1');
+  assert.equal(list.url.search, '?delta=1&omitEvents=1');
   const first = makeRun({ runId: '1', sessionId: 'a' });
   const other = makeRun({ runId: '2', sessionId: 'b' });
   list.send('snapshot', { runs: [first, other] });
@@ -79,7 +79,7 @@ test('all sessions share one list and scoped snapshots retain identity on unrela
   dispose[1]!();
   assert.deepEqual(h.active(), ['list']);
   await b.refresh();
-  assert.equal(h.reads[0]!.search, '');
+  assert.equal(h.reads[0]!.search, '?omitEvents=1');
   dispose[2]!();
   assert.deepEqual(h.active(), []);
 });

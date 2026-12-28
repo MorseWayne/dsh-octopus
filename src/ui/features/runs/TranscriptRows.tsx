@@ -93,18 +93,21 @@ export const AssistantMessage = React.memo(function AssistantMessage({
   t,
   fullOutput,
   hugeExpanded,
-  onExpandHuge,
-  onRetryFullOutput,
+  expandKey, outputTurn, onExpandHuge,
+  onRetryFullOutput, onRequestOutput,
 }: {
   text: string;
   streaming: boolean;
   t: Translate;
   fullOutput?: TurnFullOutputEntry | undefined;
   hugeExpanded?: boolean | undefined;
-  onExpandHuge?: (() => void) | undefined;
-  onRetryFullOutput?: (() => void) | undefined;
+  expandKey: string;
+  outputTurn: number | undefined;
+  onExpandHuge: (key: string) => void;
+  onRetryFullOutput: (turn: number) => void;
+  onRequestOutput: (turn: number) => void;
 }) {
-  const [localExpanded, setLocalExpanded] = React.useState(false);
+
   const labels = React.useMemo(
     () => ({
       code: { copyLabel: t('localAgentsCopyMessage'), copiedLabel: t('localAgentsCopiedMessage') },
@@ -112,16 +115,32 @@ export const AssistantMessage = React.memo(function AssistantMessage({
     }),
     [t],
   );
+  const pending = React.useRef<HTMLButtonElement>(null);
+  React.useEffect(() => {
+    if (!pending.current || outputTurn === undefined || fullOutput || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        onRequestOutput(outputTurn);
+      }
+    }, { rootMargin: '200px' });
+    observer.observe(pending.current);
+    return () => observer.disconnect();
+  }, [fullOutput, outputTurn, onRequestOutput]);
   const effectiveText = fullOutput?.status === 'loaded' ? fullOutput.text : text;
-  const isExpanded = hugeExpanded ?? localExpanded;
+  const isExpanded = hugeExpanded;
   const preview = React.useMemo(() => previewHugeOutput(effectiveText), [effectiveText]);
   const renderedText = preview.isHuge && !isExpanded ? preview.displayText : effectiveText;
-  const handleExpandHuge = onExpandHuge ?? (() => setLocalExpanded(true));
+  const handleExpandHuge = () => onExpandHuge(expandKey);
 
   return (
     <div className="dtr-sv-msg">
       <MarkdownText text={renderedText} streaming={streaming} labels={labels} />
-      <MessageCopy text={effectiveText} t={t} />
+      {outputTurn !== undefined && !fullOutput
+        ? <button ref={pending} type="button" className="dtr-sv-btn" onClick={() => onRequestOutput(outputTurn)}>
+          {t('localAgentsLoadOutput')}
+        </button>
+        : <MessageCopy text={effectiveText} t={t} />}
       {fullOutput?.status === 'loading' && (
         <div className="dtr-sv-output-note" data-state="loading" role="status">
           {t('localAgentsFullOutputLoading')}
@@ -135,8 +154,8 @@ export const AssistantMessage = React.memo(function AssistantMessage({
       {fullOutput?.status === 'error' && (
         <div className="dtr-sv-output-note" data-state="error">
           <span>{t('localAgentsFullOutputError', { error: fullOutput.error })}</span>
-          {onRetryFullOutput && (
-            <button type="button" className="dtr-sv-btn" onClick={onRetryFullOutput}>
+          {outputTurn !== undefined && (
+            <button type="button" className="dtr-sv-btn" onClick={() => onRetryFullOutput(outputTurn)}>
               {t('localAgentsFullOutputRetry')}
             </button>
           )}

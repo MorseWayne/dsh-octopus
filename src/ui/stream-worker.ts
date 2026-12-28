@@ -69,6 +69,7 @@ class Feed {
     const { topic, controller: { signal } } = this;
     const url = new URL(topic.kind === 'agy' ? 'plugins/agy-acp/events' : LOCAL_AGENT_STREAM_PATH, base);
     if (topic.kind === 'detail') url.searchParams.set('runId', topic.runId);
+    if (topic.kind === 'list') url.searchParams.set('omitEvents', '1');
     if (topic.kind !== 'agy') url.searchParams.set('delta', topic.kind === 'detail' ? '2' : '1');
     // Both endpoints send comments at least every 25 seconds. A sleeping
     // laptop or a lost Wi-Fi link can leave fetch pending without an error.

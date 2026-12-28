@@ -13,6 +13,7 @@ export interface LocalAgentTurnTelemetry extends LocalAgentTokens {
   precision: 'reported' | 'partial';
   contextTokens?: number;
   contextWindow?: number;
+  estimatedBudget?: number;
   contextPrecision?: 'reported' | 'estimated';
 }
 
@@ -87,7 +88,11 @@ export function turnTelemetry(agent: string | undefined, turn: number, usage: Re
   }
   const size = window || previous?.contextWindow;
   if (size) sample.contextWindow = size;
-  return !hasCounters && previous ? { ...previous, ...sample, precision: previous.precision } : sample;
+  const next = !hasCounters && previous ? { ...previous, ...sample, precision: previous.precision } : sample;
+  const budget = window ? read('estimatedBudget') : previous?.estimatedBudget;
+  if (agent === 'agy' && budget && size && budget < size) next.estimatedBudget = budget;
+  else delete next.estimatedBudget;
+  return next;
 }
 
 /** The baseline is frozen when admitting a turn. Repeated live samples and

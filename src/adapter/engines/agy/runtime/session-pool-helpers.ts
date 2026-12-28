@@ -35,6 +35,13 @@ import type { DecidePermissionOptions, FilePolicy, SessionPolicy } from './permi
 import type { SessionIndex } from './session-index.ts'
 import type { UsageStore } from './usage-store.ts'
 
+// Estimate for the UI only. ACP reports the model window, not the CLI's
+// compaction threshold. Unknown launch environments must keep the raw value.
+export function estimatedAgyBudget(model: string, size: unknown, override: boolean | undefined) {
+  if (override === false && size === 1_048_576 && /^gemini-4-neon(?:-(?:low|medium|high|xhigh))?$/.test(model))
+    return 512_000
+}
+
 export interface DelegatedPermissions {
   approvalPolicy?: DelegatedApprovalPolicy
   bridgeServerName?: string
@@ -56,6 +63,7 @@ export interface DelegatedTurnOptions extends DelegatedPermissions {
   resumeThreadId?: string
   requireOriginalThread?: boolean
   fallbackPrompt?: string
+  resolveFallbackPrompt?: () => Promise<string>
   mcpServers?: (http: boolean) => AcpMcpServerSpec[]
   onUpdate?: (update: SessionUpdatePayload) => void
 }
@@ -106,6 +114,7 @@ export interface ManagedAcpSession {
   appliedCompactionId?: string | null | undefined
   contextUsed: number | null
   contextSize: number
+  compactOverride?: boolean
   lastActiveAt: number
 }
 

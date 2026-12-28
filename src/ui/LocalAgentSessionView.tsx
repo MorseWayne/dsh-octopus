@@ -1,3 +1,4 @@
+import { useVisibleTime } from './features/runs/visible-time.ts';
 import { WorktreeHistory } from './WorktreeMergeNotice.tsx';
 import { ManualMergeButton } from './ManualMerge.tsx';
 import { pendingPublication } from '../core/local-agent-runs.ts';
@@ -116,7 +117,7 @@ const SessionTranscriptList = React.memo(function SessionTranscriptList({
   fullOutputs,
   expandedHugeKeys,
   onExpandHuge,
-  onRetryFullOutput,
+  onRetryFullOutput, onRequestOutput,
   t,
 }: {
   groupedEntries: ReturnType<typeof groupTranscriptEntries>;
@@ -130,6 +131,7 @@ const SessionTranscriptList = React.memo(function SessionTranscriptList({
   expandedHugeKeys: Readonly<Record<string, boolean>>;
   onExpandHuge: (key: string) => void;
   onRetryFullOutput: (turn: number) => void;
+  onRequestOutput: (turn: number) => void;
   t: Translate;
 }) {
   return (
@@ -159,8 +161,8 @@ const SessionTranscriptList = React.memo(function SessionTranscriptList({
             streaming={Boolean(item.streaming && live)}
             fullOutput={fullOutput}
             hugeExpanded={Boolean(expandedHugeKeys[expandKey])}
-            onExpandHuge={() => onExpandHuge(expandKey)}
-            onRetryFullOutput={hydratedTurn !== undefined ? () => onRetryFullOutput(hydratedTurn) : undefined}
+            expandKey={expandKey} outputTurn={hydratedTurn}
+            onExpandHuge={onExpandHuge} onRetryFullOutput={onRetryFullOutput} onRequestOutput={onRequestOutput}
             t={t}
           />
         );
@@ -172,8 +174,8 @@ const SessionTranscriptList = React.memo(function SessionTranscriptList({
           streaming={false}
           fullOutput={fallbackTurn !== undefined ? fullOutputs.get(fallbackTurn) : undefined}
           hugeExpanded={Boolean(expandedHugeKeys['fallback'])}
-          onExpandHuge={() => onExpandHuge('fallback')}
-          onRetryFullOutput={fallbackTurn !== undefined ? () => onRetryFullOutput(fallbackTurn) : undefined}
+          expandKey={'fallback'} outputTurn={fallbackTurn}
+          onExpandHuge={onExpandHuge} onRetryFullOutput={onRetryFullOutput} onRequestOutput={onRequestOutput}
           t={t}
         />
       )}
@@ -192,12 +194,7 @@ const LiveDuration = React.memo(function LiveDuration({
   durationMs?: number | undefined;
   live: boolean;
 }) {
-  const [now, setNow] = React.useState(() => Date.now());
-  React.useEffect(() => {
-    if (!live) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [live]);
+  const now = useVisibleTime(live);
   const elapsedMs = durationMs ?? Math.max(0, (finishedAt ?? now) - startedAt);
   return <>{formatRunDuration(elapsedMs)}</>;
 });
@@ -437,7 +434,7 @@ export function LocalAgentSessionInner({
       : { messageTurnById: new Map<string, number>(), turnsToFetch: [] as number[] },
     [transcript, run, live, hasMessageInTranscript, fallbackResponse],
   );
-  const { entries: fullOutputs, retry: retryFullOutput } = useTurnFullOutputs(run?.runId ?? '', hydration.turnsToFetch);
+  const { entries: fullOutputs, retry: retryFullOutput, request: requestOutput } = useTurnFullOutputs(run?.runId ?? '', hydration.turnsToFetch);
   const [expandedHugeKeys, setExpandedHugeKeys] = React.useState<Record<string, boolean>>({});
   React.useEffect(() => { setExpandedHugeKeys({}); }, [runId]);
   const handleExpandHuge = React.useCallback((key: string) => {
@@ -763,7 +760,7 @@ export function LocalAgentSessionInner({
             fullOutputs={fullOutputs}
             expandedHugeKeys={expandedHugeKeys}
             onExpandHuge={handleExpandHuge}
-            onRetryFullOutput={retryFullOutput}
+            onRetryFullOutput={retryFullOutput} onRequestOutput={requestOutput}
             t={t}
           />
 

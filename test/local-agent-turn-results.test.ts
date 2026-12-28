@@ -446,3 +446,107 @@ test('migration recovers an exact committed v2 turn with a stale running index',
     assert.equal(fresh.turnResult(runId, 1)?.response, 'committed before migration');
   }
 });
+
+function longTranscript(tracker: LocalAgentRunTracker, id: string) {
+  for (let i = 0; i < 12; i++) {
+    tracker.upsertTranscript(id, { id: 'm' + i, kind: 'message', text: String(i).repeat(9000), startedAt: i, updatedAt: i });
+    if (i === 4) tracker.upsertTranscript(id, { id: 'note', kind: 'status', title: 'preserve order', at: i });
+  }
+}
+
+test('large stream checkpoints reuse the stable block, invalidate early replacements and recover interruptions', async t => {
+  const { storagePath, tracker } = fixture(t);
+  const id = tracker.start(task);
+  longTranscript(tracker, id);
+  tracker.flushToDisk();
+  const manifest = () => JSON.parse(readFileSync(storagePath, 'utf8'));
+  const block = () => join(storagePath + '.runs', manifest().runs[0].block);
+  const first = block();
+  const initial = runDetailPath(storagePath, id);
+  assert.equal(manifest().version, 4);
+  assert.ok(statSync(first).size > 65536);
+  tracker.upsertTranscript(id, { id: 'tail', kind: 'message', text: 'delta', streaming: true, startedAt: 12, updatedAt: 12 });
+  await t.waitFor(() => assert.notEqual(runDetailPath(storagePath, id), initial));
+  assert.equal(block(), first);
+  assert.equal(tracker.sessions()[0]!.runBytes, statSync(first).size + statSync(runDetailPath(storagePath, id)).size);
+  tracker.upsertTranscript(id, { id: 'm1', kind: 'message', text: 'edited', startedAt: 1, updatedAt: 15 });
+  tracker.flushToDisk();
+  assert.notEqual(block(), first);
+  assert.equal(statSync(first, { throwIfNoEntry: false }), undefined);
+  const restored = new LocalAgentRunTracker({ storagePath });
+  const run = restored.get(id)!;
+  assert.equal(run.phase, 'killed');
+  assert.ok(run.transcript!.some(row => row.kind === 'message' && row.text === 'edited'));
+  assert.ok(run.transcript!.some(row => row.id === 'tail' && !row.streaming));
+  assert.equal(run.transcript!.findIndex(row => row.id === 'note'), run.transcript!.findIndex(row => row.id === 'm4') + 1);
+});
+
+test('deferred transcript survives metadata edits, cold storage, rollback and explicit deletion', async t => {
+  const { LocalAgentRunStore } = await import('../src/adapter/dsh/local-agent-run-store.ts');
+  const { storagePath, tracker } = fixture(t);
+  const id = tracker.start({ ...task, agent: 'codex', prompt: 'run' });
+  longTranscript(tracker, id);
+  tracker.finish(id, { phase: 'completed', response: 'done', threadId: 'thread' });
+  const check = t.mock.method(LocalAgentRunStore.prototype, 'restoreTranscript');
+  const restored = new LocalAgentRunTracker({ storagePath });
+  await restored.editSession(id, 1, async () => ({ title: 'new', result: undefined }));
+  assert.equal(restored.list()[0]!.sessionTitle, 'new');
+  assert.equal(restored.turnResult(id, 1)?.response, 'done');
+  assert.equal(check.mock.callCount(), 0);
+  const before = restored.get(id)!.transcript!;
+  assert.equal(check.mock.callCount(), 1);
+  assert.equal(before.filter(row => row.kind === 'message').length, 13);
+  for (let i = 0; i < 40; i++) restored.finish(restored.start(task), { phase: 'completed' });
+  assert.equal(restored.get(id), undefined);
+  const store = new LocalAgentRunStore(storagePath);
+  store.inlineTranscriptBlocks(store.load().runs);
+  assert.equal(JSON.parse(readFileSync(storagePath, 'utf8')).version, 3);
+  const after = new LocalAgentRunTracker({ storagePath });
+  after.openSession(id);
+  assert.deepEqual(after.get(id)!.transcript, before);
+  const bytes = after.sessions().find(row => row.runId === id)!.storageBytes;
+  const { batch } = await after.batchEditSessions('batchForget', [{ runId: id, turn: 1 }]);
+  assert.equal(batch.freedBytes, bytes);
+  assert.equal(after.get(id), undefined);
+});
+
+test('unavailable display block protects its manifest references and leaves unrelated history readable', t => {
+  const { storagePath, tracker } = fixture(t);
+  const id = tracker.start(task);
+  longTranscript(tracker, id);
+  tracker.finish(id, { phase: 'completed', response: 'answer' });
+  const other = tracker.start(task);
+  tracker.finish(other, { phase: 'completed', response: 'other' });
+  const row = JSON.parse(readFileSync(storagePath, 'utf8')).runs.find(row => row.runId === id);
+  rmSync(join(storagePath + '.runs', row.block));
+  const restored = new LocalAgentRunTracker({ storagePath });
+  assert.equal(restored.worktreeInventory().incomplete, true);
+  assert.equal(restored.turnResult(other, 1)!.response, 'other');
+  restored.start(task);
+  assert.deepEqual(JSON.parse(readFileSync(storagePath, 'utf8')).runs.find(item => item.runId === id), row);
+});
+
+test('explicit archived references read a shard once, skip failed turns and never cross owners', async t => {
+  const { LocalAgentRunStore } = await import('../src/adapter/dsh/local-agent-run-store.ts');
+  const { bindTurnDelegatedContext } = await import('../src/adapter/dsh/delegation-context.ts');
+  const { SessionContextStore } = await import('../src/adapter/dsh/session-context-store.ts');
+  const { tracker } = fixture(t);
+  const id = tracker.start({ ...task, agent: 'codex', prompt: 'initial' });
+  tracker.finish(id, { phase: 'completed', response: 'one', threadId: 'thread' });
+  for (let i = 2; i <= 8; i++) {
+    assert.equal(tracker.prepareResume(id, 'next')!.turn, i);
+    tracker.finish(id, { phase: 'failed', error: 'failed' });
+  }
+  for (let i = 0; i < 40; i++) tracker.finish(tracker.start(task), { phase: 'completed' });
+  assert.equal(tracker.get(id), undefined);
+  const read = t.mock.method(LocalAgentRunStore.prototype, 'readSession');
+  const body = t.mock.method(LocalAgentTurnHistory.prototype, 'get');
+  const lookup = (owner: string, turn?: number) => bindTurnDelegatedContext(owner, tracker, new SessionContextStore(),
+    { contextFromRuns: [{ runId: id, turn }, { runId: id, turn: 1 }], includeDirectory: false });
+  assert.throws(() => lookup('someone-else'), /not found/);
+  assert.equal(read.mock.callCount(), 0);
+  assert.equal(lookup('owner').runs[0]!.response, 'one');
+  assert.equal(read.mock.callCount(), 1);
+  assert.ok(body.mock.calls.every(call => call.arguments[0] === 1));
+  assert.throws(() => lookup('owner', 7), /no completed result/);
+});

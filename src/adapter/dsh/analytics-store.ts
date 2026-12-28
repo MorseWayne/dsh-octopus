@@ -77,7 +77,7 @@ export class OctopusAnalyticsStore {
         else if (!this.records.has(item.runId)) this.upsert(analyticsRecordFromSummary(item));
       } catch { /* Ignore malformed legacy metadata without losing other history. */ }
     }
-    for (const run of tracker.list()) this.upsert(analyticsRecordFromRun(run));
+    for (const run of tracker.list(undefined, true)) this.upsert(analyticsRecordFromRun(run));
     this.schedule();
   }
 
@@ -86,7 +86,7 @@ export class OctopusAnalyticsStore {
     this.unsubscribe = tracker.subscribe(change => {
       for (const { type, runId } of change.batch ?? [change]) {
         if (type === 'delete') continue;
-        const run = tracker.get(runId, false);
+        const run = tracker.get(runId, false, true);
         if (!run) continue;
         // Hot snapshots supply streaming metrics. Only persist lifecycle transitions.
         if (isLocalAgentRunLive(run.phase) && (!run.worktree ||
@@ -99,7 +99,7 @@ export class OctopusAnalyticsStore {
 
   getMergedRecords(tracker: LocalAgentRunTracker): AnalyticsRunRecord[] {
     const merged = new Map(this.records);
-    for (const run of tracker.list()) merged.set(run.runId, analyticsRecordFromRun(run));
+    for (const run of tracker.list(undefined, true)) merged.set(run.runId, analyticsRecordFromRun(run));
     return [...merged.values()];
   }
 

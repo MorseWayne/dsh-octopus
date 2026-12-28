@@ -982,3 +982,29 @@ test('regression #6: LocalAgentResultToolView renders saved failed/killed turn e
   assert.match(killedTurnHtml, /class="dtr-tv-error"/);
   assert.match(killedTurnHtml, /Cancelled by owner/);
 });
+
+test('abortable full-output readers share pending work and only the final cancellation stops it', async () => {
+  const location = new URL('https://fixture.test/');
+  const requests: Array<{ signal: AbortSignal; resolve: (result: Response) => void }> = [];
+  const h = await loadStatefulUiBundle(
+    "export { ensureTurnFullOutput, getCachedTurnFullOutput } from './src/ui/features/runs/full-output.ts';",
+    { window: { location }, location, document: { baseURI: location.href },
+      fetch: (_url, init) => new Promise<Response>(resolve => requests.push({ signal: init.signal, resolve })) });
+  const read = (id: number, c = new AbortController()) => h.exports.ensureTurnFullOutput('id', id, { signal: c.signal });
+  const a = new AbortController(), b = new AbortController();
+  const first = read(1, a), second = read(1, b);
+  assert.equal(requests.length, 1);
+  a.abort();
+  assert.equal(await first, undefined);
+  assert.equal(requests[0]!.signal.aborted, false);
+  requests[0]!.resolve(Response.json({ runId: 'id', turn: 1, response: 'full' }));
+  assert.equal((await second).text, 'full');
+  const last = read(2, b);
+  b.abort();
+  assert.equal(await last, undefined);
+  assert.equal(requests[1]!.signal.aborted, true);
+  const huge = read(3);
+  requests[2]!.resolve(Response.json({ runId: 'id', turn: 3, response: 'x'.repeat(4_194_305) }));
+  assert.equal((await huge).status, 'loaded');
+  assert.equal(h.exports.getCachedTurnFullOutput('id', 3), undefined);
+});

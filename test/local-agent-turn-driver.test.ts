@@ -274,3 +274,25 @@ test('pre-opened resources are released before publishing ' + outcome, async () 
   assert.equal(tracker.turnResult(runId, 1)?.status, outcome === 'success' ? 'completed' : outcome === 'throw' ? 'failed' : 'killed');
   await driver.dispose();
 });
+
+test('cross-session capacity includes isolated cleanup and releases slots after work drains', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const driver = new LocalAgentTurnDriver(tracker, () => true, { maxConcurrentTotal: 1 }, assert.fail);
+  const a = { id: 'a' } as Agent, b = { id: 'b' } as Agent;
+  const task = { sessionId: 'a', category: 'scout', description: 'test', background: false, readOnly: true };
+  const runId = tracker.start(task);
+  const release = Promise.withResolvers<void>();
+  const done = driver.launch(a, runId, 1, false, async () => {
+    await release.promise;
+    return { status: 'completed', runId, turn: 1, response: 'ok', durationMs: 1 };
+  });
+  assert.throws(() => driver.checkAdmission(b), /across sessions/);
+  assert.throws(() => driver.reserveMaintenance(), /across sessions/);
+  release.resolve();
+  await done;
+  const reservation = driver.reserveMaintenance();
+  assert.throws(() => driver.checkAdmission(b), /across sessions/);
+  reservation[Symbol.dispose]();
+  driver.checkAdmission(b);
+  await driver.dispose();
+});

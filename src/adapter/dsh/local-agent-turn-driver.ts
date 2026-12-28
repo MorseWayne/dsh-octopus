@@ -21,6 +21,8 @@ declare module '@deepseek-ai/dsh-llm/types' {
 }
 
 export interface LocalExecutionPolicy {
+  /** Per router instance across owners. Zero preserves unrestricted cross-session admission. */
+  maxConcurrentTotal?: number;
   maxConcurrentPerSession?: number;
   wakeOnResult?: boolean;
   /** Max ms an explicit foreground call (`run_in_background: false`) waits before auto-detaching to background (default 90_000; 0 disables). */
@@ -71,6 +73,7 @@ type ActiveTurn = {
 export class LocalAgentTurnDriver {
   private readonly active = new Map<string, ActiveTurn>();
   private closed = false;
+  private maintenance = 0;
   private readonly tracker: LocalAgentRunTracker;
   private readonly live: (owner: Agent) => boolean;
   private readonly policy: LocalExecutionPolicy;
@@ -90,16 +93,29 @@ export class LocalAgentTurnDriver {
   checkAdmission(owner: Agent | undefined, runId?: string): void {
     if (this.closed || (owner && !this.live(owner))) throw new PreparationRefused('Local agent owner is no longer available');
     if (runId && this.active.has(runId)) throw new PreparationRefused('Local agent run is currently active');
+    const capacity = this.policy.maxConcurrentTotal;
+    if (capacity && this.active.size + this.maintenance >= capacity)
+      throw new PreparationRefused(`Local agent limit reached across sessions (${capacity}); finish or cancel an active turn first`);
     const limit = this.maxConcurrentPerSession;
-    if ([...this.active.values()].filter(t => t.owner?.id === owner?.id).length >= limit) {
-      throw new PreparationRefused(`Local agent limit reached for this session (${limit}); finish or cancel an active turn first`);
+    let running = 0;
+    for (const entry of this.active.values()) {
+      if (entry.owner?.id === owner?.id && ++running >= limit)
+        throw new PreparationRefused(`Local agent limit reached for this session (${limit}); finish or cancel an active turn first`);
     }
+  }
+
+  // Cleanup reviews have their own volatile tracker but share this router's capacity.
+  reserveMaintenance() {
+    this.checkAdmission(undefined);
+    this.maintenance++;
+    return { [Symbol.dispose]: () => { this.maintenance--; } };
   }
 
   launch(owner: Agent | undefined, runId: string, turn: number, notify: boolean,
     work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal, dispose?: () => Promise<void>, session?: AbortSignal) {
     if (!this.tracker.isLiveTurn(runId, turn) || this.active.has(runId))
       throw new PreparationRefused('Local turn is stale or already launched');
+    this.checkAdmission(owner, runId);
     const abort = new AbortController();
     const onForegroundAbort = () => abort.abort(foreground?.reason ?? new Error('Foreground caller cancelled'));
     if (foreground) {

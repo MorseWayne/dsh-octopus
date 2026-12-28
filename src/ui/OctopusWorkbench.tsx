@@ -1,3 +1,4 @@
+import { useVisibleTime } from './features/runs/visible-time.ts';
 import type { HostSearch } from './session-search.ts';
 import * as React from 'react';
 import { resolveActiveRegistry } from '../core/active-registry.ts';
@@ -602,14 +603,13 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
   const [draggingRail, setDraggingRail] = React.useState(false);
   const [fullDiffOpen, setFullDiffOpen] = React.useState(false);
   const [fullDiffFocusFile, setFullDiffFocusFile] = React.useState<string | null>(null);
-  const [now, setNow] = React.useState(() => Date.now());
+  const now = useVisibleTime(activeTab === 'tasks' && list.runs.length > 0, 'minutes');
   React.useEffect(() => {
     if (activeTab !== 'tasks') {
       setFullDiffOpen(false);
       setFullDiffFocusFile(null);
     }
   }, [activeTab]);
-  React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 60_000); return () => clearInterval(timer); }, []);
   const toggleRail = React.useCallback(() => {
     setRailCollapsed((prev) => {
       const next = !prev;
@@ -678,10 +678,10 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
   }, []);
   const locale = t('language');
   const scopes = React.useMemo(() => {
-    const all = list.runs.filter(run => !run.sessionArchived);
+    const all = activeTab === 'tasks' ? list.runs.filter(run => !run.sessionArchived) : [];
     const current = all.filter(isLocalAgentRunInWorkingSet);
     return { current, live: current.filter(r => isLocalAgentRunLive(r.phase)), changes: current.filter(isRunPendingMerge), all };
-  }, [list.runs]);
+  }, [list.runs, activeTab]);
   // A direct result has no coordinator inbox. Signal it on All without
   // bringing completed tasks back into the shared working set.
   const unreadResults = unread.unreadIds.size > 0 && scopes.all.some(run => unread.unreadIds.has(run.runId) &&

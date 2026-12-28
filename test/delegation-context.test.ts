@@ -498,7 +498,7 @@ test('end-to-end briefs, Plan auto-archive, progressive disclosure directory, co
   assert.equal(bwrapArgs.includes(sessionCtxRoot), false);
   assert.equal(bwrapArgs.includes(otherSessionRoot), false, 'sibling session context dir must never be exposed');
   assert.ok(existsSync(join(sessionCtxRoot, 'briefs', 'auth-spec.md')));
-  assert.match(readFileSync(join(sessionCtxRoot, 'runs', `${scout.runId}-t1.md`), 'utf8'), /# Run/);
+  assert.equal(existsSync(join(sessionCtxRoot, 'runs', `${scout.runId}-t1.md`)), false);
 
   await h.ctx.tools.execute({
     agent: owner, signal: h.signals.signal, toolStep: planStep,
@@ -836,18 +836,17 @@ test('list and preflight leave projections intact and never substitute later evi
   const later = { ...snap, evidence: { ...evidence, changedFiles: ['LATER.ts'] } };
   for (const changedFiles of [undefined, []]) {
     const result = { ...tracker.turnResult(runId, 1)!, evidence: { ...evidence, ...(changedFiles && { changedFiles }) } };
-    const file = sessionContext.ensureRunProjection(session, later, 1, result).path!;
-    const markdown = readFileSync(file, 'utf8');
-    assert.doesNotMatch(markdown, /LATER.ts/);
+    const file = join(sessionContext.sessionRootPath(session)!, 'runs', runId + '-t1.md');
+    assert.equal(existsSync(file), false);
     await h.tool(owner, 'local_agent_brief', { action: 'list' });
-    assert.equal(readFileSync(file, 'utf8'), markdown);
-    const source = { listWorkingSet: () => [{ ...later, resultPendingTurn: 1 }], getForSession: () => ({ snapshot: later, archived: false }),
-      turnResult: () => result, turnResultForSession: () => ({ result, archived: false }) };
+    assert.equal(existsSync(file), false);
+    const source = { listWorkingSet: () => [{ ...later, resultPendingTurn: 1 }], sessionResults: () => ({ snapshot: later, archived: false, read: () => result }),
+      latestCompleted: () => result };
     const bound = bindTurnDelegatedContext(session, source as never, sessionContext, { contextFromRuns: [{ runId }] });
     assert.deepEqual(bound.runs![0]!.changedFiles, changedFiles);
     const resolved = openTurnContext(sessionContext, bound, false, h.directory, [], [], {});
     assert.doesNotMatch(resolved.built!.text, /LATER.ts/);
-    assert.equal(readFileSync(file, 'utf8'), markdown);
+    assert.equal(existsSync(file), false);
   }
 });
 
@@ -905,7 +904,7 @@ for (const mountable of [true, false]) {
     const { tracker, sessionContext: store } = router.localAgents;
     const { runId } = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', { prompt: 'produce', worktree: false });
     await waitTurn(runId, 1);
-    const read = t.mock.method(tracker, 'turnResultForSession');
+    const read = t.mock.method(tracker, 'sessionResults');
     const makeDirs = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => {
       const path = join(stateDir, prefix + i);
       mkdirSync(path);
@@ -964,10 +963,10 @@ test('bound turn survives later edits and completion, excludes private files and
   const result = { ...tracker.turnResult(runId, 1)!, response: 'ORIGINAL_TURN',
     evidence: { approvalPolicy: 'auto', writeBoundary: 'read-only', changedFiles: ['first.ts'], changedFilesTruncated: true } };
   const source = {
-    getForSession: () => ({ snapshot: { ...snap, turns: 2 }, archived: false }),
-    turnResultForSession: t.mock.fn((_session: string, _id: string, turn: number) => turn === 1 ? { result } : undefined),
+    sessionResults: t.mock.fn(() => ({ snapshot: { ...snap, turns: 2 }, archived: false,
+      read: (turn: number | 'completed') => turn === 'completed' || turn === 1 ? result : undefined })),
     listWorkingSet: () => [{ ...snap, resultPendingTurn: 1 }],
-    turnResult: () => assert.fail('directory re-read the attached run'),
+    latestCompleted: () => assert.fail('directory re-read the attached run'),
   };
   store.writeBrief(session, 'spec.md', 'ORIGINAL_BRIEF');
   const bound = bindTurnDelegatedContext(session, source as never, store, {
@@ -977,7 +976,7 @@ test('bound turn survives later edits and completion, excludes private files and
       { role: 'system', content: [{ type: 'text', text: 'SYSTEM_PRIVATE' }] },
     ] } },
   });
-  assert.equal(source.turnResultForSession.mock.callCount(), 2);
+  assert.equal(source.sessionResults.mock.callCount(), 1);
   assert.equal(bound.runs!.length, 1);
   assert.equal(bound.runs[0]!.changedFilesTruncated, true);
   result.evidence.changedFiles[0] = 'later.ts';
@@ -1062,4 +1061,31 @@ test('omitting category on fresh local_agent_delegate defaults to unspecified an
     run_in_background: false,
   });
   assert.equal(result.category, 'unspecified');
+});
+
+test('parent selection never joins unused history while retaining real requests and refilling empty entries', () => {
+  const user = (text: string) => ({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
+  const rows = [user('first'), { role: 'assistant', get content() { assert.fail('unused history was read'); } },
+    ...Array.from({ length: 60 }, (_, i) => ({ role: 'assistant', content: [{ type: 'text', text: 'message ' + i }] })),
+    user('last'), user('  '), { ...user('checkpoint'), source: { kind: 'compact-checkpoint' } }];
+  const messages = extractParentSessionMessages({ session: { deriveMessages: () => rows } });
+  assert.equal(messages.length, 12);
+  assert.equal(messages[0]!.text, 'first');
+  assert.equal(messages.at(-2)!.text, 'last');
+  assert.equal(messages.at(-1)!.sourceKind, 'compact-checkpoint');
+});
+
+test('four long mounted reports preserve parent constraints and all authorized references', () => {
+  const runs = Array.from({ length: 4 }, (_, i) => ({
+    runId: 'lar-' + String(i).padStart(12, '0'), turn: 1, category: 'scout', description: 'analysis',
+    response: 'evidence '.repeat(1600), mountedPath: '/fixture/' + i + '.md',
+  }));
+  const parentSession = { excerpt: '最新要求'.repeat(180), turnCount: 12, mountedPath: '/fixture/parent.md' };
+  const result = buildDelegatedContextBlock({ runs, parentSession })!;
+  assert.ok(result.inlineBytes < 10_000);
+  assert.ok(result.text.includes(parentSession.excerpt));
+  for (const run of runs) assert.ok(result.text.includes(run.mountedPath));
+  const unmounted = runs.map(({ mountedPath: _path, ...run }) => run);
+  assert.throws(() => buildDelegatedContextBlock({ runs: unmounted }), /budget/);
+  assert.ok(buildDelegatedContextBlock({ runs: unmounted.slice(0, 1) })!.text.includes(runs[0]!.response.trim()));
 });

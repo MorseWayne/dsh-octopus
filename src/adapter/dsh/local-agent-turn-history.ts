@@ -184,6 +184,14 @@ export class LocalAgentTurnHistory {
     if (ref) ref.agentMerge = freezeStored(structuredClone(receipt));
   }
 
+  latestCompleted(maxTurn: number) {
+    let latest = 0;
+    for (const { turn, status } of this.refs.values()) {
+      if (status === 'completed' && turn <= maxTurn && turn > latest) latest = turn;
+    }
+    return latest || undefined;
+  }
+
   index(): TurnReference[] { return [...this.refs.values()]; }
 
   // A crash can leave the atomic turn file committed while the run index still

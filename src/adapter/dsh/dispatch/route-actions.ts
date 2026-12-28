@@ -9,6 +9,7 @@ import {
   type WorktreeCleanupResult,
   type WorktreeStorageSnapshot,
 } from '../../../core/local-agent-runs.ts';
+import { sessionWorktreeSizes } from '../worktree/storage.ts';
 import { effectiveLocalAgentsConfig } from '../../../core/local-agents.ts';
 import type { AccountUsageSnapshot } from '../../../core/agy-types.ts';
 import { buildAnalyticsSnapshot } from '../../../core/analytics.ts';
@@ -56,7 +57,7 @@ export interface RouteActionsHost {
   handoffRunFromUi(runId: string, req: LocalAgentHandoffRequest, request?: Request): ReturnType<NonNullable<LocalAgentRouteActions['handoff']>>;
   manualHost(baseDir: string, signal?: AbortSignal): Parameters<typeof manualMerge>[0];
   discardWorktreeForRun(runId: string, turn?: number, token?: string, signal?: AbortSignal): ReturnType<NonNullable<LocalAgentRouteActions['discard']>>;
-  inspectWorktrees(): Promise<WorktreeStorageSnapshot>;
+  inspectWorktrees(scope?: 'trees' | 'summary'): Promise<WorktreeStorageSnapshot>;
   recoverCheckouts(runId?: string): Promise<void>;
   reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }): ReturnType<NonNullable<LocalAgentRouteActions['reconcileWorktrees']>>;
   cleanupWorktreesAction(options: WorktreeCleanupRequest, signal?: AbortSignal): Promise<WorktreeCleanupResult & { status?: number }>;
@@ -83,7 +84,7 @@ function analyticsAction(host: RouteActionsHost, source: AnalyticsSource): NonNu
   let expires = 0;
   return async query => {
     if (!inspection || Date.now() >= expires) {
-      inspection = Promise.resolve().then(() => host.inspectWorktrees()).catch(() => undefined);
+      inspection = Promise.resolve().then(() => host.inspectWorktrees('summary')).catch(() => undefined);
       expires = Date.now() + 15000;
     }
     let timer: NodeJS.Timeout | undefined;
@@ -96,6 +97,7 @@ function analyticsAction(host: RouteActionsHost, source: AnalyticsSource): NonNu
       query, now: Date.now(), records: source.store.getMergedRecords(host.tracker),
       ...(accountUsage && { accountUsage }),
       workspace: {
+        ...(trees && { scannedAt: trees.scannedAt }),
         worktreesAvailable: !!trees, worktreeCount: trees?.totalCount ?? 0, worktreeBytes: trees?.totalBytes ?? 0,
         pendingCount: trees?.pendingCount ?? 0, orphanCount: trees?.orphanCount ?? 0, safeCleanBytes: trees?.safeCleanBytes ?? 0,
         sessionCount: sessions.length, sessionBytes: sessions.reduce((sum, row) => sum + (row.storageBytes ?? 0), 0),
@@ -205,9 +207,10 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
         ? manualMerge(host.manualHost(host.worktreeBaseDir, signal), input)
         : Promise.resolve({ ok: false, error: 'storage_unavailable' }),
     discard: (runId, turn, token, signal) => host.withWorktreeWrite(runId, () => host.discardWorktreeForRun(runId, turn, token, signal)),
-    worktrees: async () => {
+    worktreeSizes: () => sessionWorktreeSizes(host.worktreeBaseDir ?? '', host.tracker.sessions()),
+    worktrees: async scope => {
       try {
-        return { ok: true, snapshot: await host.inspectWorktrees() };
+        return { ok: true, snapshot: await host.inspectWorktrees(scope) };
       } catch (err) {
         return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
       }

@@ -255,3 +255,22 @@ test('moving the target since release preview requires a new snapshot', async t 
   assert.ok(result.ok && result.skipped[0]?.reason === 'selection_stale');
   assert.ok(existsSync(wt.path));
 });
+
+test('session size queries and analytics do not mint cleanup credentials or enumerate residual branches', async t => {
+  const f = fixture(t);
+  const { id } = await f.start(name);
+  f.finish(id);
+  const sizes = await f.tools.routeActions().worktreeSizes!();
+  assert.ok(sizes.items.some(item => item.runId === id && item.sizeBytes > 0));
+  assert.deepEqual(Object.keys(sizes.items[0]!).sort(), ['runId', 'sizeBytes']);
+  const [summary, trees, full] = await Promise.all([
+    f.tools.inspectWorktrees('summary'), f.tools.inspectWorktrees('trees'), f.tools.inspectWorktrees(),
+  ]);
+  assert.equal(summary.branches, undefined);
+  assert.equal(summary.items[0]?.cleanupToken, undefined);
+  assert.equal(summary.items[0]?.releaseToken, undefined);
+  assert.equal(summary.totalBytes, trees.totalBytes);
+  assert.equal(trees.branches, undefined);
+  assert.ok(trees.items[0]?.cleanupToken);
+  assert.ok(Array.isArray(full.branches));
+});

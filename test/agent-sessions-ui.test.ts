@@ -66,9 +66,9 @@ async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: Se
   ctx.after(() => { h.resetHooks(); unbind(); });
   const snapshot = { items: [{ runId: id(3), sizeBytes: 2 * 1024 ** 3 }] };
   const props = { t, runs: [], ...(config && { localAgentsConfig: { ...createDefaultLocalAgentsConfig(), ...config } }), refresh: () => refreshes++, sessionsById: { main: { title: 'Launch plan' } },
-    storageView: { cached: () => snapshot, load: async () => {
+    storageView: { cached: () => snapshot, sizes: async () => {
       loads++;
-      return { ok: true, snapshot: { items: snapshot.items.filter(item => sessions.some(row => row.runId === item.runId)) } };
+      return { items: snapshot.items.filter(item => sessions.some(row => row.runId === item.runId)) };
     } } };
   const render = () => h.render(h.exports.AgentSessions, props);
   const control = (label: string, tag = 'button') => {

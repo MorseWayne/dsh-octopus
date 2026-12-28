@@ -79,7 +79,7 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
   React.useEffect(() => {
     let active = true;
     setBusy('loading');
-    void view.load().then(result => {
+    void view.load(!focusRunId).then(result => {
       if (!active) return;
       if (result.ok) {
         setSnapshot(result.snapshot);
@@ -190,6 +190,13 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
       {(['browse', 'branches', 'merge', 'delete'] as const).map(value => <button key={value} type="button" disabled={!!busy} aria-pressed={mode === value}
         onClick={() => {
           if (mode === value) return;
+          if (value === 'branches' && !snapshot?.branches) {
+            setBusy('loading');
+            void view.load().then(result => {
+              if (result.ok) setSnapshot(result.snapshot); else setError(result.error);
+              setBusy(undefined);
+            });
+          }
           setMode(value); setSelected([]); setConfirm(false); setReviewSelected([]); setReviewed([]); setNotice(''); setSkipped([]);
         }}>{t(value === 'browse' ? 'mmBrowse' : value === 'merge' ? 'mmBatch' : value === 'branches' ? 'branchTab' : 'mmDelete')}</button>)}
     </div>

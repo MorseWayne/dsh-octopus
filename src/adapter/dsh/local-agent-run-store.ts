@@ -6,10 +6,18 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { lstat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
+import { isDeepStrictEqual } from 'node:util';
+import { isLocalAgentRunLive, type LocalAgentTranscriptItem, type LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
 import { discardTurns, persistenceWarning, readTurnBytes, writePrivateJson, writePrivateJsonAsync, type TurnReference } from './local-agent-turn-history.ts';
 
+type BlockRow = { index: number; item: LocalAgentTranscriptItem };
+interface Block { file: string; bytes: number; liveRows?: BlockRow[]; indexes?: Set<number> }
+interface BlockData { runId: string; file: string; rows: BlockRow[] }
+
 export interface StoredRun {
+  // When present, the inline transcript contains only the mutable tail and
+  // control rows (including images and withdrawn queue receipts).
+  transcriptBlock?: string;
   binding?: SessionBinding;
   ownerDeleted?: boolean;
   delivery?: RunDelivery;
@@ -32,8 +40,8 @@ export type NativeOperation = {
 interface Manifest {
   pendingNative?: NativeOperation[];
   retained?: RetainedResource[];
-  version: 3;
-  runs: { runId: string; file: string; savedSession?: SessionSummary }[];
+  version: 3 | 4;
+  runs: { runId: string; file: string; block?: string; savedSession?: SessionSummary }[];
 }
 
 // Only the writer chooses filenames. Imported run IDs are opaque map keys.
@@ -53,7 +61,7 @@ export function readStoredRunSnapshot(path: string, runId: string): LocalAgentRu
   }
   const index = read<LegacyIndex | Manifest>(path);
   if (index.version === 1 || index.version === 2) return index.runs.find(row => row.runId === runId);
-  if (index.version !== 3) throw new Error('Unsupported run index version');
+  if (index.version !== 3 && index.version !== 4) throw new Error('Unsupported run index version');
   const row = index.runs.find(row => row.runId === runId);
   if (!row) return undefined;
   if (!shardName.test(row.file)) throw new Error('Invalid saved run filename');
@@ -75,6 +83,100 @@ export class LocalAgentRunStore {
   private readonly sizes = new Map<string, SessionStorage>();
   private files = new Map<string, string>();
   private writeVersion = 0;
+  private blocks = new Map<string, Block>();
+
+  // The manifest and the run shard must agree. Only display rows can be
+  // deferred. Control rows always remain in the atomic checkpoint.
+  restoreTranscript(id: string, file: string, inline: LocalAgentTranscriptItem[]) {
+    const block = this.blocks.get(id);
+    if (!block || block.file !== file) throw new Error('Stale transcript block');
+    this.checkDirectory();
+    const path = join(this.dir, file);
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || (st.mode & 0o077) ||
+          st.size !== block.bytes || st.size > 32 * 1024 * 1024) throw new Error('Invalid transcript file');
+      const data: BlockData = JSON.parse(readFileSync(fd, 'utf8'));
+      if (data.runId !== id || data.file !== file || !Array.isArray(data.rows) || !data.rows.length)
+        throw new Error('Invalid transcript identity');
+      const result = inline.slice();
+      let previous = -1;
+      for (const { index, item } of data.rows) {
+        if (!Number.isSafeInteger(index) || index <= previous || index > result.length ||
+            typeof item?.id !== 'string' || !['message', 'tool', 'thinking'].includes(item.kind))
+          throw new Error('Invalid transcript row');
+        previous = index;
+        result.splice(index, 0, item);
+      }
+      return result;
+    } finally { closeSync(fd); }
+  }
+
+  private split(id: string, run: StoredRun, blocks: Map<string, Block>, inline = false): { run: StoredRun; data?: BlockData } {
+    const prior = this.blocks.get(id);
+    if (run.transcriptBlock) {
+      if (prior?.file !== run.transcriptBlock) throw new Error('Stale transcript reference');
+      return { run };
+    }
+    blocks.delete(id);
+    if (inline) return { run };
+    const all = run.snapshot.transcript ?? [];
+    const live = isLocalAgentRunLive(run.snapshot.phase);
+    const stable = prior?.liveRows;
+    // A replacement, eviction or reordering of any earlier row forces a new block.
+    let rows = stable?.every(({ index, item }) => isDeepStrictEqual(item, all[index])) ? stable : undefined;
+    const start = rows ? rows.at(-1)!.index + 1 : 0;
+    const end = live ? all.length - 1 : all.length;
+    let chars = 0;
+    for (let i = start; i < end; i++) {
+      const item = all[i]!;
+      if (item.kind === 'message' || item.kind === 'thinking') chars += item.text.length;
+      if (item.kind === 'tool') chars += (item.output?.length ?? 0) + (item.input?.length ?? 0);
+    }
+    let data: BlockData | undefined;
+    if (chars >= 64 * 1024) {
+      rows = [];
+      for (let index = 0; index < end; index++) {
+        const item = all[index]!;
+        if (item.kind === 'message' || item.kind === 'thinking' || item.kind === 'tool') rows.push({ index, item });
+      }
+      data = { runId: id, file: randomUUID() + '.json', rows };
+    }
+    if (!rows) return { run };
+    const block = data ? { file: data.file, bytes: 0 } : { file: prior!.file, bytes: prior!.bytes };
+    const indexes = new Set(rows.map(row => row.index));
+    blocks.set(id, live ? { ...block, liveRows: rows } : { ...block, indexes });
+    return {
+      run: { ...run, transcriptBlock: block.file, snapshot: {
+        ...run.snapshot, transcript: all.filter((_, index) => !indexes.has(index)),
+      } },
+      ...(data && { data }),
+    };
+  }
+
+  // Only used immediately after a successful synchronous settlement commit.
+  compactSettled(id: string, all: LocalAgentTranscriptItem[]) {
+    const block = this.blocks.get(id);
+    if (!block?.indexes) return;
+    const { indexes, file } = block;
+    delete block.indexes;
+    return { file, inline: all.filter((_, i) => !indexes.has(i)) };
+  }
+
+  private manifest(files: Map<string, string>, saved: Map<string, SessionSummary>,
+    retained: Map<string, RetainedResource>, blocks: Map<string, Block>): Manifest {
+    return {
+      version: blocks.size ? 4 : 3,
+      ...(this.pendingNative.size && { pendingNative: [...this.pendingNative.values()] }),
+      ...(retained.size && { retained: [...retained.values()] }),
+      runs: Array.from(files, ([runId, file]) => {
+        const savedSession = saved.get(runId);
+        const block = blocks.get(runId)?.file;
+        return { runId, file, ...(block && { block }), ...(savedSession && { savedSession }) };
+      }),
+    };
+  }
 
   constructor(path: string) {
     this.path = path;
@@ -106,7 +208,7 @@ export class LocalAgentRunStore {
     }
   }
 
-  load(): { version: 1 | 2 | 3; runs: StoredRun[] } {
+  load(): { version: 1 | 2 | 3 | 4; runs: StoredRun[] } {
     let raw: string;
     try { raw = readFileSync(this.path, 'utf8'); }
     catch (err) {
@@ -123,7 +225,7 @@ export class LocalAgentRunStore {
         snapshot, turnIndex: index.version === 2 ? index.turnIndex?.[snapshot?.runId] : undefined,
       })) };
     }
-    if (index.version !== 3) throw new Error('Unsupported run index version');
+    if (index.version !== 3 && index.version !== 4) throw new Error('Unsupported run index version');
     for (const operation of index.pendingNative ?? []) {
       const d = operation?.descriptor;
       if (!d || typeof operation.id !== 'string' || !shardName.test(operation.id + '.json') ||
@@ -145,11 +247,29 @@ export class LocalAgentRunStore {
     this.checkDirectory();
     const runs: StoredRun[] = [];
     const referenced = new Set<string>();
-    for (const { runId, file, savedSession } of index.runs) {
+    for (const { runId, file, savedSession, block } of index.runs) {
       if (typeof runId !== 'string' || !runId || typeof file !== 'string' || !shardName.test(file) ||
           this.files.has(runId) || referenced.has(file))
         throw new Error('Invalid run manifest entry');
       referenced.add(file);
+      if (block !== undefined) {
+        if (index.version !== 4 || typeof block !== 'string' || !shardName.test(block) || referenced.has(block))
+          throw new Error('Invalid transcript reference');
+        referenced.add(block);
+        let bytes = 0;
+        try {
+          const st = lstatSync(join(this.dir, block));
+          if (st.isFile() && st.nlink === 1 && st.uid === process.getuid?.() && !(st.mode & 0o077) &&
+              st.size > 0 && st.size <= 32 * 1024 * 1024) bytes = st.size;
+        } catch { /* Preserve both references even if only one file is missing. */ }
+        this.blocks.set(runId, { file: block, bytes });
+        if (!bytes) {
+          this.incomplete = true;
+          this.files.set(runId, file);
+          console.warn('Could not load a transcript block. Its task is preserved but unavailable.');
+          continue;
+        }
+      }
       this.files.set(runId, file);
       const cold = savedSession && savedSession.runId === runId && typeof savedSession.title === 'string';
       const size = this.storage(runId);
@@ -168,9 +288,9 @@ export class LocalAgentRunStore {
         const path = join(this.dir, file);
         const stat = lstatSync(path);
         if (!stat.isFile()) throw new Error('Invalid run detail file');
-        size.runBytes = stat.size;
+        size.runBytes = stat.size + (this.blocks.get(runId)?.bytes ?? 0);
         const run: StoredRun = JSON.parse(readFileSync(path, 'utf8'));
-        if (run?.snapshot?.runId !== runId) throw new Error('Invalid run detail');
+        if (run?.snapshot?.runId !== runId || run.transcriptBlock !== block) throw new Error('Invalid run detail');
         if (cold) this.saved.set(runId, { ...sessionSummary(run.snapshot, size),
           ...(run.ownerDeleted && { ownerState: 'owner_deleted' as const }) });
         else runs.push(run);
@@ -189,7 +309,20 @@ export class LocalAgentRunStore {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(persistenceWarning('Could not list saved run files', err));
     }
-    return { version: 3, runs };
+    return { version: index.version, runs };
+  }
+
+  /** Offline rollback on a stopped copy only. Keep all original turn files and bindings. */
+  inlineTranscriptBlocks(loaded: StoredRun[]) {
+    if (this.incomplete) throw new Error('Incomplete run store');
+    const hot = new Map(loaded.map(run => [run.snapshot.runId, run]));
+    this.commit(new Set(this.blocks.keys()), id => {
+      const record = hot.get(id) ?? this.readSession(id);
+      if (!record?.transcriptBlock) throw new Error('Missing transcript reference');
+      const { transcriptBlock, ...run } = record;
+      const transcript = this.restoreTranscript(id, transcriptBlock, run.snapshot.transcript ?? []);
+      return { ...run, snapshot: { ...run.snapshot, transcript } };
+    }, 'preserve', [], true);
   }
 
   readSession(runId: string): StoredRun | undefined {
@@ -198,17 +331,18 @@ export class LocalAgentRunStore {
     const path = join(this.dir, this.files.get(runId)!);
     if (!lstatSync(path).isFile()) throw new Error('Invalid run detail file');
     const run: StoredRun = JSON.parse(readFileSync(path, 'utf8'));
-    if (run?.snapshot?.runId !== runId ||
+    if (run?.snapshot?.runId !== runId || run.transcriptBlock !== this.blocks.get(runId)?.file ||
         (run.snapshot.nativeStorage ?? 'shared') !== (this.saved.get(runId)?.nativeStorage ?? 'shared'))
       throw new Error('Invalid saved session');
     return run;
   }
 
   commit(dirty: Set<string>, getRun: (id: string) => StoredRun | undefined,
-    saveSession: boolean | 'preserve' = false, keep: RetainedResource[] = []): Map<string, number> {
+    saveSession: boolean | 'preserve' = false, keep: RetainedResource[] = [], inline = false): Map<string, number> {
     this.writeVersion++;
     this.checkDirectory();
     const next = new Map(this.files);
+    const blocks = new Map(this.blocks);
     const saved = new Map(this.saved);
     const retained = new Map(this.retained);
     for (const item of keep) retained.set(item.path, item);
@@ -216,11 +350,16 @@ export class LocalAgentRunStore {
     const sizes = new Map<string, number>();
     try {
       for (const id of dirty) {
-        const run = getRun(id);
+        const original = getRun(id);
         saved.delete(id);
-        if (!run) { next.delete(id); continue; }
+        if (!original) { next.delete(id); blocks.delete(id); continue; }
+        const { run, data } = this.split(id, original, blocks, inline);
+        if (data) {
+          staged.push(data.file);
+          blocks.get(id)!.bytes = writePrivateJson(join(this.dir, data.file), data);
+        }
         const file = randomUUID() + '.json';
-        const runBytes = writePrivateJson(join(this.dir, file), run);
+        const runBytes = writePrivateJson(join(this.dir, file), run) + (blocks.get(id)?.bytes ?? 0);
         staged.push(file);
         sizes.set(id, runBytes);
         if (saveSession === true || (saveSession === 'preserve' && this.saved.has(id)))
@@ -228,12 +367,7 @@ export class LocalAgentRunStore {
             ...(run.ownerDeleted && { ownerState: 'owner_deleted' as const }) });
         next.set(id, file);
       }
-      const manifest: Manifest = { version: 3,
-        ...(this.pendingNative.size && { pendingNative: [...this.pendingNative.values()] }),
-        ...(retained.size && { retained: [...retained.values()] }), runs: Array.from(next, ([runId, file]) => {
-        const savedSession = saved.get(runId);
-        return { runId, file, ...(savedSession && { savedSession }) };
-      }) };
+      const manifest = this.manifest(next, saved, retained, blocks);
       writePrivateJson(this.path, manifest);
     } catch (err) {
       for (const name of staged) this.remove(name);
@@ -244,15 +378,19 @@ export class LocalAgentRunStore {
     for (const id of dirty) {
       const previous = this.files.get(id);
       const removed = previous && this.remove(previous);
+      const prior = this.blocks.get(id);
+      const removedBlock = prior && prior.file !== blocks.get(id)?.file && this.remove(prior.file);
       const size = this.storage(id);
       if (next.has(id)) size.runBytes = sizes.get(id)!;
       else {
         const turnsRemoved = discardTurns(this.path, id);
-        freedBytes.set(id, (removed ? size.runBytes : 0) + (turnsRemoved ? size.turnsBytes : 0));
+        freedBytes.set(id, (removed ? size.runBytes - (prior?.bytes ?? 0) : 0)
+          + (removedBlock ? prior!.bytes : 0) + (turnsRemoved ? size.turnsBytes : 0));
         this.sizes.delete(id);
       }
     }
     this.files = next;
+    this.blocks = blocks;
     for (const id of dirty) {
       const row = saved.get(id);
       if (row) this.saved.set(id, row);
@@ -277,17 +415,25 @@ export class LocalAgentRunStore {
     await this.checkDirectoryAsync();
     if (this.writeVersion !== startVersion) return { superseded: true };
 
+    const blocks = new Map(this.blocks);
     const stagedFiles = new Map<string, string>();
     const sizes = new Map<string, number>();
     const stagedList: string[] = [];
     try {
-      await Promise.all(captured.map(async ([id, run]) => {
-        if (!run) return;
+      // Drain every staged write before cleanup, including on partial failure.
+      const writes = await Promise.allSettled(captured.map(async ([id, original]) => {
+        if (!original) { blocks.delete(id); return; }
+        const { run, data } = this.split(id, original, blocks);
+        if (data) {
+          stagedList.push(data.file);
+          blocks.get(id)!.bytes = await writePrivateJsonAsync(join(this.dir, data.file), data);
+        }
         const file = randomUUID() + '.json';
         stagedList.push(file);
-        sizes.set(id, await writePrivateJsonAsync(join(this.dir, file), run));
+        sizes.set(id, await writePrivateJsonAsync(join(this.dir, file), run) + (blocks.get(id)?.bytes ?? 0));
         stagedFiles.set(id, file);
       }));
+      for (const write of writes) if (write.status === 'rejected') throw write.reason;
 
       if (this.writeVersion !== startVersion) {
         await Promise.all(stagedList.map(name => this.removeAsync(name)));
@@ -304,13 +450,7 @@ export class LocalAgentRunStore {
         next.set(id, stagedFiles.get(id)!);
       }
 
-      const manifest: Manifest = { version: 3,
-        ...(this.pendingNative.size && { pendingNative: [...this.pendingNative.values()] }),
-        ...(this.retained.size && { retained: [...this.retained.values()] }), runs: Array.from(next, ([runId, file]) => {
-        const savedSession = saved.get(runId);
-        return { runId, file, ...(savedSession && { savedSession }) };
-      }) };
-
+      const manifest = this.manifest(next, saved, this.retained, blocks);
       await writePrivateJsonAsync(this.path, manifest, () => this.writeVersion === startVersion);
       if (this.writeVersion !== startVersion) {
         await Promise.all(stagedList.map(name => this.removeAsync(name)));
@@ -321,8 +461,11 @@ export class LocalAgentRunStore {
       for (const [id] of captured) {
         const previous = this.files.get(id);
         if (previous) previousFiles.push(previous);
+        const prior = this.blocks.get(id);
+        if (prior && prior.file !== blocks.get(id)?.file) previousFiles.push(prior.file);
       }
       this.files = next;
+      this.blocks = blocks;
       for (const [id] of captured) {
         if (next.has(id)) this.storage(id).runBytes = sizes.get(id)!;
         else {

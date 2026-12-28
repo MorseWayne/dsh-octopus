@@ -61,7 +61,7 @@ test('a new page joins the current list, survives the first page closing and rec
   const first = subscribe({ kind: 'list' });
   await t.waitFor(() => assert.equal(requests.length, 1));
   const stream = requests[0]!;
-  assert.equal(stream.url.href, 'http://fixture.test/host/api/octopus/runs/stream?delta=1');
+  assert.equal(stream.url.href, 'http://fixture.test/host/api/octopus/runs/stream?omitEvents=1&delta=1');
   stream.emit('snapshot', { runs: [makeRun()] });
   stream.emit('upsert', { run: makeRun({ description: 'changed' }) });
   await t.waitFor(() => assert.equal(first.events.length, 2));

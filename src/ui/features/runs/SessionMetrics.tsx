@@ -54,6 +54,7 @@ export function SessionMetrics({ telemetry, zh }: { telemetry: LocalAgentRunTele
     <div className="dtr-sv-usage-panel">
       <strong>{name}</strong>
       <div>{contextLabel} {precision && <small>{precision}</small>}<b>{number(latest?.contextTokens)} / {number(latest?.contextWindow)}</b></div>
+      {latest?.estimatedBudget && <div>{zh ? '预计自动压缩阈值' : 'Estimated compaction threshold'}<b>{number(latest.estimatedBudget)}</b></div>}
       <div>{zh ? '缓存命中率' : 'Cache hit rate'}<b>{cache}</b></div>
       <table>
         <thead><tr><th>{zh ? 'Token 用量' : 'Tokens'}</th><th>{zh ? '本轮' : 'Latest turn'}</th><th>{zh ? '累计' : 'All turns'}</th></tr></thead>

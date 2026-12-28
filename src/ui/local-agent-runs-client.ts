@@ -148,6 +148,7 @@ export async function sessionRequest(action: SessionAction, signal?: AbortSignal
 export async function fetchLocalAgentRuns(
   sessionId?: string,
   signal?: AbortSignal,
+  omitEvents = false,
 ): Promise<{ runs: LocalAgentRunSnapshot[]; error?: string }> {
   try {
     const res = await fetchRoute(
@@ -159,7 +160,7 @@ export async function fetchLocalAgentRuns(
         cache: 'no-store',
         ...(signal ? { signal } : {}),
       },
-      sessionId ? { sessionId } : undefined,
+      { ...(omitEvents && { omitEvents: '1' }), ...(sessionId && { sessionId }) },
     );
     if (!res) return { runs: [], error: 'unavailable' };
     if (!res.ok) return { runs: [], error: `HTTP ${res.status}` };
@@ -514,8 +515,8 @@ async function worktreeRequest<T>(path: string, payload?: object): Promise<{ ok:
   }
 }
 
-export async function fetchWorktreeStorage(): Promise<StorageResult> {
-  const result = await worktreeRequest<WorktreeStorageSnapshot>(LOCAL_AGENT_WORKTREES_PATH);
+export async function fetchWorktreeStorage(treesOnly = false): Promise<StorageResult> {
+  const result = await worktreeRequest<WorktreeStorageSnapshot>(LOCAL_AGENT_WORKTREES_PATH + (treesOnly ? '?scope=trees' : ''));
   return result.ok ? { ok: true, snapshot: result.data } : result;
 }
 
@@ -557,7 +558,11 @@ export function createWorktreeStorageView() {
   }
   return {
     cached: () => snapshot,
-    load: () => pending ?? track(fetchWorktreeStorage()),
+    load: (treesOnly = false) => pending ?? track(fetchWorktreeStorage(treesOnly)),
+    sizes: async () => {
+      const result = await worktreeRequest<{ items: { runId: string; sizeBytes: number }[] }>(LOCAL_AGENT_WORKTREES_PATH + '?scope=sizes');
+      return result.ok ? result.data : undefined;
+    },
     reconcile: () => track(reconcileWorktrees({ autoClean: false })),
     review: (language: 'en' | 'zh') => track(reviewWorktreeCleanup(language)),
     cleanup: (options: Parameters<typeof cleanupWorktrees>[0]) => track(cleanupWorktrees(options)),
@@ -577,7 +582,7 @@ function consumeLocalAgentSse(
   return consumeSharedStream(topic, signal, callbacks) ?? readSse(() => fetchRoute(
     LOCAL_AGENT_STREAM_PATH,
     { method: 'GET', credentials: 'same-origin', headers: { accept: 'text/event-stream' }, cache: 'no-store', signal },
-    query,
+    query.runId ? query : { ...query, omitEvents: '1' },
   ), signal, callbacks);
 }
 
@@ -685,7 +690,7 @@ class RunsListChannel {
     }
     let res: Awaited<ReturnType<typeof fetchLocalAgentRuns>>;
     try {
-      res = await fetchLocalAgentRuns(undefined, local.signal);
+      res = await fetchLocalAgentRuns(undefined, local.signal, true);
     } finally {
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     }

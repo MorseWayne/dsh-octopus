@@ -81,3 +81,36 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 3. **多轮委派、工作树约束与真实账号验证**。以真实 AGY 账号核对模型组额度、固定账号和原生会话续跑；验证多轮期间工作树内可写、越界写入被拒绝、审批策略独立生效，并记录会话与变更证据。
    ACP checks explicit tool targets against the worktree alone. In `auto`, approved repository scripts such as `npm test` are trusted within the OS sandbox. Linux `bwrap` confines the AGY process tree, including subprocesses. The only writable host directories are the worktree and the isolated account’s pre-created runtime state directories (`brain`, `conversations`, `daemon`, `log`, `cache`, `mcp`, `implicit`, and `annotations` under `<accountHome>/.gemini/antigravity-cli/`, plus `<accountHome>/.gemini/config`). The parent checkout, OAuth token, `installation_id`, `updater/`, and all other host paths stay kernel-read-only. Each delegated AGY process gets a private `bin/` tmpfs for shell helpers such as `agentapi`. If the host has no `bin/`, Octopus creates the mountpoint inside a temporary view of the CLI store and remounts the parent read-only. Closing the sandbox discards the helper without creating or modifying the host’s `bin/`.
 4. **独立全宽工作台 UI 扩展与品牌切换**。基于 `sidebar.panellist` + `main` 全局主槽位交付独立 `Octopus Workbench`（多 Agent 会话与变更指挥舱、代理与多账号中心、智能路由控制台），并将原生设置页瘦身为跳转摘要卡、保留聊天流与可浮窗右栏轻触点；以“派发任务 → 理解路由 → 跟进执行 → 宽屏审阅并手动合入或丢弃变更”验收主路径，验证旧命令与存储兼容后切换 `dsh-octopus` 包名及 `/octo` 入口。
+
+## 流式交付与资源预算
+
+### 上下文和执行器边界
+
+- 父会话仍以 DSH 的 `deriveMessages()` 为准。先定位真实用户请求和最近消息，再对候选逐条按原有规则脱敏，清洗为空则继续回填。保持原有顺序，最多 12 条。压缩检查点单独标明来源。
+- 每次同步绑定一个上游任务只获取一次已核验的分片。未点名轮次时从保留索引选择最近完成轮次，点名轮次严格匹配。已过期、交付不明或没有正文的结果不能用较早轮次冒充。索引只用于定位，读取结果仍要核验归属、状态和轮次。
+- 已授权只读挂载的 Brief 与上游报告预览分别至多 3,072 B 和 1,536 B。先保障必需字段及完整的未挂载资料，再为可放入的父摘要留位，最后分配预览和目录。20,480 B 是附加块上限，不能作为模型账单。完成时停止生成私有长期 Markdown 副本，保留旧文件、权威结果、本轮定版材料及独立只读视图。
+- 原线程续改预先检查材料、策略和重放资格。Codex、AGY 仅在明确允许替换原线程时收集可选差异和历史进度。被取消、已发送但未经确认、原线程专用的输入都不得换线程重发。通用 ACP 的原生续改只走协议支持的加载或恢复。
+- 参考 [Orca 对 Neon 的适配](https://github.com/stablyai/orca/pull/86263)。仅当实际启动环境确认未设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE`、模型精确匹配 Neon 或已识别的档位且窗口为 1,048,576 时，展示估算的 512,000 Token 阈值。保留原始容量，其他执行器、计费、路由和宿主压缩策略不变。若 ACP 将来上报有效阈值，应以其为准并移除此估算。
+
+### 列表、工作树和并发
+
+- HTTP 和 SSE 列表使用 `omitEvents=1` 取精简快照，事件数组为空。旧请求和详情保留原行为。推送帧按投影和会话范围隔离，SharedWorker 保留快照回放和补丁序号检查。前端按稳定消息键传递回调，计时器按频率共享并在页面隐藏时暂停。
+- 只补取已结束轮次被截断的最后一条消息。优先最近两轮，其余进入视口附近或显式点击后读取。读者按任务和轮次共享请求，最后一位离开才取消。共享缓存上限 64 项，另按 UTF-16 每个码元两字节估算，最多 8 MiB。已挂载视图的本地副本独立释放。
+- 会话页的 `scope=sizes` 只计算已登记目录容量。统计摘要跳过清理凭据和残留分支，最多复用 15 秒，等候超过 750 ms 则显示暂缺。工作树页的 `scope=trees` 不枚举残留分支，打开分支页、按任务定位或显式对账时可取得完整盘点。后台协调保留活动工作树的原有核验，额外的孤立目录回收仅处理可能到期的候选。所有修改仍要在目标锁内重新核查身份、权限和证据。
+- 每个路由实例的 `localAgentExecution.maxConcurrentTotal` 默认为 0，保持现有配置行为。正数同时限制各会话和独立清理审查。容量不足时在准入点拒绝，不排入隐藏队列、不终止其他任务。取消请求发出后，直到执行与清理完成才释放名额。多进程和多个插件实例不共享此上限。
+
+### 大任务存储与回退
+
+运行清单是唯一发布点。v1、v2 和 v3 仍可读。当稳定展示行的正文累计达到 65,536 个 UTF-16 码元时，存储器把消息、思考和工具行移入独立的不可变 JSON 块，并用 v4 清单同时发布任务分片和块引用。运行中的末行、用户输入、图片引用、撤回标志、交付与 Git 事务记录保留在任务分片中。旧块内容或顺序变化时重新生成，尾部未达阈值时复用原块。新块写入失败或异步写被同步事务替代时，只清理本次暂存文件。
+
+任务结束后可释放已发布块的内存。重启读取列表和会话元数据时不展开已结束的展示块。查看详情、续改或恢复中断任务时再按原顺序组装，核验文件类型、归属、权限、身份与行位置。块缺失时保留清单引用并将盘点标为不完整。模型的完整结果仍由原轮次文件管理，展示块没有授权作用。
+
+旧版本不能直接读取 v4。回退前停止写入，备份完整状态目录。在当前源码根目录对另一份停用副本执行以下命令。参数必须指向含 `local-agent-runs.json` 及其配套目录的副本。
+
+```bash
+node scripts/inline-transcripts.mjs --offline-copy /path/to/copied-state
+```
+
+转换通过同一存储事务把展示块重新内联并发布 v3 清单。转换前确保有足够空间容纳新旧两套分片。转换失败时保留原始状态，检查不可读的记录。转换后核对历史轮次、所有权、未合并工作树与待清理凭据。若旧版本不认识其他新功能的元数据，应继续使用兼容版本。不要在运行中的状态目录上操作。
+
+离线基准可从源码根目录运行 `node --expose-gc scripts/bench-context-stream.mjs` 和 `node scripts/bench-run-persistence.mjs`。前者测父消息选择、挂载预览、不同订阅的编码字节、热记录重开和冷轮次选择。后者测显式同步刷新交给文件写入器的逻辑字节。二者都不包含真实模型耗时、网络压缩或操作系统物理写入。

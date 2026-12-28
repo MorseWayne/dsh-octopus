@@ -190,3 +190,29 @@ test('Workbench forwards supported policy aliases and refuses dropped inputs bef
     }
   }
 });
+
+test('compact and legacy subscribers do not share incompatible list frames', async t => {
+  const tracker = new LocalAgentRunTracker();
+  const id = tracker.start({ sessionId: 's', background: true, category: 'scout', readOnly: true, description: 'stream' });
+  tracker.appendEvent(id, 'tool', 'read', 'event detail');
+  async function subscribe(compact: boolean) {
+    const route = localAgentStreamRoute(tracker);
+    const url = 'http://fixture' + route.path + '?sessionId=s&delta=1' + (compact ? '&omitEvents=1' : '');
+    const reader = (await route.fetch(new Request(url))).body!.getReader();
+    t.after(() => reader.cancel());
+    return async () => {
+      const frame = new TextDecoder().decode((await reader.read()).value);
+      const body = JSON.parse(frame.split('data: ')[1]!);
+      const run = body.run ?? body.runs[0];
+      assert.equal(run.runId, id);
+      assert.equal(run.events.some(e => e.detail === 'event detail'), !compact);
+      if (compact) assert.deepEqual(run.events, []);
+      return run.phase;
+    };
+  }
+  const readers = await Promise.all([subscribe(true), subscribe(false)]);
+  for (const read of readers) await read();
+  tracker.setPhase(id, 'running', 'progress');
+  for (const read of readers) assert.equal(await read(), 'running');
+  assert.ok(tracker.get(id)!.events.length);
+});

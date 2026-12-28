@@ -74,6 +74,8 @@ export interface LocalAgentExecutionRequest {
   policyUpdateNotice?: string;
   /** Prior session summary prefix (WITHOUT the current prompt) used if a resumed thread expired on disk. */
   fallbackHistoryContext?: string;
+  /** Read optional evidence only after the peer proves the original thread is gone. */
+  resolveFallbackHistory?: () => Promise<string>;
   /** Complete fallback prompt (including prior turn summary and current prompt) if supplied directly. */
   fallbackHistoryPrompt?: string;
   cwd: string;

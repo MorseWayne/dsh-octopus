@@ -180,13 +180,19 @@ export function previewHugeOutput(text: string): {
 export const MAX_TURN_OUTPUT_CACHE_ENTRIES = 64;
 const cache = new Map<string, TurnFullOutputEntry>();
 const pinnedCounts = new Map<string, number>();
-const inFlight = new Map<string, Promise<TurnFullOutputEntry | undefined>>();
-const listeners = new Set<() => void>();
+interface OutputRead {
+  controller: AbortController;
+  readers: number;
+  task: Promise<TurnFullOutputEntry | undefined>;
+}
+const inFlight = new Map<string, OutputRead>();
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const cost = (entry?: TurnFullOutputEntry) => entry?.status === 'loaded' ? entry.text.length * 2 : 0;
+let cachedBytes = 0;
 
-function notifyListeners(): void {
-  for (const listener of listeners) {
-    try { listener(); } catch { /* ignore subscriber errors */ }
-  }
+function drop(key: string) {
+  cachedBytes -= cost(cache.get(key));
+  cache.delete(key);
 }
 
 function pinCacheKey(key: string): void {
@@ -202,7 +208,7 @@ function unpinCacheKey(key: string): void {
 function evictOneUnpinned(): boolean {
   for (const candidate of cache.keys()) {
     if (!pinnedCounts.has(candidate)) {
-      cache.delete(candidate);
+      drop(candidate);
       return true;
     }
   }
@@ -210,15 +216,16 @@ function evictOneUnpinned(): boolean {
 }
 
 function setCacheEntry(key: string, entry: TurnFullOutputEntry): void {
-  if (cache.has(key)) cache.delete(key);
+  drop(key);
+  if (cost(entry) > MAX_OUTPUT_BYTES) return;
   cache.set(key, entry);
-  while (cache.size > MAX_TURN_OUTPUT_CACHE_ENTRIES) {
+  cachedBytes += cost(entry);
+  while (cache.size > MAX_TURN_OUTPUT_CACHE_ENTRIES || cachedBytes > MAX_OUTPUT_BYTES) {
     if (evictOneUnpinned()) continue;
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
-    cache.delete(oldest);
+    drop(oldest);
   }
-  notifyListeners();
 }
 
 export function turnOutputCacheKey(runId: string, turn: number): string {
@@ -231,8 +238,9 @@ export function getCachedTurnFullOutput(runId: string, turn: number): TurnFullOu
 
 export function clearTurnFullOutputCache(): void {
   cache.clear();
+  cachedBytes = 0;
+  for (const { controller } of inFlight.values()) controller.abort();
   inFlight.clear();
-  notifyListeners();
 }
 
 function resolveTurnResultEntry(
@@ -267,31 +275,44 @@ export function ensureTurnFullOutput(
   if (!options?.force) {
     const cached = cache.get(key);
     if (cached && cached.status !== 'loading') return Promise.resolve(cached);
-    const pending = inFlight.get(key);
-    if (pending && !signal) return pending;
   }
-  const task = fetchLocalAgentTurnResult(runId, turn, signal)
-    .then(res => {
-      if (signal?.aborted) return undefined;
-      const entry = resolveTurnResultEntry(res);
-      if (!entry) return undefined;
-      setCacheEntry(key, entry);
-      return entry;
-    })
-    .catch(err => {
-      if (signal?.aborted) return undefined;
-      const entry: TurnFullOutputEntry = {
-        status: 'error',
-        error: err instanceof Error ? err.message : 'fetch_failed',
-      };
-      setCacheEntry(key, entry);
-      return entry;
-    })
-    .finally(() => {
-      if (inFlight.get(key) === task) inFlight.delete(key);
+  const read = inFlight.get(key) ?? startOutputRead(runId, turn, key);
+  read.readers++;
+  if (!signal) return read.task;
+  return new Promise(resolve => {
+    const leave = () => {
+      signal.removeEventListener('abort', leave);
+      if (--read.readers === 0 && inFlight.get(key) === read) {
+        inFlight.delete(key);
+        read.controller.abort();
+      }
+      resolve(undefined);
+    };
+    signal.addEventListener('abort', leave, { once: true });
+    void read.task.then(entry => {
+      signal.removeEventListener('abort', leave);
+      resolve(signal.aborted ? undefined : entry);
     });
-  if (!signal) inFlight.set(key, task);
-  return task;
+  });
+}
+
+function startOutputRead(runId: string, turn: number, key: string): OutputRead {
+  const controller = new AbortController();
+  const task = fetchLocalAgentTurnResult(runId, turn, controller.signal)
+    .then(resolveTurnResultEntry)
+    .catch((err): TurnFullOutputEntry => ({ status: 'error', error: err instanceof Error ? err.message : 'fetch_failed' }))
+    .then(entry => {
+      if (!controller.signal.aborted && entry) {
+        setCacheEntry(key, entry);
+        return entry;
+      }
+      return undefined;
+    }).finally(() => {
+      if (inFlight.get(key)?.controller === controller) inFlight.delete(key);
+    });
+  const read = { controller, task, readers: 0 };
+  inFlight.set(key, read);
+  return read;
 }
 
 export function useTurnFullOutputs(
@@ -300,6 +321,7 @@ export function useTurnFullOutputs(
 ): {
   entries: ReadonlyMap<number, TurnFullOutputEntry>;
   retry: (turn: number) => void;
+  request: (turn: number) => void;
 } {
   const [local, setLocal] = React.useState<{
     runId: string;
@@ -323,11 +345,20 @@ export function useTurnFullOutputs(
     pinnedRef.current.clear();
   }, []);
 
-  const turnsKey = turns.join(',');
+  const [requested, setRequested] = React.useState<{ id: string; turns: Set<number> }>();
+  const request = React.useCallback((turn: number) => setRequested(prev => {
+    if (prev?.id === runId && prev.turns.has(turn)) return prev;
+    const turns = new Set(prev?.id === runId ? prev.turns : []);
+    turns.add(turn);
+    return { id: runId, turns };
+  }), [runId]);
+  // Older clipped messages become eligible as they approach the viewport.
+  const needed = turns.filter((turn, i) => i >= turns.length - 2 || (requested?.id === runId && requested.turns.has(turn)));
+  const turnsKey = needed.join(',');
   React.useEffect(() => {
     const neededKeys = new Set<string>();
     if (runId) {
-      for (const turn of turns) neededKeys.add(turnOutputCacheKey(runId, turn));
+      for (const turn of needed) neededKeys.add(turnOutputCacheKey(runId, turn));
     }
 
     // Update pins for the currently mounted run's turns.
@@ -352,7 +383,12 @@ export function useTurnFullOutputs(
       }
     }
 
-    if (!runId || !turns.length) return;
+    setLocal(prev => {
+      if (prev.runId !== runId) return { runId, entries: new Map() };
+      if ([...prev.entries.keys()].every(turn => needed.includes(turn))) return prev;
+      return { runId, entries: new Map([...prev.entries].filter(([turn]) => needed.includes(turn))) };
+    });
+    if (!runId || !needed.length) return;
 
     const isFreshRetry = retryToken !== null
       && retryToken.runId === runId
@@ -371,7 +407,7 @@ export function useTurnFullOutputs(
       });
     };
 
-    for (const turn of turns) {
+    for (const turn of needed) {
       const key = turnOutputCacheKey(runId, turn);
       const forceRetry = retryTurn === turn;
       if (!forceRetry) {
@@ -407,7 +443,7 @@ export function useTurnFullOutputs(
 
   const entries = new Map<number, TurnFullOutputEntry>();
   const localEntries = local.runId === runId ? local.entries : undefined;
-  for (const turn of turns) {
+  for (const turn of needed) {
     const localEntry = localEntries?.get(turn);
     const cachedEntry = cache.get(turnOutputCacheKey(runId, turn));
     const resolved = localEntry && localEntry.status !== 'loading'
@@ -423,5 +459,5 @@ export function useTurnFullOutputs(
     setRetryToken(prev => ({ runId, turn, seq: (prev?.seq ?? 0) + 1 }));
   }, [runId]);
 
-  return { entries, retry };
+  return { entries, retry, request };
 }

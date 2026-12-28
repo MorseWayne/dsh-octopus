@@ -280,6 +280,7 @@ export class LocalAgentTools {
   }
 
   private async runCleanupReviewTurn(prompt: string, baseDir: string, window: AbortSignal): Promise<string> {
+    using _reservation = this.driver.reserveMaintenance();
     // Review runs must not evict persisted task history from the bounded tracker.
     const reviewer = new LocalAgentTools(this.ctx, this.access, {
       ...(this.stateDir ? { stateDir: this.stateDir } : {}),
@@ -928,18 +929,6 @@ export class LocalAgentTools {
   private afterTurnSettled(owner: Agent | undefined, runId: string, turn: number, succeeded: boolean): void {
     const settledSnap = this.tracker.get(runId, false);
     if (settledSnap?.turns !== turn) return;
-    const settledRepoRoot = settledSnap.worktree?.repoRoot ?? settledSnap.cwd;
-    const canPersistSessionProjection = Boolean(
-      this.stateDir && (!settledRepoRoot || !isWithinDirectory(resolve(this.stateDir), resolve(settledRepoRoot))),
-    );
-    if (succeeded && settledSnap.sessionId && canPersistSessionProjection) {
-      const savedTurn = this.tracker.turnResult(runId, turn);
-      if (savedTurn?.status === 'completed') {
-        try {
-          this.sessionContext.ensureRunProjection(settledSnap.sessionId, settledSnap, turn, savedTurn);
-        } catch { /* Private cache only. Dispatch reads the saved result. */ }
-      }
-    }
     if (this.tracker.deliveryBlocker(runId) || this.lifetime.signal.aborted || (owner && !this.access.root(owner))) {
       if (settledSnap.queuedPrompts?.length) this.tracker.setQueuePaused(runId, true);
       this.pendingSteers.get(runId)?.releaseImages?.();
@@ -1197,6 +1186,7 @@ export class LocalAgentTools {
       ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
       ...(policyUpdateNotice ? { policyUpdateNotice } : {}),
       ...(fallbackHistoryContext ? { fallbackHistoryContext } : {}),
+      ...(prompts.resolveFallbackHistory && { resolveFallbackHistory: prompts.resolveFallbackHistory }),
       cwd: effectiveCwd,
       allowWrite: effectiveAllowWrite,
       ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
@@ -1315,11 +1305,17 @@ export class LocalAgentTools {
         if (worktree) {
           await verifyManagedWorktree(worktree);
         }
-        const previous = this.tracker.turnResult(runId, run.turns ?? 1);
-        const recovery = this.tracker.get(runId, true);
-        if (!recovery) throw new PreparationRefused('Run no longer available.');
-        const evidence = await recoveryEvidence({ ...recovery, ...(worktree && { worktree }) },
-          previous?.response ?? (run.turns === 1 ? previous?.error : undefined));
+        const collectEvidence = async () => {
+          plan.checkPolicy();
+          const previous = this.tracker.turnResult(runId, run.turns ?? 1);
+          const recovery = this.tracker.get(runId, true);
+          if (!recovery) throw new PreparationRefused('Run no longer available.');
+          const details = await recoveryEvidence({ ...recovery, ...(worktree && { worktree }) },
+            previous?.response ?? (run.turns === 1 ? previous?.error : undefined));
+          plan.checkPolicy();
+          return details;
+        };
+        const evidence = run.threadId ? collectEvidence : await collectEvidence();
         plan.recheck();
         signal.throwIfAborted();
         const capabilities = opened = await this.openTurnBridge(signal, plan.agent, owner, plan.localCfg, cwd,
@@ -2138,7 +2134,7 @@ export class LocalAgentTools {
       handoffRunFromUi: (runId, req, request) => this.handoffRunFromUi(runId, req, request),
       manualHost: (baseDir, signal) => this.manualHost(baseDir, signal),
       discardWorktreeForRun: (runId, turn, token, signal) => this.maintenance.discardWorktreeForRun(runId, turn, token, signal),
-      inspectWorktrees: () => this.inspectWorktrees(),
+      inspectWorktrees: scope => this.inspectWorktrees(scope),
       recoverCheckouts: runId => this.recoverCheckouts(runId),
       reconcileWorktrees: options => this.reconcileWorktrees(options),
       cleanupWorktreesAction: (options, signal) => this.maintenance.cleanupWorktreesAction(options, signal),
@@ -2158,8 +2154,8 @@ export class LocalAgentTools {
     return this.maintenance.reconcileSingleRun(runId, options);
   }
 
-  inspectWorktrees(): Promise<WorktreeStorageSnapshot> {
-    return this.maintenance.inspectWorktrees();
+  inspectWorktrees(scope?: 'trees' | 'summary'): Promise<WorktreeStorageSnapshot> {
+    return this.maintenance.inspectWorktrees(scope);
   }
 
   reviewStorageForCleanup(signal: AbortSignal, language: 'en' | 'zh' = 'en'): Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }> {

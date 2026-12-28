@@ -261,6 +261,9 @@ export async function executeCodexTurn(
       ...(request.systemInstructions ? { developerInstructions: request.systemInstructions } : {}),
       ...(request.policyUpdateNotice ? { policyUpdateNotice: request.policyUpdateNotice } : {}),
       ...(codexFallbackPrompt ? { fallbackHistoryPrompt: codexFallbackPrompt } : {}),
+      ...(!request.fallbackHistoryPrompt && request.resolveFallbackHistory && {
+        resolveFallbackHistory: async () => `${await request.resolveFallbackHistory!()}\n\n[Follow-up Request]\n${request.prompt}`,
+      }),
       cwd: request.cwd,
       allowWrite: request.allowWrite,
       timeoutMs: request.timeoutMs,

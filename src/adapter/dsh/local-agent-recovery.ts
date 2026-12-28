@@ -80,7 +80,7 @@ export async function recoveryEvidence(run: LocalAgentRunSnapshot, previous?: st
 }
 
 export function recoveryPrompts(run: LocalAgentRunSnapshot, delivery: RunDelivery, prompt: string,
-  evidence: Awaited<ReturnType<typeof recoveryEvidence>>, opened: Opened, bound?: Bound, current?: Bound,
+  evidence: Awaited<ReturnType<typeof recoveryEvidence>> | (() => ReturnType<typeof recoveryEvidence>), opened: Opened, bound?: Bound, current?: Bound,
   handoff?: string) {
   if (prompt.length > PROMPT_LIMIT) throw new PreparationRefused('Task prompt exceeds the routing limit.');
   const native = !!run.threadId && !handoff;
@@ -136,13 +136,21 @@ export function recoveryPrompts(run: LocalAgentRunSnapshot, delivery: RunDeliver
     if (native) return { prompt: suffix, requireOriginalThread: true };
     throw new PreparationRefused('Recovery exceeds the 20480 UTF-8 byte budget. Requires the original thread.');
   }
-  let prefix = required();
-  for (const optional of [evidence.reply, evidence.progress, evidence.workspace]) {
-    const candidate = joinBlocks(prefix, optional);
-    if (fits(candidate)) prefix = candidate;
+  const base = required();
+  const augment = (details: Awaited<ReturnType<typeof recoveryEvidence>>) => {
+    let prefix = base;
+    for (const optional of [details.reply, details.progress, details.workspace]) {
+      const candidate = joinBlocks(prefix, optional);
+      if (fits(candidate)) prefix = candidate;
+    }
+    return prefix;
+  };
+  if (typeof evidence === 'function') {
+    if (!native) throw new PreparationRefused('Recovery evidence required for a new thread.');
+    return { prompt: suffix, fallbackHistoryContext: base, resolveFallbackHistory: async () => augment(await evidence()) };
   }
-  return native ? { prompt: suffix, fallbackHistoryContext: prefix }
-    : { prompt: joinBlocks(prefix, followUp, suffix) };
+  return native ? { prompt: suffix, fallbackHistoryContext: augment(evidence) }
+    : { prompt: joinBlocks(augment(evidence), followUp, suffix) };
 }
 
 export function pinExplicit(sessionId: string | undefined, bound?: Bound) {

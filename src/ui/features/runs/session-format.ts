@@ -13,7 +13,7 @@ export function reportedTotal(tokens?: LocalAgentTokens) {
 export function formatSessionTelemetry(telemetry: LocalAgentRunTelemetry, zh: boolean) {
   const latest = telemetry.latest;
   const used = latest?.contextTokens;
-  const window = latest?.contextWindow;
+  const window = latest?.estimatedBudget ?? latest?.contextWindow;
   const prompt = (latest?.input ?? 0) + (latest?.cachedRead ?? 0) + (latest?.cachedWrite ?? 0);
   const cache = latest?.cachedRead != null && prompt > 0 ? Math.round(latest.cachedRead / prompt * 100) + '%' : '—';
   const percent = used != null && window ? Math.round(used / window * 100) : undefined;
@@ -21,7 +21,7 @@ export function formatSessionTelemetry(telemetry: LocalAgentRunTelemetry, zh: bo
   const compact = (value: number) => value >= 1e6 ? Number((value / 1e6).toFixed(1)) + 'M'
     : value >= 1000 ? Number((value / 1000).toFixed(1)) + 'k' : String(value);
   const context = used == null ? '—' : percent === undefined ? compact(used) + ' tok' : percent + '%';
-  const estimated = latest?.contextPrecision === 'estimated' && used != null;
+  const estimated = (latest?.contextPrecision === 'estimated' || latest?.estimatedBudget) && used != null;
   return {
     context: estimated ? (zh ? '估算 ' : 'Est. ') + context : context,
     cache, percent,

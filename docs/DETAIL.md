@@ -33,6 +33,9 @@
 - **Compatibility.** This branch targets DSH `0.4.0-rc.1`. Use Octopus `3.9.0` for `alpha.2` or `3.8.4` for `alpha.1`.
 - **Recovery.** The workbench explains why a task cannot resume. If ownership of an older task cannot be verified, review its history and start a new task.
 - **Background work.** Stopping a session cancels its work and pauses follow-ups while keeping unmerged worktrees.
+- **Local concurrency.** Set `localAgentExecution.maxConcurrentTotal` on the Octopus plugin to cap simultaneous local turns across sessions, including cleanup reviews. The default of 0 leaves the existing per-session limit in effect (10 by default). A full router declines new work and keeps running tasks intact.
+- **Large histories.** The workbench fetches the last two clipped final replies first and loads earlier replies near the viewport or on request. Large transcripts use v4 manifests. Before downgrading, stop the host and back up its state. Run `node scripts/inline-transcripts.mjs --offline-copy <copied-state-directory>` from this source checkout on a separate, inactive copy containing `local-agent-runs.json`. Verify the converted copy before use. Keep the original intact.
+- **Context usage.** For recognized default AGY Neon configurations, the percentage uses an estimated compaction threshold. Details retain the reported model window and separate usage counters.
 - **Search and reporting.** Optionally include DSH conversation matches and reuse verified host checkpoints for recent tool usage summaries.
 
 ---

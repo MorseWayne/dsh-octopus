@@ -67,6 +67,7 @@ interface MutableRunRecord {
   snapshot: LocalAgentRunSnapshot;
   history: LocalAgentTurnHistory;
   transcript: LocalAgentTranscriptItem[];
+  deferred?: { store: LocalAgentRunStore; file: string };
   transcriptIndexById?: Map<string, number>;
   prompt?: string;
   response?: string;
@@ -203,8 +204,8 @@ export class LocalAgentRunTracker {
     return problem ?? (this.workspace.blocked(id) ? 'owner_stopped' : undefined);
   }
 
-  private view(rec: MutableRunRecord, detail: boolean) {
-    const snapshot = cloneSnapshot(rec, detail);
+  private view(rec: MutableRunRecord, detail: boolean, omitEvents = false) {
+    const snapshot = cloneSnapshot(rec, detail, omitEvents);
     const problem = this.ownerBlock(rec);
     if (problem) {
       snapshot.canResume = false;
@@ -532,17 +533,18 @@ export class LocalAgentRunTracker {
     try {
       const parsed = this.store.load();
       const now = Date.now();
-      for (const { snapshot: item, turnIndex, delivery, binding, ownerDeleted } of parsed.runs) {
+      for (const { snapshot: item, turnIndex, delivery, binding, ownerDeleted, transcriptBlock } of parsed.runs) {
         if (!item || typeof item !== 'object' || typeof item.runId !== 'string' || !item.runId) continue;
         if (item.turns !== undefined && (!Number.isSafeInteger(item.turns) || item.turns < 1)) continue;
         const cleanRefs = (images: LocalAgentImageAttachment[] | undefined) => (Array.isArray(images) ? images.map(validateLocalAgentImageRef).filter((image): image is LocalAgentImageAttachment => !!image) : []);
-        const transcript: LocalAgentTranscriptItem[] = Array.isArray(item.transcript)
+        let transcript: LocalAgentTranscriptItem[] = Array.isArray(item.transcript)
           ? item.transcript.map(entry => entry.kind === 'user' ? { ...entry, images: cleanRefs(entry.images) } : { ...entry })
           : [];
         const events: LocalAgentRunEvent[] = Array.isArray(item.events)
           ? item.events.map(e => ({ ...e }))
           : [];
         const wasLive = isLocalAgentRunLive(item.phase);
+        if (wasLive && transcriptBlock) transcript = this.store.restoreTranscript(item.runId, transcriptBlock, transcript);
         const history = new LocalAgentTurnHistory(item.runId, this.storagePath, turnIndex, this.store.storage(item.runId));
         const cancelled = wasLive && item.cancelRequested === true;
         const archived = wasLive && parsed.version !== 1 ? history.recoverCommitted(item.turns ?? 1) : undefined;
@@ -689,13 +691,14 @@ export class LocalAgentRunTracker {
         }
         if (snapshot.worktree) snapshot.worktree = finalWorktreeReceipt(snapshot.worktree);
         if (snapshot.worktree?.agentMerge) history.recordMerge(snapshot.worktree.agentMerge);
-        if (wasLive || parsed.version !== 3 || delivery?.version === undefined) this.dirty.add(item.runId);
+        if (wasLive || parsed.version < 3 || delivery?.version === undefined) this.dirty.add(item.runId);
         this.records.set(item.runId, {
           ...(binding && { binding }), ...(ownerDeleted && { ownerDeleted }),
           delivery: restoreDelivery(delivery, item, snapshot, committed?.status === 'completed'),
           snapshot,
           history,
           transcript,
+          ...(!wasLive && transcriptBlock && { deferred: { store: this.store, file: transcriptBlock } }),
           ...(typeof item.latestDeliveredCorrection === 'string' ? { latestDeliveredCorrection: item.latestDeliveredCorrection } : {}),
           ...(typeof item.prompt === 'string' ? { prompt: item.prompt } : {}),
           ...(!wasLive && typeof item.response === 'string' ? { response: item.response } : {}),
@@ -1002,6 +1005,7 @@ export class LocalAgentRunTracker {
     const now = Date.now();
     const nextTurn = (rec.snapshot.turns ?? 1) + 1;
     if (!Number.isSafeInteger(nextTurn)) return undefined;
+    hydrateTranscript(rec);
     const clippedPrompt = clipBounded(prompt, MAX_PROMPT_CHARS);
     const storedImages = images?.length ? this.storeImages(runId, images) : [];
     addInput(rec.delivery, { id: `user-turn-${nextTurn}`, turn: nextTurn, kind: 'followup' },
@@ -1184,6 +1188,7 @@ export class LocalAgentRunTracker {
   upsertTranscript(runId: string, item: LocalAgentTranscriptItem): void {
     const rec = this.records.get(runId);
     if (!rec) return;
+    hydrateTranscript(rec);
     let normalizedItem: LocalAgentTranscriptItem;
     if (item.kind === 'message') {
       const turn = item.turn ?? rec.snapshot.turns ?? 1;
@@ -1481,6 +1486,14 @@ export class LocalAgentRunTracker {
     });
     this.prune(runId); // All other runs may still be live: do not expire the result we just returned.
     this.schedulePersist(runId, true);
+    if (this.store && !this.dirty.has(runId)) {
+      const compact = this.store.compactSettled(runId, rec.transcript);
+      if (compact) {
+        rec.transcript = compact.inline;
+        rec.deferred = { store: this.store, file: compact.file };
+        delete rec.transcriptIndexById;
+      }
+    }
     this.emitChange({
       type: 'upsert',
       runId,
@@ -1509,96 +1522,79 @@ export class LocalAgentRunTracker {
     return !!run && (run.turns ?? 1) === turn && isLocalAgentRunLive(run.phase);
   }
 
-  turnTelemetry(runId: string, turn: number, includeArchived = false) {
+  private turnSource(runId: string, includeArchived: boolean) {
     const rec = this.records.get(runId);
-    if (rec) {
-      const sample = turn === rec.snapshot.turns ? rec.snapshot.telemetry?.latest : rec.history.get(turn)?.telemetry?.latest;
-      return sample?.turn === turn ? { ...sample } : undefined;
-    }
-    if (!includeArchived || !this.store || !this.store.saved.has(runId)) return;
+    if (rec) return { snapshot: rec.snapshot, history: rec.history, archived: !!rec.snapshot.sessionArchived };
+    if (!includeArchived || !this.store) return;
     try {
       const stored = this.store.readSession(runId);
-      if (!stored) return;
-      const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
-      const sample = turn === stored.snapshot.turns ? stored.snapshot.telemetry?.latest : history.get(turn)?.telemetry?.latest;
-      return sample?.turn === turn ? { ...sample } : undefined;
-    } catch {
-      return;
-    }
+      if (stored) return {
+        snapshot: stored.snapshot, archived: true,
+        history: new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex),
+      };
+    } catch { /* Keep unreadable archives unavailable. */ }
+  }
+
+  turnTelemetry(runId: string, turn: number, includeArchived = false) {
+    const source = this.turnSource(runId, includeArchived);
+    if (!source) return;
+    const sample = turn === source.snapshot.turns ? source.snapshot.telemetry?.latest : source.history.get(turn)?.telemetry?.latest;
+    return sample?.turn === turn ? { ...sample } : undefined;
+  }
+
+  turnOutput(runId: string, turn: number) {
+    const source = this.turnSource(runId, true);
+    const saved = source?.history.get(turn);
+    if (!source || !saved) return;
+    const sample = turn === source.snapshot.turns ? source.snapshot.telemetry?.latest : saved.telemetry?.latest;
+    return { result: this.withIndexWarning(saved), archived: source.archived,
+      ...(sample?.turn === turn && { telemetry: { ...sample } }) };
   }
 
   turnResult(runId: string, turn: number, includeArchived = false): LocalAgentTurnResult | undefined {
-    const rec = this.records.get(runId);
-    if (rec) {
-      const result = rec.history.get(turn);
-      return result && this.withIndexWarning(result);
-    }
-    if (!includeArchived || !this.store || !this.store.saved.has(runId)) return undefined;
-    try {
-      const stored = this.store.readSession(runId);
-      if (!stored) return undefined;
-      const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
-      const result = history.get(turn);
-      return result && this.withIndexWarning(result);
-    } catch {
-      return undefined;
-    }
+    const result = this.turnSource(runId, includeArchived)?.history.get(turn);
+    return result && this.withIndexWarning(result);
   }
 
-  /**
-   * Read-only lookup of a run owned by `sessionId`, falling back to cold-stored
-   * archived shards without mutating the hot `records` cache or evicting active runs.
-   */
-  getForSession(sessionId: string, runId: string, includeArchived = true): { snapshot: LocalAgentRunSnapshot; archived: boolean } | undefined {
-    const rec = this.records.get(runId);
-    if (rec) {
-      if (rec.snapshot.sessionId !== sessionId || this.ownerBlock(rec)) return undefined;
-      return { snapshot: cloneSnapshot(rec, false), archived: Boolean(rec.snapshot.sessionArchived) };
-    }
-    if (!includeArchived || !this.store) return undefined;
-    const summary = this.store.saved.get(runId);
-    if (!summary || summary.owner !== sessionId) return undefined;
-    try {
-      const stored = this.store.readSession(runId);
-      if (!stored || stored.snapshot.sessionId !== sessionId || this.ownerBlock(stored)) return undefined;
-      return { snapshot: stored.snapshot, archived: true };
-    } catch {
-      return undefined;
-    }
+  // One synchronous lookup per run. Recheck the binding on each read and
+  // never admit a replacement record through an old reader.
+  sessionResults(sessionId: string, runId: string, includeArchived = true) {
+    const hot = this.records.get(runId);
+    const summary = !hot && includeArchived ? this.store?.saved.get(runId) : undefined;
+    if (!hot && summary?.owner !== sessionId) return;
+    let stored: StoredRun | undefined;
+    try { if (!hot) stored = this.store?.readSession(runId); } catch { return; }
+    const record = hot ?? stored;
+    if (!record || record.snapshot.sessionId !== sessionId || this.ownerBlock(record)) return;
+    const snapshot = hot ? cloneSnapshot(hot, false) : record.snapshot;
+    const generation = record.snapshot.turns;
+    const history = hot?.history ?? new LocalAgentTurnHistory(runId, this.storagePath, stored?.turnIndex);
+    return {
+      snapshot, archived: !hot || Boolean(snapshot.sessionArchived),
+      read: (target?: number | 'completed') => {
+        if (this.ownerBlock(record) || record.snapshot.turns !== generation || this.records.get(runId) !== hot ||
+            (summary && this.store?.saved.get(runId) !== summary)) return;
+        const turn = target === 'completed' ? history.latestCompleted(snapshot.turns ?? 1) : target ?? snapshot.turns ?? 1;
+        const result = turn && history.get(turn);
+        return result ? this.withIndexWarning(result) : undefined;
+      },
+    };
   }
 
-  /**
-   * Read-only lookup of a turn result owned by `sessionId` (hot cache first, then
-   * cold-stored shards). Defaults `turn` to the run's latest turn when omitted.
-   */
-  turnResultForSession(
-    sessionId: string,
-    runId: string,
-    turn?: number,
-    includeArchived = true,
-  ): { result: LocalAgentTurnResult; archived: boolean } | undefined {
-    const rec = this.records.get(runId);
-    if (rec) {
-      if (rec.snapshot.sessionId !== sessionId || this.ownerBlock(rec)) return undefined;
-      const effectiveTurn = turn ?? (rec.snapshot.turns ?? 1);
-      const result = rec.history.get(effectiveTurn);
-      if (!result) return undefined;
-      return { result: this.withIndexWarning(result), archived: Boolean(rec.snapshot.sessionArchived) };
-    }
-    if (!includeArchived || !this.store) return undefined;
-    const summary = this.store.saved.get(runId);
-    if (!summary || summary.owner !== sessionId) return undefined;
-    try {
-      const stored = this.store.readSession(runId);
-      if (!stored || stored.snapshot.sessionId !== sessionId || this.ownerBlock(stored)) return undefined;
-      const effectiveTurn = turn ?? (stored.snapshot.turns ?? 1);
-      const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
-      const result = history.get(effectiveTurn);
-      if (!result) return undefined;
-      return { result: this.withIndexWarning(result), archived: true };
-    } catch {
-      return undefined;
-    }
+  getForSession(sessionId: string, runId: string, includeArchived = true) {
+    const found = this.sessionResults(sessionId, runId, includeArchived);
+    if (found) return { snapshot: found.snapshot, archived: found.archived };
+  }
+
+  turnResultForSession(sessionId: string, runId: string, turn?: number, includeArchived = true) {
+    const found = this.sessionResults(sessionId, runId, includeArchived);
+    const result = found?.read(turn);
+    if (result) return { result, archived: found!.archived };
+  }
+
+  latestCompleted(runId: string, maxTurn: number) {
+    const turn = this.records.get(runId)?.history.latestCompleted(maxTurn);
+    return turn ? this.turnResult(runId, turn) : undefined;
   }
 
   /** Lists hot runs for `sessionId` plus optional cold archived session summaries owned by `sessionId`. */
@@ -1717,6 +1713,7 @@ export class LocalAgentRunTracker {
     const snapshot = rec.snapshot;
     const { runId, queuedPrompts, queuePaused } = snapshot;
     const removed = queuedPrompts?.filter(old => !items.some(item => item.id === old.id)) ?? [];
+    if (removed.some(item => item.notify)) hydrateTranscript(rec);
     if (removed.length && rec.delivery.inputs.some(input => !input.sourceRunId && input.status === 'sending' &&
         removed.some(item => item.id === input.queuedItemId)))
       throw new Error('Queued prompt is already being sent');
@@ -1808,9 +1805,9 @@ export class LocalAgentRunTracker {
     this.commitSessionEdits(edits);
   }
 
-  get(runId: string, includeDetail = true): LocalAgentRunSnapshot | undefined {
+  get(runId: string, includeDetail = true, omitEvents = false): LocalAgentRunSnapshot | undefined {
     const rec = this.records.get(runId);
-    return rec ? this.view(rec, includeDetail) : undefined;
+    return rec ? this.view(rec, includeDetail, omitEvents) : undefined;
   }
 
   hasWorktreeReader(runId: string, path: string) {
@@ -1945,7 +1942,7 @@ export class LocalAgentRunTracker {
   // Narrow shard reads using the cold path index. Do not load saved sessions
   // into the hot cache or issue orphan permissions after an incomplete read.
   worktreeInventory() {
-    const runs = this.list();
+    const runs = this.list(undefined, true);
     const cold = new Set<string>();
     let incomplete = this.loadFailed || !!this.store?.incomplete;
     for (const row of this.store?.saved.values() ?? []) {
@@ -1977,6 +1974,7 @@ export class LocalAgentRunTracker {
     this.records.set(runId, {
       ...(stored.binding && { binding: stored.binding }), ...(stored.ownerDeleted && { ownerDeleted: true }),
       delivery,
+      ...(stored.transcriptBlock && { deferred: { store: this.store, file: stored.transcriptBlock } }),
       snapshot, history, transcript, ...(prompt !== undefined && { prompt }),
       ...(response !== undefined && { response }), ...(latestDeliveredCorrection && { latestDeliveredCorrection }),
       nextSeq: snapshot.events.reduce((seq, item) => Math.max(seq, item.seq + 1), 1),
@@ -2168,8 +2166,8 @@ export class LocalAgentRunTracker {
     return false;
   }
 
-  list(sessionId?: string): LocalAgentRunSnapshot[] {
-    return this.listMatching(run => !sessionId || run.sessionId === sessionId, !!sessionId);
+  list(sessionId?: string, omitEvents = false): LocalAgentRunSnapshot[] {
+    return this.listMatching(run => !sessionId || run.sessionId === sessionId, !!sessionId, omitEvents);
   }
 
   listWorkingSet(sessionId: string): LocalAgentRunSnapshot[] {
@@ -2182,11 +2180,11 @@ export class LocalAgentRunTracker {
       (!createdAt || run.startedAt >= createdAt) && !!(run.worktree || run.deliveryGroup || run.verification));
   }
 
-  private listMatching(matches: (run: LocalAgentRunSnapshot) => boolean, scoped = true): LocalAgentRunSnapshot[] {
+  private listMatching(matches: (run: LocalAgentRunSnapshot) => boolean, scoped = true, omitEvents = false): LocalAgentRunSnapshot[] {
     const items: LocalAgentRunSnapshot[] = [];
     for (const rec of this.records.values()) {
       if (!matches(rec.snapshot)) continue;
-      const item = this.view(rec, false);
+      const item = this.view(rec, false, omitEvents);
       if (!scoped || (item.sessionId && visibleInSession(item, item.sessionId))) items.push(item);
     }
     return items.sort(compareLocalAgentRuns);
@@ -2301,13 +2299,23 @@ function updateCorrection(rec: MutableRunRecord) {
   if (latest) rec.latestDeliveredCorrection = clipBounded(latest, MAX_PROMPT_CHARS);
 }
 
+function hydrateTranscript(rec: MutableRunRecord) {
+  if (!rec.deferred) return;
+  const { store, file } = rec.deferred;
+  rec.transcript = store.restoreTranscript(rec.snapshot.runId, file, rec.transcript);
+  delete rec.transcriptIndexById;
+  delete rec.deferred;
+}
+
 function storedRun(rec: MutableRunRecord): StoredRun {
-  const snapshot = cloneSnapshot(rec, true);
-  return { snapshot, turnIndex: rec.history.index(), delivery: encodeDelivery(rec.delivery, snapshot),
+  // A metadata-only edit may preserve the exact deferred block unchanged.
+  const snapshot = cloneSnapshot(rec, true, false, true);
+  return { snapshot, ...(rec.deferred && { transcriptBlock: rec.deferred.file }), turnIndex: rec.history.index(), delivery: encodeDelivery(rec.delivery, snapshot),
     ...(rec.binding && { binding: rec.binding }), ...(rec.ownerDeleted && { ownerDeleted: true }) };
 }
 
-function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgentRunSnapshot {
+function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean, omitEvents = false, forStorage = false): LocalAgentRunSnapshot {
+  if (includeDetail && !forStorage) hydrateTranscript(rec);
   const { taskReport, routeDecision, ...snapshot } = rec.snapshot;
   const decision = routeDecision && readRouteDecision(routeDecision);
   return {
@@ -2332,7 +2340,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     } : {}),
     ...(snapshot.queuedPrompts?.length ? { queuedPrompts: snapshot.queuedPrompts.map(item => ({ ...item })) } : {}),
     canResume: !rec.ownerDeleted && !snapshot.sessionArchived && canResumeLocalAgentRun(snapshot),
-    events: snapshot.events.map(e => ({ ...e })),
+    events: omitEvents ? [] : snapshot.events.map(e => ({ ...e })),
     ...(includeDetail ? {
       ...(rec.latestDeliveredCorrection ? { latestDeliveredCorrection: rec.latestDeliveredCorrection } : {}),
       ...(rec.prompt !== undefined ? { prompt: rec.prompt } : {}),

@@ -63,19 +63,18 @@ export function extractParentSessionMessages(owner: ParentSessionReaderLike | un
   }
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) return [];
 
-  const collected: ParentSessionMessageEntry[] = [];
-  for (const item of rawMessages) {
-    if (!item || typeof item !== 'object') continue;
+  function clean(item: unknown): ParentSessionMessageEntry | undefined {
+    if (!item || typeof item !== 'object') return;
     const msg = item as {
       role?: unknown;
       source?: { kind?: unknown } | null;
       content?: unknown;
     };
     const role = msg.role;
-    if (role !== 'user' && role !== 'assistant') continue;
+    if (role !== 'user' && role !== 'assistant') return;
     const sourceKind = role === 'user' ? msg.source?.kind : undefined;
-    if (role === 'user' && sourceKind !== 'user' && sourceKind !== 'compact-checkpoint') continue;
-    if (!Array.isArray(msg.content)) continue;
+    if (role === 'user' && sourceKind !== 'user' && sourceKind !== 'compact-checkpoint') return;
+    if (!Array.isArray(msg.content)) return;
     const parts: string[] = [];
     for (const block of msg.content) {
       if (!block || typeof block !== 'object') continue;
@@ -84,19 +83,26 @@ export function extractParentSessionMessages(owner: ParentSessionReaderLike | un
         parts.push(rec.text.trim());
       }
     }
-    if (parts.length === 0) continue;
+    if (parts.length === 0) return;
     const cleaned = redactDelegatedText(parts.join('\n')).trim();
-    if (!cleaned) continue;
-    collected.push(role === 'assistant' ? { role, text: cleaned }
-      : { role, text: cleaned, sourceKind: sourceKind === 'user' ? 'user' : 'compact-checkpoint' });
+    if (!cleaned) return;
+    return role === 'assistant' ? { role, text: cleaned } : { role, text: cleaned, sourceKind: sourceKind === 'user' ? 'user' : 'compact-checkpoint' };
   }
 
-  if (collected.length <= MAX_EXTRACTED_SESSION_MESSAGES) return collected;
-  const firstUser = collected.find(entry => entry.sourceKind === 'user');
-  const latestUser = collected.findLast(entry => entry.sourceKind === 'user');
-  const keep = new Set([firstUser, latestUser].filter((entry): entry is ParentSessionMessageEntry => !!entry));
-  for (let i = collected.length - 1; i >= 0 && keep.size < MAX_EXTRACTED_SESSION_MESSAGES; i--) keep.add(collected[i]!);
-  return collected.filter(entry => keep.has(entry));
+  // Only clean candidates. A message can become empty after sanitizing.
+  const keep = new Map<number, ParentSessionMessageEntry>();
+  function take(i: number, requestOnly = false) {
+    if (keep.has(i)) return true;
+    const item = rawMessages[i] as { role?: unknown; source?: { kind?: unknown } } | null;
+    if (requestOnly && !(item?.role === 'user' && item.source?.kind === 'user')) return false;
+    const entry = clean(item);
+    if (entry) keep.set(i, entry);
+    return !!entry;
+  }
+  for (let i = 0; i < rawMessages.length; i++) if (take(i, true)) break;
+  for (let i = rawMessages.length - 1; i >= 0; i--) if (take(i, true)) break;
+  for (let i = rawMessages.length - 1; i >= 0 && keep.size < MAX_EXTRACTED_SESSION_MESSAGES; i--) take(i);
+  return [...keep].sort(([a], [b]) => a - b).map(([, entry]) => entry);
 }
 
 export interface ResolvedTurnDelegatedContext {
@@ -303,29 +309,21 @@ export function bindTurnDelegatedContext(
       briefs.push(briefFacts(record));
     }
 
-    type Lookup = ReturnType<LocalAgentRunTracker['getForSession']>;
-    const snapshots = new Map<string, Lookup>();
-    const results = new Map<string, ReturnType<LocalAgentRunTracker['turnResultForSession']>>();
+    const sources = new Map<string, ReturnType<LocalAgentRunTracker['sessionResults']>>();
     for (const { runId, turn } of input.contextFromRuns ?? []) {
-      const found: Lookup = snapshots.get(runId) ?? tracker.getForSession(sessionId, runId, true);
+      const found: ReturnType<LocalAgentRunTracker['sessionResults']> = sources.get(runId) ?? tracker.sessionResults(sessionId, runId);
       if (!found || found.snapshot.sessionId !== sessionId || found.snapshot.runId !== runId) {
         throw new PreparationRefused(`Cannot attach context from run "${runId}": run not found in this session.`);
       }
-      snapshots.set(runId, found);
+      sources.set(runId, found);
       const snap = found.snapshot;
-      const last = turn ?? Math.max(1, snap.turns ?? 1);
-      let completed: ReturnType<typeof completedRunContext> | undefined;
-      for (let t = last; t >= (turn ?? 1); t--) {
-        const key = `${runId}:${t}`;
-        if (!results.has(key)) results.set(key, tracker.turnResultForSession(sessionId, runId, t, true));
-        const result = results.get(key)?.result;
-        if (result?.status === 'completed' && result.turn === t) {
-          if (result.persistenceWarning && !result.response && !result.taskReport && !result.evidence?.changedFiles) {
-            throw new PreparationRefused(`Run "${runId}" turn ${t} has no saved result body to attach.`);
-          }
-          completed = completedRunContext(snap, result);
-          break;
+      const result = found.read(turn ?? 'completed');
+      let completed: ResolvedRunContext | undefined;
+      if (result?.status === 'completed' && (turn === undefined || result.turn === turn)) {
+        if (result.persistenceWarning && !result.response && !result.taskReport && !result.evidence?.changedFiles) {
+          throw new PreparationRefused(`Run "${runId}" turn ${result.turn} has no saved result body to attach.`);
         }
+        completed = completedRunContext(snap, result);
       }
       if (!completed) {
         const suffix = turn !== undefined ? ` turn ${turn}` : '';

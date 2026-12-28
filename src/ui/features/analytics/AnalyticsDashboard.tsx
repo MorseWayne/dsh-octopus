@@ -294,7 +294,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
   const projectMaxRuns = projectRows.reduce((max, row) => Math.max(max, row.runs), 1);
 
   const totalStorageBytes = (workspace?.worktreeBytes ?? 0) + (workspace?.sessionBytes ?? 0);
-  const pendingMerges = workspace?.pendingCount ?? overview?.worktrees.active ?? 0;
+  const pendingMerges = (workspace?.worktreesAvailable ? workspace.pendingCount : overview?.worktrees.active) ?? 0;
 
   const hasFilters = Boolean(agent || project);
   const resetFilters = () => {
@@ -608,10 +608,10 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                 <div className="oct-an-kpi-main">
                   <div className="oct-an-kpi-value-wrap">
                     <span className="oct-an-kpi-value">
-                      {workspace ? formatBytes(totalStorageBytes) : formatCompactNumber(pendingMerges)}
+                      {workspace?.worktreesAvailable ? formatBytes(totalStorageBytes) : '—'}
                     </span>
                     <span className="oct-an-card-sub">
-                      {workspace
+                      {workspace?.worktreesAvailable
                         ? t('anWorkspaceCounts', {
                           worktrees: workspace.worktreeCount,
                           sessions: workspace.sessionCount,

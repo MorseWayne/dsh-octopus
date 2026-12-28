@@ -176,6 +176,8 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         ...(request.cliEffort ? { effort: request.cliEffort } : {}),
         ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
         ...(request.requireOriginalThread !== undefined ? { requireOriginalThread: request.requireOriginalThread } : {}),
+        ...(request.resolveFallbackHistory && { resolveFallbackPrompt: async () =>
+          [request.systemInstructions, await request.resolveFallbackHistory!(), request.prompt].filter(Boolean).join('\n\n') }),
         ...(request.fallbackHistoryContext ? {
           fallbackPrompt: [request.systemInstructions, request.fallbackHistoryContext, request.prompt].filter(Boolean).join('\n\n'),
         } : {}),

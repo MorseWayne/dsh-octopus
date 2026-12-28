@@ -96,7 +96,7 @@ export class LocalAgentWorktreeMaintenance {
   private readonly manualLocks = new Set<string>();
   private startupReconcileTimer: ReturnType<typeof setTimeout> | undefined;
   private periodicReconcileTimer: ReturnType<typeof setInterval> | undefined;
-  private storageInspection: Promise<WorktreeStorageSnapshot> | undefined;
+  private readonly inspections = new Map<string, Promise<WorktreeStorageSnapshot>>();
 
   constructor(deps: WorktreeMaintenanceDeps) {
     this.deps = deps;
@@ -558,23 +558,25 @@ export class LocalAgentWorktreeMaintenance {
     return snapshot;
   }
 
-  inspectWorktrees(): Promise<WorktreeStorageSnapshot> {
-    // Rapid tab switches and concurrent readers can share an outstanding GET.
-    // Explicit refresh and all destructive paths always start their own scan.
-    return (this.storageInspection ??= this.scanAndReconcile(false)
-      .then(result => result.snapshot)
-      .finally(() => {
-        this.storageInspection = undefined;
-      }));
+  inspectWorktrees(scope?: 'trees' | 'summary'): Promise<WorktreeStorageSnapshot> {
+    const key = scope ?? 'all';
+    let pending = this.inspections.get(key);
+    if (!pending) {
+      pending = this.scanAndReconcile(false, scope).then(result => result.snapshot)
+        .finally(() => this.inspections.delete(key));
+      this.inspections.set(key, pending);
+    }
+    return pending;
   }
 
-  private async scanAndReconcile(explicit: boolean) {
+  private async scanAndReconcile(explicit: boolean, scope?: 'trees' | 'summary') {
     const inventory = this.deps.tracker.worktreeInventory();
     const updates = new Map<string, LocalAgentWorktreeInfo['status']>();
     let reconciled = 0;
     const snapshot = await scanWorktreeStorage({
       baseDir: this.deps.worktreeBaseDir ?? '',
       ...inventory,
+      summaryOnly: scope === 'summary',
       autoCleanDays: this.readAutoCleanDays(),
       inspectRun: async run => {
         const wt = run.worktree;
@@ -605,7 +607,7 @@ export class LocalAgentWorktreeMaintenance {
       const status = item.runId && updates.get(item.runId);
       if (status) item.worktreeStatus = status;
     }
-    return { snapshot: await this.includeBranches(snapshot), reconciled };
+    return { snapshot: scope ? snapshot : await this.includeBranches(snapshot), reconciled };
   }
 
   async reviewStorageForCleanup(
@@ -676,7 +678,7 @@ export class LocalAgentWorktreeMaintenance {
 
   async reconcileWorktrees(
     options?: { runId?: string; autoClean?: boolean },
-    scheduled = false,
+    scheduled = false, now = Date.now(),
   ): Promise<
     | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
     | { ok: false; status: number; error: string }
@@ -714,10 +716,12 @@ export class LocalAgentWorktreeMaintenance {
       }
     }
 
+    const autoCleanDays = this.readAutoCleanDays();
     const snapshot = await scanWorktreeStorage({
       baseDir: this.deps.worktreeBaseDir ?? '',
       ...this.deps.tracker.worktreeInventory(),
-      autoCleanDays: this.readAutoCleanDays(),
+      autoCleanDays,
+      ...(scheduled && { orphanCutoff: autoCleanDays > 0 ? now - autoCleanDays * MS_PER_DAY : -Infinity }),
     });
     return { ok: true, reconciled, cleaned, snapshot: scheduled ? snapshot : await this.includeBranches(snapshot) };
   }
@@ -828,7 +832,7 @@ export class LocalAgentWorktreeMaintenance {
 
   async runScheduledWorktreeMaintenance(now = Date.now()): Promise<{ reconciled: number; cleaned: string[] }> {
     if (this.deps.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
-    const result = await this.reconcileWorktrees({ autoClean: true }, true);
+    const result = await this.reconcileWorktrees({ autoClean: true }, true, now);
     if (!result.ok || this.deps.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
     const cleaned = [...result.cleaned];
     const autoCleanDays = this.readAutoCleanDays();
