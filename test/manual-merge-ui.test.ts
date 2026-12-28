@@ -615,3 +615,63 @@ test('GroupPicker enforces single-repo selection and disables Select All across 
   assert.equal(afterAll[2]!.props.checked, false);
   assert.equal(afterAll[2]!.props.disabled, true);
 });
+
+test('model delete suggestions wait for human selection and cannot authorize directory release', async ctx => {
+  const h = await harness(ctx);
+  const token = '1'.repeat(64), release = '2'.repeat(64);
+  const item = { ...a.worktree, id: a.runId, dirName: a.runId, runId: a.runId, runDescription: a.description,
+    sessionId: a.sessionId, runPhase: a.phase, runTurn: a.turns, updatedAt: 42, sizeBytes: 32,
+    cleanupToken: token, releaseToken: release, worktreeStatus: 'active', hasChanges: false,
+    classification: 'empty', safeToAutoClean: true };
+  const snapshot = { totalBytes: 32, safeCleanBytes: 32, totalCount: 1, liveCount: 0, items: [item] };
+  const calls: unknown[] = [];
+  const view = { cached: () => snapshot, load: async () => ({ ok: true, snapshot }),
+    review: async () => ({ ok: true, snapshot, verdicts: [{ id: item.id, verdict: 'delete', reason: 'AI advice' }] }),
+    cleanup: async (input: unknown) => {
+      calls.push(input);
+      return { ok: true, snapshot: { ...snapshot, items: [] }, skipped: [], cleaned: [item.id], freedBytes: 32 };
+    } };
+  const render = () => h.render(h.exports.WorktreeStoragePanel, { t, view, runs: [a] });
+  const click = (text: string) => {
+    const button = render().controls.find(c => c.text === text && !c.props.disabled);
+    assert.ok(button, text);
+    button.props.onClick();
+  };
+  render(); await tick();
+  click(t('mmDelete'));
+  click(t('wtSmartClean'));
+  await tick();
+  assert.match(render().html, /AI advice/);
+  assert.deepEqual(calls, []);
+  click(t('wtCleanSafe'));
+  assert.ok(render().html.includes(t('wtReleaseConfirm', { count: 1 })));
+  assert.deepEqual(calls, []);
+  const confirmation = render().controls.filter(c => c.text === t('wtReleaseSelected')).at(-1)!;
+  confirmation.props.onClick();
+  await tick();
+  assert.deepEqual(asPlain(calls), [{ mode: 'release', selections: [{ id: a.runId, token: release }] }]);
+});
+
+test('unclaimed branches require the full typed ref and no arbitrary repository reaches the route', async ctx => {
+  const h = await harness(ctx);
+  const item = { id: '1'.repeat(64), token: '2'.repeat(64), head: commit, repoRoot: '/repo',
+    needsClaim: true, branch: 'team-router/lar-abcdef123456', state: 'unclaimed', target: 'main' };
+  const calls: unknown[] = [];
+  const snapshot = { items: [], branches: [item], totalBytes: 0, safeCleanBytes: 0, totalCount: 0, liveCount: 0 };
+  const view = { cached: () => snapshot, load: async () => ({ ok: true, snapshot }),
+    cleanup: async (input: unknown) => { calls.push(input); return { ok: false, error: 'stale' }; } };
+  const render = () => h.render(h.exports.WorktreeStoragePanel, { t, view, runs: [] });
+  const button = (text: string) => render().controls.find(c => c.text === text)!.props;
+  render(); await tick();
+  button(t('branchTab')).onClick();
+  button(t('branchClaim')).onClick();
+  const field = () => render().controls.find(c => c.tag === 'input' && c.props.autoComplete === 'off')!.props;
+  field().onChange({ currentTarget: { value: item.branch } });
+  assert.equal(button(t('branchRemove')).disabled, true);
+  const confirmRef = 'refs/heads/' + item.branch;
+  field().onChange({ currentTarget: { value: confirmRef } });
+  assert.equal(button(t('branchRemove')).disabled, false);
+  button(t('branchRemove')).onClick();
+  await tick();
+  assert.deepEqual(asPlain(calls), [{ mode: 'branch', id: item.id, token: item.token, confirmRef }]);
+});

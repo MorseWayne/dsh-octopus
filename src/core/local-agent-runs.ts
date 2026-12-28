@@ -165,9 +165,35 @@ export type WorktreeStorageClassification =
 
 export type DiscardPin = { turn: number; token: string };
 export type CleanupSelection = { id: string; token: string };
-export type WorktreeCleanupRequest = { mode: 'safe' } | { mode: 'selected'; selections: CleanupSelection[] };
+export type WorktreeCleanupRequest =
+  | { mode: 'safe' }
+  | { mode: 'selected' | 'release'; selections: CleanupSelection[] }
+  | { mode: 'branch'; id: string; token: string; confirmRef?: string | undefined };
+
+export type BranchState = 'merged' | 'unclaimed' | 'unmerged' | 'changed' | 'checked_out' | 'locked'
+  | 'protected' | 'unknown' | 'shared' | 'registration_missing';
+
+export interface ResidualBranch {
+  id: string;
+  repoRoot: string;
+  branch: string;
+  head: string;
+  target?: string;
+  targetHead?: string;
+  checkout?: string;
+  runId?: string;
+  state: BranchState;
+  token?: string;
+  needsClaim?: boolean;
+  comparison?: { files: number; added: number; removed: number };
+}
 
 export interface WorktreeStorageItem {
+  cold?: boolean;
+  protectedReason?: string;
+  releaseToken?: string;
+  targetOid?: string;
+  headOid?: string;
   cleanupToken?: string;
   directoryIdentity?: string;
   id: string;
@@ -213,6 +239,9 @@ export function currentStorageOwner(item: WorktreeStorageItem, runs: readonly Lo
 }
 
 export interface WorktreeStorageSnapshot {
+  branches?: ResidualBranch[];
+  unavailableRepos?: string[];
+  incomplete?: boolean;
   baseDir: string;
   totalCount: number;
   totalBytes: number;
@@ -236,6 +265,7 @@ export type WorktreeCleanupResult =
   | {
     ok: true;
     cleaned: string[];
+    deletedBranch?: string;
     skipped: Array<{ id: string; reason: string }>;
     freedBytes: number;
     snapshot: WorktreeStorageSnapshot;

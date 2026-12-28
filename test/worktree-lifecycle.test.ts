@@ -386,7 +386,8 @@ test('reconcile handles missing worktree directories cleanly across branch state
   assert.equal(tracker.get(unmergedId)?.worktree?.status, 'active');
   assert.equal(tracker.get(unmergedId)?.worktree?.reconcileState, 'missing');
   assert.equal(branchExists(repo, wtUnmerged.branch), true);
-  assert.equal(tracker.get(noRepoId)?.worktree?.status, 'discarded');
+  assert.equal(tracker.get(noRepoId)?.worktree?.status, 'active');
+  assert.match(tracker.get(noRepoId)?.worktree?.reconcileDetail ?? '', /unavailable/);
 });
 
 test('zero-change runs auto-clean and cache pressure preserves owned worktrees until reconciliation', async t => {
@@ -818,17 +819,19 @@ test('REST routes expose owner-only worktree endpoints in the octopus namespace'
     assert.equal((await cleanupRoute.fetch(new Request('http://localhost/x', { method: 'POST', body: badBody }))).status, 400);
   }
   const safeRes = await cleanupRoute.fetch(new Request('http://localhost/x', { method: 'POST', body: '{"mode":"safe"}' }));
-  assert.equal(safeRes.status, 200);
-  assert.equal(((await safeRes.json()) as Extract<WorktreeCleanupResult, { ok: true }>).cleaned.length, 0);
+  assert.equal(safeRes.status, 409);
+  assert.equal((await safeRes.json()).error, 'confirmation_required');
 
   const selectedRes = await routes.get('/api/octopus/worktrees/cleanup')!.fetch(
     new Request('http://localhost/x', { method: 'POST', body: JSON.stringify({ mode: 'selected', selections: [{ id: 'api-pending', token: snap.items.find(i => i.runId === pendingId)!.cleanupToken }] }) }),
   );
   assert.equal(selectedRes.status, 200);
   const selectedJson = await selectedRes.json() as Extract<WorktreeCleanupResult, { ok: true }>;
-  assert.deepEqual(selectedJson.cleaned, ['api-pending']);
-  assert.equal(tracker.get(pendingId)?.worktree?.status, 'discarded');
-  assert.equal(existsSync(wtPending.path), false);
+  // The mock has no current session grant. A token alone cannot grant writes.
+  assert.deepEqual(selectedJson.cleaned, []);
+  assert.deepEqual(selectedJson.skipped, [{ id: 'api-pending', reason: 'target_write_denied' }]);
+  assert.equal(tracker.get(pendingId)?.worktree?.status, 'active');
+  assert.equal(existsSync(wtPending.path), true);
 });
 
 test('local_agent_worktree allows only session-local read-only review', async t => {
@@ -1016,7 +1019,7 @@ test('storage batches literal paths across chunks, reconciles once and rechecks 
   const snapshot = await first;
   assert.equal(snapshot.items[0]?.classification, 'diverged');
   assert.equal(snapshot.items[0]?.changedFilesCount, paths.length);
-  assert.equal(tracker.get(id)?.worktree?.reconcileState, 'diverged');
+  assert.equal(tracker.get(id)?.worktree?.reconcileState, undefined, 'GET only inspects');
   assert.equal(calls.filter(args => args.includes('--numstat')).length, 1);
   const blobs = calls.filter(args => args.includes('cat-file'));
   assert.ok(blobs.length > 0 && blobs.length <= 4 && blobs.every(args => args.includes('--batch')));

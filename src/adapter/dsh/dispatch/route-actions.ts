@@ -55,11 +55,11 @@ export interface RouteActionsHost {
   queueActionFromUi(runId: string, req: LocalAgentQueueRequest): ReturnType<NonNullable<LocalAgentRouteActions['queue']>>;
   handoffRunFromUi(runId: string, req: LocalAgentHandoffRequest, request?: Request): ReturnType<NonNullable<LocalAgentRouteActions['handoff']>>;
   manualHost(baseDir: string, signal?: AbortSignal): Parameters<typeof manualMerge>[0];
-  discardWorktreeForRun(runId: string, turn?: number, token?: string): ReturnType<NonNullable<LocalAgentRouteActions['discard']>>;
+  discardWorktreeForRun(runId: string, turn?: number, token?: string, signal?: AbortSignal): ReturnType<NonNullable<LocalAgentRouteActions['discard']>>;
   inspectWorktrees(): Promise<WorktreeStorageSnapshot>;
   recoverCheckouts(runId?: string): Promise<void>;
   reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }): ReturnType<NonNullable<LocalAgentRouteActions['reconcileWorktrees']>>;
-  cleanupWorktreesAction(options: WorktreeCleanupRequest): Promise<WorktreeCleanupResult & { status?: number }>;
+  cleanupWorktreesAction(options: WorktreeCleanupRequest, signal?: AbortSignal): Promise<WorktreeCleanupResult & { status?: number }>;
   reviewStorageForCleanup(signal: AbortSignal, language?: 'en' | 'zh'): Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }>;
 }
 
@@ -108,7 +108,10 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
   return {
     ...(host.analytics && { analytics: analyticsAction(host, host.analytics) }),
     sessions: async (input, signal) => {
-      if (input.action === 'list') return { sessions: host.tracker.sessions() };
+      if (input.action === 'list') {
+        const pendingNative = host.tracker.pendingNative();
+        return { sessions: host.tracker.sessions(), ...(pendingNative.length && { pendingNative }) };
+      }
       const manage = (busy?: ReadonlySet<string>) => manageSession(
         input,
         host.tracker,
@@ -122,6 +125,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
         },
         host.stateDir,
       );
+      if (input.action === 'stop' || 'id' in input) return manage();
       return 'targets' in input ? host.withSessionWrites(input.targets.map(target => target.runId), manage)
         : input.action === 'forget' ? host.withSessionWrites([input.runId], manage)
         : host.withWorktreeWrite(input.runId, () => manage());
@@ -136,6 +140,14 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
     delete: async (runId, options) => {
       let run = host.tracker.get(runId, false);
       if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
+      if (options?.localOnly && !options.discardWorktree) {
+        const { batch } = await host.withSessionWrites([runId], busy => host.tracker.batchEditSessions('batchForget',
+          [{ runId, turn: run!.turns ?? 1 }], busy, undefined, !!options.onlySettled));
+        return batch.skipped.length ? { ok: false as const, status: 409, error: batch.skipped[0]!.reason } :
+          { ok: true as const, runId };
+      }
+      if (options?.localOnly && isLocalAgentRunLive(run.phase))
+        return { ok: false as const, status: 409, error: 'live' };
       if (options?.onlySettled && !canClearSettledRun(run))
         return { ok: false as const, status: 409, error: 'Run is archived or still needs attention' };
       if (isLocalAgentRunLive(run.phase)) {
@@ -159,7 +171,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
         }
         const descriptor = nativeDescriptor(current);
         if (!host.tracker.delete(runId)) return { ok: false as const, status: 409, error: 'Run is in use' };
-        if (!descriptor.agent) return { ok: true as const, runId };
+        if (options?.localOnly || !descriptor.agent) return { ok: true as const, runId };
         try {
           const nativeCleanup = await cleanupForgotten([descriptor], host.tracker, host.adapterRegistry,
             effectiveLocalAgentsConfig(host.config().localAgents), host.lifetimeSignal, undefined, host.stateDir);
@@ -192,7 +204,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
       host.worktreeBaseDir
         ? manualMerge(host.manualHost(host.worktreeBaseDir, signal), input)
         : Promise.resolve({ ok: false, error: 'storage_unavailable' }),
-    discard: (runId, turn, token) => host.withWorktreeWrite(runId, () => host.discardWorktreeForRun(runId, turn, token)),
+    discard: (runId, turn, token, signal) => host.withWorktreeWrite(runId, () => host.discardWorktreeForRun(runId, turn, token, signal)),
     worktrees: async () => {
       try {
         return { ok: true, snapshot: await host.inspectWorktrees() };
@@ -206,7 +218,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
       if (!options?.autoClean) await host.recoverCheckouts(options?.runId);
       return host.reconcileWorktrees(options);
     },
-    cleanupWorktrees: options => host.cleanupWorktreesAction(options),
+    cleanupWorktrees: (options, signal) => host.cleanupWorktreesAction(options, signal ?? host.lifetimeSignal),
     smartCleanup: (signal, language) => host.reviewStorageForCleanup(signal, language),
   };
 }

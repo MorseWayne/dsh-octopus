@@ -4,6 +4,14 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Sessions and Workbench now share a deletion preview. Local deletion keeps worktrees, branches and native history by default. Stop tasks separately. Review individual skips and retry unfinished native cleanup explicitly.
+- Worktrees can release verified directories independently of local branches. The leftover branch list includes former team-router refs. Deletion requires a fresh merge and permission check. AI cleanup suggestions require user confirmation.
+- Storage inspection accounts for cold sessions and retained resources. A missing checkout or failed Git probe can no longer silently authorize cleanup. Refresh older clients before attempting cleanup.
+
 ## [3.10.0] - 2026-12-28
 
 ### Upgrade guidance

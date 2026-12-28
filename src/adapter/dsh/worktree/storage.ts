@@ -5,8 +5,8 @@ import { closeSync, fstatSync, constants, openSync, readSync, existsSync, lstatS
 import { lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { isLocalAgentRunLive, isMergeOid, pendingPublication, hasCheckoutBackups, currentStorageOwner, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo, type WorktreeCleanupResult, type WorktreeStorageClassification, type WorktreeStorageItem, type WorktreeStorageSnapshot } from "../../../core/local-agent-runs.ts";
-import { RECONCILE_GIT_TIMEOUT_MS, MAX_COPY_TOTAL_ENTRIES, MAX_ABSORPTION_FILE_BYTES, MAX_DIR_SCAN_DEPTH, MAX_DIR_SCAN_ENTRIES, MAX_STORAGE_HASH_BYTES, WORKTREE_BRANCH_PREFIX, type WorktreeReconcileOutcome, type WorktreeStorageScanOptions, type WorktreeCleanupEntryInput, type WorktreeCleanupOptions, runGit, runGitBuffer, runGitOk, sanitizeWorktreeId, isWithinRoot, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
-import { workspaceGitFlags, assertCleanupAllowed, coverageRetentionPath, withWorktreePathLock, assertSoleBranchCheckout, type CleanupCheck, inspectIntegratedWorktree, checkManualSource, removeIntegratedWorktree } from "./manual-ops.ts";
+import { RECONCILE_GIT_TIMEOUT_MS, MAX_COPY_TOTAL_ENTRIES, MAX_ABSORPTION_FILE_BYTES, MAX_DIR_SCAN_DEPTH, MAX_DIR_SCAN_ENTRIES, MAX_STORAGE_HASH_BYTES, WORKTREE_BRANCH_PREFIX, type WorktreeReconcileOutcome, type WorktreeStorageScanOptions, type WorktreeCleanupEntryInput, type WorktreeCleanupOptions, runNativeGit, runGit, runGitBuffer, runGitOk, sanitizeWorktreeId, isWithinRoot, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
+import { deleteBranchAt, workspaceGitFlags, assertCleanupAllowed, coverageRetentionPath, withWorktreePathLock, assertSoleBranchCheckout, type CleanupCheck, inspectIntegratedWorktree, checkManualSource, removeIntegratedWorktree } from "./manual-ops.ts";
 import { resolveBaseBranchRef, areCommitsPatchEquivalent, summarizeDiffFiles, collectChangedFilesAgainst, reconcileLocalAgentWorktree } from "./reconcile.ts";
 
 export function computeDirectorySizeBytes(dirPath: string): number {
@@ -65,6 +65,7 @@ async function storageIndex(item: WorktreeStorageItem) {
   if (start.nlink !== 1n) throw new Error('unsupported_index');
   const listing = await runGitBuffer(root, [...workspaceGitFlags, '--no-optional-locks',
     '-c', 'core.trustctime=true', '-c', 'core.checkStat=default', 'ls-files', '--cached', '--modified', '--stage', '-v', '-z']);
+  item.headOid = head;
   if (!isUtf8(listing)) throw new Error('unsupported_index');
   hash.update(JSON.stringify([common, directoryIdentity(common), admin, directoryIdentity(admin), head, ref])).update(listing);
   for (const line of listing.toString().split('\0')) {
@@ -355,8 +356,8 @@ async function inspectOrphanWorktree(dirPath: string, repos: OrphanRepositories)
 function runMatchPriority(run: LocalAgentRunSnapshot): number {
   if (isLocalAgentRunLive(run.phase)) return 3;
   if (run.worktree?.status === 'active') return 2;
-  if (run.worktree?.status === 'handed_off') return 1;
-  return 0;
+  if (run.worktree?.status === 'handed_off') return 0;
+  return 1;
 }
 
 function preferRun(current: LocalAgentRunSnapshot | undefined, candidate: LocalAgentRunSnapshot): LocalAgentRunSnapshot {
@@ -399,7 +400,7 @@ function cleanupToken(item: WorktreeStorageItem, runs: readonly LocalAgentRunSna
   if (!stat?.isDirectory() || stat.dev + '/' + stat.ino !== item.directoryIdentity || realpathSync(item.path) !== item.path) return;
   const run = item.runId ? runs.find(r => r.runId === item.runId) : undefined;
   return createHash('sha256').update(JSON.stringify([digest, item.id, item.path, item.directoryIdentity, String(stat.birthtimeNs),
-    item.repoRoot, item.branch, item.runId, item.sessionId, item.runTurn, item.runPhase, item.worktreeStatus,
+    item.repoRoot, item.branch, item.targetOid, item.runId, item.sessionId, item.runTurn, item.runPhase, item.worktreeStatus,
     item.classification, item.safeToAutoClean, item.hasChanges, item.changedFilesCount, run?.worktree?.baseCommit,
     run?.worktree?.baselineCommit, run?.deliveryGroup, run?.returnedFromRunId, run?.worktree?.agentMerge?.batchId, run?.worktree?.mergeCommit])).digest('hex');
 }
@@ -594,6 +595,12 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
 
   // The storage preview and the mutation use identical safety criteria. Repeat
   // the inspection at removal because the filesystem can change after a scan.
+  for (const item of items) {
+    if (item.runId && options.cold?.has(item.runId)) item.cold = true;
+    if (options.incomplete) item.protectedReason = 'history_unavailable';
+    else if (!item.runId && options.retained?.has(item.path)) item.protectedReason = 'retained_by_user';
+    if (item.protectedReason) item.safeToAutoClean = false;
+  }
   await mapStorage(items.filter(item => item.safeToAutoClean), async item => {
     try {
       const info = storageCleanupWorktree(item, byPath.get(resolve(item.path)));
@@ -603,8 +610,9 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
         if (!r.verified || !r.checkoutSync || !r.commit || r.commit !== info.mergeCommit ||
             r.revertedBy || r.revertSync || r.plannedRevert || r.stage !== 'complete') throw new Error('invalid_receipt');
         await verifyPublishedPlan(info.repoRoot, r.checkoutSync);
-        await checkManualSource(info, info.agentMerge.manual, r.commit, true);
-      } else if (info) await inspectIntegratedWorktree(info, baseDir);
+        await checkManualSource(info, info.agentMerge.manual, r.commit, true, true);
+        item.targetOid = r.commit;
+      } else if (info) item.targetOid = (await inspectIntegratedWorktree(info, baseDir)).main;
     } catch (error) {
       item.safeToAutoClean = false;
       item.detail = error instanceof Error ? error.message : 'unverified_directory';
@@ -616,13 +624,17 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
   });
   await mapStorage(items, async item => {
     if (item.classification === 'missing') return;
-    const eligible = (!item.runId || !unverified.has(item.runId)) && currentStorageOwner(item, options.runs);
+    const eligible = !item.protectedReason && (!item.runId || !unverified.has(item.runId)) && currentStorageOwner(item, options.runs);
     const index = eligible ? await storageIndex(item).catch(() => undefined) : undefined;
     const { sizeBytes, digest } = await storageInventory(item.path, index);
     item.sizeBytes = sizeBytes;
     try {
-      const token = digest && cleanupToken(item, options.runs, digest);
-      if (token) { item.cleanupToken = token; return; }
+      const token = eligible && digest && cleanupToken(item, options.runs, digest);
+      if (token) {
+        item.cleanupToken = token;
+        if (item.safeToAutoClean) item.releaseToken = createHash('sha256').update('release:' + token).digest('hex');
+        return;
+      }
     } catch { /* Filesystem identity is no longer known. */ }
     item.safeToAutoClean = false;
     if (eligible && !digest) item.detail ??= 'cleanup_snapshot_unavailable';
@@ -656,6 +668,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
 
   return {
     baseDir,
+    ...(options.incomplete && { incomplete: true }),
     totalCount: items.length,
     totalBytes,
     safeCleanCount,
@@ -686,7 +699,7 @@ function storageCleanupWorktree(item: WorktreeStorageItem, run?: LocalAgentRunSn
 }
 
 export async function removeSafeStorageItem(item: WorktreeStorageItem, baseDir: string, run?: LocalAgentRunSnapshot,
-  checkExpiry?: () => void, readRuns: () => readonly LocalAgentRunSnapshot[] = () => run ? [run] : []) {
+  checkExpiry?: () => void, readRuns: () => readonly LocalAgentRunSnapshot[] = () => run ? [run] : [], keepBranch = false, guard = () => {}) {
   assertCleanupAllowed(baseDir, item.path);
   if (run?.worktree && pendingPublication(run.worktree)) throw new Error('publication_pending');
   const info = storageCleanupWorktree(item, run);
@@ -703,10 +716,12 @@ export async function removeSafeStorageItem(item: WorktreeStorageItem, baseDir: 
     return removeIntegratedWorktree(info, baseDir, async () => {
       await recheckStorageSelection(item, readRuns);
       checkExpiry?.();
-    });
+      guard();
+    }, keepBranch, item.targetOid);
   }
   await recheckStorageSelection(item, readRuns);
   checkExpiry?.();
+  guard();
   if (!isStrictPhysicalChild(baseDir, item.path) || directoryIdentity(item.path) !== item.directoryIdentity)
     throw new Error('unverified_directory');
   rmdirSync(item.path); // Atomic empty-directory removal.
@@ -718,35 +733,22 @@ export async function cleanupWorktreeEntry(entry: WorktreeCleanupEntryInput, bas
     const insideBase = isStrictPhysicalChild(baseDir, resolvedTarget);
     if (!insideBase) throw new Error('Refusing cleanup outside managed storage');
     const repoExists = Boolean(entry.repoRoot && existsSync(entry.repoRoot));
-    let branch = entry.branch;
-    if (existsSync(join(resolvedTarget, '.git')) && repoExists) {
-      try {
-        const head = (await runGit(resolvedTarget, ['--no-optional-locks', 'symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim();
-        if (branch && head && branch !== head) throw new Error('Worktree branch changed');
-        if (head) branch = head;
-      } catch (error) {
-        // Detached HEAD has no branch to delete. Other failures cannot prove that.
-        if (!(error instanceof Error) || !('code' in error) || error.code !== 1) throw error;
-      }
-    }
-
-    if (entry.repoRoot && repoExists && branch) await assertSoleBranchCheckout(entry.repoRoot, branch, resolvedTarget);
-    await check();
-    assertCleanupAllowed(baseDir, resolvedTarget);
-    // Git removes symlink entries without following them. Do not unlink user
-    // files independently before Git has accepted the worktree removal.
     if (repoExists && entry.repoRoot) {
-      if (existsSync(resolvedTarget)) {
-        await runGit(entry.repoRoot, ['worktree', 'remove', '--force', resolvedTarget]);
-      }
-      if (branch) {
-        let failure: unknown;
-        try { await runGit(entry.repoRoot, ['branch', '-D', '--', branch]); } catch (error) { failure = error; }
-        if (await runGitOk(entry.repoRoot, ['show-ref', '--verify', '--quiet', '--', 'refs/heads/' + branch])) {
-          throw new Error(`Could not remove worktree branch ${branch}: ${failure instanceof Error ? failure.message : 'branch still exists'}`);
-        }
-      }
-    } else if (existsSync(resolvedTarget)) {
+      const branch = entry.branch;
+      if (!branch || branch !== WORKTREE_BRANCH_PREFIX + basename(resolvedTarget)) throw new Error('unverified_branch');
+      const head = (await runNativeGit(resolvedTarget, ['rev-parse', '--verify', 'HEAD'])).stdout.trim();
+      const ref = (await runNativeGit(resolvedTarget, ['symbolic-ref', '--quiet', 'HEAD'])).stdout.trim();
+      if (!isMergeOid(head) || ref !== 'refs/heads/' + branch) throw new Error('checkout_changed');
+      await assertSoleBranchCheckout(entry.repoRoot, branch, resolvedTarget);
+      await check();
+      assertCleanupAllowed(baseDir, resolvedTarget);
+      await runNativeGit(entry.repoRoot, ['worktree', 'remove', '--force', resolvedTarget]);
+      try { await deleteBranchAt(entry.repoRoot, branch, head); }
+      catch { throw new Error('cleanup_branch_pending'); }
+    } else {
+      if (entry.repoRoot || entry.branch) throw new Error('repository_unavailable');
+      await check();
+      assertCleanupAllowed(baseDir, resolvedTarget);
       rmdirSync(resolvedTarget);
     }
 
@@ -760,9 +762,7 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
   const readRuns = () => (typeof options.runs === 'function' ? options.runs() : options.runs);
   const initialRuns = readRuns();
   const initial = await scanWorktreeStorage({
-    baseDir: options.baseDir,
-    runs: initialRuns,
-    autoCleanDays: options.autoCleanDays,
+    ...options, runs: initialRuns,
   });
 
   const cleaned: string[] = [];
@@ -783,10 +783,12 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
       try {
         if (!item.cleanupToken || !currentStorageOwner(item, readRuns())) throw new Error('selection_stale');
         const run = readRuns().find(run => run.runId === item.runId);
+        const guard = run && await options.authorize?.(run);
+        guard?.();
         if (run?.worktree?.agentMerge?.manual) {
           if (!options.cleanManual) throw new Error('manual_receipt_required');
           await options.cleanManual(run);
-        } else await removeSafeStorageItem(item, options.baseDir, run, undefined, readRuns);
+        } else await removeSafeStorageItem(item, options.baseDir, run, undefined, readRuns, false, guard);
         cleaned.push(item.id);
         freedBytes += item.sizeBytes;
         options.onItemCleaned?.(item);
@@ -810,12 +812,24 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
         continue;
       }
       const checkOwner = () => {
-        if (!token || item.cleanupToken !== token || !currentStorageOwner(item, readRuns())) throw new Error('selection_stale');
+        if (!token || (options.mode === 'release' ? item.releaseToken : item.cleanupToken) !== token || !currentStorageOwner(item, readRuns())) throw new Error('selection_stale');
       };
       try {
         checkOwner();
+        const owner = readRuns().find(run => run.runId === item.runId);
+        if (!owner && item.repoRoot && options.authorize) throw new Error('target_write_denied');
+        const guard = owner && await options.authorize?.(owner);
+        guard?.();
+        if (options.mode === 'release' && !owner?.worktree?.agentMerge?.manual) {
+          if (!item.safeToAutoClean) throw new Error('selection_stale');
+          await removeSafeStorageItem(item, options.baseDir, owner, undefined, readRuns, true, guard);
+          cleaned.push(item.id);
+          freedBytes += item.sizeBytes;
+          options.onItemCleaned?.(item);
+          continue;
+        }
         if (item.runId) {
-          const run = readRuns().find(run => run.runId === item.runId);
+          const run = owner;
           if (!run?.worktree || pendingPublication(run.worktree) || hasCheckoutBackups(run.worktree) || isLocalAgentRunLive(run.phase) || run.worktree.path !== item.path) throw new Error('run_changed');
           const info = run.worktree;
           if (info.agentMerge?.revertedBy) throw new Error('reverted_by_user');
@@ -837,21 +851,33 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
             branch: item.branch,
             repoRoot: item.repoRoot,
           },
-          options.baseDir, () => recheckStorageSelection(item, readRuns),
+          options.baseDir, async () => {
+            await recheckStorageSelection(item, readRuns);
+            guard?.();
+          },
         );
         cleaned.push(item.id);
         freedBytes += item.sizeBytes;
         options.onItemCleaned?.(item);
       } catch (err) {
-        skipped.push({ id: rawId, reason: err instanceof Error ? err.message : String(err) });
+        const reason = err instanceof Error ? err.message : String(err);
+        if (reason === 'cleanup_branch_pending') {
+          // The directory was removed before Git refused the branch operation.
+          // A subsequent retry must concern only the surviving branch.
+          cleaned.push(item.id);
+          freedBytes += item.sizeBytes;
+          if (item.runId) {
+            try { options.onItemCleaned?.(item); }
+            catch { skipped.push({ id: rawId, reason: 'cleanup_receipt_pending' }); continue; }
+          }
+        }
+        skipped.push({ id: rawId, reason });
       }
     }
   }
 
   const snapshot = await scanWorktreeStorage({
-    baseDir: options.baseDir,
-    runs: readRuns(),
-    autoCleanDays: options.autoCleanDays,
+    ...options, runs: readRuns(),
   });
 
   return {

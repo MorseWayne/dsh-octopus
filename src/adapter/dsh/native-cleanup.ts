@@ -43,7 +43,7 @@ async function limited<T>(registry: AgentAdapterRegistry, work: () => Promise<T>
 
 export async function cleanupForgotten(rows: NativeDescriptor[], tracker: LocalAgentRunTracker,
   registry: AgentAdapterRegistry, config: LocalAgentsConfig, signal: AbortSignal,
-  mode: NativeCleanup = config.nativeCleanupOnForget ?? 'archive', stateDir?: string): Promise<NativeCleanupSummary | undefined> {
+  mode: NativeCleanup = config.nativeCleanupOnForget ?? 'archive', stateDir?: string, completed?: Set<string>, authorized?: () => boolean): Promise<NativeCleanupSummary | undefined> {
   const summary = { archived: 0, deleted: 0, skipped: 0, unsupported: 0, failed: 0 };
   const seen = new Set<string>();
   const pending: Promise<void>[] = [];
@@ -52,12 +52,16 @@ export async function cleanupForgotten(rows: NativeDescriptor[], tracker: LocalA
     const { agent, accountId, threadId, nativeStorage, cwd } = row;
     if (!agent || !threadId) continue;
     const id = key(row);
-    if (mode === 'none' || retained.has(id) || seen.has(id)) { summary.skipped++; continue; }
+    if (mode === 'none' || retained.has(id) || seen.has(id)) {
+      completed?.add(row.runId);
+      summary.skipped++;
+      continue;
+    }
     seen.add(id);
     pending.push(limited(registry, async () => {
       let timer: NodeJS.Timeout | undefined;
       try {
-        if (signal.aborted || tracker.list().some(other => key(other) === id)) { summary.skipped++; return; }
+        if (signal.aborted || (authorized && !authorized()) || tracker.hasNativeThread(other => key(other) === id)) { summary.skipped++; return; }
         if (!registry.manifest(agent)) { summary.unsupported++; return; }
         const adapter = registry.get(agent);
         if (!adapter.manageSession) { summary.unsupported++; return; }
@@ -75,8 +79,11 @@ export async function cleanupForgotten(rows: NativeDescriptor[], tracker: LocalA
         })]);
         if (status === 'busy' || status === 'skipped') summary.skipped++;
         else if (status === 'unsupported' || status === 'failed') summary[status]++;
-        else if (action === 'archive') summary.archived++;
-        else summary.deleted++;
+        else {
+          completed?.add(row.runId);
+          if (action === 'archive') summary.archived++;
+          else summary.deleted++;
+        }
       } catch { summary.failed++; }
       finally { clearTimeout(timer); }
     }));

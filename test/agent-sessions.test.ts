@@ -465,7 +465,7 @@ test('route skips an occupied checkout and acquires shared repository keys once 
   assert.equal(batch?.succeeded, 2);
 });
 
-test('only forget actions accept boolean force, with safe defaults and bounded cancellation', async t => {
+test('legacy force requests require a new preview and a separate stop is bounded', async t => {
   const tracker = new LocalAgentRunTracker();
   const tools = new LocalAgentTools({ logger: { warn() {} } } as never,
     { config: createDefaultRoutingConfig, root: () => true }, { tracker });
@@ -490,23 +490,20 @@ test('only forget actions accept boolean force, with safe defaults and bounded c
   for (const request of [batch, { ...batch, force: false }])
     assert.deepEqual((await (await post(request)).json()).batch.skipped, [{ runId, reason: 'live' }]);
   assert.equal((await post({ ...target, action: 'forget', turn: 2, force: true })).status, 409);
-  const release = tracker.pinImages(runId, []);
-  assert.deepEqual((await (await post({ ...batch, force: true })).json()).batch.skipped, [{ runId, reason: 'busy' }]);
-  release();
+  const forced = await post({ ...batch, force: true });
+  assert.equal(forced.status, 409);
+  assert.equal((await forced.json()).error, 'confirmation_required');
   assert.equal(cancelled, 0);
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const pending = post({ ...batch, force: true });
+  const pending = post({ ...target, action: 'stop' });
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(cancelled, 1);
-  assert.equal(tracker.get(runId)?.queuedPrompts, undefined);
   t.mock.timers.tick(10_000);
-  assert.deepEqual((await (await pending).json()).batch, {
-    action: 'batchForget', requested: 1, succeeded: 0, skipped: [{ runId, reason: 'live' }],
-    freedBytes: 0, freedWorktrees: 0,
-  });
+  assert.equal((await pending).status, 409);
   assert.ok(tracker.get(runId));
+  tracker.clearQueuedPrompts(runId);
   tracker.finish(runId, { phase: 'killed' });
-  assert.deepEqual(await (await post({ action: 'forget', ...target, force: true })).json(), { sessions: [] });
+  assert.deepEqual(await (await post({ action: 'forget', ...target, force: false })).json(), { sessions: [] });
 });
 
 test('force holds session locks through cleanup, isolates failures and only forgets successfully cleaned sessions', async () => {

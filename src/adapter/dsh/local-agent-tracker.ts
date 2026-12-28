@@ -14,7 +14,7 @@ import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, 
 import { dirname, join, resolve, sep } from 'node:path';
 import type { DelegatedContextSummary } from '../../core/delegation-context.ts';
 import {
-  compareLocalAgentRuns, visibleInSession, finalWorktreeReceipt,
+  canClearSettledRun, compareLocalAgentRuns, visibleInSession, finalWorktreeReceipt,
   canResumeLocalAgentRun,
   isWorktreeClosedForResume, pendingPublication, hasPublicationJournal, hasCheckoutBackups,
   isEmptyCleanedWorktree,
@@ -38,7 +38,7 @@ import {
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
 import { LocalAgentTurnHistory, persistenceWarning, type LocalAgentTurnResult, type StoredTurn } from './local-agent-turn-history.ts';
-import { LocalAgentRunStore, type StoredRun } from './local-agent-run-store.ts';
+import { LocalAgentRunStore, type NativeOperation, type RetainedResource, type StoredRun } from './local-agent-run-store.ts';
 
 const MAX_RETAINED_RUNS = 40;
 const MAX_QUEUED_PROMPTS_PER_RUN = 20;
@@ -483,7 +483,7 @@ export class LocalAgentRunTracker {
 
   // Include uncommitted runs (including a retried legacy migration) in the
   // same manifest. Only publish staged session edits after the rename succeeds.
-  private commitPending(edits?: SessionEdits): number {
+  private commitPending(edits?: SessionEdits, keep: RetainedResource[] = []): number {
     const dirty = new Set([...this.dirty, ...this.inFlightDirty, ...(edits?.keys() ?? [])]);
     const freed = this.store?.commit(dirty, id => {
       const edit = edits?.get(id);
@@ -497,7 +497,7 @@ export class LocalAgentRunTracker {
       if (rec.history.hasPendingWrites()) this.retryTurns.add(id);
       const staged = edit ? { ...rec, snapshot: edit.snapshot } : rec;
       return storedRun(staged);
-    }, 'preserve');
+    }, 'preserve', keep);
     let freedBytes = 0;
     for (const id of dirty) {
       this.inFlightDirty.delete(id);
@@ -1840,9 +1840,78 @@ export class LocalAgentRunTracker {
   }
 
   private readonly sessionLocks = new Set<string>();
+  private readonly nativeInFlight = new Set<string>();
+
+  private nativeBindingKey(binding?: SessionBinding) {
+    if (binding && this.workspace)
+      return createHash('sha256').update(this.workspace.bindings.key(binding)).digest('hex');
+  }
+
+  mayRetry(op: NativeOperation) {
+    if (!op.owner || !op.bindingKey || this.loadFailed || !this.workspace || this.workspace.blocked(op.owner)) return false;
+    const current = this.workspace.bindings.capture(op.owner);
+    return this.nativeBindingKey(current) === op.bindingKey && !this.workspace.bindings.check(op.owner, current);
+  }
+
+  pendingNative() {
+    return Array.from(this.store?.pendingNative.values() ?? []).filter(op => !this.nativeInFlight.has(op.id)).map(op => ({
+      id: op.id, runId: op.descriptor.runId, agent: op.descriptor.agent!, action: op.action,
+      ...(op.descriptor.accountId && { accountId: op.descriptor.accountId }), canRetry: this.mayRetry(op),
+    }));
+  }
+
+  // Never replay a deletion on startup. Only the opaque receipt may be sent
+  // back by the client, and the original owner must still hold its binding.
+  claimNative(id: string, dismiss: boolean) {
+    const op = this.store?.pendingNative.get(id);
+    if (!op || this.loadFailed || this.nativeInFlight.has(id) || (!dismiss && !this.mayRetry(op)))
+      throw new Error('native_unavailable');
+    this.nativeInFlight.add(id);
+    return op;
+  }
+
+  finishNative(ops: NativeOperation[], completed: Set<string>) {
+    const removed = ops.filter(op => completed.has(op.descriptor.runId));
+    for (const op of ops) this.nativeInFlight.delete(op.id);
+    if (!removed.length || !this.store) return;
+    for (const op of removed) this.store.pendingNative.delete(op.id);
+    try { this.commitPending(); }
+    catch (error) {
+      for (const op of removed) this.store.pendingNative.set(op.id, op);
+      throw error;
+    }
+  }
+
+  private stageNative(rows: NativeDescriptor[], mode: 'archive' | 'delete' | 'none') {
+    const ops: NativeOperation[] = [];
+    if (!this.store || mode === 'none') return ops;
+    for (const descriptor of rows) {
+      const { agent, runId, threadId } = descriptor;
+      if (!threadId || (agent !== 'codex' && agent !== 'agy')) continue;
+      const record = this.records.get(runId) ?? this.store.readSession(runId);
+      const owner = record?.snapshot.sessionId;
+      const bindingKey = !record?.ownerDeleted && this.nativeBindingKey(record?.binding);
+      ops.push({ id: randomUUID(), descriptor, action: agent === 'agy' ? 'delete' : mode,
+        ...(owner && { owner }), ...(bindingKey && { bindingKey }) });
+    }
+    for (const op of ops) {
+      this.nativeInFlight.add(op.id);
+      this.store.pendingNative.set(op.id, op);
+    }
+    return ops;
+  }
+
+  hasNativeThread(matches: (row: LocalAgentRunSnapshot | SessionSummary) => boolean) {
+    for (const { snapshot } of this.records.values()) if (matches(snapshot)) return true;
+    for (const row of this.store?.saved.values() ?? []) if (matches(row)) return true;
+    return false;
+  }
 
   sessions() {
-    return [...Array.from(this.records.values(), r => sessionSummary(r.snapshot, this.store?.storage(r.snapshot.runId))),
+    return [...Array.from(this.records.values(), r => {
+      const ownerState = this.ownerBlock(r);
+      return { ...sessionSummary(r.snapshot, this.store?.storage(r.snapshot.runId)), ...(ownerState && { ownerState }) };
+    }),
       ...Array.from(this.store?.saved.values() ?? [], row => ({ ...row }))];
   }
 
@@ -1860,6 +1929,37 @@ export class LocalAgentRunTracker {
   // Read a cold receipt without reopening the run or evicting another session.
   sessionWorktree(runId: string) {
     return (this.records.get(runId)?.snapshot ?? this.store?.readSession(runId)?.snapshot)?.worktree;
+  }
+
+  worktreeInventoryRoots() {
+    return new Set(Array.from(this.store?.retained.values() ?? [], item => item.repoRoot));
+  }
+
+  markColdDirectoryRemoved(id: string, path: string) {
+    const stored = this.store?.readSession(id);
+    if (!stored || stored.snapshot.worktree?.path !== path || this.sessionLocks.has(id)) throw new Error('selection_stale');
+    const snapshot = { ...stored.snapshot, worktree: { ...stored.snapshot.worktree, directoryRemovedAt: Date.now() } };
+    this.commitSessionEdits(new Map([[id, { ...stored, snapshot }]]));
+  }
+
+  // Narrow shard reads using the cold path index. Do not load saved sessions
+  // into the hot cache or issue orphan permissions after an incomplete read.
+  worktreeInventory() {
+    const runs = this.list();
+    const cold = new Set<string>();
+    let incomplete = this.loadFailed || !!this.store?.incomplete;
+    for (const row of this.store?.saved.values() ?? []) {
+      if (!row.branch && !row.worktreeStatus) continue;
+      try {
+        if (row.worktreePath && !lstatSync(row.worktreePath, { throwIfNoEntry: false })) continue;
+        const run = this.store?.readSession(row.runId)?.snapshot;
+        if (!run?.worktree || run.worktree.branch !== row.branch || run.worktree.repoRoot !== row.project ||
+            row.worktreePath && row.worktreePath !== run.worktree.path) { incomplete = true; continue; }
+        runs.push(run);
+        cold.add(run.runId);
+      } catch { incomplete = true; }
+    }
+    return { runs, cold, incomplete, retained: this.store?.retained ?? new Map<string, RetainedResource>() };
   }
 
   // Reload only a user-selected, previously settled run. Preserve the original
@@ -1895,19 +1995,30 @@ export class LocalAgentRunTracker {
     if (run.queuedPrompts?.length || (run.worktree && pendingPublication(run.worktree))) return 'pending';
     if (forget) {
       if (run.worktree?.status === 'active') return 'active_worktree';
-      if (run.worktree && hasCheckoutBackups(run.worktree)) return 'pending';
+      if (run.worktree && (hasCheckoutBackups(run.worktree) || run.worktree.agentMerge?.cleanup === 'partial')) return 'recovery';
+      if (hasOutstandingLocalAgentWork(run)) return 'pending';
       if (this.imagePins.has(run.runId)) return 'busy';
     }
   }
 
-  private commitSessionEdits(edits: SessionEdits): number {
+  private commitSessionEdits(edits: SessionEdits, preserveResources = true): number {
     if (!edits.size) return 0;
     const changes: LocalAgentTrackerChange[] = [];
     for (const [runId, edit] of edits) {
       const sessionId = this.records.get(runId)?.snapshot.sessionId ?? this.store?.saved.get(runId)?.owner;
       changes.push({ type: edit ? 'upsert' : 'delete', runId, ...(sessionId && { sessionId }) });
     }
-    const freedBytes = this.commitPending(edits);
+    const keep: RetainedResource[] = [];
+    if (this.store && preserveResources) {
+      for (const [id, edit] of edits) {
+        if (edit) continue;
+        const tree = this.sessionWorktree(id);
+        if (!tree || tree.status === 'handed_off' ||
+            (tree.status === 'discarded' && !existsSync(tree.path) && tree.reconcileState !== 'missing')) continue;
+        keep.push({ path: tree.path, repoRoot: tree.repoRoot, branch: tree.branch });
+      }
+    }
+    const freedBytes = this.commitPending(edits, keep);
     for (const id of edits.keys()) {
       const timer = this.pendingNotifyTimers.get(id);
       if (timer) clearTimeout(timer);
@@ -1918,7 +2029,8 @@ export class LocalAgentRunTracker {
   }
 
   async batchEditSessions(action: SessionBatchResult['action'], targets: Array<{ runId: string; turn: number }>,
-    busy?: ReadonlySet<string>, force?: ForceForget): Promise<{ batch: SessionBatchResult; forgotten?: NativeDescriptor[] }> {
+    busy?: ReadonlySet<string>, force?: ForceForget, onlySettled = false,
+    nativeMode: 'none' | 'archive' | 'delete' = 'none'): Promise<{ batch: SessionBatchResult; forgotten?: NativeDescriptor[]; ops?: NativeOperation[] }> {
     const batch: SessionBatchResult = { action, requested: 0, succeeded: 0, skipped: [], freedBytes: 0 };
     const forgotten: NativeDescriptor[] = [];
     const edits: SessionEdits = new Map();
@@ -1934,20 +2046,25 @@ export class LocalAgentRunTracker {
         continue;
       }
       if (this.loadFailed || this.sessionLocks.has(runId) || busy?.has(runId)) {
-        batch.skipped.push({ runId, reason: 'busy' });
+        let reason: SessionBatchSkipReason = 'busy';
+        if (!rec && busy?.has(runId)) {
+          try { this.store?.readSession(runId); } catch { reason = 'unreadable'; }
+        }
+        batch.skipped.push({ runId, reason });
         continue;
       }
       let saved: StoredRun | undefined;
       try { if (!rec) saved = this.store?.readSession(runId); }
       catch { /* An unreadable shard cannot be safely modified. */ }
       const run = rec?.snapshot ?? saved?.snapshot;
-      const reason = run && this.sessionBlocker(run, turn, action === 'batchForget', !!force);
+      const reason = run && (this.sessionBlocker(run, turn, action === 'batchForget', !!force) ??
+        (onlySettled && !canClearSettledRun(run) ? 'pending' : undefined));
       if (force && run && (!reason || reason === 'live')) {
         pending.set(runId, { run, turn, hot: !!rec, root: run.worktree?.repoRoot });
         continue;
       }
       if (!run || reason) {
-        batch.skipped.push({ runId, reason: reason ?? 'busy' });
+        batch.skipped.push({ runId, reason: reason ?? 'unreadable' });
         continue;
       }
       if (action === 'batchForget') {
@@ -1977,8 +2094,16 @@ export class LocalAgentRunTracker {
         batch.skipped.sort((a, b) => seen.get(a.runId)! - seen.get(b.runId)!);
       }
       batch.succeeded = seen.size - batch.skipped.length;
-      batch.freedBytes = this.commitSessionEdits(edits);
-      return { batch, ...(forgotten.length && { forgotten }) };
+      const ops = this.stageNative(forgotten, nativeMode);
+      try { batch.freedBytes = this.commitSessionEdits(edits, !force); }
+      catch (err) {
+        for (const op of ops) {
+          this.nativeInFlight.delete(op.id);
+          this.store?.pendingNative.delete(op.id);
+        }
+        throw err;
+      }
+      return { batch, ...(forgotten.length && { forgotten }), ...(ops.length && { ops }) };
     } finally {
       for (const id of pending.keys()) this.sessionLocks.delete(id);
     }

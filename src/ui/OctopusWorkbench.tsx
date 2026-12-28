@@ -16,14 +16,13 @@ import {
   formatRunDuration,
 } from '../core/local-agent-runs.ts';
 import { localStatusView } from './local-agent-status.ts';
-import { useDiscardConfirmation, createWorktreeStorageView, previewWorkbenchRoute, startWorkbenchRun, WorkbenchOwnerRequired, useLocalAgentRuns } from './local-agent-runs-client.ts';
+import { createWorktreeStorageView, previewWorkbenchRoute, startWorkbenchRun, WorkbenchOwnerRequired, useLocalAgentRuns } from './local-agent-runs-client.ts';
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
 import { backToChat, openSharedToolsSettings, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
 import { leaveAgy, type AgyUnsavedGuard } from './features/agy/AgyConsoleSection.tsx';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { WorkbenchIcon, WorkbenchModal } from './WorkbenchControls.tsx';
-import { nativeCleanupHint } from './NativeCleanupSelect.tsx';
-import { AgentSessions } from './AgentSessions.tsx';
+import { AgentSessions, WorkbenchDeleteDialog } from './AgentSessions.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import { AnalyticsDashboard } from './features/analytics/AnalyticsDashboard.tsx';
 import {
@@ -597,8 +596,6 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
   const newTaskOpen = !!startSource;
   const [target, setTarget] = React.useState<DeleteTarget | null>(null);
 
-  const [deleting, setDeleting] = React.useState(false);
-  const [deleteError, setDeleteError] = React.useState('');
   const [collapsed, setCollapsed] = React.useState<Record<string, boolean>>({});
   const [railCollapsed, setRailCollapsed] = React.useState(() => readStoredBoolean(STORAGE_RAIL_COLLAPSED, false));
   const [railWidth, setRailWidth] = React.useState(() => readStoredNumber(STORAGE_RAIL_WIDTH, RAIL_MIN_WIDTH, RAIL_MAX_WIDTH, RAIL_DEFAULT_WIDTH));
@@ -668,8 +665,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     window.addEventListener('pointercancel', onUp);
   };
   const closeNew = React.useCallback(() => setStartSource(undefined), []);
-  const closeDelete = React.useCallback(() => { if (!deleting) { setTarget(null); setDeleteError(''); } }, [deleting]);
-  const requestDelete = (next: DeleteTarget) => { discard.cancel(); setDeleteError(''); setTarget(next); };
+  const requestDelete = (next: DeleteTarget) => setTarget(next);
   const openFullDiff = React.useCallback((file?: string | null) => {
     setFullDiffFocusFile(file ?? null);
     setFullDiffOpen(true);
@@ -748,25 +744,6 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     const run = scopes.all.find(r => r.runId === selected);
     return run && groupWorkbenchRuns([run], sessionsById, { locale })[0];
   }, [allGroups, selected, scopes.all, sessionsById, locale]);
-  const targetRun = target?.kind === 'run' ? list.runs.find(run => run.runId === target.run.runId) ?? target.run : undefined;
-  const discard = useDiscardConfirmation(targetRun);
-  const confirmDelete = async () => {
-    if (!target || deleting) return;
-    setDeleting(true); setDeleteError('');
-    const ids = target.kind === 'run' ? [target.run.runId] : target.group.settledDeletableIds;
-    const deleted = new Set<string>();
-    const failures: string[] = [];
-    for (const id of ids) {
-      const result = await list.deleteRun(id, target.kind === 'run' ? { discardWorktree: !!discard.pin, ...(discard.pin && { pin: discard.pin }) } : { onlySettled: true });
-      if (result.ok) deleted.add(id); else failures.push(result.error);
-    }
-    if (selected && deleted.has(selected)) selectWorkbenchRun();
-    setDeleting(false);
-    if (failures.length) {
-      setDeleteError(failures.join(' · '));
-      if (target.kind === 'group') setTarget({ kind: 'group', group: { ...target.group, settledDeletableIds: ids.filter(id => !deleted.has(id)) } });
-    } else setTarget(null);
-  };
   const showFullDiff = Boolean(fullDiffOpen && selected);
   return <main className="oct-workbench">
     <style>{workbenchStyles}</style>
@@ -904,7 +881,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     {activeTab === 'sessions' && <div className="oct-page"><div className="oct-page-inner oct-page-wide">
       <AgentSessions search={search} t={t} localAgentsConfig={config?.localAgents} runs={list.runs} refresh={list.refresh} sessionsById={sessionsById} storageView={storageView}/>
     </div></div>}
-    {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel runs={list.runs} disconnected={!!list.error} refreshRuns={list.refresh} view={storageView} t={t} sessionsById={sessionsById}/></div></div>}
+    {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel focusRunId={navigation.worktreeRunId} runs={list.runs} disconnected={!!list.error} refreshRuns={list.refresh} view={storageView} t={t} sessionsById={sessionsById}/></div></div>}
     {activeTab === 'analytics' && <div className="oct-page"><div className="oct-page-inner oct-page-wide"><AnalyticsDashboard t={t} /></div></div>}
     <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'sessions' || activeTab === 'worktrees' || activeTab === 'analytics'}>
       <div className="oct-page-inner">
@@ -913,13 +890,9 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
       </div>
     </div>
     {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm source={startSource!} sourceRun={list.runs.find(run => run.runId === startSource?.sourceRunId)} sessionsById={sessionsById} config={config} agents={adapters.agents ?? []} accountsReady={!adapters.error && !adapters.busy && adapters.fresh !== false} t={t} onStarted={closeNew}/></WorkbenchModal>}
-    {target && <WorkbenchModal title={t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')} close={closeDelete}>
-      <div className="oct-modal-head"><h2>{t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} disabled={deleting} onClick={closeDelete}>×</button></div>
-      {target.kind === 'run' && targetRun ? <><p>{t('octopusDeleteDescription')}</p><p className="oct-delete-title"><strong>{targetRun.sessionTitle || targetRun.description}</strong><br/><span>{[targetRun.agentLabel, targetRun.model, targetRun.effort].filter(Boolean).join(' · ')}</span></p>{isLocalAgentRunLive(targetRun.phase) && <p className="oct-delete-warning">{t('octopusDeleteLive')}</p>}{targetRun.worktree?.status === 'active' && <><code className="oct-branch-pill"><WorkbenchIcon name="branch"/>{targetRun.worktree.branch}</code><label className="oct-discard-option"><input type="checkbox" checked={!!discard.pin} disabled={deleting || discard.preparing || isLocalAgentRunLive(targetRun.phase)} onChange={event => event.currentTarget.checked ? void discard.prepare() : discard.cancel()}/>{t('octopusDiscardWithDelete')}</label></>}</> : target.kind === 'group' && <p>{t('octopusClearDescription', { title: target.group.title, count: target.group.settledDeletableIds.length })}</p>}
-      <p className="oct-native-delete-note" data-cleanup={config?.localAgents?.nativeCleanupOnForget ?? 'archive'}>
-        {nativeCleanupHint(t, config?.localAgents?.nativeCleanupOnForget ?? 'archive')}
-      </p>
-      {discard.error && <p role="alert">{t('wtDiscardBlocked')}</p>}{deleteError && <p role="alert">{deleteError}</p>}<div className="oct-modal-actions"><button type="button" disabled={deleting} onClick={closeDelete}>{t('localAgentsWorktreeCancel')}</button><button type="button" className="oct-danger" disabled={deleting || discard.preparing} onClick={event => { event.currentTarget.closest<HTMLElement>('[role="dialog"]')?.focus(); void confirmDelete(); }}>{deleting ? t('octopusDeleting') : t('octopusDeleteAction')}</button></div>
-    </WorkbenchModal>}
+    {target && <WorkbenchDeleteDialog t={t} localAgentsConfig={config?.localAgents} runs={list.runs}
+      storageView={storageView} sessionsById={sessionsById} refresh={list.refresh} close={() => setTarget(null)}
+      group={target.kind === 'group'} targets={target.kind === 'run' ? [target.run] :
+        target.group.runs.filter(run => target.group.settledDeletableIds.includes(run.runId))}/>}
   </main>;
 }

@@ -1,5 +1,5 @@
 import { reviewTarget } from "../smart-merge-target.ts";
-import { closeSync, constants, openSync, readSync, existsSync, lstatSync, readlinkSync } from "node:fs";
+import { closeSync, constants, openSync, readSync, lstatSync, readlinkSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { LocalAgentDiffFile, LocalAgentWorktreeInfo } from "../../../core/local-agent-runs.ts";
 import { execFileAsync, RECONCILE_GIT_TIMEOUT_MS, MAX_ABSORPTION_CHECK_FILES, MAX_ABSORPTION_FILE_BYTES, type WorktreeReconcileOutcome, runGit, runGitBuffer, runGitOk, isWithinRoot } from "./git-primitives.ts";
@@ -201,22 +201,21 @@ export async function reconcileLocalAgentWorktree(info: LocalAgentWorktreeInfo):
 
 async function inspectWorktreeChanges(info: LocalAgentWorktreeInfo): Promise<WorktreeReconcileOutcome> {
   const baseRef = info.baselineCommit ?? info.baseCommit;
-  const repoExists = Boolean(info.repoRoot && existsSync(info.repoRoot));
+  const repoExists = Boolean(info.repoRoot && lstatSync(info.repoRoot, { throwIfNoEntry: false })?.isDirectory());
 
   // Case 1: Directory missing on disk.
-  if (!existsSync(info.path)) {
-    if (!repoExists) {
-      return {
-        state: 'missing',
-        hasChanges: false,
-        branchMerged: false,
-        branchExists: false,
-        hasUnmergedCommits: false,
-        detail: 'Worktree directory and source repository no longer exist',
-      };
-    }
+  if (!lstatSync(info.path, { throwIfNoEntry: false })) {
+    if (!repoExists || !info.branch) return {
+      state: 'missing', hasChanges: true, detail: 'repository_unavailable',
+    };
     const branchRef = `refs/heads/${info.branch}`;
-    const branchExists = Boolean(info.branch) && await runGitOk(info.repoRoot, ['--no-optional-locks', 'show-ref', '--verify', '--quiet', branchRef]);
+    let branchExists = true;
+    try {
+      await runGit(info.repoRoot, ['--no-optional-locks', 'show-ref', '--verify', '--quiet', '--', branchRef]);
+    } catch (err) {
+      if ((err as { code?: number }).code !== 1) throw err;
+      branchExists = false;
+    }
     if (!branchExists) {
       return {
         state: 'missing',

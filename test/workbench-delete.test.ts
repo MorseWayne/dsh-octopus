@@ -52,12 +52,15 @@ test('delete route validates, authenticates, and propagates errors', async () =>
     const res = await route.fetch(post(route.path, body)); assert.equal(res.status, 400); assert.equal(res.headers.get('cache-control'), 'no-store');
   }
   assert.equal((await route.fetch(post(route.path, '{"runId":"missing"}'))).status, 404);
-  const id = tracker.start(input); let reason = ''; tracker.setCancel(id, value => { reason = value ?? ''; setTimeout(() => tracker.finish(id, { phase: 'killed' }), 5); });
-  const pending = route.fetch(post(route.path, JSON.stringify({ runId: id })));
+  const id = tracker.start(input);
+  let cancelled = false;
+  tracker.setCancel(id, () => { cancelled = true; });
+  const response = await route.fetch(post(route.path, JSON.stringify({ runId: id })));
+  assert.equal(response.status, 409);
+  assert.equal(cancelled, false);
   assert.ok(tracker.get(id));
-  const response = await pending;
-  assert.equal(response.status, 200); assert.deepEqual(await response.json(), { ok: true, runId: id });
-  assert.equal(reason, 'Deleted from UI'); assert.equal(tracker.get(id), undefined);
+  tracker.finish(id, { phase: 'completed' });
+  assert.equal((await route.fetch(post(route.path, JSON.stringify({ runId: id })))).status, 200);
 });
 
 test('bulk cleanup rechecks outstanding work and archive state on the server', async () => {
@@ -328,7 +331,7 @@ test('force forget removes only the last owner of a content-addressed checkout b
   }
   const sessions = f.tools.routeActions().sessions!;
   const safe = await sessions({ action: 'batchForget', targets: ids.map(target) }, sessionSignal);
-  assert.deepEqual(safe.batch?.skipped, ids.map(runId => ({ runId, reason: 'pending' })));
+  assert.deepEqual(safe.batch?.skipped, ids.map(runId => ({ runId, reason: 'recovery' })));
   await sessions(forget(ids[0]!), sessionSignal);
   assert.equal(f.git(f.repo, 'rev-parse', ref), tree);
   await sessions(forget(ids[1]!), sessionSignal);
@@ -348,7 +351,7 @@ test('forgetting a handoff predecessor preserves its successor checkout until th
   assert.ok(!existsSync(wt.path));
 });
 
-test('force cleans missing and damaged checkout registrations, but preserves a replacement directory', async t => {
+test('Git refusal preserves damaged and replacement directories without a recursive fallback', async t => {
   const f = fixture(t);
   const sessions = f.tools.routeActions().sessions!;
   const missing = await f.start('missing-with-branch');
@@ -363,14 +366,13 @@ test('force cleans missing and damaged checkout registrations, but preserves a r
   writeFileSync(join(changed.wt.path, 'unrelated'), 'keep');
   const result = await sessions({ action: 'batchForget', force: true,
     targets: [changed, broken, missing].map(row => target(row.id)) }, sessionSignal);
-  assert.deepEqual(result.batch?.skipped, [{ runId: changed.id, reason: 'worktree_failed' }]);
-  assert.equal(result.batch?.freedWorktrees, 2);
-  assert.equal(result.batch?.succeeded, 2);
-  for (const row of [missing, broken]) {
-    assert.ok(!existsSync(row.wt.path));
-    assert.equal(f.git(f.repo, 'branch', '--list', row.wt.branch), '');
-    assert.ok(!f.git(f.repo, 'worktree', 'list').includes(row.wt.path));
-  }
+  assert.deepEqual(result.batch?.skipped, [changed, broken].map(row => ({ runId: row.id, reason: 'worktree_failed' })));
+  assert.equal(result.batch?.freedWorktrees, 1);
+  assert.equal(result.batch?.succeeded, 1);
+  assert.ok(existsSync(broken.wt.path));
+  assert.ok(!existsSync(missing.wt.path));
+  assert.equal(f.git(f.repo, 'branch', '--list', missing.wt.branch), '');
+  assert.ok(!f.git(f.repo, 'worktree', 'list').includes(missing.wt.path));
   assert.equal(readFileSync(join(changed.wt.path, 'unrelated'), 'utf8'), 'keep');
-  assert.deepEqual(f.build().tracker.sessions().map(row => row.runId), [changed.id]);
+  assert.deepEqual(new Set(f.build().tracker.sessions().map(row => row.runId)), new Set([changed.id, broken.id]));
 });

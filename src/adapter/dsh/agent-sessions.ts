@@ -1,4 +1,4 @@
-import { cleanupForgotten, nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
+import { cleanupForgotten, nativeDescriptor } from './native-cleanup.ts';
 import { z } from 'zod';
 import { SESSION_PATH, cleanTitle, nativeTitle, DEFAULT_TITLE_PREFIX, type SessionAction, type SessionResult } from '../../core/agent-sessions.ts';
 import { localAgentEnabled, type LocalAgentsConfig } from '../../core/local-agents.ts';
@@ -13,10 +13,11 @@ const force = z.boolean().optional().default(false);
 const nativeCleanup = z.enum(['none', 'archive', 'delete']).optional();
 const actions = z.union([
   z.strictObject({ action: z.literal('list') }),
+  z.strictObject({ action: z.enum(['retryNative', 'dismissNative']), id: z.string().uuid() }),
   z.strictObject({ action: z.enum(['batchArchive', 'batchRestore']), targets }),
-  z.strictObject({ action: z.literal('batchForget'), targets, force, nativeCleanup }),
+  z.strictObject({ action: z.literal('batchForget'), targets, force, nativeCleanup, onlySettled: z.boolean().optional() }),
   z.strictObject({ ...target, action: z.literal('forget'), force, nativeCleanup }),
-  z.strictObject({ ...target, action: z.enum(['open', 'archive', 'restore', 'sync', 'nativeArchive', 'nativeRestore']) }),
+  z.strictObject({ ...target, action: z.enum(['stop', 'open', 'archive', 'restore', 'sync', 'nativeArchive', 'nativeRestore']) }),
   z.strictObject({ ...target, action: z.literal('rename'), native: z.boolean(),
     title: z.string().max(200).transform(cleanTitle).pipe(z.string().min(1)) }),
 ]);
@@ -24,11 +25,19 @@ const actions = z.union([
 export type ManageSessions = (input: SessionAction, signal: AbortSignal) => Promise<SessionResult>;
 export function sessionsRoute(manage: ManageSessions) {
   return accountRoute('/' + SESSION_PATH, actions, async (action, request) => {
-    try { return await manage(action, request.signal); }
+    // Old clients sent force even if the user had never seen a checkbox.
+    // Code removal is now a separate, versioned worktree operation.
+    if ('force' in action && action.force) return accountReply({ error: 'confirmation_required' }, 409);
+    try {
+      if (action.action === 'forget' || action.action === 'batchForget')
+        return await manage({ ...action, nativeCleanup: action.nativeCleanup ?? 'none' }, request.signal);
+      return await manage(action, request.signal);
+    }
     catch (error) {
       const code = error instanceof Error ? error.message : '';
       return accountReply({ error: code === 'native_unavailable' || code === 'worktree_failed' ||
-        (action.action === 'forget' && action.force && ['live', 'busy', 'missing', 'stale'].includes(code))
+        ((action.action === 'forget' || action.action === 'stop') &&
+          ['live', 'busy', 'missing', 'stale', 'active_worktree', 'unreadable', 'pending', 'recovery'].includes(code))
         ? code : 'session_unavailable' }, 409);
     }
   }, { limit: 65536, allow: input => input.action === 'rename' || 'targets' in input });
@@ -39,19 +48,41 @@ export async function manageSession(input: Exclude<SessionAction, { action: 'lis
   tracker: LocalAgentRunTracker, registry: AgentAdapterRegistry, config: LocalAgentsConfig,
   signal: AbortSignal, busy?: ReadonlySet<string>, cleanup?: ForceForget, stateDir?: string): Promise<SessionResult> {
   signal.throwIfAborted();
-  if ('targets' in input || (input.action === 'forget' && input.force)) {
+  if ('id' in input) {
+    const op = tracker.claimNative(input.id, input.action === 'dismissNative');
+    const completed = new Set<string>();
+    let summary;
+    try {
+      if (input.action === 'dismissNative') completed.add(op.descriptor.runId);
+      else summary = await cleanupForgotten([op.descriptor], tracker, registry, config, signal, op.action, stateDir, completed, () => tracker.mayRetry(op));
+    } finally { tracker.finishNative([op], completed); }
+    return { sessions: tracker.sessions(), pendingNative: tracker.pendingNative(), ...(summary && { nativeCleanup: summary }) };
+  }
+  if (input.action === 'stop') {
+    const run = tracker.get(input.runId, false);
+    if (!run || (run.turns ?? 1) !== input.turn) throw new Error('stale');
+    if (!cleanup || !await cleanup.cancelAndWait(input.runId, input.turn)) throw new Error('live');
+    return { sessions: tracker.sessions() };
+  }
+  if ('targets' in input || input.action === 'forget') {
     const forced = (input.action === 'forget' || input.action === 'batchForget') && input.force === true;
     if (forced && !cleanup) throw new Error('worktree_failed');
-    const { batch, forgotten } = await tracker.batchEditSessions(
+    const mode = ('nativeCleanup' in input ? input.nativeCleanup : undefined) ?? config.nativeCleanupOnForget ?? 'archive';
+    const { batch, forgotten, ops } = await tracker.batchEditSessions(
       input.action === 'forget' ? 'batchForget' : input.action,
-      'targets' in input ? input.targets : [input], busy, forced ? cleanup : undefined);
+      'targets' in input ? input.targets : [input], busy, forced ? cleanup : undefined, input.action === 'batchForget' && input.onlySettled === true, mode);
     if (input.action === 'forget' && batch.skipped.length) throw new Error(batch.skipped[0]!.reason);
-    const summary = forgotten && await cleanupForgotten(forgotten, tracker, registry, config, signal,
-      'nativeCleanup' in input ? input.nativeCleanup : undefined, stateDir);
+    let summary;
+    const completed = new Set<string>();
+    try {
+      summary = forgotten && await cleanupForgotten(forgotten, tracker, registry, config, signal, mode, stateDir, completed);
+    } finally { if (ops) tracker.finishNative(ops, completed); }
+    const pending = tracker.pendingNative();
+    const receipts = pending.length ? { pendingNative: pending } : {};
     if (summary) batch.nativeCleanup = summary;
-    if (input.action === 'forget') return { sessions: tracker.sessions(), ...(summary && { nativeCleanup: summary }),
+    if (input.action === 'forget') return { sessions: tracker.sessions(), ...receipts, ...(summary && { nativeCleanup: summary }),
       ...(batch.freedWorktrees && { freedWorktree: true }) };
-    return { sessions: tracker.sessions(), batch, ...(summary && { nativeCleanup: summary }) };
+    return { sessions: tracker.sessions(), ...receipts, batch, ...(summary && { nativeCleanup: summary }) };
   }
   const { runId, turn, action } = input;
   if (busy?.has(runId)) throw new Error('session_busy');
@@ -60,12 +91,7 @@ export async function manageSession(input: Exclude<SessionAction, { action: 'lis
     if (!run || (run.turns ?? 1) !== turn) throw new Error('session_unavailable');
     return { sessions: tracker.sessions() };
   }
-  let forgotten: NativeDescriptor | undefined;
   const native = await tracker.editSession<SessionResult['native']>(runId, turn, async run => {
-    if (action === 'forget') {
-      forgotten = nativeDescriptor(run);
-      return { forget: true, result: undefined };
-    }
     if (action === 'archive' || action === 'restore') return { archived: action === 'archive', result: undefined };
     if (input.action === 'rename' && !input.native) return { title: input.title, result: undefined };
     try {
@@ -93,7 +119,5 @@ export async function manageSession(input: Exclude<SessionAction, { action: 'lis
       return { title, result: 'named' };
     } catch { throw new Error('native_unavailable'); }
   });
-  const summary = forgotten && input.action === 'forget' &&
-    await cleanupForgotten([forgotten], tracker, registry, config, signal, input.nativeCleanup, stateDir);
-  return { sessions: tracker.sessions(), ...(summary && { nativeCleanup: summary }), ...(native && { native }) };
+  return { sessions: tracker.sessions(), ...(native && { native }) };
 }

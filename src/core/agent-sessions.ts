@@ -1,5 +1,5 @@
 import type { NativeCleanup } from './local-agents.ts';
-import { pendingPublication, isLocalAgentRunLive, runTokenCount, safeSlice, type LocalAgentRunSnapshot } from './local-agent-runs.ts';
+import { hasOutstandingLocalAgentWork, hasCheckoutBackups, pendingPublication, isLocalAgentRunLive, runTokenCount, safeSlice, type LocalAgentRunSnapshot } from './local-agent-runs.ts';
 
 export const SESSION_PATH = 'api/octopus/sessions';
 export const DEFAULT_TITLE_PREFIX = '🐙';
@@ -27,6 +27,9 @@ export function sessionSummary(run: LocalAgentRunSnapshot, storage?: SessionStor
     createdAt !== undefined && validTime(run.finishedAt) && run.finishedAt >= createdAt ? run.finishedAt - createdAt : undefined;
   const totalTokens = run.telemetry ? run.telemetry.cumulative.total : runTokenCount(run.usage);
   return {
+    ...(run.resumeBlocked && { ownerState: run.resumeBlocked }),
+    ...(!isLocalAgentRunLive(run.phase) && run.worktree?.status !== 'active' &&
+      hasOutstandingLocalAgentWork(run) && { outstanding: true }),
     runId: run.runId, owner: run.sessionId, title: run.sessionTitle || run.description,
     ...(run.nativeStorage && { nativeStorage: run.nativeStorage }),
     agent: run.agent, accountId: run.accountId, threadId: run.threadId, model: run.model,
@@ -34,7 +37,8 @@ export function sessionSummary(run: LocalAgentRunSnapshot, storage?: SessionStor
     updatedAt: run.finishedAt ?? run.updatedAt, turns: run.turns ?? 1, phase: run.phase,
     archived: !!run.sessionArchived, live: isLocalAgentRunLive(run.phase),
     pending: !!run.queuedPrompts?.length || !!run.worktree && pendingPublication(run.worktree),
-    ...(run.worktree && { worktreeStatus: run.worktree.status }),
+    ...(run.worktree && { worktreeStatus: run.worktree.status, worktreePath: run.worktree.path }),
+    ...(run.worktree && (hasCheckoutBackups(run.worktree) || run.worktree.agentMerge?.cleanup === 'partial') && { recovery: true }),
     activeWorktree: run.worktree?.status === 'active',
     ...(createdAt !== undefined && { createdAt }),
     ...(durationMs !== undefined && { durationMs }),
@@ -45,11 +49,11 @@ export function sessionSummary(run: LocalAgentRunSnapshot, storage?: SessionStor
 }
 
 export type SessionSummary = ReturnType<typeof sessionSummary>;
-export function isSessionSafelyDeletable(row: Pick<SessionSummary, 'live' | 'pending' | 'activeWorktree'>): boolean {
-  return !row.live && !row.pending && !row.activeWorktree;
+export function isSessionSafelyDeletable(row: Pick<SessionSummary, 'live' | 'pending' | 'activeWorktree' | 'recovery' | 'outstanding'>): boolean {
+  return !row.live && !row.pending && !row.activeWorktree && !row.recovery && !row.outstanding;
 }
 
-export type SessionBatchSkipReason = 'missing' | 'stale' | 'live' | 'pending' | 'active_worktree' | 'busy' | 'worktree_failed';
+export type SessionBatchSkipReason = 'missing' | 'stale' | 'live' | 'pending' | 'active_worktree' | 'busy' | 'worktree_failed' | 'unreadable' | 'recovery';
 export type NativeCleanupSummary = Record<'archived' | 'deleted' | 'skipped' | 'unsupported' | 'failed', number>;
 export type SessionBatchResult = {
   nativeCleanup?: NativeCleanupSummary;
@@ -61,11 +65,15 @@ export type SessionBatchResult = {
   freedWorktrees?: number;
 };
 
+export type NativePending = {
+  id: string; runId: string; agent: string; accountId?: string; action: 'archive' | 'delete'; canRetry: boolean;
+};
 export type SessionAction =
+  | { action: 'retryNative' | 'dismissNative'; id: string; runId?: never }
   | { action: 'list' }
-  | { action: 'batchForget'; targets: Array<{ runId: string; turn: number }>; nativeCleanup?: NativeCleanup | undefined; force?: boolean; runId?: never }
+  | { action: 'batchForget'; onlySettled?: boolean | undefined; targets: Array<{ runId: string; turn: number }>; nativeCleanup?: NativeCleanup | undefined; force?: boolean; runId?: never }
   | { action: 'batchArchive' | 'batchRestore'; targets: Array<{ runId: string; turn: number }>; runId?: never }
-  | { action: 'open' | 'archive' | 'restore' | 'sync' | 'nativeArchive' | 'nativeRestore'; runId: string; turn: number }
+  | { action: 'stop' | 'open' | 'archive' | 'restore' | 'sync' | 'nativeArchive' | 'nativeRestore'; runId: string; turn: number }
   | { action: 'forget'; runId: string; turn: number; nativeCleanup?: NativeCleanup | undefined; force?: boolean }
   | { action: 'rename'; runId: string; turn: number; title: string; native: boolean };
-export type SessionResult = { nativeCleanup?: NativeCleanupSummary; sessions: SessionSummary[]; batch?: SessionBatchResult; freedWorktree?: boolean; native?: 'named' | 'imported' | 'archived' | 'restored' };
+export type SessionResult = { pendingNative?: NativePending[]; nativeCleanup?: NativeCleanupSummary; sessions: SessionSummary[]; batch?: SessionBatchResult; freedWorktree?: boolean; native?: 'named' | 'imported' | 'archived' | 'restored' };

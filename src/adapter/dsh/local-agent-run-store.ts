@@ -1,3 +1,4 @@
+import type { NativeDescriptor } from './native-cleanup.ts';
 import type { SessionBinding } from './session-binding.ts';
 import type { RunDelivery } from './local-agent-delivery.ts';
 import { sessionSummary, type SessionStorage, type SessionSummary } from '../../core/agent-sessions.ts';
@@ -22,7 +23,15 @@ interface LegacyIndex {
   turnIndex?: Record<string, TurnReference[]>;
 }
 
+// A deletion can intentionally leave Git resources behind. This index only
+// protects/discovers those resources. It cannot grant access to a repository.
+export type RetainedResource = { repoRoot: string; path: string; branch: string };
+export type NativeOperation = {
+  id: string; descriptor: NativeDescriptor; action: 'archive' | 'delete'; owner?: string; bindingKey?: string;
+};
 interface Manifest {
+  pendingNative?: NativeOperation[];
+  retained?: RetainedResource[];
   version: 3;
   runs: { runId: string; file: string; savedSession?: SessionSummary }[];
 }
@@ -60,6 +69,9 @@ export class LocalAgentRunStore {
   // Cold sessions keep their existing private shards. The manifest is the
   // atomic commit point for both eviction and loading a session on demand.
   readonly saved = new Map<string, SessionSummary>();
+  readonly pendingNative = new Map<string, NativeOperation>();
+  readonly retained = new Map<string, RetainedResource>();
+  incomplete = false;
   private readonly sizes = new Map<string, SessionStorage>();
   private files = new Map<string, string>();
   private writeVersion = 0;
@@ -112,6 +124,24 @@ export class LocalAgentRunStore {
       })) };
     }
     if (index.version !== 3) throw new Error('Unsupported run index version');
+    for (const operation of index.pendingNative ?? []) {
+      const d = operation?.descriptor;
+      if (!d || typeof operation.id !== 'string' || !shardName.test(operation.id + '.json') ||
+          !['archive', 'delete'].includes(operation.action) || !/^lar-[a-f0-9]{12}$/.test(d.runId) ||
+          (d.agent !== 'codex' && d.agent !== 'agy') || typeof d.threadId !== 'string' ||
+          !['shared', 'isolated'].includes(d.nativeStorage) ||
+          (d.cwd !== undefined && typeof d.cwd !== 'string') || (d.accountId !== undefined && typeof d.accountId !== 'string'))
+        throw new Error('Invalid native receipt');
+      this.pendingNative.set(operation.id, operation);
+    }
+    if (index.retained !== undefined) {
+      if (!Array.isArray(index.retained)) throw new Error('Invalid retention index');
+      for (const item of index.retained) {
+        if (!item || ![item.path, item.repoRoot, item.branch].every(field => typeof field === 'string' && field))
+          throw new Error('Invalid retained resource');
+        this.retained.set(item.path, { path: item.path, repoRoot: item.repoRoot, branch: item.branch });
+      }
+    }
     this.checkDirectory();
     const runs: StoredRun[] = [];
     const referenced = new Set<string>();
@@ -123,7 +153,7 @@ export class LocalAgentRunStore {
       this.files.set(runId, file);
       const cold = savedSession && savedSession.runId === runId && typeof savedSession.title === 'string';
       const size = this.storage(runId);
-      if (cold && (!savedSession.branch || savedSession.worktreeStatus) && typeof savedSession.runBytes === 'number' && typeof savedSession.turnsBytes === 'number' &&
+      if (cold && (!savedSession.branch || (savedSession.worktreeStatus && savedSession.worktreePath)) && typeof savedSession.runBytes === 'number' && typeof savedSession.turnsBytes === 'number' &&
           Number.isSafeInteger(savedSession.runBytes) && savedSession.runBytes > 0 &&
           Number.isSafeInteger(savedSession.turnsBytes) && savedSession.turnsBytes >= 0) {
         size.runBytes = savedSession.runBytes;
@@ -131,7 +161,7 @@ export class LocalAgentRunStore {
         this.saved.set(runId, { ...savedSession, storageBytes: size.runBytes + size.turnsBytes });
         continue;
       }
-      // Older v3 manifests lack sizes or worktree status. Backfill once, preserving the cold
+      // Older v3 manifests lack sizes or checkout metadata. Backfill once, preserving the cold
       // reference even when its detail file is temporarily unavailable.
       size.turnsBytes = readTurnBytes(this.path, runId);
       try {
@@ -141,9 +171,11 @@ export class LocalAgentRunStore {
         size.runBytes = stat.size;
         const run: StoredRun = JSON.parse(readFileSync(path, 'utf8'));
         if (run?.snapshot?.runId !== runId) throw new Error('Invalid run detail');
-        if (cold) this.saved.set(runId, sessionSummary(run.snapshot, size));
+        if (cold) this.saved.set(runId, { ...sessionSummary(run.snapshot, size),
+          ...(run.ownerDeleted && { ownerState: 'owner_deleted' as const }) });
         else runs.push(run);
       } catch (err) {
+        if (!cold) this.incomplete = true;
         // Keep its reference on future commits. Other runs remain accessible.
         if (cold) this.saved.set(runId, { ...savedSession, ...size, storageBytes: size.runBytes + size.turnsBytes });
         console.warn(persistenceWarning('Could not load a saved run', err));
@@ -173,11 +205,13 @@ export class LocalAgentRunStore {
   }
 
   commit(dirty: Set<string>, getRun: (id: string) => StoredRun | undefined,
-    saveSession: boolean | 'preserve' = false): Map<string, number> {
+    saveSession: boolean | 'preserve' = false, keep: RetainedResource[] = []): Map<string, number> {
     this.writeVersion++;
     this.checkDirectory();
     const next = new Map(this.files);
     const saved = new Map(this.saved);
+    const retained = new Map(this.retained);
+    for (const item of keep) retained.set(item.path, item);
     const staged: string[] = [];
     const sizes = new Map<string, number>();
     try {
@@ -190,10 +224,13 @@ export class LocalAgentRunStore {
         staged.push(file);
         sizes.set(id, runBytes);
         if (saveSession === true || (saveSession === 'preserve' && this.saved.has(id)))
-          saved.set(id, sessionSummary(run.snapshot, { ...this.storage(id), runBytes }));
+          saved.set(id, { ...sessionSummary(run.snapshot, { ...this.storage(id), runBytes }),
+            ...(run.ownerDeleted && { ownerState: 'owner_deleted' as const }) });
         next.set(id, file);
       }
-      const manifest: Manifest = { version: 3, runs: Array.from(next, ([runId, file]) => {
+      const manifest: Manifest = { version: 3,
+        ...(this.pendingNative.size && { pendingNative: [...this.pendingNative.values()] }),
+        ...(retained.size && { retained: [...retained.values()] }), runs: Array.from(next, ([runId, file]) => {
         const savedSession = saved.get(runId);
         return { runId, file, ...(savedSession && { savedSession }) };
       }) };
@@ -202,6 +239,7 @@ export class LocalAgentRunStore {
       for (const name of staged) this.remove(name);
       throw err;
     }
+    for (const item of keep) this.retained.set(item.path, item);
     const freedBytes = new Map<string, number>();
     for (const id of dirty) {
       const previous = this.files.get(id);
@@ -259,13 +297,16 @@ export class LocalAgentRunStore {
       const next = new Map(this.files);
       const saved = new Map(this.saved);
       for (const [id, run] of captured) {
-        if (run && saveSession) saved.set(id, sessionSummary(run.snapshot, { ...this.storage(id), runBytes: sizes.get(id)! }));
+        if (run && saveSession) saved.set(id, { ...sessionSummary(run.snapshot, { ...this.storage(id), runBytes: sizes.get(id)! }),
+          ...(run.ownerDeleted && { ownerState: 'owner_deleted' as const }) });
         else saved.delete(id);
         if (!run) { next.delete(id); continue; }
         next.set(id, stagedFiles.get(id)!);
       }
 
-      const manifest: Manifest = { version: 3, runs: Array.from(next, ([runId, file]) => {
+      const manifest: Manifest = { version: 3,
+        ...(this.pendingNative.size && { pendingNative: [...this.pendingNative.values()] }),
+        ...(this.retained.size && { retained: [...this.retained.values()] }), runs: Array.from(next, ([runId, file]) => {
         const savedSession = saved.get(runId);
         return { runId, file, ...(savedSession && { savedSession }) };
       }) };

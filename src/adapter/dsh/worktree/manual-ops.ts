@@ -16,8 +16,8 @@ import {
 import { isMergeOid, pendingPublication, hasCheckoutBackups, type LocalAgentWorktreeInfo } from "../../../core/local-agent-runs.ts";
 import type { ManualProof } from "../../../core/manual-merge.ts";
 import { normalizeWorktreeRelativePath } from "../../../core/local-agents.ts";
-import { execFileAsync, GIT_TIMEOUT_MS, WORKTREE_BRANCH_PREFIX, runGit, runGitBuffer, runGitOk, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
-import { activeLinkedSymlinks, snapshotPathspec, InvalidDiffPath, trackedChanges, applyNumstat } from "./diff.ts";
+import { execFileAsync, runNativeGit, nativeGitEnv, GIT_TIMEOUT_MS, WORKTREE_BRANCH_PREFIX, runGit, runGitBuffer, runGitOk, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
+import { snapshotPathspec, InvalidDiffPath, trackedChanges, applyNumstat } from "./diff.ts";
 
 export async function ensureGitAuthorFlags(repoDir: string): Promise<string[]> {
   try {
@@ -708,38 +708,29 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
   }
 }
 
-export async function discardLocalAgentWorktree(info: LocalAgentWorktreeInfo, _baseDir?: string): Promise<void> {
-  return withWorktreePathLock(info.path, async () => {
-    await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
-    // Unlink any shared directory symlinks first so cleanup never touches target contents.
-    for (const relPath of activeLinkedSymlinks(info)) {
-      try { rmSync(join(info.path, relPath), { force: true }); } catch { /* ignore */ }
-    }
-    try {
-      if (existsSync(info.path)) {
-        await runGit(info.repoRoot, ['worktree', 'remove', '--force', info.path]);
-      } else if (existsSync(info.repoRoot)) {
-        await runGit(info.repoRoot, ['worktree', 'prune']);
-      }
-    } catch {
-      try { rmSync(info.path, { recursive: true, force: true }); } catch { /* ignore */ }
-      try { await runGit(info.repoRoot, ['worktree', 'prune']); } catch { /* ignore */ }
-    }
-    try {
-      await runGit(info.repoRoot, ['branch', '-D', '--', info.branch]);
-    } catch { /* branch already deleted or never created */ }
-    // A failed best-effort removal must not be reported as successful to callers
-    // that may subsequently remove the only record pointing to this worktree.
-    if (existsSync(info.path)) throw new Error(`Could not remove worktree directory: ${info.path}`);
-    if (await runGitOk(info.repoRoot, ['show-ref', '--verify', '--quiet', '--', 'refs/heads/' + info.branch])) {
-      throw new Error(`Could not remove worktree branch: ${info.branch}`);
-    }
-    const worktrees = await runGit(info.repoRoot, ['worktree', 'list', '--porcelain', '-z']);
-    if (worktrees.stdout.split('\0\0').some(record => record.split('\0').includes('worktree ' + info.path)))
-      throw new Error(`Could not unregister worktree: ${info.path}`);
-  });
+// Every destructive path compares the exact ref seen during inspection. Do
+// not use branch -D, which would accept a newly advanced or recreated ref.
+export async function deleteBranchAt(repo: string, branch: string, head: string, check: CleanupCheck = () => {}) {
+  if (!isMergeOid(head) || !branch.startsWith(WORKTREE_BRANCH_PREFIX)) throw new Error('unverified_branch');
+  await assertSoleBranchCheckout(repo, branch, null);
+  await check();
+  await runNativeGit(repo, ['update-ref', '--no-deref', '-d', 'refs/heads/' + branch, head]);
 }
 
+export async function discardLocalAgentWorktree(info: LocalAgentWorktreeInfo, baseDir?: string): Promise<void> {
+  return withWorktreePathLock(info.path, async () => {
+    if (info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path) ||
+        (baseDir && !isStrictPhysicalChild(baseDir, info.path))) throw new Error('unverified_directory');
+    const head = (await runNativeGit(info.repoRoot, ['rev-parse', '--verify', 'refs/heads/' + info.branch])).stdout.trim();
+    if (lstatSync(info.path, { throwIfNoEntry: false })) {
+      await verifyManagedWorktree({ ...info, status: 'active' });
+      await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
+      await runNativeGit(info.repoRoot, ['worktree', 'remove', '--force', info.path]);
+    }
+    if (lstatSync(info.path, { throwIfNoEntry: false })) throw new Error('checkout_removal_failed');
+    await deleteBranchAt(info.repoRoot, info.branch, head);
+  });
+}
 
 function isSetupLink(info: LocalAgentWorktreeInfo, path: string) {
   if (!info.setup?.linked?.includes(path) || normalizeWorktreeRelativePath(path) !== path) return false;
@@ -804,10 +795,10 @@ export async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, ba
         '-c', 'core.checkStat=default', 'status', '--porcelain', '-uall'])).stdout)
     throw new Error('checkout_has_local_files');
   await verifyManagedWorktree({ ...info, status: 'active' });
-  return { head, ref };
+  return { head, ref, targetRef, main };
 }
 
-export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualProof, commit: string, cleanup = false) {
+export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualProof, commit: string, cleanup = false, keepBranch = false) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
     const active = { ...info, status: 'active' as const };
     const name = proof.targetRef.slice('refs/heads/'.length);
@@ -822,34 +813,34 @@ export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualPro
     // Directory-only ignore rules can still expose setup symlinks such as node_modules.
     const env = { ...opts.env, GIT_INDEX_FILE: join(opts.dir, 'accepted') };
     await workspaceGit(info.path, ['read-tree', proof.tree], env);
-    const extra = await assertOrdinaryIndex(info.path, env, 'non-ignored');
+    const extra = await assertOrdinaryIndex(info.path, env, keepBranch ? 'all' : 'non-ignored');
     if (extra.some(path => !isSetupLink(info, path))) throw new Error('checkout_has_local_files');
   });
 }
 
 export function removeManualWorktree(info: LocalAgentWorktreeInfo, baseDir: string, proof: ManualProof,
-  commit: string, check: CleanupCheck, authorize: () => void, onRemoved: () => void) {
+  commit: string, check: CleanupCheck, authorize: () => void, onRemoved: () => void, keepBranch = false) {
   return withWorktreePathLock(info.path, async () => {
     await check();
     assertCleanupAllowed(baseDir, info.path, true);
     if (info.status !== 'merged' || info.mergeCommit !== commit || info.mergedSourceCommit !== proof.head ||
         !isStrictPhysicalChild(baseDir, info.path) || dirname(info.path) !== baseDir ||
         info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path)) throw new Error('checkout_changed');
-    await checkManualSource(info, proof, commit, true);
+    await checkManualSource(info, proof, commit, true, keepBranch);
     await reserveCleanup(info, proof, commit, async (finish, locked) => {
       const transaction = { finish, onRemoved, guard() { locked(); authorize(); } };
       await check();
-      await checkManualSource(info, proof, commit, true);
+      await checkManualSource(info, proof, commit, true, keepBranch);
       await check();
-      return quarantineCheckout(info, check, path => checkManualSource({ ...info, path }, proof, commit, true), transaction);
-    });
+      return quarantineCheckout(info, check, path => checkManualSource({ ...info, path }, proof, commit, true, keepBranch), transaction);
+    }, keepBranch);
   });
 }
 
 // Reserve the source and target refs together before moving the checkout.
-async function reserveCleanup(info: LocalAgentWorktreeInfo, proof: Pick<ManualProof, 'targetRef' | 'head'>, commit: string, remove: (finish: () => Promise<void>, locked: () => void) => Promise<void>) {
+export async function reserveCleanup(info: Pick<LocalAgentWorktreeInfo, 'repoRoot' | 'branch'>, proof: Pick<ManualProof, 'targetRef' | 'head'>, commit: string, remove: (finish: () => Promise<void>, locked: () => void) => Promise<void>, keepBranch = false) {
   const transaction = execFileAsync('git', ['-c', 'core.hooksPath=' + devNull, 'update-ref', '--stdin'], {
-    cwd: info.repoRoot, timeout: GIT_TIMEOUT_MS * 2, windowsHide: true,
+    cwd: info.repoRoot, env: { ...nativeGitEnv, PATH: process.env.PATH }, timeout: GIT_TIMEOUT_MS * 2, windowsHide: true,
   });
   const ended = transaction.then(() => undefined, (error: Error) => error);
   const input = transaction.child.stdin!;
@@ -857,8 +848,11 @@ async function reserveCleanup(info: LocalAgentWorktreeInfo, proof: Pick<ManualPr
   // Git reports a refused transaction on process exit, possibly before our final write.
   input.on('error', () => {});
   try {
+    if (!isMergeOid(commit) || !isMergeOid(proof.head) || !proof.targetRef.startsWith('refs/heads/') ||
+        /[\s\0]/.test(info.branch + proof.targetRef) || proof.targetRef === 'refs/heads/' + info.branch)
+      throw new Error('invalid_ref');
     input.write('start\noption no-deref\nverify ' + proof.targetRef + ' ' + commit +
-      '\noption no-deref\ndelete refs/heads/' + info.branch + ' ' + proof.head + '\nprepare\n');
+      '\noption no-deref\n' + (keepBranch ? 'verify' : 'delete') + ' refs/heads/' + info.branch + ' ' + proof.head + '\nprepare\n');
     for await (const reply of replies) {
       if (reply !== 'prepare: ok') continue;
       await remove(async () => {
@@ -880,18 +874,32 @@ async function reserveCleanup(info: LocalAgentWorktreeInfo, proof: Pick<ManualPr
 
 /** Safe cleanup never forces Git or prunes other registrations. Branch removal
  * compares the inspected commit, so moving the branch preserves the new ref. */
-export async function removeIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: string, check: CleanupCheck = () => {}) {
+export async function removeIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: string, check: CleanupCheck = () => {}, keepBranch = false, expectedTarget?: string) {
   return withWorktreePathLock(info.path, async () => {
     if (info.agentMerge?.manual) throw new Error('manual_receipt_required');
     if (hasCheckoutBackups(info)) throw new Error('backups_pending');
     if (info.agentMerge?.revertedBy || info.acknowledgedWithoutProof || info.agentMerge?.outcome === 'ai_covered' || pendingPublication(info))
       throw new Error('external_merge_unverified');
     assertCleanupAllowed(baseDir, info.path);
-    const { head, ref } = await inspectIntegratedWorktree(info, baseDir);
-    await check();
-    await runGit(info.repoRoot, ['worktree', 'remove', info.path]);
-    await assertSoleBranchCheckout(info.repoRoot, info.branch, null);
-    await runGit(info.repoRoot, ['update-ref', '-d', ref, head]);
+    const { head, main, targetRef } = await inspectIntegratedWorktree(info, baseDir);
+    if (expectedTarget && main !== expectedTarget) throw new Error('target_changed');
+    const remove = async () => {
+      await check();
+      await runNativeGit(info.repoRoot, ['worktree', 'remove', info.path]);
+      await assertSoleBranchCheckout(info.repoRoot, info.branch, null);
+    };
+    if (targetRef.startsWith('refs/heads/') && targetRef !== 'refs/heads/' + info.branch) {
+      await reserveCleanup(info, { head, targetRef }, main, async (finish, locked) => {
+        locked();
+        await remove();
+        locked();
+        await finish();
+      }, keepBranch);
+    } else {
+      if (keepBranch) throw new Error('target_changed');
+      await remove();
+      await deleteBranchAt(info.repoRoot, info.branch, head);
+    }
   });
 }
 

@@ -1,25 +1,43 @@
 import * as React from 'react';
+import { ResidualBranches } from './ResidualBranches.tsx';
 import { PendingMergeChecks } from './ManualMerge.tsx';
 import { WorktreeMergeSelection } from './WorktreeMergeSelection.tsx';
-import { currentStorageOwner, type LocalAgentRunSnapshot, type SmartCleanupVerdict, type WorktreeStorageItem } from '../core/local-agent-runs.ts';
-import type { createWorktreeStorageView } from './local-agent-runs-client.ts';
+import { currentStorageOwner, type LocalAgentRunSnapshot, type ResidualBranch, type SmartCleanupVerdict, type WorktreeStorageItem } from '../core/local-agent-runs.ts';
+import { sessionRequest, type createWorktreeStorageView } from './local-agent-runs-client.ts';
 import { openWorkbench } from './octopus-navigation.ts';
 import type { Translate } from './settings-copy.ts';
 import type { WorkbenchSessions } from './workbench-grouping.ts';
 import {
   classificationLabels, formatStorageBytes, groupWorktreeStorageItems,
-  matchesStorageFilter, needsDeleteConfirmation, storageFilters,
+  matchesStorageFilter, storageFilters,
 } from './worktree-storage.ts';
 
-export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconnected, refreshRuns }: {
+function reasonText(t: Translate, reason: string) {
+  switch (reason) {
+    case 'selection_stale': case 'target_changed': case 'run_changed': return t('mmStale');
+    case 'repository_busy': case 'run_busy': return t('sessionOccupied');
+    case 'history_unavailable': return t('sessionUnreadable');
+    case 'target_write_denied': return t('wtDenied');
+    case 'cleanup_branch_pending': return t('wtBranchPending');
+    case 'cleanup_receipt_pending': return t('sessionRecovery');
+    case 'branch_checked_out_elsewhere': return t('branchOccupied');
+    case 'branch_preserved': return t('branchProtected');
+    default: return reason;
+  }
+}
+
+export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconnected, refreshRuns, focusRunId }: {
+  focusRunId?: string | undefined;
   runs?: readonly LocalAgentRunSnapshot[]; disconnected?: boolean; refreshRuns?: () => void;
   t: Translate; sessionsById?: WorkbenchSessions | undefined; view: ReturnType<typeof createWorktreeStorageView>;
 }) {
   const [snapshot, setSnapshot] = React.useState(view.cached);
   const [filter, setFilter] = React.useState<keyof typeof storageFilters>('all');
-  const [mode, setMode] = React.useState<'browse' | 'merge' | 'delete'>('browse');
+  const [mode, setMode] = React.useState<'browse' | 'merge' | 'delete' | 'branches'>('browse');
   const [selected, setSelected] = React.useState<string[]>([]);
-  const [confirm, setConfirm] = React.useState(false);
+  const [confirm, setConfirm] = React.useState<false | 'selected' | 'release'>(false);
+  const [focus, setFocus] = React.useState(focusRunId);
+  const [attention, setAttention] = React.useState(false);
   const [busy, setBusy] = React.useState<'loading' | 'reconcile' | 'safe' | 'selected' | 'smart' | undefined>('loading');
   const [reviewed, setReviewed] = React.useState<Array<SmartCleanupVerdict & { item: WorktreeStorageItem }>>([]);
   const [reviewSelected, setReviewSelected] = React.useState<string[]>([]);
@@ -30,11 +48,18 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
   const stale = !!busy || !!error || disconnected;
   const latest = React.useRef({ runs, disconnected, snapshot, selected, reviewSelected, mode, busy });
   latest.current = { runs, disconnected, snapshot, selected, reviewSelected, mode, busy };
-  const allowed = (item: WorktreeStorageItem) => !!item.cleanupToken &&
-    !latest.current.disconnected && currentStorageOwner(item, latest.current.runs);
+  const matches = (item: WorktreeStorageItem) => (!focus || item.runId === focus) &&
+    (!attention || !!item.protectedReason || !item.safeToAutoClean) && matchesStorageFilter(item, filter);
+  const allowed = (item: WorktreeStorageItem) => matches(item) && !!item.cleanupToken &&
+    !item.protectedReason && !latest.current.disconnected &&
+    (item.cold && !latest.current.runs.some(run => run.runId === item.runId)
+      ? !latest.current.runs.some(run => run.worktree?.path === item.path || run.cwd === item.path ||
+        run.inspectsRunId === item.runId || (item.runId && run.verification?.sources.includes(item.runId)))
+      : currentStorageOwner(item, latest.current.runs));
   const deletable = (item: WorktreeStorageItem) => allowed(item) &&
     latest.current.snapshot?.items.some(row => row.id === item.id && row.cleanupToken === item.cleanupToken) === true;
   const eligible = snapshot?.items.filter(deletable) ?? [];
+  const releasable = eligible.filter(item => item.releaseToken);
   const confirmations = reviewed.filter(row => row.verdict === 'confirm' && deletable(row.item));
   const checked = selected.filter(token => eligible.some(item => item.cleanupToken === token));
   const confirmed = reviewSelected.filter(token => confirmations.some(row => row.item.cleanupToken === token));
@@ -56,24 +81,30 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
     setBusy('loading');
     void view.load().then(result => {
       if (!active) return;
-      if (result.ok) setSnapshot(result.snapshot);
+      if (result.ok) {
+        setSnapshot(result.snapshot);
+        if (focusRunId && !result.snapshot.items.some(i => i.runId === focusRunId) &&
+            !result.snapshot.branches?.some(i => i.runId === focusRunId)) setFocus(undefined);
+        if (focusRunId && !result.snapshot.items.some(i => i.runId === focusRunId) &&
+            result.snapshot.branches?.some(i => i.runId === focusRunId)) setMode('branches');
+      }
       else setError(result.error);
       setBusy(undefined);
     });
     return () => { active = false; };
   }, [view]);
 
-  const act = async (mode: 'reconcile' | 'safe' | 'selected') => {
-    const selections = mode === 'selected' ? selection(selected, eligible) : undefined;
-    if (latest.current.busy || (mode === 'selected' && (!selections || latest.current.mode !== 'delete' ||
-        latest.current.selected !== selected))) return;
-    setBusy(mode);
-    setConfirm(false);
-    setError('');
-    setNotice('');
-    setSkipped([]);
+  const act = async (mode: 'reconcile' | 'release' | 'selected', fromReview = false) => {
+    const tokens = fromReview ? reviewSelected : selected;
+    const selections = selection(tokens, fromReview ? confirmations.map(row => row.item) : eligible);
+    if (latest.current.busy || (mode !== 'reconcile' && (!selections || latest.current.mode !== 'delete' ||
+        (fromReview ? latest.current.reviewSelected : latest.current.selected) !== tokens))) return;
+    const release = releasable.filter(item => selected.includes(item.cleanupToken!))
+      .map(item => ({ id: item.id, token: item.releaseToken! }));
+    if (mode === 'release' && release.length !== selected.length) return;
+    setBusy(fromReview ? 'smart' : mode === 'release' ? 'safe' : mode);
+    setConfirm(false); setError(''); setNotice(''); setSkipped([]); setReviewed([]); setReviewSelected([]);
     if (mode === 'reconcile') {
-      refreshRuns?.();
       const result = await view.reconcile();
       if (result.ok) {
         setSnapshot(result.snapshot);
@@ -81,17 +112,34 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
         setNotice(t('wtReconcileResult', { count: result.reconciled, cleaned: result.cleaned.length }));
       } else setError(result.error);
     } else {
-      const result = await view.cleanup(mode === 'safe' ? { mode } : { mode, selections: selections! });
-      if (result.ok) {
+      const targets = mode === 'release' ? release : selections!;
+      let count = 0, bytes = 0;
+      const failures: { id: string; reason: string }[] = [];
+      for (let i = 0; i < targets.length; i += 500) {
+        const chunk = targets.slice(i, i + 500);
+        const result = await view.cleanup({ mode, selections: chunk });
+        if (!result.ok) { failures.push(...chunk.map(item => ({ id: item.id, reason: result.error }))); continue; }
         setSnapshot(result.snapshot);
-        setSelected([]);
-        setNotice(t('wtCleanupResult', { count: result.cleaned.length, size: formatStorageBytes(result.freedBytes) }));
-        setSkipped(result.skipped);
-        const refreshed = await view.reconcile();
-        if (refreshed.ok) setSnapshot(refreshed.snapshot);
-        else setError(refreshed.error);
-      } else setError(result.error);
+        count += result.cleaned.length; bytes += result.freedBytes; failures.push(...result.skipped);
+      }
+      setSelected([]);
+      setNotice(t(mode === 'release' ? 'wtReleased' : 'wtCleanupResult', { count, size: formatStorageBytes(bytes) }));
+      setSkipped(failures);
     }
+    refreshRuns?.();
+    setBusy(undefined);
+  };
+  const removeBranch = async (item: ResidualBranch, confirmRef: string) => {
+    if (!item.token || latest.current.busy || latest.current.disconnected || latest.current.mode !== 'branches' ||
+        !latest.current.snapshot?.branches?.includes(item)) return;
+    setBusy('selected'); setError(''); setNotice(''); setSkipped([]);
+    const result = await view.cleanup({ mode: 'branch', id: item.id, token: item.token,
+      ...(item.needsClaim && { confirmRef }) });
+    if (result.ok) {
+      setSnapshot(result.snapshot);
+      setNotice(t(result.deletedBranch ? 'branchRemoved' : 'branchPreserved', { branch: item.branch }));
+      setSkipped(result.skipped.map(row => ({ ...row, id: item.branch })));
+    } else setError(result.error);
     setBusy(undefined);
   };
   const smartCleanup = async () => {
@@ -103,60 +151,32 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
       const item = items.get(verdict.id);
       return item ? [{ ...verdict, item }] : [];
     });
-    const ids = rows.filter(row => row.verdict === 'delete').map(row => row.id);
-    let latest = review.snapshot, cleaned = 0, freed = 0;
-    const failures: { id: string; reason: string }[] = [];
-    for (let i = 0; i < ids.length; i += 500) {
-      const batch = ids.slice(i, i + 500);
-      const selections = batch.flatMap(id => {
-        const item = items.get(id);
-        if (item && allowed(item)) return [{ id, token: item.cleanupToken! }];
-        failures.push({ id, reason: t('mmStale') });
-        return [];
-      });
-      if (!selections.length) continue;
-      const result = await view.cleanup({ mode: 'selected', selections });
-      if (!result.ok) { failures.push(...batch.map(id => ({ id, reason: result.error }))); continue; }
-      latest = result.snapshot; cleaned += result.cleaned.length; freed += result.freedBytes; failures.push(...result.skipped);
-    }
-    const failed = new Map(failures.map(item => [item.id, item.reason]));
-    setReviewed(rows.flatMap(row => row.verdict !== 'delete' ? [row] : failed.has(row.id)
-      ? [{ ...row, verdict: 'confirm' as const, reason: `${row.reason} · ${failed.get(row.id)}` }] : []));
-    setSnapshot(latest); setSkipped(failures);
-    setNotice(t('wtCleanupResult', { count: cleaned, size: formatStorageBytes(freed) }));
-    if (ids.length) {
-      const refreshed = await view.reconcile();
-      if (refreshed.ok) setSnapshot(refreshed.snapshot); else setError(refreshed.error);
-    }
+    // A model recommendation never constitutes user consent.
+    setReviewed(rows.map(row => row.verdict === 'delete' ? { ...row, verdict: 'confirm' } : row));
+    setSnapshot(review.snapshot);
     setBusy(undefined);
   };
-  const deleteReviewed = async () => {
-    const selections = selection(reviewSelected, confirmations.map(row => row.item));
-    if (!selections || latest.current.busy || latest.current.mode !== 'delete' || latest.current.reviewSelected !== reviewSelected) return;
-    setBusy('smart'); setConfirm(false); setSelected([]); setError(''); setSkipped([]);
-    const result = await view.cleanup({ mode: 'selected', selections });
-    if (result.ok) {
-      setSnapshot(result.snapshot); setSkipped(result.skipped);
-      setReviewed(rows => rows.filter(row => !result.cleaned.includes(row.id)));
-      setReviewSelected([]);
-      setNotice(t('wtCleanupResult', { count: result.cleaned.length, size: formatStorageBytes(result.freedBytes) }));
-      const refreshed = await view.reconcile();
-      if (refreshed.ok) setSnapshot(refreshed.snapshot); else setError(refreshed.error);
-    } else setError(result.error);
-    setBusy(undefined);
+  const openRun = async (item: WorktreeStorageItem) => {
+    if (!item.runId) return;
+    if (item.cold) {
+      if (!item.runTurn) { setError(t('sessionUnreadable')); return; }
+      try { await sessionRequest({ action: 'open', runId: item.runId, turn: item.runTurn }); }
+      catch { setError(t('sessionUnreadable')); return; }
+      refreshRuns?.();
+    }
+    openWorkbench('tasks', item.runId);
   };
   const locale = t('language');
   const dateTime = React.useMemo(() => new Intl.DateTimeFormat(locale, {
     year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
   }), [locale]);
   const groups = React.useMemo(() => {
-    const rows = snapshot?.items.filter(item => matchesStorageFilter(item, filter)) ?? [];
+    const rows = snapshot?.items.filter(matches) ?? [];
     return groupWorktreeStorageItems(rows, sessionsById, locale);
-  }, [snapshot, filter, sessionsById, locale]);
+  }, [snapshot, filter, sessionsById, locale, attention, focus]);
   const deleteSelected = () => {
     if (latest.current.selected !== selected || !selection(selected, eligible)) return;
-    if (eligible.some(item => selected.includes(item.cleanupToken!) && needsDeleteConfirmation(item))) setConfirm(true);
-    else void act('selected');
+    setConfirm('selected');
   };
   return <section className="oct-storage" aria-busy={!!busy}>
     <header className="oct-storage-head">
@@ -167,18 +187,27 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
     </header>
     <PendingMergeChecks runs={runs} t={t} onChange={refreshRuns}/>
     <div className="oct-storage-actions oct-storage-mode" role="group" aria-label={t('mmMode')}>
-      {(['browse', 'merge', 'delete'] as const).map(value => <button key={value} type="button" disabled={!!busy} aria-pressed={mode === value}
+      {(['browse', 'branches', 'merge', 'delete'] as const).map(value => <button key={value} type="button" disabled={!!busy} aria-pressed={mode === value}
         onClick={() => {
           if (mode === value) return;
           setMode(value); setSelected([]); setConfirm(false); setReviewSelected([]); setReviewed([]); setNotice(''); setSkipped([]);
-        }}>{t(value === 'browse' ? 'mmBrowse' : value === 'merge' ? 'mmBatch' : 'mmDelete')}</button>)}
+        }}>{t(value === 'browse' ? 'mmBrowse' : value === 'merge' ? 'mmBatch' : value === 'branches' ? 'branchTab' : 'mmDelete')}</button>)}
     </div>
+    {focus && <div className="oct-storage-actions"><code>{focus}</code>
+      <button type="button" onClick={() => { setFocus(undefined); setConfirm(false); setSelected([]); }}>{t('wtShowAll')}</button></div>}
+    {snapshot?.incomplete && <p role="alert">{t('sessionUnreadable')}</p>}
+    {snapshot?.unavailableRepos?.map(repo => <p role="alert" key={repo}>{t('branchUnknown')} · {repo}</p>)}
     {mode === 'delete' && <div className="oct-storage-actions oct-storage-deletion">
       <button type="button" className="oct-storage-delete" disabled={stale || !checked.length} onClick={deleteSelected}>{t('wtDeleteSelected', { count: checked.length })}</button>
-      <button type="button" disabled={stale || !snapshot?.safeCleanCount} onClick={() => void act('safe')}>{t('wtCleanSafe')}</button>
+      <button type="button" disabled={stale || !releasable.length ||
+        (!!checked.length && releasable.filter(i => checked.includes(i.cleanupToken!)).length !== checked.length)}
+        onClick={() => {
+          if (!checked.length) setSelected(releasable.map(item => item.cleanupToken!));
+          setConfirm('release');
+        }}>{t(checked.length ? 'wtReleaseSelected' : 'wtCleanSafe')}</button>
       <button type="button" disabled={stale || !snapshot} onClick={() => void smartCleanup()}>{t(busy === 'smart' ? 'wtSmartCleaning' : 'wtSmartClean')}</button>
     </div>}
-    {snapshot && mode !== 'merge' && <dl className="oct-storage-stats">
+    {snapshot && mode !== 'merge' && mode !== 'branches' && <dl className="oct-storage-stats">
       {([
         ['wtTotal', snapshot.totalCount, formatStorageBytes(snapshot.totalBytes)],
         ['wtSafe', snapshot.safeCleanCount, formatStorageBytes(snapshot.safeCleanBytes)],
@@ -186,14 +215,16 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
       ] as const).map(([label, count, size]) => <div key={label}><dt>{t(label)}</dt><dd>{count} {size && <small>{size}</small>}</dd></div>)}
     </dl>}
     {confirm && checked.length > 0 && checked.length === selected.length && <div className="oct-storage-confirm" role="group" aria-label={t('octopusDeleteAction')}>
-      <p>{t('wtDeleteConfirm', { count: checked.length })}</p>
+      <p>{t(confirm === 'release' ? 'wtReleaseConfirm' : 'wtDeleteConfirm', { count: checked.length })}</p>
+      <ul className="oct-cleanup-preview">{eligible.filter(i => checked.includes(i.cleanupToken!)).map(i =>
+        <li key={i.id}><code>{i.branch ?? i.dirName} {i.headOid?.slice(0, 10)}</code> · {i.repoName} · {formatStorageBytes(i.sizeBytes)}</li>)}</ul>
       <div className="oct-storage-actions"><button type="button" onClick={() => setConfirm(false)}>{t('localAgentsWorktreeCancel')}</button>
-        <button type="button" className="oct-danger" disabled={stale} onClick={() => void act('selected')}>{t('octopusDeleteAction')}</button></div>
+        <button type="button" className="oct-danger" disabled={stale} onClick={() => void act(confirm)}>{t(confirm === 'release' ? 'wtReleaseSelected' : 'octopusDeleteAction')}</button></div>
     </div>}
     {error && <p role="alert">{snapshot && t('wtStale')} {error}</p>}
     {notice && <div className="oct-storage-notice" role="status">{notice}
       {skipped.length > 0 && <details><summary>{t('wtSkipped', { count: skipped.length })}</summary>
-        <ul>{skipped.map(item => <li key={item.id}><code>{item.id}</code> · {item.reason}</li>)}</ul></details>}
+        <ul>{skipped.map(item => <li key={item.id}><code>{item.id}</code> · {reasonText(t, item.reason)}</li>)}</ul></details>}
     </div>}
     {busy === 'loading' && <p role="status">{t(snapshot ? 'wtUpdating' : 'localAgentsRefreshing')}</p>}
     {busy === 'smart' && <p role="status">{t('wtSmartCleaning')}</p>}
@@ -213,13 +244,18 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
         </div>;
       })}
       {confirmations.length > 0 && <div className="oct-storage-actions"><button type="button" className="oct-storage-delete"
-        disabled={stale || !confirmed.length} onClick={() => void deleteReviewed()}>{t('wtSmartDeleteSelected', { count: confirmed.length })}</button></div>}
+        disabled={stale || !confirmed.length} onClick={() => void act('selected', true)}>{t('wtSmartDeleteSelected', { count: confirmed.length })}</button></div>}
     </section>}
-    {snapshot && <>
+    {snapshot && mode === 'branches' && <ResidualBranches t={t} disabled={!!stale} remove={removeBranch}
+      items={(snapshot.branches ?? []).filter(item => !focus || item.runId === focus)}/>}
+    {snapshot && mode !== 'branches' && <>
       <div className="oct-filters oct-storage-filters">{(Object.keys(storageFilters) as (keyof typeof storageFilters)[]).map(key =>
         <button key={key} type="button" aria-pressed={filter === key} disabled={!!busy && busy !== 'loading'} onClick={() => {
           setFilter(key); setSelected([]); setReviewSelected([]); setConfirm(false);
-        }}>{t(storageFilters[key])}</button>)}</div>
+        }}>{t(storageFilters[key])}</button>)}
+        <button type="button" aria-pressed={attention} onClick={() => {
+          setAttention(!attention); setConfirm(false); setSelected([]); setReviewSelected([]);
+        }}>{t('sessionAttention')}</button></div>
       {mode === 'merge' ? disconnected ? <p role="alert">{t('mmConnection')}</p> : !stale &&
         <WorktreeMergeSelection key={filter} t={t} runs={runs} items={groups.flatMap(g => g.items)} sessions={sessionsById}
           onChange={() => {
@@ -261,7 +297,8 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
           </header>
           <ul className="oct-storage-rows">{group.items.map(item => {
             const title = item.runDescription || item.dirName;
-            const detail = [item.repoName, item.branch, item.runDescription && item.dirName, item.detail].filter(Boolean).join(' · ');
+            const detail = [item.protectedReason === 'retained_by_user' ? t('wtRetained') : item.protectedReason,
+              item.cold ? t('wtHistory') : '', item.repoName, item.branch, item.headOid?.slice(0, 10), item.runDescription && item.dirName, item.detail].filter(Boolean).join(' · ');
             return <li key={item.id}>
               {mode === 'delete' ? <input type="checkbox" checked={checked.includes(item.cleanupToken!)} disabled={stale || !deletable(item)}
                 aria-label={item.runDescription || item.dirName} onChange={event => {
@@ -278,7 +315,7 @@ export function WorktreeStoragePanel({ t, sessionsById, view, runs = [], disconn
               <div className="oct-storage-meta">{formatStorageBytes(item.sizeBytes)}
                 <time dateTime={new Date(item.updatedAt).toISOString()}>{dateTime.format(item.updatedAt)}</time>
               </div>
-              {item.runId && <button type="button" onClick={() => openWorkbench('tasks', item.runId)}>{t('wtOpenRun')}</button>}
+              {item.runId && <button type="button" onClick={() => void openRun(item)}>{t('wtOpenRun')}</button>}
             </li>;
           })}</ul>
         </section>;

@@ -1,6 +1,6 @@
 import { matchingOwners, type HostSearch } from './session-search.ts';
 import * as React from 'react';
-import { isSessionSafelyDeletable, sessionSummary, type SessionAction, type SessionBatchResult, type NativeCleanupSummary } from '../core/agent-sessions.ts';
+import { isSessionSafelyDeletable, sessionSummary, type SessionAction, type SessionBatchSkipReason, type SessionBatchResult, type NativePending, type NativeCleanupSummary } from '../core/agent-sessions.ts';
 import type { LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 import { formatLocalAgentLabel, type LocalAgentsConfig, type NativeCleanup } from '../core/local-agents.ts';
 import { sessionRequest, type createWorktreeStorageView } from './local-agent-runs-client.ts';
@@ -25,12 +25,12 @@ type Props = {
   storageView?: Pick<ReturnType<typeof createWorktreeStorageView>, 'cached' | 'load'> | undefined;
 };
 type Dialog = { kind: 'actions' | 'rename' | 'nativeArchive'; row: SessionRow }
-  | { kind: 'forget' | 'batchForget'; items: SessionRow[]; label?: string; scope?: 'owner' | 'group' };
+  | { kind: 'forget' | 'batchForget'; items: SessionRow[]; label?: string };
 type Act = (input: SessionAction) => void;
 const groups = { owner: 'sessionOwnerMode', project: 'sessionProjectMode', flat: 'sessionFlat' } as const;
 const sorts = { updatedAt: 'sessionUpdated', createdAt: 'sessionCreated', storageBytes: 'sessionSize', turns: 'sessionTurnCount' } as const;
 const filters = { all: 'octopusAll', live: 'octopusRunning', completed: 'localAgentsPhaseCompleted',
-  failed: 'sessionInactive', worktree: 'sessionWorktree', cleanable: 'sessionCleanable' } as const;
+  failed: 'sessionInactive', worktree: 'sessionWorktree', cleanable: 'sessionCleanable', attention: 'sessionAttention' } as const;
 const presets = { cleanable: 'sessionAllSafe', withWorktree: 'sessionAllTrees',
   older7d: 'sessionWeek', older30d: 'sessionMonth', failed: 'sessionInactive', orphanOwners: 'sessionPastOnly' } as const;
 const target = (row: SessionRow) => ({ runId: row.runId, turn: row.turns });
@@ -47,6 +47,24 @@ function nativeReceipt(t: Translate, summary?: NativeCleanupSummary) {
     .map(key => t(cleanupLabels[key], { count: summary[key] })) : [];
 }
 
+const skipLabels = {
+  pending: 'sessionPendingReason', active_worktree: 'sessionReviewTree', busy: 'sessionOccupied', stale: 'sessionFailed',
+  missing: 'sessionMissing', unreadable: 'sessionUnreadable', worktree_failed: 'sessionTreeFailed',
+  live: 'sessionStopFailed', recovery: 'sessionRecovery',
+} as const satisfies Record<SessionBatchSkipReason, string>;
+
+function failureLabel(t: Translate, code: string) {
+  if (code === 'native_unavailable') return t('sessionNativeFailed');
+  return Object.hasOwn(skipLabels, code) ? t(skipLabels[code as SessionBatchSkipReason]) : t('sessionFailed');
+}
+
+function Skipped({ items, t }: { items: SessionBatchResult['skipped']; t: Translate }) {
+  return items.length ? <details className="oct-session-skips">
+    <summary>{t('sessionSkipped', { count: items.length })}</summary>
+    {items.map(item => <p key={item.runId}><code>{item.runId}</code> · {failureLabel(t, item.reason)}</p>)}
+  </details> : null;
+}
+
 function receipt(t: Translate, batch: SessionBatchResult) {
   const parts = [t(batch.action === 'batchForget' ? 'sessionDeletedCount' :
     batch.action === 'batchArchive' ? 'sessionArchivedCount' : 'sessionRestoredCount', { count: batch.succeeded })];
@@ -58,11 +76,13 @@ function receipt(t: Translate, batch: SessionBatchResult) {
   return [...parts, ...nativeReceipt(t, batch.nativeCleanup)].join(' · ');
 }
 
-function useSessions({ runs, refresh, t, storageView }: Props) {
+function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: Dialog) {
   const [rows, setRows] = React.useState(() => runs.map(sessionSummary));
   const [storage, setStorage] = React.useState(() => storageView?.cached());
   const [revision, reload] = React.useState(0);
-  const [dialog, setDialog] = React.useState<Dialog>();
+  const [dialog, setDialog] = React.useState<Dialog | undefined>(initialDialog);
+  const [pendingNative, setPendingNative] = React.useState<NativePending[]>([]);
+  const [skipped, setSkipped] = React.useState<SessionBatchResult['skipped']>([]);
   const [message, notify] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const pending = React.useRef<AbortController | null>(null);
@@ -80,7 +100,7 @@ function useSessions({ runs, refresh, t, storageView }: Props) {
     const controller = new AbortController();
     pending.current = controller;
     setBusy(true);
-    if (input.action !== 'list') notify('');
+    if (input.action !== 'list') { notify(''); setSkipped([]); }
     let batch: SessionBatchResult | undefined;
     try {
       // The route accepts at most 500 targets. Keep the original turn on every
@@ -91,6 +111,11 @@ function useSessions({ runs, refresh, t, storageView }: Props) {
         const result = await sessionRequest(request, controller.signal);
         if (controller.signal.aborted) return;
         setRows(result.sessions);
+        if (request.action === 'list' || 'id' in request || result.pendingNative) setPendingNative(result.pendingNative ?? []);
+        if ('id' in request) {
+          notify(nativeReceipt(t, result.nativeCleanup).join(' · ') || t('sessionSaved'));
+          return;
+        }
         if (request.action === 'list') {
           // Close a stale confirmation instead of applying it to a new turn.
           setDialog(previous => {
@@ -102,7 +127,7 @@ function useSessions({ runs, refresh, t, storageView }: Props) {
               return next && next.threadId === item.threadId && next.agent === item.agent && next.accountId === item.accountId &&
                 (next.nativeStorage ?? 'shared') === (item.nativeStorage ?? 'shared') && next.turns === item.turns && next.archived === item.archived &&
                 next.live === item.live && next.pending === item.pending && next.activeWorktree === item.activeWorktree &&
-                next.worktreeStatus === item.worktreeStatus && next.branch === item.branch;
+                next.recovery === item.recovery && next.outstanding === item.outstanding && next.ownerState === item.ownerState && next.worktreeStatus === item.worktreeStatus && next.branch === item.branch;
             }) ? previous : undefined;
           });
           return;
@@ -131,16 +156,17 @@ function useSessions({ runs, refresh, t, storageView }: Props) {
           if (request.action === 'forget') {
             const local = t(result.freedWorktree ? 'sessionDeletedTree' : 'sessionDeleted');
             notify([local, ...nativeReceipt(t, result.nativeCleanup)].join(' · '));
-          } else notify(t(result.native === 'imported' ? 'sessionImported' : result.native === 'named' ? 'sessionSynced' : 'sessionSaved'));
+          } else if (request.action === 'stop') notify(t('sessionStopped'));
+          else notify(t(result.native === 'imported' ? 'sessionImported' : result.native === 'named' ? 'sessionSynced' : 'sessionSaved'));
         }
       }
       if (batch) notify(receipt(t, batch));
     } catch (error) {
       const code = error instanceof Error ? error.message : '';
       if (!controller.signal.aborted) notify((batch ? receipt(t, batch) + ' · ' : '') +
-        t(code === 'native_unavailable' ? 'sessionNativeFailed' : code === 'worktree_failed' ? 'sessionTreeFailed' :
-          code === 'live' ? 'sessionStopFailed' : 'sessionFailed'));
+        failureLabel(t, code));
     } finally {
+      if (batch) setSkipped(batch.skipped);
       if (pending.current === controller) {
         pending.current = null;
         setBusy(false);
@@ -163,7 +189,7 @@ function useSessions({ runs, refresh, t, storageView }: Props) {
       void act({ action: 'list' });
     }
   }, [version, busy, act]);
-  return { rows, storage, dialog, setDialog, message, notify, busy, act,
+  return { rows, storage, skipped, pendingNative, dialog, setDialog, message, notify, busy, act,
     reload: () => { notify(''); reload(n => n + 1); refresh(); void act({ action: 'list' }); } };
 }
 
@@ -175,8 +201,7 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
   const codex = row?.agent === 'codex' && !!row.threadId;
   const [title, setTitle] = React.useState(row?.title ?? '');
   const [native, setNative] = React.useState(codex);
-  const [force, setForce] = React.useState(true);
-  const [nativeCleanup, setNativeCleanup] = React.useState(defaultCleanup);
+  const [nativeCleanup, setNativeCleanup] = React.useState<NativeCleanup>('none');
   const [copied, setCopied] = React.useState('');
   const heading = t(dialog.kind === 'actions' ? 'sessionMore' : dialog.kind === 'rename' ? 'sessionRename'
     : dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : dialog.kind === 'forget' ? 'sessionConfirmOne' : 'sessionConfirm');
@@ -186,11 +211,10 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
   };
   const items = 'items' in dialog ? dialog.items : [];
   const stats = sessionOverview(items);
-  const safe = items.filter(isSessionSafelyDeletable);
-  const itemsToDelete = force ? items : safe;
+  const itemsToDelete = items.filter(isSessionSafelyDeletable);
+  const protectedItems = items.filter(item => !isSessionSafelyDeletable(item));
   const linked = itemsToDelete.some(item => item.threadId && (item.agent === 'codex' || item.agent === 'agy'));
-  const deletion = { force, nativeCleanup: linked ? nativeCleanup : 'none' } as const;
-  const estimate = force ? stats.totalBytes : stats.reclaimableBytes;
+  const deletion = { force: false, nativeCleanup: linked ? nativeCleanup : 'none' } as const;
   const label = 'items' in dialog ? dialog.label : dialog.row.title;
   return <WorkbenchModal title={heading} close={close}>
     <div className="oct-modal-head"><h2>{heading}</h2>
@@ -229,26 +253,35 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
     {'items' in dialog && <>
       <div className="oct-sm-estimate" aria-live="polite">
         <strong>{t('sessionEstimate', { count: itemsToDelete.length })}</strong>
-        <span>{t('sessionDeleteSize', { size: formatBytes(estimate) })}</span>
-        {force && stats.worktrees > 0 && <span>{t('sessionTreeCount', { count: stats.worktrees })}
-          {' · '}{t('sessionSplit', { records: formatBytes(stats.recordBytes),
-            trees: formatBytes(items.some(item => item.worktreeBytes !== undefined) ? stats.worktreeBytes : undefined) })}</span>}
-        {!force && <span>{t('sessionProtected', { count: stats.total - safe.length })}</span>}
+        <span>{t('sessionDeleteSize', { size: formatBytes(stats.reclaimableBytes) })}</span>
+        {protectedItems.length > 0 && <span>{t('sessionProtected', { count: protectedItems.length })}</span>}
       </div>
-      {stats.total > safe.length && <div className="oct-sm-warning" data-force={force}>
-        <label><input type="checkbox" checked={force} disabled={busy} aria-label={t('sessionForce')}
-          onChange={event => setForce(event.currentTarget.checked)}/>{t('sessionForce')}</label>
-        {force && <div><WorkbenchIcon name="warning"/><ul>
-          {stats.activeWorktrees > 0 && <li>{t('sessionForceActive', { count: stats.activeWorktrees })}</li>}
-          {stats.live > 0 && <li>{t('sessionForceLive', { count: stats.live })}</li>}
-          {stats.pending > 0 && <li>{t('sessionForcePending', { count: stats.pending })}</li>}
-        </ul></div>}
-      </div>}
-      <p>{t('sessionForgetHint')}</p>
-      {force && stats.worktrees > stats.activeWorktrees && <p>{t('sessionRetainedHint')}</p>}
-      {!force && <p>{t('sessionKeepTrees')}</p>}
-      {linked && <NativeCleanupSelect t={t} value={nativeCleanup} onChange={setNativeCleanup} disabled={busy}/>}
-      {dialog.scope === 'owner' && <p className="oct-sm-owner-note">{t(force ? 'sessionOwnerHint' : 'sessionOwnerSafeHint')}</p>}
+      {itemsToDelete.length > 0 && <p>{t('sessionForgetHint')}</p>}
+      <div className="oct-cleanup-preview">
+        {items.map(item => <div key={item.runId}>
+          <div><strong>{item.title}</strong>
+            {item.branch && <code>{item.branch}</code>}
+            {item.threadId && <small>{[item.agent, item.accountId, item.nativeStorage].filter(Boolean).join(' · ')}</small>}
+          </div>
+          <span data-delete={isSessionSafelyDeletable(item)}>{t(item.live ? 'sessionRunningReason' : item.recovery ? 'sessionRecovery' :
+            item.outstanding ? 'sessionOutstanding' : item.pending ? 'sessionPendingReason' : item.activeWorktree ? 'sessionReviewTree' : 'sessionLocalOnly')}</span>
+          {item.live && <button type="button" disabled={busy}
+            onClick={() => act({ ...target(item), action: 'stop' })}>{t('sessionStopOnly')}</button>}
+          {!item.live && (item.outstanding || item.pending || item.recovery || item.activeWorktree) &&
+            <button type="button" disabled={busy} onClick={() => act({ ...target(item), action: 'open' })}>{t('wtOpenRun')}</button>}
+        </div>)}
+      </div>
+      {stats.worktrees > 0 && <p className="oct-keep">{t('sessionKeepTrees')} <button type="button" disabled={busy}
+        onClick={() => { close(); openWorkbench('worktrees', items.length === 1 ? items[0]?.runId : undefined); }}>
+        {t('sessionViewTrees')}</button></p>}
+      {linked && <>
+        <NativeCleanupSelect t={t} value={nativeCleanup} onChange={setNativeCleanup} disabled={busy}/>
+        {nativeCleanup === 'none' && defaultCleanup !== 'none' &&
+          <button type="button" disabled={busy} className="oct-cleanup-preference" onClick={() => setNativeCleanup(defaultCleanup)}>
+            {t('sessionUsePreference')} · {t(defaultCleanup === 'archive' ? 'sessionCleanupArchive' : 'sessionCleanupDelete')}
+          </button>}
+      </>}
+      <p className="oct-sm-owner-note">{t('sessionOwnerSafeHint')}</p>
     </>}
     {dialog.kind === 'nativeArchive' && <p>{t('sessionNativeHint')}</p>}
     {dialog.kind !== 'actions' && dialog.kind !== 'rename' && <div className="oct-modal-actions">
@@ -261,6 +294,30 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
         }}>{t(dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : 'octopusDeleteAction')}</button>
     </div>}
   </WorkbenchModal>;
+}
+
+// Both surfaces submit the same immutable run/turn selection through the
+// sessions route. Never substitute a newer turn during confirmation.
+export function WorkbenchDeleteDialog({ targets, group, close, ...props }: Props & {
+  targets: readonly LocalAgentRunSnapshot[]; group: boolean; close(): void;
+}) {
+  const { t } = props;
+  const [initial] = React.useState<Dialog>(() => {
+    const items = sessionRows(targets.map(sessionSummary), props.sessionsById, props.storageView?.cached()?.items, t);
+    return { kind: group ? 'batchForget' : 'forget', items };
+  });
+  const { dialog, busy, act, message, skipped } = useSessions(props, initial);
+  if (!dialog) return <WorkbenchModal title={t('sessionResult')} close={close}>
+    <p role="status">{message || t('sessionFailed')}</p>
+    <Skipped items={skipped} t={t}/>
+    <div className="oct-modal-actions"><button type="button" onClick={close}>{t('octopusClose')}</button></div>
+  </WorkbenchModal>;
+  return <SessionDialog dialog={dialog} t={t} busy={busy} close={() => { if (!busy) close(); }}
+    show={() => {}} defaultCleanup={props.localAgentsConfig?.nativeCleanupOnForget ?? 'archive'}
+    act={input => {
+      if (input.action === 'open') { close(); openWorkbench('tasks', input.runId); return; }
+      void act(input.action === 'batchForget' ? { ...input, onlySettled: true } : input);
+    }}/>;
 }
 
 function SessionItem({ row, run, mode, t, busy, checked, toggle, act, show, refresh, now }: {
@@ -290,12 +347,15 @@ function SessionItem({ row, run, mode, t, busy, checked, toggle, act, show, refr
         {row.activeWorktree && <span className="oct-sm-tag" data-tone="worktree">
           <WorkbenchIcon name="branch"/>{t('sessionWorktree')}</span>}
         {row.nativeStorage === 'isolated' && <span className="oct-sm-tag" data-tone="isolated">{t('sessionIsolated')}</span>}
+        {row.ownerState && <span className="oct-sm-tag">{t(row.ownerState === 'owner_deleted' ? 'sessionOwnerDeleted'
+          : row.ownerState === 'owner_archived' ? 'sessionOwnerArchived' : 'sessionOwnerUnavailable')}</span>}
         {row.archived && <span className="oct-sm-tag">{t('sessionArchive')}</span>}
         {showMerge && <ManualMergeButton t={t} className="oct-session-merge" run={run} disabled={busy} onChange={refresh}/>}
       </div>
       <div className="oct-sm-detail">
         <span title={[detail, row.accountId, row.project].filter(Boolean).join(' · ')}>{detail}</span>
-        {row.branch && <code title={row.branch}>{row.branch}</code>}
+        {row.branch && <button className="oct-session-ref" type="button" title={t('sessionViewTrees')}
+          disabled={busy} onClick={() => openWorkbench('worktrees', row.runId)}><code>{row.branch}</code></button>}
       </div>
     </div>
     <div className="oct-sm-size" data-large={row.recordBytes >= 10 * 1024 ** 2} title={t('sessionSize')}>
@@ -314,7 +374,7 @@ function SessionItem({ row, run, mode, t, busy, checked, toggle, act, show, refr
 export function AgentSessions(props: Props) {
   const { t, runs, refresh, sessionsById, localAgentsConfig } = props;
   const isolatedCodex = (localAgentsConfig?.codexSessionStorage ?? 'isolated') === 'isolated';
-  const { rows, storage, act, busy, dialog, setDialog, message, notify, reload } = useSessions(props);
+  const { rows, storage, act, busy, dialog, setDialog, message, notify, reload, skipped, pendingNative } = useSessions(props);
   const [query, setQuery] = React.useState('');
   const [includeHost, setIncludeHost] = React.useState(false);
   const [matches, setMatches] = React.useState<{ text: string; search: HostSearch; ids?: Set<string>; complete?: boolean }>();
@@ -485,9 +545,24 @@ export function AgentSessions(props: Props) {
     </div>
 
     <div role="status" className="oct-sm-notice">{busy ? t('sessionBusy') : message}</div>
+    <Skipped items={skipped} t={t}/>
+    {pendingNative.length > 0 && <details className="oct-session-skips">
+      <summary>{t('sessionNativePending', { count: pendingNative.length })}</summary>
+      <div className="oct-cleanup-preview">{pendingNative.map(op =>
+        <div key={op.id}><strong>{op.agent} · {op.accountId || op.runId}</strong>
+          <span>{t(op.action === 'archive' ? 'sessionRetryArchive' : 'sessionRetryDelete')}</span>
+          {!op.canRetry && <span>{t('sessionRetryBlocked')}</span>}
+          <button type="button" disabled={busy || !op.canRetry} onClick={() => {
+            if (window.confirm(t(op.action === 'archive' ? 'sessionRetryArchive' : 'sessionRetryDelete')))
+              act({ action: 'retryNative', id: op.id });
+          }}>{t('sessionRetry')}</button>
+          <button type="button" disabled={busy} onClick={() => act({ action: 'dismissNative', id: op.id })}>
+            {t('sessionDismiss')}</button>
+        </div>)}</div>
+    </details>}
     {selected.length > 0 && <div className="oct-sm-bulk">
       <strong>{t('sessionSelected', { count: selected.length })}</strong>
-      <span>{t('sessionReclaim', { size: formatBytes(selectedStats.totalBytes) })}
+      <span>{t('sessionReclaim', { size: formatBytes(selectedStats.reclaimableBytes) })}
         {selectedStats.worktrees > 0 && ' · ' + t('sessionTreeCount', { count: selectedStats.worktrees })}
         {selectedStats.live > 0 && ' · ' + t('sessionLiveCount', { count: selectedStats.live })}</span>
       <button className="oct-sm-button" type="button" disabled={busy || !archivable.length}
@@ -523,8 +598,7 @@ export function AgentSessions(props: Props) {
           <time title={new Date(group.latest).toLocaleString(t('language'))}>{formatCompactRelativeTime(group.latest, now, t('language'))}</time>
           {group.items.length > 0 && <button className="oct-sm-group-delete oct-sm-danger" type="button"
             disabled={busy} aria-haspopup="dialog" title={t(mode === 'owner' ? 'sessionOwnerDeleteTitle' : 'sessionGroupDeleteTitle')}
-            onClick={() => setDialog({ kind: 'batchForget', items: group.items, label: group.title,
-              scope: mode === 'owner' ? 'owner' : 'group' })}>
+            onClick={() => setDialog({ kind: 'batchForget', items: group.items, label: group.title })}>
             <WorkbenchIcon name="trash"/>{t(mode === 'owner' ? 'sessionDeleteAll' : 'sessionDeleteGroup')} · {group.items.length}</button>}
         </header>}
         {open && group.items.map(row => <SessionItem key={row.runId} row={row} t={t} now={now} mode={mode}

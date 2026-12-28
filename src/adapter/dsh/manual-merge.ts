@@ -188,7 +188,7 @@ function verifyProof(entry: Bound, proof: ManualProof) {
     throw new Error('receipt_changed');
 }
 
-async function cleanup(host: Host, member: ManualMember, batchId: string, commit: string, automatic: boolean): Promise<ManualCleanupItem> {
+async function cleanup(host: Host, member: ManualMember, batchId: string, commit: string, automatic: boolean, keepBranch = false): Promise<ManualCleanupItem> {
   let removed = false;
   let selected: LocalAgentWorktreeInfo | undefined;
   let authorized: LocalAgentWorktreeInfo | undefined;
@@ -226,7 +226,7 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
       removed = true;
       const { cleanupReason: _cleared, ...cleanReceipt } = r;
       save(host, [entry.change({ ...tree, directoryRemovedAt: Date.now(), agentMerge: { ...cleanReceipt, cleanup: 'removed' } })]);
-    });
+    }, keepBranch);
     return { ...member, status: 'removed' };
   } catch (error) {
     const result = cleanupFailure(host, member, error, removed);
@@ -274,11 +274,11 @@ function cleanupFailure(host: Host, member: ManualMember, error: unknown, remove
 }
 
 // Called only while the storage service owns the repository locks.
-export async function cleanupStoredManual(host: Host, run: LocalAgentRunSnapshot) {
+export async function cleanupStoredManual(host: Host, run: LocalAgentRunSnapshot, keepBranch = false) {
   const receipt = run.worktree?.agentMerge;
   if (!receipt?.manual || !receipt.commit || !receipt.batchId || !run.sessionId || !run.turns) throw new Error('invalid_receipt');
   const result = await cleanup(host, { runId: run.runId, sessionId: run.sessionId, turn: run.turns },
-    receipt.batchId, receipt.commit, false);
+    receipt.batchId, receipt.commit, false, keepBranch);
   if (result.status !== 'removed') throw new Error(result.reason ?? 'cleanup_unconfirmed');
 }
 

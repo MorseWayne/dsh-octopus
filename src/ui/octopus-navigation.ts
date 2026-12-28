@@ -13,6 +13,7 @@ interface NavigationState {
   selectedRunId?: string;
   sessionId?: string;
   focusRequest?: OctopusFocusRequest;
+  worktreeRunId?: string;
 }
 let state: NavigationState = { activeTab: 'tasks' };
 type LeaveAgents = (proceed: () => void) => void;
@@ -71,8 +72,8 @@ export function backToChat() {
 
 export function openWorkbench(tab: OctopusTab = 'tasks', runId?: string, sessionId?: string) {
   navigate(tab, service => {
-    const { focusRequest: _prevFocus, ...rest } = state;
-    state = runId ? { activeTab: tab, selectedRunId: runId, ...(sessionId ? { sessionId } : {}) } : { ...rest, activeTab: tab };
+    const { focusRequest: _prevFocus, worktreeRunId: _prevTree, ...rest } = state;
+    state = runId ? { activeTab: tab, selectedRunId: runId, ...(tab === 'worktrees' && { worktreeRunId: runId }), ...(sessionId ? { sessionId } : {}) } : { ...rest, activeTab: tab };
     for (const listener of listeners) listener();
     service.selectPanel('octopus');
   });

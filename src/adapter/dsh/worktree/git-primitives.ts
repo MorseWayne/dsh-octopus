@@ -46,6 +46,9 @@ export interface WorktreeReconcileOutcome {
 }
 
 export interface WorktreeStorageScanOptions {
+  cold?: ReadonlySet<string>;
+  retained?: ReadonlyMap<string, unknown>;
+  incomplete?: boolean;
   /** The owner can supply a locked, non-cleaning reconciliation for the preview. */
   inspectRun?: (run: LocalAgentRunSnapshot) => Promise<WorktreeReconcileOutcome | undefined>;
   baseDir: string;
@@ -63,7 +66,11 @@ export interface WorktreeCleanupOptions {
   baseDir: string;
   runs: readonly LocalAgentRunSnapshot[] | (() => readonly LocalAgentRunSnapshot[]);
   autoCleanDays: number;
-  mode: 'safe' | 'selected';
+  mode: 'safe' | 'selected' | 'release';
+  cold?: ReadonlySet<string>;
+  retained?: ReadonlyMap<string, unknown>;
+  incomplete?: boolean;
+  authorize?: (run: LocalAgentRunSnapshot) => Promise<() => void>;
   selections?: readonly CleanupSelection[];
   onItemCleaned?: (item: WorktreeStorageItem) => void;
   cleanManual?: (run: LocalAgentRunSnapshot) => Promise<void>;
@@ -168,7 +175,7 @@ export function isWithinRoot(root: string, candidate: string): boolean {
 
 export const nativeGitEnv: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin', HOME: '/nonexistent',
   GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0',
-  GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', LC_ALL: 'C' };
 export const nativeGitFlags = ['-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false',
   '-c', 'maintenance.auto=false', '-c', 'gc.auto=0'];
 export function runNativeGit(cwd: string, args: string[]) {

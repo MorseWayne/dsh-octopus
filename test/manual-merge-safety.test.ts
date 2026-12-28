@@ -197,7 +197,7 @@ for (const automatic of [false, true]) test('same-path worker edit does not prov
   assert.ok(existsSync(wt.path));
 });
 
-test('safe cleanup retains non-setup links, skips ignored output and persists the receipt for a dirty accepted snapshot', async t => {
+test('safe cleanup retains non-setup links and ignored output and persists the receipt for a dirty accepted snapshot', async t => {
   const f = await task(t);
   writeFileSync(join(f.wt.path, '.gitignore'), 'private\nlib/\n');
   const result = await f.publish(f.members);
@@ -210,6 +210,10 @@ test('safe cleanup retains non-setup links, skips ignored output and persists th
   assert.deepEqual((await f.tools.cleanupWorktreesAction({ mode: 'safe' })).cleaned, []);
   assert.equal(readFileSync(link, 'utf8'), 'ignored');
   unlinkSync(link);
+  assert.deepEqual((await f.tools.cleanupWorktreesAction({ mode: 'safe' })).cleaned, []);
+  assert.equal(readFileSync(join(f.wt.path, 'private'), 'utf8'), 'ignored');
+  unlinkSync(join(f.wt.path, 'private'));
+  unlinkSync(join(f.wt.path, 'lib/index.js'));
   const state = cold(f);
   state.mode = 'read-only';
   assert.deepEqual((await f.tools.cleanupWorktreesAction({ mode: 'safe' })).cleaned, []);

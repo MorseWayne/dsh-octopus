@@ -6,7 +6,7 @@ import type { WorkbenchSessions } from './workbench-grouping.ts';
 export type GroupBy = 'owner' | 'project' | 'flat';
 export type SortBy = 'updatedAt' | 'createdAt' | 'storageBytes' | 'turns';
 export type SortDir = 'desc' | 'asc';
-export type SessionFilter = 'all' | 'live' | 'completed' | 'failed' | 'worktree' | 'cleanable';
+export type SessionFilter = 'all' | 'live' | 'completed' | 'failed' | 'worktree' | 'cleanable' | 'attention';
 export type Preset = 'older7d' | 'older30d' | 'failed' | 'orphanOwners' | 'cleanable' | 'withWorktree';
 
 function valid(value?: number): value is number {
@@ -108,6 +108,7 @@ export function filterSessions(rows: readonly SessionRow[], archived: boolean, s
       case 'completed': return row.phase === 'completed';
       case 'failed': return failed(row);
       case 'worktree': return row.activeWorktree;
+      case 'attention': return !isSessionSafelyDeletable(row) || row.isOrphanOwner || !!row.ownerState;
       case 'cleanable': return isSessionSafelyDeletable(row);
     }
   });

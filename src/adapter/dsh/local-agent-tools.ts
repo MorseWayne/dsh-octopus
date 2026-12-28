@@ -2137,11 +2137,11 @@ export class LocalAgentTools {
       queueActionFromUi: (runId, req) => this.queueActionFromUi(runId, req),
       handoffRunFromUi: (runId, req, request) => this.handoffRunFromUi(runId, req, request),
       manualHost: (baseDir, signal) => this.manualHost(baseDir, signal),
-      discardWorktreeForRun: (runId, turn, token) => this.maintenance.discardWorktreeForRun(runId, turn, token),
+      discardWorktreeForRun: (runId, turn, token, signal) => this.maintenance.discardWorktreeForRun(runId, turn, token, signal),
       inspectWorktrees: () => this.inspectWorktrees(),
       recoverCheckouts: runId => this.recoverCheckouts(runId),
       reconcileWorktrees: options => this.reconcileWorktrees(options),
-      cleanupWorktreesAction: options => this.cleanupWorktreesAction(options),
+      cleanupWorktreesAction: (options, signal) => this.maintenance.cleanupWorktreesAction(options, signal),
       reviewStorageForCleanup: (signal, language) => this.reviewStorageForCleanup(signal, language),
     });
   }

@@ -4,7 +4,7 @@ import type { LocalAgentRunSnapshot, LocalAgentWorktreeInfo } from '../../../cor
 import { checkoutBackup } from '../checkout-sync.ts';
 import type { LocalAgentRunTracker } from '../local-agent-tracker.ts';
 import { directoryIdentity, isWithinRoot, nativeGitFlags, runGit, WORKTREE_BRANCH_PREFIX } from './git-primitives.ts';
-import { assertSoleBranchCheckout, coverageRetentionPath, retentionPath, withWorktreePathLock } from './manual-ops.ts';
+import { deleteBranchAt, assertSoleBranchCheckout, coverageRetentionPath, retentionPath, withWorktreePathLock } from './manual-ops.ts';
 
 type Storage = {
   stateDir: string | undefined;
@@ -124,6 +124,8 @@ async function removeCheckout(tree: LocalAgentWorktreeInfo, base: string, backup
       .trimEnd().split('\n').map(row => row.split(' '));
     const head = refs.find(([ref]) => ref === branchRef);
     if (head?.[2]) throw new Error('symbolic_branch');
+    if (head && head[1] !== (tree.mergedSourceCommit ?? tree.baselineCommit ?? tree.baseCommit))
+      throw new Error('source_changed');
     for (const [ref, oid] of backups) {
       const saved = refs.find(row => row[0] === ref);
       if (saved && (saved[1] !== oid || saved[2])) throw new Error('backup_changed');
@@ -131,12 +133,7 @@ async function removeCheckout(tree: LocalAgentWorktreeInfo, base: string, backup
     if (target) {
       recheck(target);
       if (registered) {
-        try { await git('worktree', 'remove', '--force', target); }
-        catch {
-          recheck(target);
-          remove(target);
-          await git('worktree', 'prune');
-        }
+        await git('worktree', 'remove', '--force', target);
       } else {
         // Git has already pruned it. Only a matching recorded inode is eligible.
         remove(target);
@@ -146,8 +143,7 @@ async function removeCheckout(tree: LocalAgentWorktreeInfo, base: string, backup
       removed = !!existing.length;
     }
     if (head) {
-      await assertSoleBranchCheckout(repoRoot, branch, null);
-      await git('branch', '-D', '--', branch);
+      await deleteBranchAt(repoRoot, branch, head[1]!);
       removed = true;
     }
     for (const [ref, oid] of backups) {

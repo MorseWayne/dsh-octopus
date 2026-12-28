@@ -47,6 +47,7 @@ import {
 import { cleanupStoredManual, manualMerge, recoverPublished, recoveryFailure } from './manual-merge.ts';
 import { mergeScope } from './manual-merge-policy.ts';
 import { coordinatorInspection, reviewBatchPage, reviewPage, reviewStatus } from './root-review-pages.ts';
+import { inspectBranches, removeResidual } from './worktree/branches.ts';
 import { discardSelection } from './worktree/storage.ts';
 import { parseSmartCleanupVerdicts } from './worktree-smart-cleanup.ts';
 
@@ -211,7 +212,7 @@ export class LocalAgentWorktreeMaintenance {
     const busy = new Set<string>();
     for (const id of new Set(runIds)) {
       try { roots.set(id, this.deps.tracker.sessionWorktree(id)?.repoRoot); }
-      catch { busy.add(id); } // Never mutate a cold session under a guessed lock.
+      catch { busy.add(id); } // Never edit a transiently unreadable shard under a guessed lock.
     }
     const gitKeys = new Map<string, string>();
     for (const root of new Set(roots.values())) {
@@ -433,7 +434,7 @@ export class LocalAgentWorktreeMaintenance {
         });
         return { cleaned: false, ...(updated ? { run: updated } : {}) };
       }
-      if (outcome.branchExists !== true || outcome.hasUnmergedCommits !== true) {
+      if (outcome.branchExists === false || outcome.hasUnmergedCommits === false) {
         const updated = this.deps.tracker.updateWorktree(runId, {
           ...reconciled,
           status: 'discarded',
@@ -503,6 +504,10 @@ export class LocalAgentWorktreeMaintenance {
 
   private markCleanedRunInTracker(item: WorktreeStorageItem, selected = false): void {
     if (!item.runId) return;
+    if (item.cold && !this.deps.tracker.get(item.runId, false)) {
+      this.deps.tracker.markColdDirectoryRemoved(item.runId, item.path);
+      return;
+    }
     const run = this.deps.tracker.get(item.runId, false);
     if (!run?.worktree) return;
     if (run.worktree.status !== 'active') {
@@ -535,6 +540,24 @@ export class LocalAgentWorktreeMaintenance {
     }
   }
 
+  private branchInventory(incomplete: boolean) {
+    const registry = this.deps.ctx.get?.('workspaceRegistry') as {
+      environments?: ReadonlyMap<string, { resources?: readonly { path?: string }[] }>;
+    } | undefined;
+    const projects = new Set<string>();
+    for (const environment of registry?.environments?.values?.() ?? []) {
+      for (const { path } of environment.resources ?? []) if (path) projects.add(path);
+    }
+    return inspectBranches(this.deps.tracker, this.deps.worktreeBaseDir ?? '', incomplete, projects);
+  }
+
+  private async includeBranches(snapshot: WorktreeStorageSnapshot) {
+    const { candidates, unavailableRepos } = await this.branchInventory(!!snapshot.incomplete);
+    snapshot.branches = candidates.map(c => c.item);
+    if (unavailableRepos.length) snapshot.unavailableRepos = unavailableRepos;
+    return snapshot;
+  }
+
   inspectWorktrees(): Promise<WorktreeStorageSnapshot> {
     // Rapid tab switches and concurrent readers can share an outstanding GET.
     // Explicit refresh and all destructive paths always start their own scan.
@@ -546,15 +569,16 @@ export class LocalAgentWorktreeMaintenance {
   }
 
   private async scanAndReconcile(explicit: boolean) {
+    const inventory = this.deps.tracker.worktreeInventory();
     const updates = new Map<string, LocalAgentWorktreeInfo['status']>();
     let reconciled = 0;
     const snapshot = await scanWorktreeStorage({
       baseDir: this.deps.worktreeBaseDir ?? '',
-      runs: this.deps.tracker.list(),
+      ...inventory,
       autoCleanDays: this.readAutoCleanDays(),
       inspectRun: async run => {
         const wt = run.worktree;
-        if (!wt || wt.status !== 'active' || (!explicit && wt.agentMerge?.turn === (run.turns ?? 1))) {
+        if (!explicit || inventory.cold.has(run.runId) || !wt || wt.status !== 'active') {
           return;
         }
         // Reconcile under the same repository lock used for resume and merge.
@@ -581,17 +605,18 @@ export class LocalAgentWorktreeMaintenance {
       const status = item.runId && updates.get(item.runId);
       if (status) item.worktreeStatus = status;
     }
-    return { snapshot, reconciled };
+    return { snapshot: await this.includeBranches(snapshot), reconciled };
   }
 
   async reviewStorageForCleanup(
     signal: AbortSignal,
     language: 'en' | 'zh' = 'en',
   ): Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }> {
-    const runs = this.deps.tracker.list();
+    const inventory = this.deps.tracker.worktreeInventory();
+    const { runs } = inventory;
     const snapshot = await scanWorktreeStorage({
       baseDir: this.deps.worktreeBaseDir ?? '',
-      runs,
+      ...inventory,
       autoCleanDays: this.readAutoCleanDays(),
     });
     const protectedPaths = new Set(
@@ -646,7 +671,7 @@ export class LocalAgentWorktreeMaintenance {
     for (let i = 0; i < batches.length; i += 3) await Promise.all(batches.slice(i, i + 3).map(review));
     const reviewed = new Set(verdicts.map(item => item.id));
     verdicts.push(...parseSmartCleanupVerdicts(eligible.filter(item => !reviewed.has(item.id)), ''));
-    return { ok: true, snapshot, verdicts };
+    return { ok: true, snapshot: await this.includeBranches(snapshot), verdicts };
   }
 
   async reconcileWorktrees(
@@ -691,33 +716,73 @@ export class LocalAgentWorktreeMaintenance {
 
     const snapshot = await scanWorktreeStorage({
       baseDir: this.deps.worktreeBaseDir ?? '',
-      runs: this.deps.tracker.list(),
+      ...this.deps.tracker.worktreeInventory(),
       autoCleanDays: this.readAutoCleanDays(),
     });
-    return { ok: true, reconciled, cleaned, snapshot };
+    return { ok: true, reconciled, cleaned, snapshot: scheduled ? snapshot : await this.includeBranches(snapshot) };
   }
 
-  async cleanupWorktreesAction(
-    options: WorktreeCleanupRequest,
-  ): Promise<WorktreeCleanupResult & { status?: number }> {
-    // Hold the managed repository locks across the scan, removal and tracker
-    // update so a resume cannot open a checkout selected for deletion.
-    const repos = new Set(this.deps.tracker.list().flatMap(run => (run.worktree ? [run.worktree.repoRoot] : [])));
+  async cleanupWorktreesAction(options: WorktreeCleanupRequest, signal?: AbortSignal):
+    Promise<WorktreeCleanupResult & { status?: number }> {
+    const { tracker, worktreeBaseDir: base } = this.deps;
+    if (!base) return { ok: false, error: 'storage_unavailable' };
+    const host = this.manualHost(base, signal);
+    if (options.mode === 'branch') {
+      const inspect = async () => (await this.branchInventory(tracker.worktreeInventory().incomplete))
+        .candidates.find(c => c.item.id === options.id);
+      const initial = await inspect();
+      let deletedBranch: string | undefined;
+      const skipped: { id: string; reason: string }[] = [];
+      try {
+        if (!initial?.owner || initial.item.token !== options.token) throw new Error('selection_stale');
+        await host.lock([initial.item.repoRoot, 'git:' + initial.common], async () => {
+          await removeResidual(await inspect(), options.token, options.confirmRef, tracker, async owner => {
+            const grant = await host.authorize({ runId: owner.runId, sessionId: owner.owner!, turn: owner.turns });
+            return () => { host.signal.throwIfAborted(); grant.check([initial.item.repoRoot]); };
+          });
+          deletedBranch = initial.item.branch;
+        });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : '';
+        skipped.push({ id: options.id, reason: ['target_write_denied', 'selection_stale', 'repository_busy',
+          'branch_checked_out_elsewhere'].includes(reason) ? reason : 'branch_preserved' });
+      }
+      const { snapshot } = await this.scanAndReconcile(false);
+      return { ok: true, snapshot, skipped, freedBytes: 0, cleaned: [], ...(deletedBranch && { deletedBranch }) };
+    }
+
+    const repos = new Set(tracker.worktreeInventory().runs.flatMap(run => run.worktree ? [run.worktree.repoRoot] : []));
     for (const repo of [...repos]) {
       const common = await commonGitDirectory(repo).catch(() => undefined);
       if (common) repos.add('git:' + common);
     }
-    return this.withWorktreeWrites(repos, () =>
-      cleanupWorktrees({
-        baseDir: this.deps.worktreeBaseDir ?? '',
-        runs: () => this.deps.tracker.list(),
-        autoCleanDays: this.readAutoCleanDays(),
-        mode: options.mode,
-        cleanManual: run => cleanupStoredManual(this.manualHost(this.deps.worktreeBaseDir!), run),
-        ...(options.mode === 'selected' ? { selections: options.selections } : {}),
-        onItemCleaned: item => this.markCleanedRunInTracker(item, options.mode === 'selected'),
-      }),
-    );
+    const result = await this.withWorktreeWrites(repos, async () => {
+      const inventory = tracker.worktreeInventory();
+      return cleanupWorktrees({
+        baseDir: base, ...inventory,
+        runs: () => {
+          const current = tracker.worktreeInventory();
+          if (current.incomplete && !inventory.incomplete) throw new Error('history_unavailable');
+          return current.runs;
+        },
+        autoCleanDays: this.readAutoCleanDays(), mode: options.mode,
+        ...(signal && { authorize: async (run: LocalAgentRunSnapshot) => {
+          const tree = run.worktree;
+          if (!tree || !run.sessionId || !repos.has(tree.repoRoot)) throw new Error('target_write_denied');
+          const grant = await host.authorize({ runId: run.runId, sessionId: run.sessionId, turn: run.turns ?? 1 })
+            .catch(() => { throw new Error('target_write_denied'); });
+          return () => { host.signal.throwIfAborted(); grant.check([tree.repoRoot]); };
+        } }),
+        cleanManual: async run => {
+          if (inventory.cold.has(run.runId) && !tracker.openSession(run.runId)) throw new Error('history_unavailable');
+          await cleanupStoredManual(host, run, options.mode === 'release');
+        },
+        ...(options.mode !== 'safe' && { selections: options.selections }),
+        onItemCleaned: item => this.markCleanedRunInTracker(item, options.mode !== 'safe'),
+      });
+    });
+    if (result.ok) await this.includeBranches(result.snapshot);
+    return result;
   }
 
   async recoverCheckouts(runId?: string): Promise<void> {
@@ -778,11 +843,12 @@ export class LocalAgentWorktreeMaintenance {
           await this.withWorktreeWrites([item.repoRoot ?? item.path], () =>
             removeSafeStorageItem(item, baseDir, undefined, () => {
               const days = this.readAutoCleanDays();
+              const inventory = this.deps.tracker.worktreeInventory();
               if (
                 !days ||
                 this.deps.lifetime.signal.aborted ||
                 statSync(item.path).mtimeMs > now - days * MS_PER_DAY ||
-                this.deps.tracker.list().some(run => run.worktree?.path === item.path)
+                inventory.incomplete || inventory.retained.has(item.path) || inventory.runs.some(run => run.worktree?.path === item.path)
               ) {
                 throw new Error('orphan_changed');
               }
@@ -793,7 +859,9 @@ export class LocalAgentWorktreeMaintenance {
       }
     }
     if (this.deps.worktreeBaseDir && !this.deps.lifetime.signal.aborted) {
-      const reclaimed = reclaimOrphanWorktreeArtifacts(this.deps.worktreeBaseDir, this.deps.tracker.list(), now);
+      const inventory = this.deps.tracker.worktreeInventory();
+      if (inventory.incomplete) return { reconciled: result.reconciled, cleaned };
+      const reclaimed = reclaimOrphanWorktreeArtifacts(this.deps.worktreeBaseDir, inventory.runs, now);
       if (reclaimed.markersRemoved > 0 || reclaimed.sealsRemoved > 0) {
         this.deps.ctx.logger.info(
           `[dsh-octopus] reclaimed ${reclaimed.markersRemoved} orphan worktree retention marker(s) and ${reclaimed.sealsRemoved} legacy seal(s)`,
@@ -1035,7 +1103,7 @@ export class LocalAgentWorktreeMaintenance {
     return result;
   }
 
-  async discardWorktreeForRun(runId: string, turn?: number, token?: string) {
+  async discardWorktreeForRun(runId: string, turn?: number, token?: string, signal?: AbortSignal) {
     const run = this.deps.tracker.get(runId, false);
     if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
     if (isLocalAgentRunLive(run.phase)) {
@@ -1049,12 +1117,21 @@ export class LocalAgentWorktreeMaintenance {
     try {
       const base = this.deps.worktreeBaseDir;
       if (!base || turn !== run.turns || !turn) throw new Error('selection_stale');
+      if (signal && !run.sessionId) throw new Error('target_write_denied');
+      const scope = signal && await this.manualHost(base, signal)
+        .authorize({ runId, sessionId: run.sessionId!, turn }).catch(() => { throw new Error('target_write_denied'); });
       const check = () => {
+        signal?.throwIfAborted();
+        scope?.check([run.worktree!.repoRoot]);
         if (this.deps.pendingSteers.has(runId) || this.deps.steeringRuns.has(runId) ||
             this.deps.tracker.hasOtherWorktreeOwner(runId, run.worktree!) ||
             this.deps.tracker.hasWorktreeReader(runId, run.worktree!.path)) throw new Error('run_busy');
       };
-      const pin = await discardSelection(run, base, () => this.deps.tracker.list(), token, check);
+      const pin = await discardSelection(run, base, () => {
+        const inventory = this.deps.tracker.worktreeInventory();
+        if (inventory.incomplete || inventory.retained.has(run.worktree!.path)) throw new Error('history_unavailable');
+        return inventory.runs;
+      }, token, check);
       if (token === undefined) return { ok: true as const, pin: { turn, token: pin } };
       const now = Date.now();
       const updated = this.deps.tracker.updateWorktree(runId, {

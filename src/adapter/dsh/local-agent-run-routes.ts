@@ -286,7 +286,7 @@ export interface LocalAgentRouteActions {
   delivery?: (input: DeliveryRequest, signal: AbortSignal) => Promise<DeliveryResponse>;
   sessions?: ManageSessions;
   allowFollowUp?: (runId: string, request: Request, path: string) => boolean;
-  delete?: (runId: string, options?: { discardWorktree?: boolean; pin?: DiscardPin; onlySettled?: boolean }) => Promise<{ ok: true; runId: string; nativeCleanup?: NativeCleanupSummary } | { ok: false; status: number; error: string }>;
+  delete?: (runId: string, options?: { localOnly?: boolean; discardWorktree?: boolean; pin?: DiscardPin; onlySettled?: boolean }) => Promise<{ ok: true; runId: string; nativeCleanup?: NativeCleanupSummary } | { ok: false; status: number; error: string }>;
   start?: (req: LocalAgentStartRequest, request?: Request) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   preview?: (req: LocalAgentPreviewRequest, request?: Request) => Promise<
     | { ok: true; selection: LocalAgentPreviewSelection }
@@ -298,13 +298,13 @@ export interface LocalAgentRouteActions {
   fileDiff?: (runId: string, path: string, options: { force: boolean }) => Promise<{ ok: true; diff: LocalAgentFileDiffResponse } | { ok: false; status: number; error: string }>;
   diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
   manualMerge?: (input: ManualMergeRequest, signal?: AbortSignal) => Promise<ManualMergeResult>;
-  discard?: (runId: string, turn?: number, token?: string) => Promise<{ ok: true; pin?: DiscardPin; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
+  discard?: (runId: string, turn?: number, token?: string, signal?: AbortSignal) => Promise<{ ok: true; pin?: DiscardPin; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
   worktrees?: () => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
   reconcileWorktrees?: (options?: { runId?: string; autoClean?: boolean }) => Promise<
     | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
     | { ok: false; status: number; error: string }
   >;
-  cleanupWorktrees?: (options: WorktreeCleanupRequest) => Promise<WorktreeCleanupResult & { status?: number }>;
+  cleanupWorktrees?: (options: WorktreeCleanupRequest, signal?: AbortSignal) => Promise<WorktreeCleanupResult & { status?: number }>;
   smartCleanup?: (signal: AbortSignal, language: 'en' | 'zh') => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }>;
 }
 
@@ -890,11 +890,10 @@ export function localAgentDeleteRoute(actions: LocalAgentRouteActions) {
         return Response.json({ ok: false, error: 'invalid_discard_worktree' }, { status: 400, headers: noStore });
       if (body.onlySettled !== undefined && typeof body.onlySettled !== 'boolean')
         return Response.json({ ok: false, error: 'invalid_only_settled' }, { status: 400, headers: noStore });
-      const pin = discardSchema.safeParse(body.pin);
-      if (body.discardWorktree && !pin.success) return Response.json({ ok: false, error: 'selection_stale' }, { status: 409, headers: noStore });
+      if (body.discardWorktree || body.pin !== undefined) return Response.json({ ok: false, error: 'confirmation_required' }, { status: 409, headers: noStore });
       if (!actions.delete) return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       try {
-        const result = await actions.delete(runId, { ...(pin.success && { pin: pin.data }), ...(typeof body.discardWorktree === 'boolean' ? { discardWorktree: body.discardWorktree } : {}), ...(typeof body.onlySettled === 'boolean' ? { onlySettled: body.onlySettled } : {}) });
+        const result = await actions.delete(runId, { localOnly: true, onlySettled: body.onlySettled === true });
         return Response.json(result, { status: result.ok ? 200 : result.status, headers: noStore });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
@@ -924,7 +923,7 @@ function localAgentDiscardRoute(actions: LocalAgentRouteActions) {
         if (!parsed.success) return Response.json({ ok: false, error: 'selection_stale' }, { status: 409, headers: noStore });
         const result = 'previewRunId' in parsed.data
           ? await actions.discard(parsed.data.previewRunId, parsed.data.turn)
-          : await actions.discard(parsed.data.runId, parsed.data.turn, parsed.data.token);
+          : await actions.discard(parsed.data.runId, parsed.data.turn, parsed.data.token, request.signal);
         if (!result.ok) {
           return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
         }
@@ -1072,7 +1071,9 @@ function localAgentWorktreesCleanupRoute(actions: LocalAgentRouteActions) {
     async fetch(request: Request): Promise<Response> {
       const body = z.discriminatedUnion('mode', [
         z.strictObject({ mode: z.literal('safe') }),
-        z.strictObject({ mode: z.literal('selected'), selections: z.array(z.strictObject({
+        z.strictObject({ mode: z.literal('branch'), id: z.string().regex(/^[0-9a-f]{64}$/),
+          token: z.string().regex(/^[0-9a-f]{64}$/), confirmRef: z.string().max(256).optional() }),
+        z.strictObject({ mode: z.enum(['selected', 'release']), selections: z.array(z.strictObject({
           id: z.string().min(1).max(256), token: z.string().regex(/^[0-9a-f]{64}$/),
         })).min(1).max(MAX_SELECTED_WORKTREE_CLEANUP_IDS) }),
       ]).safeParse(await request.json().catch(() => null));
@@ -1081,8 +1082,10 @@ function localAgentWorktreesCleanupRoute(actions: LocalAgentRouteActions) {
       if (!actions.cleanupWorktrees)
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       const options = body.data;
+      if (options.mode === 'safe') return Response.json({ ok: false, error: 'confirmation_required' },
+        { status: 409, headers: noStore });
       try {
-        const result = await actions.cleanupWorktrees(options);
+        const result = await actions.cleanupWorktrees(options, request.signal);
         if (!result.ok) {
           return Response.json({ ok: false, error: result.error }, { status: result.status ?? 400, headers: noStore });
         }
