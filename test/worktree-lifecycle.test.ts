@@ -15,6 +15,7 @@ import { basename, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
+import { LocalAgentWorktreeMaintenance } from '../src/adapter/dsh/local-agent-worktree-maintenance.ts';
 import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { installLocalAgentRunRoutes } from '../src/adapter/dsh/local-agent-run-routes.ts';
 import {
@@ -445,15 +446,19 @@ test('zero-change runs auto-clean and cache pressure preserves owned worktrees u
 });
 
 test('empty checkout survives settlement and resumes through the UI, delegate and queue after cleanup', async t => {
+  // TestContext runs after hooks in registration order. Drain the router's
+  // pending writes before makeFixture removes its state directory.
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  let router: TeamRouter | undefined;
+  t.after(async () => {
+    try { await router?.stop(); } finally { await h.close(); }
+  });
   const { repo, stateDir, baseDir } = makeFixture(t);
   writeFileSync(join(repo, '.gitignore'), '.setup-ready\nshared/\n');
   git(repo, 'add', '.gitignore');
   git(repo, 'commit', '-qm', 'ignore setup outputs');
   mkdirSync(join(repo, 'shared'));
 
-  const h = await NativeHarness.create();
-  t.after(() => h.close());
-  await h.unloadRouter();
   const cfg = createDefaultRoutingConfig();
   cfg.localAgents = { ...createDefaultLocalAgentsConfig(), worktreeSharedDirs: ['shared'],
     worktreeSetupCommand: 'echo ready > .setup-ready' };
@@ -463,7 +468,7 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
   }) });
   await discovery.probeAll(cfg.localAgents);
   const turns: Array<{ prompt: string; cwd: string; thread?: string }> = [];
-  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir } as never, {
+  router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir } as never, {
     localAgentDiscovery: discovery,
     localAgentRunner: async request => {
       assert.ok(request.inWorktree && request.allowWrite);
@@ -474,7 +479,6 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
     },
   });
   await router.start();
-  t.after(() => router.stop());
   const tools = router.localAgents;
   tools.stopMaintenanceTimers();
   const owner = await h.lead();
@@ -537,11 +541,22 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
 
   rmSync(join(expectedPath, '.setup-ready'));
   rmSync(join(expectedPath, 'shared'));
-  // A follow-up arriving during a storage sweep must run in the replacement checkout.
-  const [cleanup, followUp] = await Promise.all([
-    tools.cleanupWorktreesAction({ mode: 'safe' }),
-    tools.resumeRunFromUi(id, 'make the edit'),
-  ]);
+  // Both operations discover the common Git directory asynchronously. Start
+  // the follow-up inside the real sweep lock so it cannot win that race.
+  const maintenance = LocalAgentWorktreeMaintenance.prototype;
+  const write = maintenance.withWorktreeWrites;
+  let resumedDuringSweep: ReturnType<typeof tools.resumeRunFromUi> | undefined;
+  const sweep = t.mock.method(maintenance, 'withWorktreeWrites', function (keys, action, kind) {
+    if (!(keys instanceof Set) || !keys.has(repo)) return write.call(this, keys, action, kind);
+    return write.call(this, keys, () => {
+      resumedDuringSweep = tools.resumeRunFromUi(id, 'make the edit');
+      return action();
+    }, kind);
+  });
+  const cleanup = await tools.cleanupWorktreesAction({ mode: 'safe' });
+  sweep.mock.restore();
+  assert.ok(resumedDuringSweep, 'the storage sweep must hold the repository lock');
+  const followUp = await resumedDuringSweep;
   assert.ok(cleanup.ok && cleanup.cleaned.includes(id));
   assert.ok(followUp.ok && followUp.turn === 7);
   await waitFor(() => tracker.get(id)?.worktree?.reconcileState === 'pending_changes');
