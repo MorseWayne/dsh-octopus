@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/npm/v/dsh-octopus?style=flat-square&color=547DAE&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.10.0"><img src="https://img.shields.io/badge/release-v3.10.0-3B8276?style=flat-square" alt="Release v3.10.0" /></a>
+  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.11.0"><img src="https://img.shields.io/badge/release-v3.11.0-3B8276?style=flat-square" alt="Release v3.11.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.4.0--rc.1-6E9B90?style=flat-square" alt="DSH 0.4.0-rc.1" />
   <img src="https://img.shields.io/badge/Node.js-24.22.3%2B%20%7C%2026.13.1%2B-6374A8?style=flat-square" alt="Node.js 24.22.3–24.x or ≥26.13.1" />
   <img src="https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square" alt="Linux only" />
@@ -87,7 +87,7 @@ Open **Dispatch Center → Workbench** to inspect the selected agent, tool calls
 | [Architecture & Release Checks](docs/ARCHITECTURE.md) | Internal module boundaries, verification checklist, and release gates |
 | [Security Model](SECURITY.md) | Sandbox boundaries, credential isolation, and MCP bridge trust guarantees |
 | [OpenCode ACP Guide (中文)](docs/opencode.zh.md) | OpenCode ACP configuration, credentials, and migration notes |
-| [Changelog](CHANGELOG.md) | Release history and [v3.10.0 highlights](CHANGELOG.md#3100---2026-12-28) |
+| [Changelog](CHANGELOG.md) | Release history and [v3.11.0 highlights](CHANGELOG.md#3110---2026-12-28) |
 
 ---
 
@@ -97,7 +97,7 @@ Open **Dispatch Center → Workbench** to inspect the selected agent, tool calls
 ### Install from source (unreleased tags or local development)
 
 ```bash
-git clone --depth 1 --branch v3.10.0 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.11.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus && npm ci && npm run build
 dsh plugin --profile web add "link:$PWD"
 ```

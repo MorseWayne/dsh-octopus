@@ -4,13 +4,20 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.11.0] - 2026-12-28
+
+### Upgrade guidance
+
+**Octopus 3.11.0 requires DSH `0.4.0-rc.1`.** Use Node.js `^24.22.3 || >=26.13.1` on Linux or WSL2.
+
+Back up the plugin state before upgrading. Large transcripts can trigger a v4 manifest that older releases cannot read. Before downgrading, stop the host and use the bundled [offline conversion tool](scripts/inline-transcripts.mjs) on a separate copy. Follow the [rollback procedure](docs/architecture/dsh-octopus.md#大任务存储与回退) and keep the original intact.
 
 ### Changed
 
 - The run list can omit event history. Long transcripts load on demand, shared readers can cancel independently, and hidden pages pause elapsed-time updates.
 - Delegation selects parent messages before redaction, reads retained turns by index, and reserves room for user requests before mounted previews. Native continuation defers optional recovery evidence until the original thread is unavailable.
-- Large display transcripts use a v4 manifest with a reusable block and a mutable tail. See the [offline rollback procedure](docs/architecture/dsh-octopus.md#大任务存储与回退) before downgrading. The optional `localAgentExecution.maxConcurrentTotal` caps local turns across sessions in one router.
+- Large display transcripts use a v4 manifest with a reusable block and a mutable tail. The optional `localAgentExecution.maxConcurrentTotal` caps local turns across sessions in one router.
+- On supported Antigravity Neon sessions the context gauge shows an estimated compaction threshold. Details retain the reported model window.
 - Sessions and Workbench now share a deletion preview. Local deletion keeps worktrees, branches and native history by default. Stop tasks separately. Review individual skips and retry unfinished native cleanup explicitly.
 - Worktrees can release verified directories independently of local branches. The leftover branch list includes former team-router refs. Deletion requires a fresh merge and permission check. AI cleanup suggestions require user confirmation.
 - Storage inspection accounts for cold sessions and retained resources. A missing checkout or failed Git probe can no longer silently authorize cleanup. Refresh older clients before attempting cleanup.

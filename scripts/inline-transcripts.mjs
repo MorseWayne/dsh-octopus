@@ -1,7 +1,6 @@
 // Offline rollback. Operate only on a backup copy of a stopped state directory.
 import { join, resolve } from 'node:path';
-import { lstatSync, realpathSync } from 'node:fs';
-import { LocalAgentRunStore } from '../src/adapter/dsh/local-agent-run-store.ts';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 
 const [flag, dir, ...rest] = process.argv.slice(2);
 if (flag !== '--offline-copy' || !dir || rest.length) {
@@ -9,6 +8,8 @@ if (flag !== '--offline-copy' || !dir || rest.length) {
 }
 const file = join(resolve(dir), 'local-agent-runs.json');
 if (realpathSync.native(file) !== file || !lstatSync(file).isFile()) throw new Error('Invalid state copy');
+const source = new URL('../src/adapter/dsh/local-agent-run-store.ts', import.meta.url);
+const { LocalAgentRunStore } = await import(existsSync(source) ? source : '../lib/adapter/dsh/local-agent-run-store.js');
 const store = new LocalAgentRunStore(file);
 const { version, runs } = store.load();
 if (version === 4) store.inlineTranscriptBlocks(runs);

@@ -1,6 +1,6 @@
 {
   "name": "dsh-octopus",
-  "version": "3.10.0",
+  "version": "3.11.0",
   "description": "Run an AI coding team from one DSH chat. Split fixes and tests across Codex, Antigravity, and OpenCode in parallel, then review diffs before merging. Linux only.",
   "keywords": [
     "dsh-plugin",
@@ -69,7 +69,8 @@
     "examples",
     "locale/*.json",
     "icon.svg",
-    "scripts/agy-readonly-metrics.mjs"
+    "scripts/agy-readonly-metrics.mjs",
+    "scripts/inline-transcripts.mjs"
   ],
   "icon": "./icon.svg",
   "engines": {
