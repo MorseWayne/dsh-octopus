@@ -28,6 +28,10 @@ import { createPresetSession } from './preset-session.ts';
 import { LocalAgentsPanel } from './LocalAgentsPanel.tsx';
 import { LocalAgentActivitySection, LocalAgentActivityBadge, observeLocalAgentActivity } from './LocalAgentActivitySection.tsx';
 import { LocalAgentSessionTabTitle, LocalAgentSessionView } from './LocalAgentSessionView.tsx';
+import { AgentNotice } from './features/runs/AgentNotice.tsx';
+import { NOTICE, noticeDefinition } from './features/runs/agent-notice.ts';
+import { CollaborationDock, CollaborationSide } from './features/runs/CollaborationDock.tsx';
+import { collaborationStores, type Collaboration, type CollaborationBinding } from './store/collaboration.ts';
 import { LocalAgentWorktreeDock } from './LocalAgentWorktreeDock.tsx';
 import {
   LocalAgentCancelToolView,
@@ -110,6 +114,8 @@ export function apply(ctx: Context): void {
   const optional = ctx as unknown as { inject(keys: string[], callback: (child: Context) => void): void };
   type SessionSnapshot = { ids: string[]; byId: WorkbenchSessions };
   type SessionList = { getSnapshot(): SessionSnapshot; subscribe(listener: () => void): () => void };
+  type Sessions = { list?: SessionList; searchStream?: HostSearch; binding?(id: string): CollaborationBinding | undefined };
+  let sessions: Sessions | undefined;
   let sessionList: SessionList | undefined;
   let search: HostSearch | undefined;
   const sessionListeners = new Set<() => void>();
@@ -118,16 +124,6 @@ export function apply(ctx: Context): void {
   optional.inject(['settingsNavigation'], child => {
     const service = child.get('settingsNavigation') as Parameters<typeof bindSettingsNavigation>[0] | undefined;
     if (service) child.effect(() => bindSettingsNavigation(service), 'octopus: settings navigation');
-  });
-  optional.inject(['sessions'], child => {
-    const service = (child as unknown as { sessions?: { list?: SessionList; searchStream?: HostSearch } }).sessions;
-    const list = service?.list;
-    if (!list || typeof list.getSnapshot !== 'function' || typeof list.subscribe !== 'function') return;
-    sessionList = list;
-    search = service?.searchStream?.bind(service);
-    const unsubscribe = list.subscribe(notifySessions);
-    notifySessions();
-    child.effect(() => () => { unsubscribe(); if (sessionList === list) { sessionList = undefined; search = undefined; } notifySessions(); }, 'octopus: sessions');
   });
   let describe: (() => ReturnType<NonNullable<ClientServices['remote']['settings']>['describe']>) | undefined;
   optional.inject(['remote:settings'], child => {
@@ -353,18 +349,86 @@ export function apply(ctx: Context): void {
   ctx.effect(() => client.configForms.whileServed(['octopus'], () => client.slots.inject('settings.section', () => client.slots.register({
     name: 'settings.section', id: 'octopus', order: 35, label: () => t('title'), locale: NS,
   }, hasLayout ? ({ close }: { close?: (() => void) | undefined }) => <WorkbenchSurface launcher close={close}/> : SettingsEditor))), 'octopus: settings section');
+  optional.inject(['uiConversation'], child => {
+    const { uiConversation } = child as unknown as { uiConversation: { events: {
+      register(definition: typeof noticeDefinition): () => void;
+    } } };
+    child.effect(() => client.slots.inject('conversation.chat.node', () => {
+      const dispose = client.slots.register({ name: 'conversation.chat.node', key: NOTICE, locale: NS }, AgentNotice);
+      try {
+        const unregister = uiConversation.events.register(noticeDefinition);
+        return () => { unregister(); dispose(); };
+      } catch {
+        // Keep the host's ordinary trigger row when the definition key is already taken.
+        dispose();
+        return () => {};
+      }
+    }), 'octopus: chat notices');
+  });
+  const kind = 'octopus-task-inspector';
+  type Params = { sessionId: string; instance: number };
+  type Right = {
+    mounted: { getSnapshot(): string | undefined };
+    openContent(kind: string, params: Params, options: { key: string; destination: 'sidebar' }): void;
+  };
+  let right: Right | undefined;
+  const stores = collaborationStores(id => sessions?.binding?.(id), (sessionId, instance) => {
+    if (!right || right.mounted.getSnapshot() !== sessionId) return false;
+    try {
+      right.openContent(kind, { sessionId, instance }, { key: kind, destination: 'sidebar' });
+      return true;
+    } catch { return false; }
+  });
+  type Slot = { useSessionStatus?: import('./features/runs/CollaborationDock.tsx').SessionStatusHook; t: Translate; sessionId: string; store?: Collaboration; dismissOverlay?: () => void };
+  const injectCollaboration = (sessionId: string) => ({ store: sessionId ? stores(sessionId) : undefined });
+  optional.inject(['sessions'], child => {
+    const service = (child as unknown as { sessions?: Sessions }).sessions;
+    sessions = service;
+    child.effect(() => () => { if (sessions === service) sessions = undefined; }, 'octopus: conversation bindings');
+    if (service?.binding) child.effect(() => client.slots.inject('conversation.session.panel.section', () => client.slots.register({
+      name: 'conversation.session.panel.section', id: 'local-agents', order: 1, locale: NS,
+      label: () => t('taskBar'), inject: injectCollaboration,
+    }, ({ store, t }: Slot) => store ? <CollaborationSide key={store.instance} store={store} surface="panel" t={t}/> : null)),
+      'octopus: collaboration panel');
+    const list = service?.list;
+    if (!list || typeof list.getSnapshot !== 'function' || typeof list.subscribe !== 'function') return;
+    sessionList = list;
+    search = service?.searchStream?.bind(service);
+    const unsubscribe = list.subscribe(notifySessions);
+    notifySessions();
+    child.effect(() => () => { unsubscribe(); if (sessionList === list) { sessionList = undefined; search = undefined; } notifySessions(); }, 'octopus: sessions');
+  });
+  optional.inject(['sidebarRight', 'sidebarRightTabs'], scope => {
+    const svc = scope as unknown as { sidebarRight: Right; sidebarRightTabs: {
+      register(def: { id: string; kind: string; title(): string }): () => void;
+    } };
+    if (typeof svc.sidebarRight.openContent !== 'function' || !svc.sidebarRight.mounted) return;
+    scope.effect(() => svc.sidebarRightTabs.register({ id: kind, kind, title: () => t('taskBar') }), 'octopus: task tab');
+    right = svc.sidebarRight;
+    scope.effect(() => () => { if (right === svc.sidebarRight) right = undefined; }, 'octopus: release task tab');
+    scope.effect(() => client.slots.inject('sidebar.right.pane.tab', () => client.slots.register({
+      name: 'sidebar.right.pane.tab', key: kind, locale: NS,
+    }, ({ useTabInfo }: { useTabInfo(): { tab: { visible: boolean; navigation: { params?: Params }; actions: { close(): void } } } }) => {
+      const { tab } = useTabInfo();
+      const params = tab.navigation.params;
+      if (!tab.visible || !params || right?.mounted.getSnapshot() !== params.sessionId) return null;
+      const store = stores(params.sessionId);
+      return store?.instance === params.instance
+        ? <CollaborationSide key={store.instance} store={store} surface="tab" t={t} closeTab={() => tab.actions.close()}/> : null;
+    })), 'octopus: transient task inspector');
+  });
   ctx.effect(() => client.slots.inject('conversation.session.panel.section', () => client.slots.register({
     name: 'conversation.session.panel.section',
-    id: 'local-agent-review',
+    id: 'local-agent-review', inject: injectCollaboration,
     order: 221,
     label: () => t('localAgentsReviewSectionTitle'),
     locale: NS,
-  }, LocalAgentActivitySection)), 'octopus: local agents session panel section');
+  }, (props: Slot) => sessions?.binding && !props.store ? null : <LocalAgentActivitySection {...props} historyOnly={!!props.store}/>)), 'octopus: local agents session panel section');
   ctx.effect(() => client.slots.inject('conversation.session.panel.section.actions', () => client.slots.register({
     name: 'conversation.session.panel.section.actions',
     key: 'local-agents',
     locale: NS,
-  }, LocalAgentActivityBadge)), 'octopus: local agents session panel actions');
+  }, (props: Slot) => sessions?.binding ? null : <LocalAgentActivityBadge {...props}/>)), 'octopus: local agents session panel actions');
   ctx.effect(() => client.slots.inject('conversation.session.panel.activity.icon', () => client.slots.register({
     name: 'conversation.session.panel.activity.icon',
     key: 'local-agents',
@@ -377,8 +441,9 @@ export function apply(ctx: Context): void {
 
   ctx.effect(() => closeManualMerge, 'octopus: manual merge dialog');
   ctx.effect(() => client.slots.inject('conversation.input.dock', () => client.slots.register({
-    name: 'conversation.input.dock', id: 'local-agent-worktrees', order: 25, locale: NS,
-  }, LocalAgentWorktreeDock)), 'octopus: pending worktrees');
+    name: 'conversation.input.dock', id: 'local-agent-worktrees', order: 25, locale: NS, inject: injectCollaboration,
+  }, (props: Slot) => props.store ? <CollaborationDock key={props.store.instance} store={props.store} useSessionStatus={props.useSessionStatus} t={props.t}/>
+    : sessions?.binding ? <LocalAgentActivityBadge {...props}/> : <LocalAgentWorktreeDock {...props}/>)), 'octopus: pending worktrees');
 
   ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
     name: 'tool.call.toolview', key: 'local_agent_worktree', locale: NS,

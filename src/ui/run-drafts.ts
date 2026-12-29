@@ -4,6 +4,7 @@ type DraftAction = 'send' | 'steer';
 type SendResult = { ok: true } | { ok: false; error: string };
 interface Draft {
   readonly text: string;
+  readonly turn?: number;
   readonly pending?: DraftAction;
   readonly error?: string;
 }
@@ -35,8 +36,8 @@ export class RunDraftStore {
     };
   }
 
-  set(runId: string, text: string) {
-    this.update(runId, text ? { text } : undefined);
+  set(runId: string, text: string, turn?: number) {
+    this.update(runId, text ? { text, ...(turn && { turn }) } : undefined);
   }
 
   private update(runId: string, draft: Draft | undefined) {
@@ -52,7 +53,7 @@ export class RunDraftStore {
 
   async send(runId: string, submitted: Draft | undefined, action: DraftAction, request: () => Promise<SendResult>) {
     if (submitted?.pending || this.read(runId) !== submitted) return;
-    const pending = { text: submitted?.text ?? '', pending: action };
+    const pending = { text: submitted?.text ?? '', ...(submitted?.turn && { turn: submitted.turn }), pending: action };
     this.update(runId, pending);
     let result: SendResult;
     try {
@@ -62,7 +63,7 @@ export class RunDraftStore {
     }
     // A late reply only settles the revision that was actually submitted.
     if (this.read(runId) === pending) {
-      this.update(runId, result.ok ? undefined : { text: pending.text, error: result.error });
+      this.update(runId, result.ok ? undefined : { ...submitted, text: pending.text, error: result.error });
     }
     return result;
   }
@@ -85,14 +86,15 @@ export class RunDraftStore {
 
 const drafts = new RunDraftStore();
 
-export function useRunDraft(runId: string) {
+export function useRunDraft(runId: string, turn: number) {
   const subscribe = React.useCallback((listener: () => void) => drafts.subscribe(runId, listener), [runId]);
   const snapshot = React.useSyncExternalStore(subscribe, () => drafts.read(runId), () => undefined);
   return {
     draft: snapshot?.text ?? '',
     pending: snapshot?.pending,
     error: snapshot?.error,
-    setDraft: (text: string) => drafts.set(runId, text),
+    stale: !!snapshot?.turn && snapshot.turn !== turn && !snapshot.pending,
+    setDraft: (text: string) => drafts.set(runId, text, turn),
     sendDraft: (action: DraftAction, request: () => Promise<SendResult>) => drafts.send(runId, snapshot, action, request),
   };
 }

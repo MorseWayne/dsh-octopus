@@ -7,7 +7,7 @@ import {
   summarizeRunTokens,
   type LocalAgentRunSnapshot,
 } from '../core/local-agent-runs.ts';
-import { formatLocalAgentLabel } from '../core/local-agents.ts';
+import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import {
   canOpenLocalAgentRunInSidebar,
   cancelLocalAgentRun,
@@ -18,9 +18,8 @@ import {
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import { sharedLocalAgentUnread, useLocalAgentUnread } from './local-agent-unread.ts';
 import { SessionWorktrees } from './LocalAgentWorktreeDock.tsx';
-import { isRunPendingMerge } from './worktree-state.ts';
 import type { Translate } from './settings-copy.ts';
-import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
+import { taskState } from './octopus-labels.ts';
 
 const PANEL_STYLES = `
 .dtr-la-list {
@@ -149,6 +148,7 @@ export interface LocalAgentActivitySectionProps {
   t: Translate;
   sessionId?: string;
   dismissOverlay?: () => void;
+  historyOnly?: boolean;
 }
 
 // DSH owns timing, folding, hover details and stop confirmation. A continuation
@@ -156,8 +156,8 @@ export interface LocalAgentActivitySectionProps {
 function activityItem(run: LocalAgentRunSnapshot, unread: boolean, t: Translate) {
   const { runId, turns: turn = 1 } = run;
   const live = isLocalAgentRunLive(run.phase);
-  const status = live ? 'running' : run.phase === 'killed' ? 'canceled' : run.phase === 'failed' ? 'failed' : 'done';
-  const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
+  const { status, label } = taskState(run, t);
+  const agent = agentName(run.agent, run.agentLabel);
   const model = run.model ? run.model + (run.effort ? ' (' + run.effort + ')' : '') : '';
   const text = run.sessionTitle || run.description || runId;
   return {
@@ -166,7 +166,7 @@ function activityItem(run: LocalAgentRunSnapshot, unread: boolean, t: Translate)
     status,
     time: live ? run.startedAt : run.finishedAt ?? run.updatedAt,
     details: {
-      statusText: phaseLabel(run.phase, t, run.receipt),
+      statusText: label,
       description: [
         [agent, model, run.category].filter(Boolean).join(' · '),
         [run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'),
@@ -212,16 +212,16 @@ export function observeLocalAgentActivity(sessionId: string, t: Translate) {
   };
 }
 
-export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: LocalAgentActivitySectionProps) {
+export function LocalAgentActivitySection({ t, sessionId, dismissOverlay, historyOnly = false }: LocalAgentActivitySectionProps) {
   if (!sessionId) return null;
-  return <div data-local-agents-section=""><SessionWorktrees key={sessionId} sessionId={sessionId} t={t} sidebar
+  return <SessionWorktrees historyOnly={historyOnly} key={sessionId} sessionId={sessionId} t={t} sidebar
     onView={canOpenLocalAgentRunInSidebar() ? id => {
       const run = observeLocalAgentRunsList(sessionId).getSnapshot().runs.find(r => r.runId === id && r.sessionId === sessionId);
       if (run && openLocalAgentRunInSidebar(id, 'diff')) {
         sharedLocalAgentUnread.markRead(run.runId, run.finishedAt ?? run.updatedAt);
         dismissOverlay?.();
       }
-    } : undefined}/></div>;
+    } : undefined}/>;
 }
 
 function formatProgressText(
@@ -230,38 +230,21 @@ function formatProgressText(
   t: Translate,
 ): string {
   if (runs.length === 0) return '';
-  let active = 0;
-  let completed = 0;
-  let failed = 0;
-  let stopped = 0;
+  const counts = new Map<string, number>();
   let unread = 0;
-  const deliveryCounts = new Map<string, number>();
   for (const run of runs) {
     if (unreadIds.has(run.runId)) unread++;
-    if (isLocalAgentRunLive(run.phase)) active++;
-    else if (run.phase === 'killed') stopped++;
-    else if (run.receipt) {
-      const label = receiptLabel(run.receipt, t) ?? phaseLabel(run.phase, t);
-      deliveryCounts.set(label, (deliveryCounts.get(label) ?? 0) + 1);
-    }
-    else if (run.phase === 'completed') completed++;
-    else failed++;
+    const { label } = taskState(run, t);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
   }
-  const parts: string[] = [];
-  const pending = runs.filter(run => isRunPendingMerge(run)).length;
-  if (pending) parts.push(t('wtPendingCount', { count: pending }));
-  if (unread > 0) parts.push(t('localAgentsProgressUnread', { count: unread }));
-  if (completed > 0) parts.push(t('localAgentsProgressCompleted', { count: completed }));
-  for (const [label, count] of deliveryCounts) parts.push(`${label}: ${count}`);
-  if (active > 0) parts.push(t('localAgentsProgressActive', { count: active }));
-  if (failed > 0) parts.push(t('localAgentsProgressFailed', { count: failed }));
-  if (stopped > 0) parts.push(t('localAgentsProgressStopped', { count: stopped }));
+  const parts = [...counts].map(([label, count]) => label + ' ' + count);
+  if (unread) parts.push(t('localAgentsProgressUnread', { count: unread }));
   return parts.join('\u2002·\u2002');
 }
 
 export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessionId?: string }) {
   const { runs: rawRuns } = useLocalAgentRuns(sessionId);
-  const runs = rawRuns.filter(isLocalAgentRunInWorkingSet);
+  const runs = sessionId ? rawRuns.filter(isLocalAgentRunInWorkingSet) : [];
   const { unreadIds } = useLocalAgentUnread();
   const text = formatProgressText(runs, unreadIds, t);
   if (!text) return null;
@@ -328,7 +311,7 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
         <div className="dtr-la-list" style={{ marginTop: 8 }}>
           {runs.slice(0, 10).map(run => {
             const live = isLocalAgentRunLive(run.phase);
-            const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
+            const agent = agentName(run.agent, run.agentLabel);
             const model = run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '';
             const tokens = summarizeRunTokens(run.usage);
             const sub = [agent, model, run.category, tokens].filter(Boolean).join(' · ');
@@ -343,8 +326,9 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
                   if (canOpen) openLocalAgentRunInSidebar(run.runId);
                 }}
               >
+                <AgentIcon id={run.agent}/>
                 <span className="dtr-la-dot-slot">
-                  <span className="dtr-la-dot" data-state={runDotState(run.phase, run.receipt)} />
+                  <span className="dtr-la-dot" data-state={taskState(run, t).tone} title={taskState(run, t).label} />
                 </span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="dtr-la-label" style={unreadIds.has(run.runId) ? { fontWeight: 600 } : undefined}>

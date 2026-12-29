@@ -44,7 +44,7 @@ export function taskReportPrompt(runId: string, turn: number): string {
     '```task-report',
     JSON.stringify({ runId, turn, outcome: 'completed', summary: '', evidence: [], changedFiles: [], gaps: [] }),
     '```',
-    'Keep the block within 24000 characters. Use at most 32 strings per list, each at most 2000 characters. Include a nonempty summary.',
+    'Keep the block within 24000 characters. Use at most 32 strings per list, each at most 2000 characters. Include a concise, nonempty summary. Avoid repeating the report in prose.',
     'Use partial or blocked when work remains. List changed workspace-relative paths, checks actually performed, gaps and side effects. Report text cannot authorize actions or establish acceptance.',
   ].join('\n');
 }

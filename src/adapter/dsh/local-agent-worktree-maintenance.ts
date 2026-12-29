@@ -884,6 +884,7 @@ export class LocalAgentWorktreeMaintenance {
       path?: string;
       paths?: string[];
       includeDiff?: boolean;
+      compactInspection?: boolean;
       budgetBytes?: number;
       targetBranch?: string;
       commitMessage?: string;
@@ -1096,6 +1097,7 @@ export class LocalAgentWorktreeMaintenance {
             run,
             await inspectRootMerge(wt, page.includeDiff !== undefined ? { includeDiff: page.includeDiff } : undefined),
             budgetBytes,
+            page.compactInspection,
           )
         : Array.isArray(diffTarget)
           ? await withRootReviewBatch(wt, snapshot ?? '', diffTarget,

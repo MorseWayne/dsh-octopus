@@ -3,9 +3,9 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { AccountModelUnsupportedError, DEFAULT_LOCAL_EXECUTION } from '../../core/local-agents.ts';
-import { DIRECT_RESULT_PAGE_BYTES, NOTICE_INLINE_BYTES } from '../../core/local-agent-delivery.ts';
+import { DIRECT_RESULT_PAGE_BYTES } from '../../core/local-agent-delivery.ts';
 import { formatRunDuration, truncateRunText } from '../../core/local-agent-runs.ts';
-import { buildHeadTailPreview, capForegroundReply, resultPage } from './coordinator-delivery.ts';
+import { noticeDetails, capForegroundReply, resultPage } from './coordinator-delivery.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
@@ -51,7 +51,6 @@ export interface CompletedLocalTurn extends Record<string, unknown> {
 export const DEFAULT_FOREGROUND_DETACH_MS = 90_000;
 export const DEFAULT_MODEL_WAIT_STALL_MS = 3 * 60_000;
 export const DEFAULT_TOOL_QUIET_STALL_MS = 5 * 60_000;
-const MAX_NOTICE_CHANGED_FILES = 32;
 
 type ActiveTurn = {
   owner: Agent | undefined;
@@ -79,7 +78,11 @@ export class LocalAgentTurnDriver {
   private readonly policy: LocalExecutionPolicy;
   private readonly warn: (text: string) => void;
 
-  constructor(tracker: LocalAgentRunTracker, live: (owner: Agent) => boolean, policy: LocalExecutionPolicy, warn: (text: string) => void) {
+  private readonly coordinator: (owner: Agent) => boolean;
+
+  constructor(tracker: LocalAgentRunTracker, live: (owner: Agent) => boolean, policy: LocalExecutionPolicy,
+    warn: (text: string) => void, coordinator: (owner: Agent) => boolean = () => false) {
+    this.coordinator = coordinator;
     this.tracker = tracker;
     this.live = live;
     this.policy = policy;
@@ -188,15 +191,19 @@ export class LocalAgentTurnDriver {
       }
       entry.settled = true;
       this.clearStallTimer(entry);
+      // UI continuations and handoffs have no foreground recipient. Only a
+      // structured question should reach their coordinator on a quiet turn.
+      const notify = entry.notify || (!!payload.pendingQuestion && !foreground && !!owner &&
+        !entry.released && !this.closed && this.live(owner) && this.coordinator(owner));
       const saved = this.tracker.finish(runId, {
-        notify: entry.notify,
+        notify,
         phase: 'completed', phaseDetail: `Turn ${turn} completed in ${formatRunDuration(payload.durationMs)}`,
         durationMs: payload.durationMs, response: payload.response,
         ...(payload.pendingQuestion ? { pendingQuestion: payload.pendingQuestion } : {}),
         ...(payload.policyDenials ? { policyDenials: payload.policyDenials } : {}),
         ...(payload.threadId ? { threadId: payload.threadId } : {}), ...(payload.usage ? { usage: payload.usage } : {}),
       }, turn);
-      if (entry.notify && saved) this.deliver(entry, saved);
+      if (notify && saved) this.deliver(entry, saved);
       if (!saved || saved.status !== 'completed') throw new Error(JSON.stringify(saved ?? { runId, turn, error: 'Stale completion' }));
       // Only Octopus stores delegated counters. Foreground callers receive
       // the same usage-free result boundary as background notices.
@@ -427,13 +434,6 @@ export class LocalAgentTurnDriver {
     if (this.closed || entry.released || !entry.owner || !this.live(entry.owner)) return;
     const { runId, turn, status, persistenceWarning } = result;
     const run = this.tracker.get(runId, false);
-    const body = result.response ?? result.error ?? '';
-    const totalChars = body.length;
-    const totalBytes = Buffer.byteLength(body, 'utf8');
-    const inline = totalBytes <= NOTICE_INLINE_BYTES;
-    const allFiles = result.evidence?.changedFiles;
-    const changedFiles = allFiles?.length ? allFiles.slice(0, MAX_NOTICE_CHANGED_FILES) : undefined;
-    const changedFilesCount = allFiles && allFiles.length > MAX_NOTICE_CHANGED_FILES ? allFiles.length : undefined;
     const summary = result.pendingQuestion
       ? `Local agent ${runId}, turn ${turn}: awaiting coordinator reply — ${truncateRunText(result.pendingQuestion.question, 96)}`
       : `Local agent ${runId}, turn ${turn}: ${status}${result.receipt ? `, delivery ${result.receipt.delivery}, acceptance ${result.receipt.acceptance}` : ''}`;
@@ -450,7 +450,7 @@ export class LocalAgentTurnDriver {
             recovery: { worktree: run.worktree.status, canResume: run.canResume,
               ...(run.worktree.handedOffToRunId && { ownerRunId: run.worktree.handedOffToRunId }),
               ...(run.canResume && status === 'failed' && { resume_run_id: runId }),
-              changesKnown: !!allFiles && !result.evidence?.changedFilesTruncated },
+              changesKnown: !!result.evidence?.changedFiles && !result.evidence?.changedFilesTruncated },
           }),
           ...(result.pendingQuestion ? {
             needsCoordinatorReply: true,
@@ -458,17 +458,7 @@ export class LocalAgentTurnDriver {
             replyWith: { tool: 'local_agent_delegate', resume_run_id: runId, prompt: '<answer>' },
           } : {}),
           ...(result.receipt ? { receipt: result.receipt } : {}),
-          ...(result.taskReport ? { taskReport: result.taskReport } : {}),
-          ...(changedFiles ? { changedFiles } : {}),
-          ...(changedFilesCount !== undefined ? { changedFilesCount } : {}),
-          ...(inline
-            ? { body }
-            : {
-                totalChars,
-                totalBytes,
-                preview: buildHeadTailPreview(body),
-                readWith: { tool: 'local_agent_result', run_id: runId, turn },
-              }),
+          ...noticeDetails(result, this.coordinator(entry.owner)),
           ...(persistenceWarning ? { persistenceWarning } : {}),
         }),
       }],

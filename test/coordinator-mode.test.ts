@@ -164,6 +164,15 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   const guidance = prompt.sections.find(section => section.name === 'octopus:local-agents')?.text ?? '';
   assert.doesNotMatch(guidance, /host bash or pwsh|Never modify code|Shell commands are disabled in plan mode|local_agent_wait/);
   assert.match(guidance, /local_agent_delegate.*Parallelize independent tasks/);
+  assert.match(guidance, /self-checks.*independent review.*shared risk.*re-review only/);
+  assert.match(guidance, /focus_files.*context_from_runs.*briefs/);
+  assert.match(guidance, /readWith only.*gaps/);
+  assert.match(guidance, /distinct scope.*leave its files.*yield for results/);
+  assert.match(guidance, /notice body already contains the answer/);
+  assert.match(guidance, /risk matrix.*severity.*conflict status.*evidence gap.*action/);
+  assert.match(guidance, /Only spot-check claims that conflict.*P0\/P1/);
+  assert.match(guidance, /review budget.*2 batches.*6 files.*12 path:line ranges/);
+  assert.match(guidance, /Accept cited normal findings.*budget is exhausted/);
   assert.match(guidance, /Do independent work first.*end your turn instead of polling.*completion and stall notices arrive automatically/);
   assert.match(guidance, /Rely on background notifications.*Skip run queries.*Do not poll/);
   assert.match(guidance, /local_agent_result by run_id or batch runs.*only the working set/);

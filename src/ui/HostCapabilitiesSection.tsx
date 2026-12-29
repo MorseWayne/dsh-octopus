@@ -1,3 +1,4 @@
+import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import * as React from 'react';
 import {
   classifyShareableHostTool,
@@ -455,7 +456,7 @@ export function HostCapabilitiesSection({
               data-shared-state={agent.state}
             >
               <span className="dtr-host-agent-head">
-                <strong>{agent.label}</strong>
+                <AgentIcon id={agent.id}/><strong>{agentName(agent.id, agent.label)}</strong>
                 <span className={sharedToolsBadgeClass(agent)}>{formatAgentSharedToolsBadge(agent, t)}</span>
                 {agent.hasDraftChange && (
                   <span className="dtr-pill dtr-pill-warn">{t('hostCapabilitiesDraftBadge')}</span>

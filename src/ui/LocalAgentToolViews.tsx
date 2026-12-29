@@ -1,5 +1,7 @@
+import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
-import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
+import { preview } from './features/runs/task-evidence.ts';
+import { receiptLabel, runDotState, taskState } from './octopus-labels.ts';
 import * as React from 'react';
 import {
   formatRunDuration, isMergeOid,
@@ -7,7 +9,7 @@ import {
   summarizeRunTokens, truncateRunText,
   type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo, type WorktreeAgentMerge,
 } from '../core/local-agent-runs.ts';
-import { formatLocalAgentLabel, isLocalAgentId } from '../core/local-agents.ts';
+import { isLocalAgentId } from '../core/local-agents.ts';
 import {
   canOpenLocalAgentRunInSidebar,
   openLocalAgentRunInSidebar,
@@ -40,10 +42,11 @@ const TOOL_VIEW_STYLES = `
 .dtr-tv-toggle {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex: 1 1 auto;
   min-width: 0;
-  padding: 0;
+  padding: .3em .45em;
+  border-radius: 8px;
   border: 0;
   background: transparent;
   color: inherit;
@@ -52,6 +55,7 @@ const TOOL_VIEW_STYLES = `
   cursor: pointer;
 }
 .dtr-tv-toggle:hover {
+  background: var(--dsw-alias-interactive-bg-hover, #8881);
   color: var(--dsw-alias-label-primary, inherit);
 }
 .dtr-tv-toggle:focus-visible, .dtr-tv-open-btn:focus-visible {
@@ -73,7 +77,7 @@ const TOOL_VIEW_STYLES = `
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--dsw-alias-label-secondary, inherit);
-  font-weight: 450;
+  font-weight: 550;
 }
 .dtr-tv-sep {
   flex: none;
@@ -239,6 +243,7 @@ const TOOL_VIEW_STYLES = `
 .dtr-tv-dot[data-state="done"] { background: var(--dsw-alias-state-success-primary, #3fb950); }
 .dtr-tv-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary, #e5534b); }
 .dtr-tv-dot[data-state="warning"] { background: var(--dsw-alias-state-warn-label, #d29922); }
+@media (prefers-reduced-motion: reduce) { .dtr-tv-dot[data-state="ongoing"] { animation: none; } }
 @keyframes dtr-tv-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
@@ -323,26 +328,6 @@ function ChevronSvg({ open }: { open: boolean }) {
   );
 }
 
-function findMatchingRun(
-  runs: readonly LocalAgentRunSnapshot[],
-  callId: string | undefined,
-  description: string | undefined,
-  running: boolean,
-): LocalAgentRunSnapshot | undefined {
-  if (callId) {
-    const byCall = runs.find(r => r.callId === callId);
-    if (byCall) return byCall;
-  }
-  if (!description) return undefined;
-  const trimmed = description.trim();
-  if (!trimmed) return undefined;
-  // Never fall back to an unrelated active run; only match when description uniquely identifies one run.
-  const candidates = running
-    ? runs.filter(r => isLocalAgentRunLive(r.phase) && r.description.trim() === trimmed)
-    : runs.filter(r => r.description.trim() === trimmed);
-  return candidates.length === 1 ? candidates[0] : undefined;
-}
-
 function ensureStyleTag(id: string, css: string): boolean {
   if (typeof document === 'undefined' || !document.head) return false;
   if (!document.getElementById(id)) {
@@ -355,14 +340,16 @@ function ensureStyleTag(id: string, css: string): boolean {
 }
 
 type ToolData = Record<string, unknown>;
-type Tone = ReturnType<typeof runDotState>;
+type Tone = ReturnType<typeof runDotState> | 'inactive';
 
-function ToolHeader({ title, summary, state, meta, expanded, toggle }: {
+function ToolHeader({ title, summary, state, meta, actor, expanded, toggle }: {
+  actor?: string | undefined;
   title: string; summary: string; state: Tone; meta?: string | undefined;
 } & ReturnType<ToolCallSlotProps['useDisclosure']>) {
   return <div className="dtr-tv-head">
     <button type="button" className="dtr-tv-toggle" aria-expanded={expanded} onClick={toggle}>
-      <span className="dtr-tv-icon"><TerminalGlyph /></span>
+      {actor !== undefined ? <AgentIcon id={actor} size="tile"/>
+        : <span className="dtr-tv-icon"><TerminalGlyph /></span>}
       <span className="dtr-tv-dot" data-state={state} />
       <span className="dtr-tv-title">{title}</span>
       <span className="dtr-tv-sep" aria-hidden />
@@ -427,28 +414,27 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     : (typeof args.resume_run_id === 'string' && args.resume_run_id.trim() ? args.resume_run_id.trim() : undefined);
   const blockCallId = block.callId ?? block.call?.callId ?? block.id ?? block.call?.id;
   const runningCall = phase === 'preparing' || phase === 'start';
-  const match = useRunSummary(resultRunId, sessionId, runs => findMatchingRun(runs, blockCallId, description, runningCall));
-  const ownedRun = match?.sessionId === sessionId ? match : undefined;
-  const effectiveRunId = ownedRun?.runId;
+  const match = useRunSummary(resultRunId, sessionId, runs => blockCallId
+    ? runs.find(run => run.callId === blockCallId || run.turnCallId === blockCallId) : undefined);
+  const ownedRun = sessionId && match?.sessionId === sessionId && !match.sessionArchived ? match : undefined;
 
   const status = typeof data?.status === 'string' ? data.status : undefined;
   const isBackground = status === 'background' || (!status && args.run_in_background !== false);
   const resumed = Boolean(args.resume_run_id) || data?.resumed === true;
-  const turn = typeof data?.turn === 'number' ? data.turn : !resumed && status === 'background' && data?.jobId ? 1 : undefined;
-  const supersededTurn = !runningCall && typeof ownedRun?.turns === 'number' && ownedRun.turns > (turn ?? 1);
-  const cardTurn = resumed ? (turn && turn > 1 ? turn : undefined) : turn ?? 1;
-  const latestRun = (ownedRun?.turns ?? 1) === cardTurn ? ownedRun : undefined;
-  // The snapshot belongs to the latest turn. Never borrow its account, receipt,
-  // actions or permissions for an older card when the same run was resumed.
-  const liveRun = supersededTurn || latestRun?.sessionId !== sessionId ? undefined : latestRun;
+  const turn = typeof data?.turn === 'number' && Number.isSafeInteger(data.turn) && data.turn > 0 ? data.turn
+    : blockCallId && ownedRun?.turnCallId === blockCallId ? ownedRun.turns
+    : !resumed && data?.turn === undefined ? 1 : undefined;
+  const supersededTurn = !!turn && !!ownedRun?.turns && ownedRun.turns > turn;
+  const liveRun = turn && ownedRun?.turns === turn && (!resumed || turn > 1 || status === 'steered' || status === 'queued')
+    ? ownedRun : undefined;
+  const effectiveRunId = liveRun?.runId;
   const effectiveLive = runningCall || Boolean(liveRun && isLocalAgentRunLive(liveRun.phase));
 
   const agentId = (typeof data?.agent === 'string' && isLocalAgentId(data.agent) ? data.agent : undefined)
     ?? liveRun?.agent
     ?? (typeof args.agent === 'string' && isLocalAgentId(args.agent) ? args.agent : undefined);
-  const agentLabel = (typeof data?.agentLabel === 'string' ? data.agentLabel : undefined)
-    ?? liveRun?.agentLabel
-    ?? (agentId ? formatLocalAgentLabel(agentId) : t('localAgentsPanelSectionTitle'));
+  const agentLabel = preview(agentName(agentId, typeof data?.agentLabel === 'string' ? data.agentLabel : liveRun?.agentLabel), 60)
+    || t('taskUnnamed');
   const model = (typeof data?.model === 'string' ? data.model : undefined)
     ?? liveRun?.model
     ?? (typeof args.model === 'string' ? args.model : undefined);
@@ -494,41 +480,43 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
   const receipt = data?.receipt ?? (isError ? undefined : liveRun?.receipt);
   const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
-  const question = questionText(data?.pendingQuestion ?? (isError ? undefined : liveRun?.pendingQuestion));
+  // Async questions belong to the recorded return row. Synchronous results still stand alone.
+  const question = questionText(data?.pendingQuestion);
   const history = !supersededTurn && historySummary(worktree, t);
-  const notice = turnNotices(t, receipt, !!question || data?.needsCoordinatorReply === true, worktree?.agentMerge ?? data?.agentMerge).join(' · ');
+  const notice = liveRun?.pendingQuestion && !question ? t('taskQuestion')
+    : turnNotices(t, receipt, !!question || data?.needsCoordinatorReply === true, worktree?.agentMerge ?? data?.agentMerge).join(' · ');
   const failed = isError || settledPhase === 'failed';
-  const baseState = runDotState(settledPhase ?? (effectiveLive ? 'running' : 'completed'), receipt);
-  const dotState = failed || (!question && baseState === 'error') ? 'error'
-    : notice || settledPhase === 'killed' ? 'warning' : baseState;
+  const snapshot = liveRun && taskState(liveRun, t);
+  const baseState = settledPhase ? runDotState(settledPhase, receipt) : effectiveLive ? 'ongoing' : 'inactive';
+  const dotState = failed ? 'error' : !runningCall && supersededTurn && isBackground ? 'inactive'
+    : notice || settledPhase === 'killed' ? 'warning' : snapshot?.tone ?? baseState;
   const mode = hasWorktree || savedBoundary === 'worktree' || (boundarySource === data && !savedBoundary && data?.worktreeRequested === true)
     ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : t(readOnly ? 'localAgentsReadOnlyTag' : 'localAgentsWriteTag');
   const errorText = typeof data?.error === 'string' ? data.error : toolError ? rawResult : undefined;
-  const task = description || category || effectiveRunId || t('localAgentsPanelSectionTitle');
+  const task = preview(description || liveRun?.description || category, 120) || t('noticeWorker');
   const stateLabel = failed ? t('localAgentsPhaseFailed')
     : settledPhase === 'killed' ? t('octopusStopped')
     : status === 'queued' ? t('localAgentsQueueTitle', { count: Number(data?.queuedPromptsCount ?? 1) })
     : status === 'steered' ? t('octopusLiveSteer')
-    : effectiveLive ? t('octopusRunning')
-    : !settledPhase && status === 'background' ? t('localAgentsBackgroundTag') : '';
-  const summary = [stateLabel, notice, task].filter(Boolean).join(' · ');
-  const trailingMeta = [mode, history && history.badge, isPaged && '…']
+    : supersededTurn && turn && isBackground ? t('noticePast', { turn })
+    : notice ? '' : snapshot?.label ?? (effectiveLive ? t('octopusRunning')
+    : !settledPhase && isBackground ? t('noticeSent') : '');
+  const summary = [task, stateLabel, notice].filter(Boolean).join(' · ');
+  const trailingMeta = [!supersededTurn && turn && t('taskTurn', { turn }), mode, history && history.badge, isPaged && '…']
     .filter(Boolean).join(' · ');
 
   return (
     <div className="dtr-tv">
       {!toolStylesMounted && <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>}
-      <ToolHeader title={agentLabel} summary={summary} state={dotState} meta={trailingMeta} expanded={expanded} toggle={toggle} />
+      <ToolHeader actor={agentId} title={t(resumed ? 'noticeResume' : 'noticeDispatch') + ' ' + agentLabel} summary={summary} state={dotState} meta={trailingMeta} expanded={expanded} toggle={toggle} />
       {question && <div className="dtr-tv-facts"><span>{question}</span></div>}
       {!expanded && errorText && <div className="dtr-tv-error">{truncateRunText(errorText, 180)}</div>}
 
-      {!supersededTurn && liveRun && hasPendingWorktree(liveRun) && <div className="dtr-tv-card wt-card-status">
-        <span className="wt-pill">{t('wtPending')}</span>
-        {(resultRunId || (blockCallId && liveRun.callId === blockCallId))
-          ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} discard/>
-          : <WorktreeHistory worktree={liveRun.worktree} t={t} className="wt-feedback-agent"/>}
+      {expanded && !runningCall && !isError && status !== 'queued' && status !== 'steered' && liveRun && hasPendingWorktree(liveRun) && <div className="dtr-tv-card wt-card-status">
+        {!liveRun.pendingQuestion && <span className="wt-pill">{t('wtPending')}</span>}
+        <WorktreeActions key={liveRun.runId + ':' + turn} run={liveRun} t={t} discard/>
       </div>}
-      {!supersededTurn && worktree && !(liveRun && hasPendingWorktree(liveRun)) &&
+      {liveRun && worktree && !hasPendingWorktree(liveRun) &&
         <DelegateHistory run={liveRun} worktree={worktree} expanded={expanded} t={t}/>}
 
       {expanded && (
@@ -555,9 +543,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
               </span>
             )}
             {durationMs !== undefined && <span>{formatRunDuration(durationMs)}</span>}
-            {!question && !!receipt && <span>{receiptLabel(receipt, t)}</span>}
+            {!question && !liveRun?.pendingQuestion && !!receipt && <span>{receiptLabel(receipt, t)}</span>}
             {tokensText && <span><span className="dtr-tv-fact-k">Token</span>{tokensText}</span>}
-            {effectiveRunId && <span><span className="dtr-tv-fact-k">{t('localAgentsFactRun')}</span><code>{effectiveRunId}</code></span>}
+            {(effectiveRunId || resultRunId) && <span><span className="dtr-tv-fact-k">{t('localAgentsFactRun')}</span><code>{effectiveRunId || resultRunId}</code></span>}
             {turn !== undefined && <span><span className="dtr-tv-fact-k">{t('localAgentsFactTurn')}</span>#{turn}</span>}
             {hasWorkbench() && effectiveRunId && <button type="button" className="dtr-tv-open-btn"
               onClick={() => openWorkbench('tasks', effectiveRunId, sessionId)}>{t('octopusJump')}</button>}
@@ -585,13 +573,8 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             </>
           ) : isBackground ? (
             <div className="dtr-tv-body" style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-secondary, inherit)' }}>
-              {supersededTurn ? (
-                 <div>{turn !== undefined ? t('localAgentsTurnFinishedHint', { turn }) : t('localAgentsViewSession')}</div>
-              ) : liveRun && !isLocalAgentRunLive(liveRun.phase)
-                ? (liveRun.responsePreview
-                  ? <SimpleMarkdown text={liveRun.responsePreview} onOpenFile={openFile} />
-                   : <div>{liveRun.phaseDetail ?? phaseLabel(liveRun.phase, t, receipt)}</div>)
-                : <div>{liveRun?.phaseDetail ?? t('localAgentsBackgroundHint')}</div>}
+              {supersededTurn && turn ? t('localAgentsTurnFinishedHint', { turn })
+                : snapshot?.label ?? (runningCall ? t('localAgentsPhaseRunning') : t('noticeSent'))}
             </div>
           ) : runningCall ? (
             <div className="dtr-tv-body" style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary, #888)' }}>
@@ -664,7 +647,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
               <div className="dtr-tv-status-grid">
                 {agents.map((agent, idx) => {
                   const id = String(agent.id ?? idx);
-                  const label = typeof agent.label === 'string' ? agent.label : id;
+                  const label = agentName(id, typeof agent.label === 'string' ? agent.label : undefined);
                   const version = typeof agent.version === 'string' ? `v${agent.version}` : '';
                   const enabled = agent.enabled !== false;
                   const available = agent.available === true;
@@ -686,7 +669,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                       <div className="dtr-tv-agent-line">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                           <span className="dtr-tv-dot" data-state={!enabled ? 'warning' : available ? 'done' : 'error'} />
-                          <strong>{label}</strong>
+                          <AgentIcon id={id}/><strong>{label}</strong>
                           {version && <span style={{ color: 'var(--dsw-alias-label-tertiary, #888)', fontSize: 11.5 }}>{version}</span>}
                         </span>
                         <span style={{ color: 'var(--dsw-alias-label-tertiary, #888)', fontSize: 12 }}>
@@ -726,6 +709,7 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
   const args = readBlockArgs(props);
   const raw = readResultText(props);
   const data = parseJsonObject(raw);
+  const disclosure = props.useDisclosure();
   const action = data?.action ?? args.action ?? block.args?.text?.('action');
   const members = Array.isArray(args.members) ? args.members as Record<string, unknown>[] : [];
   const runId = data?.runId ?? args.run_id ?? members[0]?.run_id ?? block.args?.text?.('run_id');
@@ -759,10 +743,9 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
   }
   return <div className="dtr-tv">
     {!wtStylesMounted && <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>}
-    <div className="dtr-tv-card">
-      <div className="dtr-tv-head"><span className="dtr-tv-dot" data-state={phase !== 'result' ? 'ongoing' : error ? 'error' : confirming ? 'warning' : 'done'}/>
-        <strong>{t(title)}</strong><span>{summary}</span>
-      </div>
+    <ToolHeader title={t(title)} summary={summary} meta={wt?.branch}
+      state={phase !== 'result' ? 'ongoing' : error ? 'error' : confirming ? 'warning' : 'done'} {...disclosure}/>
+    {(disclosure.expanded || error || confirming) && <div className="dtr-tv-card">
       <div className="dtr-tv-facts">
         {typeof runId === 'string' && <span><span className="dtr-tv-fact-k">{t('localAgentsFactRun')}</span><code>{runId}</code></span>}
         {members.slice(1).map((m, i) => typeof m.run_id === 'string' && <span key={i}><code>{m.run_id}</code></span>)}
@@ -778,7 +761,7 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
       {typeof runId === 'string' && canOpenLocalAgentRunInSidebar() && <div className="wt-card-status wt-actions">
         <button type="button" className="wt-view" onClick={() => openLocalAgentRunInSidebar(runId)}>{t('wtInspect')}</button>
       </div>}
-    </div>
+    </div>}
   </div>;
 }
 
@@ -796,7 +779,8 @@ function describeResult(row: ToolData, t: Translate) {
   if (row.deferred) notices.push(t('localAgentsReadDeferred'));
   if (row.persistenceWarning) notices.push(t('dlBlocked'));
   if (row.reason === 'publication_unconfirmed') notices.push(t('wtUnverified'));
-  const state: Tone = failed ? 'error' : notices.length ? 'warning' : live ? 'ongoing' : 'done';
+  const known = ['completed', 'merged', 'discarded', 'reverted'].includes(String(status));
+  const state: Tone = failed ? 'error' : notices.length ? 'warning' : live ? 'ongoing' : known ? 'done' : 'inactive';
   const label = status === 'killed' ? t('octopusStopped')
     : failed ? t('localAgentsPhaseFailed')
     : live ? t('octopusRunning')
@@ -814,10 +798,12 @@ function describeResult(row: ToolData, t: Translate) {
 
 type ResultRow = ReturnType<typeof describeResult>;
 
-function ResultDetail({ result, t, openFile }: {
-  result: ResultRow; t: Translate; openFile: ToolCallSlotProps['openFile'];
+function ResultDetail({ result, t, openFile, sessionId }: {
+  result: ResultRow; sessionId: string | undefined; t: Translate; openFile: ToolCallSlotProps['openFile'];
 }) {
   const { row, state, label, runId, turn, question } = result;
+  const current = useRunSummary(runId, sessionId);
+  const canInspect = sessionId && turn && current?.sessionId === sessionId && !current.sessionArchived && current.turns === turn;
   const progress = row.progress as { phaseDetail?: unknown; silentSeconds?: unknown } | undefined;
   const body = typeof row.response === 'string' ? row.response : typeof row.preview === 'string' ? row.preview : '';
   const error = typeof row.error === 'string' ? row.error : '';
@@ -839,7 +825,7 @@ function ResultDetail({ result, t, openFile }: {
         : `${row.status} · ${returned}/${total} chars${row.hasMore ? '…' : ''}`}</span>}
       {typeof progress?.phaseDetail === 'string' && <span>{progress.phaseDetail}
         {typeof progress.silentSeconds === 'number' && ` (${progress.silentSeconds}s)`}</span>}
-      {runId && canOpenLocalAgentRunInSidebar() && <button type="button" className="dtr-tv-open-btn"
+      {canInspect && runId && canOpenLocalAgentRunInSidebar() && <button type="button" className="dtr-tv-open-btn"
         onClick={() => openLocalAgentRunInSidebar(runId)}>{t('wtInspect')}</button>}
     </div>
     {question && <div className="dtr-tv-facts"><span>{question}</span></div>}
@@ -865,25 +851,26 @@ function ResultList({ data, title, props }: { data: ToolData; title: string; pro
   const failures = rows.filter(r => r.state === 'error' && !r.stopped).length;
   const notices = new Map<string, number>();
   for (const r of rows) {
-    for (const label of new Set(r.notices)) {
-      notices.set(label, (notices.get(label) ?? 0) + 1);
-    }
+    const primary = r.state === 'warning' && r.notices[0];
+    if (primary) notices.set(primary, (notices.get(primary) ?? 0) + 1);
   }
-  const active = typeof data.activeCount === 'number' ? data.activeCount : rows.filter(r => r.state === 'ongoing').length;
+  const active = rows.filter(r => r.state === 'ongoing').length;
+  const completed = rows.filter(r => r.state === 'done').length;
   const summary = [
     t('localAgentsRunTotalCount', { count: rows.length }),
     failures > 0 && t('localAgentsProgressFailed', { count: failures }),
     stopped > 0 && t('localAgentsProgressStopped', { count: stopped }),
     ...Array.from(notices, ([label, count]) => count > 1 ? `${label} ×${count}` : label),
     (active > 0 || data.mode === 'list') && t('localAgentsRunLiveCount', { count: active }),
+    completed > 0 && t('localAgentsProgressCompleted', { count: completed }),
     data.hasMore === true && '…',
   ].filter(Boolean).join(' · ');
   return <>
     <ToolHeader title={title} summary={summary} {...disclosure}
-      state={failures ? 'error' : notices.size || stopped ? 'warning' : active ? 'ongoing' : 'done'} />
+      state={failures ? 'error' : notices.size || stopped ? 'warning' : active ? 'ongoing' : completed ? 'done' : 'inactive'} />
     {disclosure.expanded && <div className="dtr-tv-card">
       <div className="dtr-tv-rows">
-        {rows.map((result, i) => <ResultDetail key={i} result={result} t={t} openFile={props.openFile} />)}
+        {rows.map((result, i) => <ResultDetail key={i} result={result} t={t} sessionId={props.sessionId} openFile={props.openFile} />)}
         {!rows.length && <div className="dtr-tv-facts">{t('localAgentsRunTotalCount', { count: 0 })}</div>}
       </div>
       {(typeof data.maxConcurrent === 'number' || typeof data.nextOffset === 'number') && <div className="dtr-tv-facts">
@@ -918,9 +905,17 @@ function SingleResult({ props, data }: { props: ToolCallSlotProps; data: ToolDat
   }, t);
   const { state, label, runId, turn, question } = result;
   const running = phase !== 'result';
+  const snapshot = useRunSummary(runId, props.sessionId);
+  const current = props.sessionId && snapshot?.sessionId === props.sessionId && !snapshot.sessionArchived && turn && snapshot.turns === turn
+    ? snapshot : undefined;
+  const task = preview(data.description || current?.description, 100);
+  const report = data.taskReport as { summary?: string; runId?: string; turn?: number } | undefined;
+  const conclusion = !running && !question && !data.error && data.hasMore !== true &&
+    preview(report && report.runId === runId && report.turn === turn ? report.summary : data.response ?? data.preview, 110);
   const summary = [
     running ? t('localAgentsPhaseRunning') : label,
-    runId && `${runId}${turn ? ` #${turn}` : ''}`,
+    task || (!conclusion && runId && (runId + (turn ? ' #' + turn : ''))),
+    (task || conclusion) && turn && t('taskTurn', { turn }), conclusion,
     Array.isArray(args.runs) && t('localAgentsRunTotalCount', { count: args.runs.length }),
     data.hasMore === true && '…',
   ].filter(Boolean).join(' · ');
@@ -929,7 +924,7 @@ function SingleResult({ props, data }: { props: ToolCallSlotProps; data: ToolDat
     {!disclosure.expanded && question && <div className="dtr-tv-facts"><span>{question}</span></div>}
     {!disclosure.expanded && typeof data.error === 'string' && <div className="dtr-tv-error">{truncateRunText(data.error, 180)}</div>}
     {disclosure.expanded && <div className="dtr-tv-card">
-      <ResultDetail result={result} t={t} openFile={props.openFile} />
+      <ResultDetail result={result} t={t} sessionId={props.sessionId} openFile={props.openFile} />
     </div>}
   </>;
 }
@@ -947,6 +942,7 @@ export function LocalAgentCancelToolView(props: ToolCallSlotProps) {
     : typeof args.run_id === 'string' ? args.run_id : block.args?.text?.('run_id');
   const results = Array.isArray(data?.results) ? data.results as Record<string, unknown>[] : undefined;
   const rows = results ?? (data ? [data] : []);
+  const disclosure = props.useDisclosure();
   const failed = rows.filter(row => row.status !== 'requested' && row.status !== 'already-finished');
   const summary = running ? t('localAgentsPhaseRunning') : isError ? t('localAgentsPhaseFailed')
     : results ? [t('localAgentsRunTotalCount', { count: results.length }),
@@ -955,19 +951,17 @@ export function LocalAgentCancelToolView(props: ToolCallSlotProps) {
   return (
     <div className="dtr-tv">
       {!stylesMounted && <style>{TOOL_VIEW_STYLES}</style>}
-      <div className="dtr-tv-card">
-        <div className="dtr-tv-head">
-          <span className="dtr-tv-dot" data-state={isError || failed.length ? 'error' : running ? 'ongoing' : 'warning'} />
-          <strong>{runId ? `local_agent_cancel · ${runId}` : 'local_agent_cancel'}</strong>
-          {summary && <span>{summary}</span>}
-        </div>
+      <ToolHeader title={t('localAgentsStop')} summary={summary}
+        state={isError || failed.length ? 'error' : running ? 'ongoing' : 'warning'} {...disclosure}/>
+      {(disclosure.expanded || isError || failed.length > 0 || rows.some(row => row.queuePaused)) && <div className="dtr-tv-card">
+        {runId && <div className="dtr-tv-facts"><code>{runId}</code></div>}
         {results && <div className="dtr-tv-facts">{results.map((row, i) =>
           <span key={i}><code>{String(row.runId)}</code> · {String(row.status ?? row.error)}</span>)}</div>}
         {rows.some(row => row.queuePaused) && <div className="dtr-tv-facts">{t('localAgentsQueuePaused')}</div>}
         {isError && (block.error?.message || raw) && (
           <div className="dtr-tv-error">{block.error?.message ?? raw}</div>
         )}
-      </div>
+      </div>}
     </div>
   );
 }

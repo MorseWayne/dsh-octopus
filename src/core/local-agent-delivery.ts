@@ -37,7 +37,9 @@ export const DIRECT_WORKTREE_PAGE_BYTES = 48_000;
 export const WORKTREE_INLINE_DIFF_BYTES = 12_000;
 export const WORKTREE_INLINE_MAX_FILES = 5;
 
-/** UTF-8 byte budget for inlining a background completion body directly inside its notice. */
+/** Keep short answers intact and preserve conclusions when a coordinator needs a preview. */
+export const COORDINATOR_NOTICE_HEAD_CHARS = 200;
+export const COORDINATOR_NOTICE_TAIL_CHARS = 320;
 export const NOTICE_INLINE_BYTES = 16_384;
 export const NOTICE_PREVIEW_HEAD_CHARS = 800;
 export const NOTICE_PREVIEW_TAIL_CHARS = 400;

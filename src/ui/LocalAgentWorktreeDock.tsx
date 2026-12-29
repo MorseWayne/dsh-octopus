@@ -1,3 +1,4 @@
+import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import * as React from 'react';
 import { pendingPublication, type LocalAgentRunSnapshot as Run, type LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
 import { canOpenLocalAgentRunInSidebar, discardLocalAgentWorktree, useDiscardConfirmation, openLocalAgentRunInSidebar, observeLocalAgentRunsList, useLocalAgentRuns } from './local-agent-runs-client.ts';
@@ -671,9 +672,11 @@ function PendingWorktreeRow({ run, t, disabled, onView, dock }: {
           {t(run.phase === 'failed' ? 'dlFailed' : 'dlPaused')} · {run.evidence?.changedFiles?.length && !run.evidence.changedFilesTruncated
             ? t('dlSaved', { count: run.evidence.changedFiles.length }) : t('dlKept')}
         </span>}
-        {(run.agentLabel || branch) && (
+        {(run.agent || run.agentLabel || branch) && (
           <span className="wt-meta">
-            {run.agentLabel && <span className="wt-chip wt-chip-agent">{run.agentLabel}</span>}
+            {(run.agent || run.agentLabel) && <span className="wt-chip wt-chip-agent">
+              <AgentIcon id={run.agent}/>{agentName(run.agent, run.agentLabel)}
+            </span>}
             {branch && (
               <span className="wt-chip wt-chip-branch" title={branchTitle}>
                 <span className="wt-branch-name">{branch}</span>
@@ -689,7 +692,8 @@ function PendingWorktreeRow({ run, t, disabled, onView, dock }: {
   </>;
 }
 
-export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
+export function SessionWorktrees({ sessionId, t, sidebar, onView, historyOnly = false }: {
+  historyOnly?: boolean;
   sessionId: string; t: Translate; sidebar?: boolean; onView?: ((runId: string) => void) | undefined;
 }) {
   const { runs, error } = useLocalAgentRuns(sessionId);
@@ -705,6 +709,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
   // A publication or a manual merge awaiting confirmation can still need
   // attention in the history rows, even after the worktree says "merged".
   const unresolved = history.filter(r => pendingFor(r) || (r.worktree && pendingPublication(r.worktree)));
+  if (historyOnly && !history.length && !deliveries.length) return null;
   if (!grouped.length && !pending.length && !unresolved.length &&
       !(sidebar && (history.length || deliveries.length))) return null;
   const pendingCount = pending.length + unresolved.length + grouped.filter(run => {
@@ -713,6 +718,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
   }).length;
   const singleDockRow = !sidebar && pending.length === 1;
   const content = <>
+    {!historyOnly && <>
     {grouped.length > 0 && <DeliveryCards runs={scoped} t={t} dock={!sidebar} disabled={!!error} onView={onView}/>}
     {groupable.length > 1 && <GroupPicker key={JSON.stringify(groupable.map(r => [r.runId, r.turns]))}
       runs={groupable} t={t} disabled={!!error}/>}
@@ -751,6 +757,7 @@ export function SessionWorktrees({ sessionId, t, sidebar, onView }: {
         </li>)}</ul>
       </details>
     ) : null}
+    </>}
     {deliveries.map(batch => <DeliveryHistory key={batch.batchId} batch={batch} t={t} sidebar={!!sidebar}/>)}
     {history.length > 0 && <details className="wt-task-panel wt-history-panel">
       <summary>

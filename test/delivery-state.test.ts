@@ -144,3 +144,49 @@ test('deliveryProjection v2 re-anchors open groups once after compaction replace
   const acked = fold(fold(afterCompact, { type: 'user/message', data: reanchored, seq: 5 }), { type: 'assistant/message', data: {}, seq: 6 });
   assert.equal(deliveryNotice(rows, acked.seen, acked.compactions), undefined);
 });
+
+test('delivery deltas follow acknowledged turns and re-anchor on roster changes and compaction', () => {
+  const rows = Array.from({ length: 3 }, (_, i) => makeRun({
+    runId: 'member-' + i, deliveryGroup: 'API', turns: 2, worktree: makeWorktree(), phase: 'failed',
+  }));
+  const seen: Record<string, string> = {};
+  function next(runs = rows, compactions = 0, accept = true) {
+    const msg = deliveryNotice(runs, seen, compactions)!;
+    assert.ok(msg && msg.source.kind === 'octopus-delivery');
+    if (accept) Object.assign(seen, msg.source.versions);
+    return JSON.parse((msg.content[0] as { text: string }).text.split('\n')[1]!)[0];
+  }
+  assert.equal(next().members.length, 3);
+  assert.equal(deliveryNotice(rows.toReversed(), seen), undefined);
+  rows[1]!.turns = 3;
+  const delta = next(rows, 0, false);
+  assert.deepEqual(delta.changedMembers, [{ runId: 'member-1', turn: 3, state: 'interrupted' }]);
+  assert.equal(delta.members, undefined);
+  assert.deepEqual(next(), delta);
+  assert.equal(deliveryNotice(rows, seen), undefined);
+  rows[1]!.phase = 'running';
+  assert.equal(next().changedMembers[0].state, 'live');
+  assert.equal(next(rows.slice(1)).members.length, 2);
+  assert.equal(next().members.length, 3);
+  assert.equal(next(rows, 1).members.length, 3);
+  assert.equal(deliveryNotice(rows, seen, 1), undefined);
+});
+
+test('delivery never acknowledges unsent members beyond the page limit', () => {
+  const rows = Array.from({ length: 23 }, (_, i) => makeRun({
+    runId: 'member-' + i, deliveryGroup: 'API', turns: 2, worktree: makeWorktree(), phase: 'failed',
+  }));
+  const seen: Record<string, string> = {};
+  const ids: string[] = [];
+  for (const count of [20, 3]) {
+    const msg = deliveryNotice(rows, seen)!;
+    assert.ok(msg && msg.source.kind === 'octopus-delivery');
+    Object.assign(seen, msg.source.versions);
+    const update = JSON.parse((msg.content[0] as { text: string }).text.split('\n')[1]!)[0];
+    const entries = update.members ?? update.changedMembers;
+    assert.equal(entries.length, count);
+    for (const entry of entries) ids.push(entry.runId);
+  }
+  assert.deepEqual(ids.sort(), rows.map(r => r.runId).sort());
+  assert.equal(deliveryNotice(rows, seen), undefined);
+});

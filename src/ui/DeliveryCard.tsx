@@ -1,3 +1,4 @@
+import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import { reportedTests } from './DeliveryHistory.tsx';
 import { DockSummaryTime, DockTaskTimes } from './DockTimes.tsx';
 import { acquirePreview, releasePreview, type Preview } from './store/delivery-preview.ts';
@@ -213,7 +214,7 @@ function DeliveryCard({ runs, checks, t, disabled, onView, single, dock }: Props
             <Marker state={affected ? 'conflict' : state}/>
             <div className="dl-info">
               <strong>{run.description || run.runId}</strong>
-              <small>{[run.agentLabel || run.agent, t(affected && state === 'live' ? 'dlRelatedLive' : affected && changed && state === 'review' ? 'dlRechecking' : affected && state === 'review' ? 'dlConflict' : run.phase === 'killed' ? 'dlPaused' : statusText[state]),
+              <small><AgentIcon id={run.agent}/> {[agentName(run.agent, run.agentLabel), t(affected && state === 'live' ? 'dlRelatedLive' : affected && changed && state === 'review' ? 'dlRechecking' : affected && state === 'review' ? 'dlConflict' : run.phase === 'killed' ? 'dlPaused' : statusText[state]),
                 state === 'interrupted' && run.worktree && (count && !run.evidence?.changedFilesTruncated ? t('dlSaved', { count }) : t('dlKept'))]
                   .filter(Boolean).join(' · ')}
                 {dock && <DockTaskTimes run={run} t={t}/>}

@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/npm/v/dsh-octopus?style=flat-square&color=547DAE&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.11.0"><img src="https://img.shields.io/badge/release-v3.11.0-3B8276?style=flat-square" alt="Release v3.11.0" /></a>
+  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.12.0"><img src="https://img.shields.io/badge/release-v3.12.0-3B8276?style=flat-square" alt="Release v3.12.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.4.0--rc.1-6E9B90?style=flat-square" alt="DSH 0.4.0-rc.1" />
   <img src="https://img.shields.io/badge/Node.js-24.22.3%2B%20%7C%2026.13.1%2B-6374A8?style=flat-square" alt="Node.js 24.22.3–24.x 或 ≥26.13.1" />
   <img src="https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square" alt="Linux only" />
@@ -79,6 +79,14 @@
 
 ---
 
+## 在主会话里跟进任务
+
+- 有进行中或待处理的任务时，输入框上方会出现 **Agent 协作**。展开后点任务行，右侧显示该任务的执行模式、轮次、改动摘要、命令输出或报告依据。执行器自报的测试数量会单独标明。
+- 总控收到结果后，本轮已完成的任务仍可展开查看。全部处理完时自动收为一行。点 **×** 可在当前页面隐藏摘要，也可以等下一条用户消息自动清除。运行中、待回复和待验收的任务仍保留。
+- 点 **移至侧栏** 可把清单放到右边。再点一行，底部恢复清单，右侧切换到详情。折叠面板会把清单还给输入区。窄屏下显式打开任务会复用一个临时标签。
+- **等总控回复** 表示子任务向主助手提问。需要你决定时，DSH 会显示原生问题卡。长时间无输出的提醒不会中止任务。点击工具分组可以查看派单和结果原文。
+- 从 **工作树与交付** 审阅变更。未答问题需要先处理才能发起新合入。已交接任务的旧队列可以清空或移除，不会自动发给接手者。跨轮次保留的草稿需要核对后再使用。
+
 ## 文档与参考
 
 | 文档 | 内容说明 |
@@ -87,7 +95,7 @@
 | [架构与发布检查](docs/ARCHITECTURE.md) | 模块边界、内部架构与发布前检查清单 |
 | [安全边界说明](SECURITY.md) | 沙箱隔离边界、凭据保护与 MCP 桥接信任模型 |
 | [OpenCode 接入指南](docs/opencode.zh.md) | OpenCode ACP 接入配置、认证与迁移细节 |
-| [更新日志](CHANGELOG.md) | 版本演进与 [v3.11.0 变更记录](CHANGELOG.md#3110---2026-12-28) |
+| [更新日志](CHANGELOG.md) | 版本演进与 [v3.12.0 变更记录](CHANGELOG.md#3120---2026-12-29) |
 
 ---
 
@@ -97,7 +105,7 @@
 ### 从源码安装（贡献者 / 未发布标签）
 
 ```bash
-git clone --depth 1 --branch v3.11.0 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.12.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus && npm ci && npm run build
 dsh plugin --profile web add "link:$PWD"
 ```

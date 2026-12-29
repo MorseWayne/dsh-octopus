@@ -636,3 +636,35 @@ test('tool surfaces uncertain delivery instead of acknowledging steer', async t 
   await assert.rejects(send(), /delivery unknown/i);
   assert.deepEqual(steered, ['send once']);
 });
+
+test('coordinator-only analysis handoff reaches new and resumed workers and returns complete evidence', async t => {
+  for (const coordinator of [true, false]) {
+    const { h, owner, router, waitTurn } = await fixture(t, { coordinator });
+    // This fixture selects the coordinator mode without mounting its agent loop.
+    // Observe the native delivery boundary before the host consumes the inbox.
+    const followup = t.mock.method(owner, 'followup');
+    const inject = t.mock.method(owner, 'inject');
+    const { runId } = await h.tool<{ runId: string }>(owner, 'local_agent_delegate', {
+      category: 'code-review', prompt: 'inspect initial', description: 'initial', worktree: false,
+    });
+    await waitTurn(runId, 1);
+    await h.tool(owner, 'local_agent_delegate', { resume_run_id: runId, prompt: 'inspect follow-up' });
+    await waitTurn(runId, 2);
+    for (const turn of [1, 2]) {
+      const saved = router.localAgents.tracker.turnResult(runId, turn)!;
+      assert.equal(saved.evidence?.writeBoundary, 'read-only');
+      assert.equal(saved.response!.includes('self-contained final answer'), coordinator);
+      assert.equal(saved.response!.includes('2,000 output tokens combined'), coordinator);
+      assert.equal(saved.response!.includes('Risk matrix'), coordinator);
+      assert.equal(saved.response!.includes('severity P0/P1/P2/P3'), coordinator);
+    }
+    const notices = [...followup.mock.calls, ...inject.mock.calls].map(c => c.arguments[0])
+      .filter(m => m.source.kind === 'octopus-local-result' && m.source.runId === runId);
+    assert.equal(notices.length, 2);
+    for (const message of notices) {
+      const notice = JSON.parse((message.content[0] as {text: string}).text);
+      assert.equal(notice.body, router.localAgents.tracker.turnResult(runId, notice.turn)?.response);
+      assert.equal(notice.readWith, undefined);
+    }
+  }
+});

@@ -1,3 +1,4 @@
+import { AgentIcon } from '../../design/AgentIcon.tsx';
 import * as React from 'react';
 import {
   GENERIC_ACP_TEMPLATES,
@@ -159,7 +160,7 @@ export function GenericAcpPanel({
                 <div className="oct-ds-row">
                   <div className="oct-ds-inline">
                     <StatusDot tone={tone} />
-                    <strong>{spec.label}</strong>
+                    <AgentIcon id={spec.id}/><strong>{spec.label}</strong>
                     <span className="oct-ds-hint oct-ds-mono">{spec.id}</span>
                     {status?.version ? <span className="oct-ds-hint oct-ds-mono">v{status.version}</span> : null}
                   </div>

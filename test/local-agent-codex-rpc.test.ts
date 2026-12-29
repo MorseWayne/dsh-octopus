@@ -45,9 +45,9 @@ function transcript() {
     ['mcpToolCall',{server:'server',tool:'tool',arguments:{x:1},result:'result'}]
   ]) for (const method of ['item/started','item/completed']) item(method,type,type,data);
   notify('item/agentMessage/delta',{itemId:'a',delta:'par'});
-  item('item/completed','a','agentMessage',{text:'part'});
+  item('item/completed','a','agentMessage',{text:'part', ...(mode.startsWith('phased') && {phase:'commentary'})});
   notify('item/agentMessage/delta',{itemId:'b',delta:'two'});
-  item('item/completed','b','agentMessage',{});
+  item('item/completed','b','agentMessage',mode === 'phased' ? {phase:'final_answer'} : {});
   notify('thread/tokenUsage/updated',{tokenUsage:{last:{inputTokens:11,cachedInputTokens:5,outputTokens:3}}});
   finish('completed');
 }
@@ -62,7 +62,7 @@ require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 
   switch (method) {
     case 'initialize': if (mode !== 'hang') ok({}); break;
     case 'initialized': break;
-    case 'config/read': ok({config:{service_tier:'priority',mcp_servers:{dsh:{command:'mine'},dsh_2:{}}}}); break;
+    case 'config/read': ok({config:{...(mode==='small-limit' && {tool_output_token_limit:1024}),service_tier:'priority',mcp_servers:{dsh:{command:'mine'},dsh_2:{}}}}); break;
     case 'thread/resume':
       if (++resumes === 1 && mode === 'archived') return error('thread old is archived');
       if (mode === 'missing' || mode === 'missing-bridge-fail') return error('no rollout found for thread id old');
@@ -1251,4 +1251,36 @@ test('Review fixes: restarted_with_history omits [Execution Policy Update], clon
   assert.ok(reqB.policyUpdateNotice, 'legacy persisted Codex run with recreated worktree must receive cwd drift notice');
   assert.match(reqB.policyUpdateNotice!, new RegExp(`Working directory updated to: ${reqB.cwd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.`));
   await router.stop();
+});
+
+test('read-only coordinator analysis keeps progress in the transcript and limits native tool history', async t => {
+  const f = await fixture(t, 'phased');
+  const result = await createCodexAdapter().executeTurn({
+    agent: 'codex', command: f.command, cwd: f.cwd, cliModel: 'model', allowWrite: false,
+    prompt: 'Inspect', coordinatorAnalysis: true, timeoutMs: 5000, signal: f.controller.signal,
+    onEvent: e => f.events.push(e),
+  });
+  assert.equal(result.response, 'two');
+  assert.ok(f.events.some(e => e.transcript?.kind === 'message' && e.transcript.text === 'part'));
+  const thread = (await f.frames()).find(m => m.method === 'thread/start').params;
+  assert.equal(thread.config.tool_output_token_limit, 4096);
+  assert.equal(thread.sandbox, 'read-only');
+});
+
+test('analysis limit preserves MCP settings on resume, unphased output and stricter native limits', async t => {
+  const f = await fixture(t, 'phased-no-final');
+  const r = await f.run({ coordinatorAnalysis: true, resumeThreadId: 'old', bridgeServerName: 'dsh',
+    bridgeServerConfig: { command: 'bridge' } });
+  assert.equal(r.response, 'part\n\ntwo');
+  const thread = (await f.frames()).find(m => m.method === 'thread/resume').params;
+  assert.deepEqual(thread.config, { 'mcp_servers.dsh_3.command': 'bridge', tool_output_token_limit: 4096 });
+  for (const [mode, opts] of [
+    ['small-limit', { coordinatorAnalysis: true }],
+    ['phased', { coordinatorAnalysis: true, allowWrite: true }],
+    ['phased', {}],
+  ] as const) {
+    const other = await fixture(t, mode);
+    assert.equal((await other.run(opts)).response, 'part\n\ntwo');
+    assert.equal((await other.frames()).find(m => m.method === 'thread/start').params.config, undefined);
+  }
 });

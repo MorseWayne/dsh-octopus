@@ -309,11 +309,12 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     const steerRes = await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'steered-redirect' });
     assert.equal(staleSteers, 0);
     assert.equal(steerRes.ok, true);
-    assert.equal(steerRes.steered, true);
+    assert.equal(steerRes.steered, undefined, 'cancellation requested, no live acknowledgement');
+    assert.equal(steerRes.queued, 1);
     await steeredDone;
     await new Promise(r => setTimeout(r, 20));
 
-    assert.ok(promptsSeen.some(p => p.includes('steered-redirect')));
+    assert.equal(promptsSeen.filter(p => p.includes('steered-redirect')).length, 1);
   });
 
   test('handoff transfers active worktree ownership to target agent and formats handoff prompt', async (t) => {
@@ -578,7 +579,7 @@ test('native, expired, cold and two handoffs share confirmed facts without neste
     assert.match(text, /requiresStrictReadOnly/);
   };
   for (const [i, text] of ['REJECTED_AGAIN', 'NEXT_STEP'].entries()) {
-    assert.ok((await tools.resumeRunFromUi(warm, text)).ok);
+    assert.ok((await tools.resumeRunFromUi(warm, text, { expectedTurn: 3 + i })).ok);
     await wait(warm, 4 + i);
     const req = calls[i]!;
     assert.equal(req.resumeThreadId, 'expired');

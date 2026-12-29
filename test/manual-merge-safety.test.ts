@@ -746,3 +746,19 @@ test('cold sessions include persisted environment resources via workspaceRegistr
   state.dir = f.repo;
   assert.equal((await targets()).ok, true);
 });
+
+for (const response of ['Please clarify', '']) test('pending question blocks single and batch merge with ' + response.length + ' response chars', async t => {
+  const f = fixture(t);
+  const a = await f.start('asking');
+  const b = await f.start('ready', 'next.txt');
+  f.finish(b.id);
+  f.tools.tracker.finish(a.id, { phase: 'completed', response,
+    pendingQuestion: { source: 'ask_coordinator', question: 'Keep compatibility?', askedAt: Date.now() } });
+  f.tools.stopMaintenanceTimers();
+  for (const members of [[a.member], [b.member, a.member]]) {
+    assert.equal((await f.preflight(members)).ok, false);
+    assert.equal((await f.request({ action: 'targets', members })).ok, false);
+  }
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.base);
+  assert.ok(existsSync(a.wt.path));
+});

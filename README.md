@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/npm/v/dsh-octopus?style=flat-square&color=547DAE&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.11.0"><img src="https://img.shields.io/badge/release-v3.11.0-3B8276?style=flat-square" alt="Release v3.11.0" /></a>
+  <a href="https://github.com/MorseWayne/dsh-octopus/tree/v3.12.0"><img src="https://img.shields.io/badge/release-v3.12.0-3B8276?style=flat-square" alt="Release v3.12.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.4.0--rc.1-6E9B90?style=flat-square" alt="DSH 0.4.0-rc.1" />
   <img src="https://img.shields.io/badge/Node.js-24.22.3%2B%20%7C%2026.13.1%2B-6374A8?style=flat-square" alt="Node.js 24.22.3–24.x or ≥26.13.1" />
   <img src="https://img.shields.io/badge/platform-Linux%20only-8C5A5A?style=flat-square" alt="Linux only" />
@@ -79,6 +79,14 @@ Open **Dispatch Center → Workbench** to inspect the selected agent, tool calls
 
 ---
 
+## Follow tasks in the main chat
+
+- Expand **Agent collaboration** above the composer and select a task. Its turn, access mode, checkout summary, recent commands and report appear on the right when available. Worker-reported test counts are labeled separately.
+- Completed tasks remain available after the coordinator receives the results. When all work settles, the list folds into one line. Select **×** to hide the recap on this page or send your next message to clear it. Running tasks, questions and pending reviews stay accessible.
+- **Move to sidebar** moves the list out of the composer. Select a task to return the list below the conversation and show the selected details alongside it. Narrow windows reuse a temporary tab.
+- **Awaiting coordinator** means the worker asked the main assistant a question. DSH shows its own question card when it needs your input. A quiet-tool notice leaves the task running. Expand the tool group to inspect dispatches and results.
+- Use **Worktrees and deliveries** for review. Resolve pending questions before starting a merge. A handoff leaves unsent messages on the original task for manual removal. Review drafts before reusing them in a different turn.
+
 ## Docs & References
 
 | Guide | Covers |
@@ -87,7 +95,7 @@ Open **Dispatch Center → Workbench** to inspect the selected agent, tool calls
 | [Architecture & Release Checks](docs/ARCHITECTURE.md) | Internal module boundaries, verification checklist, and release gates |
 | [Security Model](SECURITY.md) | Sandbox boundaries, credential isolation, and MCP bridge trust guarantees |
 | [OpenCode ACP Guide (中文)](docs/opencode.zh.md) | OpenCode ACP configuration, credentials, and migration notes |
-| [Changelog](CHANGELOG.md) | Release history and [v3.11.0 highlights](CHANGELOG.md#3110---2026-12-28) |
+| [Changelog](CHANGELOG.md) | Release history and [v3.12.0 highlights](CHANGELOG.md#3120---2026-12-29) |
 
 ---
 
@@ -97,7 +105,7 @@ Open **Dispatch Center → Workbench** to inspect the selected agent, tool calls
 ### Install from source (unreleased tags or local development)
 
 ```bash
-git clone --depth 1 --branch v3.11.0 https://github.com/MorseWayne/dsh-octopus.git
+git clone --depth 1 --branch v3.12.0 https://github.com/MorseWayne/dsh-octopus.git
 cd dsh-octopus && npm ci && npm run build
 dsh plugin --profile web add "link:$PWD"
 ```

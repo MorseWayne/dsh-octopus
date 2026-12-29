@@ -47,6 +47,37 @@ export const UNIFIED_DESIGN_CSS = `
   gap: 16px;
 }
 
+.oct-agent-icon {
+  display: inline-grid; flex: none; place-items: center; vertical-align: middle;
+  width: 1.35em; height: 1.35em; box-sizing: border-box;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.oct-agent-icon:is([data-size=tile],[data-size=notice]) {
+  width: 2em; height: 2em; padding: .14em;
+  border: 1px solid var(--dsw-alias-border-l1, #8884); border-radius: .62em;
+  background: var(--dsw-alias-bg-layer-1, #8881);
+}
+.oct-agent-icon[data-size=notice] { width: 2.35em; height: 2.35em; padding: .22em; }
+.oct-agent-icon > svg {
+  width: 100%; height: 100%; display: block;
+}
+
+.oct-notice {
+  --notice-accent: var(--dsw-alias-state-success-label, var(--dsw-alias-state-success-primary, #2e9b60));
+  display: grid; grid-template-columns: 2.35em minmax(0, 1fr); align-items: start; gap: .8em;
+  padding: .65em 0; color: var(--dsw-alias-label-primary, inherit);
+  font-size: var(--dsh-content-font-size-body, 14px); line-height: 1.55; overflow-wrap: anywhere;
+}
+.oct-notice[data-tone="waiting"] { --notice-accent: var(--dsw-alias-state-warn-label, #c48620); }
+.oct-notice[data-tone="failed"] { --notice-accent: var(--dsw-alias-state-error-primary, #c75042); }
+.oct-notice header { display: flex; align-items: baseline; gap: .15em .7em; flex-wrap: wrap; }
+.oct-notice header span { font-size: .92em; color: var(--notice-accent); }
+.oct-notice :is(time,small) { font-size: .86em; color: var(--dsw-alias-label-secondary, GrayText); }
+.oct-notice time { margin-left: auto; }
+.oct-notice p, .oct-notice details { margin: .28em 0 0; white-space: pre-wrap; }
+.oct-notice summary { cursor: pointer; }
+.oct-notice[data-oct-notice=question] p { border-left: 2px solid var(--notice-accent); padding-left: .75em; }
+
 .oct-ds-section-head {
   display: flex;
   align-items: baseline;

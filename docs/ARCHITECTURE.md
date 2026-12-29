@@ -42,7 +42,7 @@ DSH 0.4.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 ## 本机 CLI Agent 协同（Codex / AGY / OpenCode / Generic ACP）
 
-`local_agent_status`、`local_agent_delegate`、`local_agent_result`、`local_agent_cancel` 与 `local_agent_worktree` 共用本机调度与任务记录，独立于 DSH 原生子助手及 `jobs`。已彻底移除阻塞式 `local_agent_wait`：普通对话派单后自然结束本轮进入 `idle`，允许用户随时插话，后台结果通过完成通知与 `wakeOnResult` 自动唤醒会话；Goal 模式通过 [goal-turn-hold.ts](../src/adapter/dsh/goal-turn-hold.ts) 挂接 DSH `agent/turn-stopping`，仅在存在激活 Goal 且有运行中后台任务时保持轮次边界，不消耗 Goal 轮次，并在后台结算或任何用户/系统消息进入收件箱时立即放行。所有投递、分页与 AGY 反向 MCP 内联预算统一收敛于 [local-agent-delivery.ts](../src/core/local-agent-delivery.ts)（通知内联 16 KiB、AGY 反向 MCP 9,600 B 与分页 8 KiB、非 AGY 总控分页 28 KiB、直连分页 64 KiB）。
+`local_agent_status`、`local_agent_delegate`、`local_agent_result`、`local_agent_cancel` 与 `local_agent_worktree` 共用本机调度与任务记录，独立于 DSH 原生子助手及 `jobs`。已彻底移除阻塞式 `local_agent_wait`：普通对话派单后自然结束本轮进入 `idle`，允许用户随时插话，后台结果通过完成通知与 `wakeOnResult` 自动唤醒会话；Goal 模式通过 [goal-turn-hold.ts](../src/adapter/dsh/goal-turn-hold.ts) 挂接 DSH `agent/turn-stopping`，仅在存在激活 Goal 且有运行中后台任务时保持轮次边界，不消耗 Goal 轮次，并在后台结算或任何用户/系统消息进入收件箱时立即放行。所有投递、分页与 AGY 反向 MCP 内联预算统一收敛于 [local-agent-delivery.ts](../src/core/local-agent-delivery.ts)（普通通知正文内联 16 KiB、AGY 反向 MCP 9,600 B 与分页 8 KiB、非 AGY 总控分页 28 KiB、直连分页 64 KiB）。
 
 - [检测](../src/adapter/dsh/local-agent-discovery.ts)读取已保存的配置。[诊断](../src/core/executor-diagnostics.ts)区分草稿、实际路径、身份和额度。Codex、通用 ACP 使用通用命令路径。内置 [AGY 引擎](../src/adapter/engines/agy/engine.ts)只读取自身的 `agyBin`，按模型组检查额度。
 - [场景路由](../src/ui/ScenarioRoutes.tsx)管理内置代理的自动参与设置。Codex 和 AGY 默认参与。通用 ACP 代理在各自的配置卡中开启自动路由。指定代理或设置场景主备时仍须通过能力与权限校验。
@@ -56,10 +56,13 @@ DSH 0.4.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向
 - [Codex RPC](../src/adapter/dsh/local-agent-codex-rpc.ts) 仅在所属 DSH 会话的有效预设为 `auto` 且外层 Bubblewrap 完整生效时，向 `thread/start`、`thread/resume` 和 `turn/start` 传入 `approvalPolicy: on-request` 与 `approvalsReviewer: auto_review`。线程未确认这两个字段时停止发送提示。其他预设和无外层沙箱时使用 `never`。代审由 Codex 内部执行，Octopus 记录 `item/autoApprovalReview/*` 的状态并按本轮 `reviewId` 去重，拒绝次数进入 `receipt.policyDenials`。
 - [每轮共享工具](../src/adapter/dsh/local-agent-bridge.ts)保留 DSH 执行守卫。Codex、AGY 与支持 MCP 的通用 ACP 代理 统一通过回环 HTTP 或 [stdio 转发](../src/adapter/dsh/local-agent-stdio-bridge.ts)连接本轮工具桥。直接工具和按需网关 `dsh_discover_tools`、`dsh_call_tool` 受[共享策略](../src/core/host-tool-policy.ts)限制，撤销后本轮不能再调用或接收在途结果。
 - [通用 ACP v1 适配器](../src/adapter/agents/generic-acp-adapter.ts)（配置契约与开源 CLI 一键模板见 [generic-acp.ts](../src/core/generic-acp.ts)，管理界面见 [GenericAcpPanel.tsx](../src/ui/features/agents/GenericAcpPanel.tsx)）：基于同一 `AgentConfinement` 与 [src/adapter/acp/](../src/adapter/acp/) 底座，通过 `localAgents.customAcpAgents` 动态注册并热同步任意遵循标准 ACP v1（JSON-RPC over stdio）的本机 CLI（内置 OpenCode / Gemini CLI / Goose / Custom ACP CLI 命令模板，暂不接入 Claude Code），仅透传最小安全基础环境与显式 `envAllowlist`。
-- [本机任务](../src/adapter/dsh/local-agent-tools.ts)（工具注册、交接队列与路由动作已拆入 [src/adapter/dsh/dispatch/](../src/adapter/dsh/dispatch/)）使用[统一执行接口](../src/adapter/dsh/local-agent-executor.ts)。[内置 AGY](../src/adapter/agents/agy-adapter.ts) 通过 `agy acp` 在受限子会话中执行，委托审批收敛为 `auto` / `file-only`（历史 `review` 保守映射为 `file-only`），移除静态命令白名单与父会话审批模式切换触发的后台任务中断。后台派单立即返回 `runId` 和 `turn`，完成后自动推送结构化通知（16 KiB 以内全文内联，超限时附带 `taskReport`、改动文件清单与首尾预览）。用 `local_agent_result`（支持省略 `turn`、批量 `runs`、空参数列表、`view: full | summary | content | tail` 与冷存储只读回查）读结果，用 `local_agent_cancel`（支持批量 `runs`）停止任务，用 `local_agent_delegate({ resume_run_id, delivery? })` 续聊、改向或排队。
+- [本机任务](../src/adapter/dsh/local-agent-tools.ts)（工具注册、交接队列与路由动作已拆入 [src/adapter/dsh/dispatch/](../src/adapter/dsh/dispatch/)）使用[统一执行接口](../src/adapter/dsh/local-agent-executor.ts)。[内置 AGY](../src/adapter/agents/agy-adapter.ts) 通过 `agy acp` 在受限子会话中执行，委托审批收敛为 `auto` / `file-only`（历史 `review` 保守映射为 `file-only`），移除静态命令白名单与父会话审批模式切换触发的后台任务中断。后台派单立即返回 `runId` 和 `turn`。普通会话通知正文内联上限为 16 KiB。总控收到任务报告时只投递结论、缺口提示、改动数量、回执和按轮次读取详情的 `readWith`。只读分析按本轮执行证据识别，正文不超过 16 KiB 时完整投递，超长时保留首尾预览和按轮次查询入口。没有对应执行证据时沿用普通的总控摘要规则。待答问题、异常终止和持久化告警仍按普通通知处理。任务存储和工作台保留完整记录。用 `local_agent_result`（支持省略 `turn`、批量 `runs`、空参数列表、`view: full | summary | content | tail` 与冷存储只读回查）读结果，用 `local_agent_cancel`（支持批量 `runs`）停止任务，用 `local_agent_delegate({ resume_run_id, delivery? })` 续聊、改向或排队。
 - **SSE 推流与历史保存（[local-agent-run-routes.ts](<../src/adapter/dsh/local-agent-run-routes.ts>)、[local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)、[local-agent-run-store.ts](<../src/adapter/dsh/local-agent-run-store.ts>)）**：`GET /api/octopus/runs/stream` 仍推送实时快照。磁盘上的 v3 索引 `<stateDir>/local-agent-runs.json` 只列任务及其详情文件；更新时只写有变化的任务到旁边的 `.runs` 目录，再原子替换索引。互相关联的任务（例如 worktree 交接双方）一起发布。启动可读取并迁移 v1/v2 索引；备份或回退旧版本前应停掉宿主并备份整个状态目录，不要只复制索引，也不要让不同版本共用同一份运行中的历史。
 - **当前工作集**：[任务判定](../src/core/local-agent-runs.ts)区分未决事项、手动归档与冷热存储。`local_agent_result` 空参、状态统计、派单目录和工作台默认只看未归档的未决任务；显式历史查询才枚举冷存储索引。后台结果按 `runId` 和 `turn` 标记待接收。[宿主事件](../src/adapter/dsh/delivery-context.ts)只在所属主会话对终态通知或实际结果页作出未中断响应时确认；查看列表、摘要或 UI 不算确认。工作树验收与交付变更通知独立，已闭环的合并仍按版本去重送达。
 - **重启与查看**：完整回执仍按轮放在 `.turns` 目录。重启时，若有已提交的对应回执就恢复真实结果，否则中断的活跃任务记为 `killed`，不会自动重跑。每个任务保留最近 32 个结束轮次，热缓存目标为 40 条，未决事项可超出此目标。前端仍可折叠已结束的思考/工具步骤，查看隔离区改动和后台完成提醒。
+- **总控审阅与交付**。总控按共享风险组织独立审查，派单时优先提供已知 `focus_files` 与 `context_from_runs`。结果返回后先形成风险矩阵，再仅对冲突、P0/P1 高风险、跨边界主张和证据缺口复核。单轮结果的复核预算为 2 批、6 个文件和 12 个 path:line 范围，超出后保留未验证项。审查范围受当前工作树的可见性限制。总控的 `inspect` 默认返回快照凭据、文件统计和最近纠正提示，`include_diff: true` 可读取扩展结果，小补丁随结果返回。`diff` 与 `file_diff` 用相同快照分页。审查建议不改变用户授权、Git 预检或发布条件。
+- **只读调查**。当已派任务覆盖全部问题时，总控应结束当前轮次，等待通知。总控只读子任务在新建与续跑时收到定向阅读和精简交付指引，显式要求结构化报告的任务沿用原契约。Codex 通过 `thread/start` 与 `thread/resume` 的 `config.tool_output_token_limit` 控制上下文中的单项工具输出，默认 4,096，保留更低的已配置上限。只有明确收到非空 `final_answer` 时才从交付正文中去掉标记为 `commentary` 的进度，工作台仍可查阅过程。其他执行器遵循提示词建议，不强制截断最终回答。
+- **交付更新**。[delivery-context.ts](../src/adapter/dsh/delivery-context.ts) 沿用宿主会话投影确认通知。总控的开放交付组首次发送 `members`，在同一仓库、同名组且成员相同时仅发送 `changedMembers`。成员变动或宿主压缩后重新发送成员列表，每次最多 20 项。只有助手正常响应才确认已发送项。验证、发布未确认和终态仍单独保留，交付消息不构成操作授权。
 - **Git Worktree 隔离环境准备与批注闭环（[local-agent-worktree.ts](<../src/adapter/dsh/local-agent-worktree.ts>) 与 [src/adapter/dsh/worktree/](<../src/adapter/dsh/worktree/>) 无环 DAG、[diff-annotations.ts](<../src/core/diff-annotations.ts>)）**：支持三档写入策略（只读 / 自动隔离分支 / 直接写工作区）；普通执行器创建隔离分支 `octopus/<runId>` 时自动复制 `.worktreeinclude` 中的忽略文件、软链配置的共享忽略目录并可选运行初始化命令（忽略/软链项不进入 Diff 与提交）。右侧栏可查看基线差异、按行批注、发回修改或手动合入当前任务。
 - **统一前端架构（[src/ui/design/](<../src/ui/design/>)、[src/ui/store/](<../src/ui/store/>)、[src/ui/features/](<../src/ui/features/>)）**：已彻底废弃旧双轨 `src/ui/agy/`，全站采用单一 React + TSX + `useSyncExternalStore` 轨道，样式令牌继承宿主 `--dsw-*` 变量、下拉组件统一使用 [OctopusSelect.tsx](<../src/ui/OctopusSelect.tsx>)（零原生 `<select>`），运行会话与 Diff 审阅视图按样式/子组件模块化拆分。
 
@@ -77,6 +80,20 @@ DSH 0.4.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 工作台的本地筛选不依赖 DSH 全文索引。宿主提供 `sessions.searchStream` 时可显式勾选“同时搜索 DSH 主会话”，只合并当前工作台已有且归属可核验的关联任务，不显示来自其他会话的片段。取消、切换查询或服务卸载后丢弃旧结果。设置直达优先保留现有工作台和内联入口，缺少对应入口时允许使用原生设置导航。
 
+### 主会话协作栏
+
+[协作栏](../src/ui/features/runs/CollaborationDock.tsx)复用原有 `conversation.input.dock` 和会话快照。用户展开后可选任务、移至侧栏或打开工作树与交付。右侧通过同名 `local-agents` 自定义分区承接任务，宿主活动源继续供会话岛统计。[短期状态](../src/ui/store/collaboration.ts)随 SessionBinding 隔离。右侧分区可见后底部才移交列表。收起分区或关闭右栏会恢复底部。无法停靠时显式点击可打开同一会话的临时标签，完整转录和 Diff 仍用原有资源标签。
+
+主会话单独保留本轮结果。协作栏和侧栏从当前绑定订阅宿主的 `sessionListMetadata.lastPromptAt`，在未决任务之后列出最近一条用户消息以来完成且仍可访问的普通任务。续跑沿用原始开始时间，因此以完成时间为准。后台回传、自动唤醒和总控确认都不更新这条用户消息的时间。宿主投影不可用时只显示未决任务。关闭摘要仅在当前绑定中记录隐藏到哪个完成时间，不保存任务副本，不改变未读、任务工作集、活动岛或服务端状态。
+
+[状态判定](../src/ui/octopus-labels.ts)区分内部提问、失败和待验收。交接、续跑按本轮保存提问，有前台工具接收时由工具直接返回。普通工作台续跑仅为有效总控的结构化问题补通知，沿用宿主唤醒策略。未答问题不允许把队列当作答复，也不能发起新合入。已有发布事务仍可核实和恢复。详情续跑和插话携带轮次，拒绝后保留草稿。详见[实施方案](plans/2026-12-28-octopus-main-chat-collaboration.zh.md)。
+
+### 任务证据和主会话消息
+
+用户选中任务后，[右侧详情](../src/ui/features/runs/TaskEvidence.tsx)才订阅已有详情通道。任务和原会话共用该通道，最后一个读者退出后清除私有内容。详情按会话、任务、轮次和工作树身份核对。工作树只请求摘要，切换任务或关闭详情会中止请求。读取失败和空树分别提示。命令取自本轮的工具转录，续跑后找不到轮次标记就不展示命令。测试数字标为执行器自报。报告中未验证的路径作为文本显示，完整会话和差异审阅仍使用宿主资源标签。
+
+[消息定义](../src/ui/features/runs/agent-notice.ts)仅在 Chat 认领来源和正文匹配的 Octopus 追加通知，使用消息 ID 保留独立的提问、回报和静默提醒。单条 JSON 文本上限为 64 KiB，未知或异常格式回退到宿主。工具步骤仍由宿主折叠。派单卡只从同会话同轮次的任务读取当前状态。回传行只读，不负责回答问题或确认已读。原生问题卡和计划确认出现时，协作栏通过宿主会话状态让出输入区，关闭后恢复。
+
 ## 工具统计与验证
 
 保留精确事件折叠。可用时，通过 `sessionData.register` 注册带版本的有界统计投影，使用宿主检查点存储。最近 7 天和 30 天的汇总首次读取会核对精确观察和持久化游标。后续复用要求同存储服务实例、同 revision、同会话头和匹配序号。长历史、未决调用、游标未确认和详情分页均可精确读取。服务缺失时保留原有读取路径。
@@ -89,6 +106,12 @@ DSH 0.4.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 全量和集成测试按文件隔离进程。Node 编译缓存默认放在 `node_modules/.cache/octopus-tests/`，也可通过 `NODE_COMPILE_CACHE` 指定目录。缓存仅复用编译产物，每轮都重新执行测试。用 `npm run test:focus -- manual-merge agent-merge` 检查合并和恢复，用 `npm run test:focus -- agent-confinement acp-delegated-policy generic-acp-adapter` 检查统一 OS 沙箱、ACP 委托策略与 通用 ACP 模板。项目测试与构建由开发者或 CI 独立执行。
 
+[主会话测试](../scripts/test-main-chat.mjs)使用本机 Chromium、Playwright Core 和已构建的 `lib/`，在临时 DSH Web profile 中依次运行宿主插槽、插件联动和原生问题卡测试。任务流和写操作回执使用测试数据，浏览器仅访问本次启动的本地服务。设置 `DTR_TEST_CLAUDE_STYLE` 为已安装的主题包目录可复测主题组合，设置 `DTR_TEST_SCREENSHOTS` 为目录路径保留截图。默认测试原生主题。
+
+设置 `DTR_TEST_ARCHIVE` 指向受信任的本地 npm 包时，主会话测试从指定包加载服务端和客户端。在同一宿主、主题和窗口下运行 `node scripts/test-main-chat.mjs --bench`，用 `--baseline` 复测尚无协作栏的基线包。每组含 100 条历史任务，分别叠加 1、3、10 个运行任务，预热 5 次后采样 30 次。列表测从发布模拟快照到目标行更新的帧，选中测从点击到详情标题与选中行就绪的帧，详情还包含 20 ms 模拟响应延时。浏览器侧同时核对列表订阅、详情读者峰值及回收。该测试不计真实模型、网络或 Git 读取耗时。
+
+使用 `node scripts/test-main-chat.mjs --transport` 在隔离存储中预置一条已结束的只读任务。这个场景使用真实宿主列表与详情传输，不替换网络响应。验证跨窗口选择隔离、关闭后的恢复和页面重载。加上 `--poll` 可验证 SharedWorker 不可用时的 HTTP 降级。
+
 升级宿主或准备发布时，使用已安装的目标 DSH 版本、bwrap 和 Chromium 运行以下检查。检查测试摘要中的跳过数。
 
 ```bash
@@ -98,6 +121,7 @@ export DSH_TEST_CLI_PACKAGE="$DSH_INSTALL_DIR/package.json"
 npm run typecheck
 npm run check
 npm run test:ui
+npm run test:chat
 npm pack --ignore-scripts --pack-destination "$DSH_HOME"
 node scripts/test-host-compat.mjs 0.4.0-rc.1 "$DSH_HOME"/dsh-octopus-*.tgz
 ```

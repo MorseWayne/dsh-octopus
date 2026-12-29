@@ -1,3 +1,4 @@
+import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import { useVisibleTime } from './features/runs/visible-time.ts';
 import type { HostSearch } from './session-search.ts';
 import * as React from 'react';
@@ -32,7 +33,7 @@ import {
 } from './worktree-state.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
-import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
+import { executionLabel, taskState } from './octopus-labels.ts';
 import type { OctopusTab } from './octopus-navigation.ts';
 import { workbenchStyles } from './octopus-styles.ts';
 import { formatCompactRelativeTime, groupWorkbenchRuns, workbenchGroupKey, type WorkbenchSessionGroup, type WorkbenchSessions } from './workbench-grouping.ts';
@@ -551,7 +552,7 @@ export function TaskForm({
       {selection && (
         <section aria-live="polite">
           <strong>
-            {[selection.agentLabel, selection.accountId && accountName(selection.agent, selection.accountId), selection.model, selection.effort]
+            <AgentIcon id={selection.agent}/> {[agentName(selection.agent, selection.agentLabel), selection.accountId && accountName(selection.agent, selection.accountId), selection.model, selection.effort]
               .filter(Boolean)
               .join(' · ')}
           </strong>
@@ -808,6 +809,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
               {fullGroup.settledDeletableIds.length > 0 && <button type="button" className="oct-group-clear oct-icon-button oct-icon-danger" aria-label={t('octopusClearSettled')} title={t('octopusClearSettled')} onClick={() => requestDelete({ kind: 'group', group: fullGroup })}><WorkbenchIcon name="trash"/></button>}
             </div>
             {expanded && <div className="oct-group-runs">{group.runs.map(run => {
+              const state = taskState(run, t);
               const agentMergeSummary = historySummary(run.worktree, t);
               const branchBadgeTitle = agentMergeSummary?.badge;
               const showBranchIcon = isLocalAgentRunLive(run.phase)
@@ -815,7 +817,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
                 : isRunPendingMerge(run);
               const tooltip = [
                 run.sessionTitle || run.description,
-                [run.agentLabel, run.model, run.effort].filter(Boolean).join(' · '),
+                [agentName(run.agent, run.agentLabel), run.model, run.effort].filter(Boolean).join(' · '),
                 executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : run.readOnly ? 'read-only' : 'workspace-write'), t),
                 formatRunDuration(run.durationMs ?? ((run.finishedAt ?? now) - run.startedAt)),
                 run.worktree?.branch,
@@ -823,7 +825,9 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
               ].filter(Boolean).join('\n');
               return <div key={run.runId} className="oct-run" data-selected={run.runId === selected}>
                 <button type="button" className="oct-run-main" aria-pressed={run.runId === selected} title={tooltip} onClick={() => openWorkbench('tasks', run.runId)}>
-                  <span className="oct-run-dot" data-state={runDotState(run.phase, run.receipt)} data-unread={unread.unreadIds.has(run.runId)} title={phaseLabel(run.phase, t, run.receipt)} aria-label={phaseLabel(run.phase, t, run.receipt)}/><span className="oct-run-title">{run.sessionTitle || run.description}</span>
+                  <span className="oct-run-dot" data-state={state.tone} data-unread={unread.unreadIds.has(run.runId)} title={state.label} aria-label={state.label}/>
+                  <AgentIcon id={run.agent} label={agentName(run.agent, run.agentLabel) || t('taskUnnamed')}/>
+                  <span className="oct-run-title">{run.sessionTitle || run.description}</span>
                   <span className="oct-run-rest">{showBranchIcon && <span className="oct-branch-icon" data-agent-merge={agentMergeSummary?.status} title={branchBadgeTitle} aria-label={branchBadgeTitle}><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
                 </button>
                 <button type="button" className="oct-run-delete oct-icon-button oct-icon-danger" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={event => { event.stopPropagation(); requestDelete({ kind: 'run', run }); }}><WorkbenchIcon name="trash"/></button>

@@ -266,6 +266,7 @@ export async function executeCodexTurn(
       }),
       cwd: request.cwd,
       allowWrite: request.allowWrite,
+      ...(request.coordinatorAnalysis && { coordinatorAnalysis: true }),
       timeoutMs: request.timeoutMs,
       signal: request.signal,
       ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),

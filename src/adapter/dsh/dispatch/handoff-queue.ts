@@ -205,6 +205,9 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Tool
   if (existing.worktree && isWorktreeClosedForResume(existing.worktree))
     return { ok: false, status: 400, error: 'The worktree is closed.' };
 
+  // A follow-up queued before the question is not an answer.
+  if (existing.pendingQuestion && req.action !== 'enqueue')
+    return { ok: false, status: 409, error: 'pending_question' };
   if (req.action === 'resume-queue') {
     if (isLocalAgentRunLive(existing.phase)) {
       host.tracker.setQueuePaused(runId, false);
@@ -214,6 +217,7 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Tool
     const next = existing.queuedPrompts?.[0];
     if (!next) return { ok: true, runId, queued: 0 };
     const started = await host.resumeRunFromUi(runId, next.prompt, {
+      expectedTurn: existing.turns ?? 1,
       ...(next.images?.length ? { images: next.images } : {}),
       ...(next.model ? { model: next.model } : {}),
       ...(next.effort ? { effort: next.effort } : {}),
@@ -254,6 +258,7 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Tool
     if (callId && !added) return { ok: false, status: 409, error: 'Follow-up queue is full' };
     const itemId = added?.id ?? req.itemId;
     const started = await host.resumeRunFromUi(runId, promptText, {
+      expectedTurn: existing.turns ?? 1,
       ...modelOpt, ...effortOpt, ...(added?.images ? { images: added.images } : imageOpt),
     }, itemId, notify || queued?.notify);
     if (!started.ok) {
@@ -263,8 +268,9 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Tool
     return { ok: true, runId, ...(req.action === 'steer' && { steered: true }), turn: started.turn };
   };
   if (req.action === 'enqueue') {
-    if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) return resume();
+    if (!existing.pendingQuestion && !isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) return resume();
     if (!enqueue()) return { ok: false, status: 409, error: 'Follow-up queue is full' };
+    if (existing.pendingQuestion) host.tracker.setQueuePaused(runId, true);
     const latest = host.tracker.get(runId, false);
     return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
   }
@@ -339,7 +345,7 @@ async function applyQueueAction(host: HandoffQueueHost, runId: string, req: Tool
       if (!req.itemId) host.tracker.removeQueuedPrompt(runId, itemId);
       return { ok: false, status: 409, error: 'Could not stop the active turn' };
     }
-    return { ok: true, runId, steered: true };
+    return { ok: true, runId, queued: host.tracker.get(runId, false)?.queuedPrompts?.length ?? 1 };
   } finally { if (!transferred) for (const release of pins) release(); host.steeringRuns.delete(runId); }
 }
 
@@ -611,6 +617,7 @@ async function commitHandoff(
         ...(execution.threadId ? { threadId: execution.threadId } : {}),
         ...(execution.usage ? { usage: execution.usage } : {}),
         ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
+        ...(execution.pendingQuestion ? { pendingQuestion: execution.pendingQuestion } : {}),
         evidence: execution.evidence,
         response: execution.response,
       };

@@ -17,6 +17,7 @@ import {
   COORDINATOR_IDENTITY_TEXT,
   COORDINATOR_PRESET,
   COORDINATOR_ASYNC_GUIDANCE,
+  COORDINATOR_REVIEW_GUIDANCE,
   WORKTREE_REVIEW_GUIDANCE,
 } from '../src/core/coordinator.ts';
 import { createDefaultLocalAgentsConfig, DEFAULT_LOCAL_EXECUTION } from '../src/core/local-agents.ts';
@@ -344,6 +345,7 @@ test('Invariant 4: coordinator rules appear exactly once across real DSH assembl
   assert.equal(count('Delegate multi-file implementation, parallel work, and broad research to local agents'), 1, 'delegation boundary must appear exactly once');
   assert.equal(count('Use local_agent_worktree to inspect diffs and merge or discard completed worktrees.'), 1, 'worktree integration rule must appear exactly once');
   assert.equal(count('Shell commands and file edits are disabled in plan mode.'), 1, 'plan-mode rule must appear exactly once');
+  assert.equal(count(COORDINATOR_REVIEW_GUIDANCE), 1, 'risk-based review guidance must appear exactly once');
   assert.equal(count(WORKTREE_REVIEW_GUIDANCE), 1, 'worktree review rule must appear exactly once');
   assert.equal(count(COORDINATOR_ASYNC_GUIDANCE), 1, 'async guidance rule must appear exactly once');
   assert.equal(count('[Octopus coordinator · AGY bridge]'), 1, 'AGY bridge addendum must appear exactly once');

@@ -1,6 +1,6 @@
 {
   "name": "dsh-octopus",
-  "version": "3.11.0",
+  "version": "3.12.0",
   "description": "Run an AI coding team from one DSH chat. Split fixes and tests across Codex, Antigravity, and OpenCode in parallel, then review diffs before merging. Linux only.",
   "keywords": [
     "dsh-plugin",
@@ -107,6 +107,7 @@
     "test:focus": "node scripts/run-tests.mjs focus",
     "test:integration": "node scripts/run-tests.mjs integration",
     "test:ui": "node scripts/test-ui-settings.mjs",
+    "test:chat": "node scripts/test-main-chat.mjs --probe && node scripts/test-main-chat.mjs && node scripts/test-main-chat.mjs --question",
     "check": "npm run build && npm test"
   },
   "dependencies": {
@@ -153,6 +154,7 @@
     "@types/react": "~19.3.0",
     "@types/react-dom": "~19.3.0",
     "esbuild": "^0.25.12",
+    "playwright-core": "1.61.1",
     "@deepseek-ai/dsh-agent-loop": "0.4.0-rc.1",
     "@deepseek-ai/dsh-session-data": "0.4.0-rc.1",
     "@deepseek-ai/dsh-session-store": "0.4.0-rc.1",

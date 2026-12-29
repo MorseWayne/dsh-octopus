@@ -1,4 +1,5 @@
-import type { LocalAgentRunPhase } from '../core/local-agent-runs.ts';
+import { isLocalAgentRunLive, pendingPublication, type LocalAgentRunSnapshot, type LocalAgentRunPhase } from '../core/local-agent-runs.ts';
+import { manualMember } from './worktree-state.ts';
 import type { Translate } from './settings-copy.ts';
 
 const zhTokens: Record<string, string> = {
@@ -52,4 +53,28 @@ export function runDotState(phase: LocalAgentRunPhase | undefined, receipt?: unk
   const delivery = (receipt as { delivery?: unknown } | undefined)?.delivery;
   if (delivery === 'missing' || delivery === 'invalid_report') return 'error';
   return delivery === 'report' ? 'warning' : 'done';
+}
+
+// Snapshot projection only. Eligibility for a write is always checked separately.
+export function taskState(run: LocalAgentRunSnapshot, t: Translate) {
+  const state = (label: string, status: 'attention' | 'inactive' | 'waiting' | 'running' | 'failed' | 'canceled' | 'done') => ({
+    label, status, tone: status === 'running' ? 'ongoing' : status === 'failed' ? 'error'
+      : status === 'done' ? 'done' : status === 'inactive' ? 'inactive' : 'warning',
+  } as const);
+  const { worktree, receipt } = run;
+  if (worktree?.handedOffToRunId || worktree?.status === 'handed_off') return state(t('taskTransferred'), 'inactive');
+  if (run.returnedFromRunId) return state(t('taskReturned'), 'attention');
+  if (worktree && pendingPublication(worktree)) return state(t('taskPublishing'), 'attention');
+  if (isLocalAgentRunLive(run.phase)) return state(t(run.cancelRequested ? 'localAgentsStopping'
+    : run.phase === 'selecting' ? 'taskSelecting' : run.phase === 'reviewing' ? 'taskChecking' : 'octopusRunning'), 'running');
+  if (run.phase === 'failed') return state(t('localAgentsPhaseFailed'), 'failed');
+  if (run.phase === 'killed') return state(t('octopusStopped'), 'canceled');
+  if (run.pendingQuestion) return state(t('taskQuestion'), 'waiting');
+  if (run.queuePaused && run.queuedPrompts?.length) return state(t('taskPaused'), 'waiting');
+  if (receipt?.policyDenials) return state(t('taskDenied'), 'waiting');
+  if (receipt?.acceptance === 'incomplete' || receipt?.delivery === 'missing' || receipt?.delivery === 'invalid_report')
+    return state(t('taskIncomplete'), 'waiting');
+  if (!receipt) return state(t('octopusUnknown'), 'inactive');
+  if (run.worktree?.reconcileState !== 'empty' && manualMember(run)) return state(t('taskReview'), 'attention');
+  return state(t('taskAnswered'), 'done');
 }

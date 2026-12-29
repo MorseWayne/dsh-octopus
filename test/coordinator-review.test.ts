@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { inspectRootMerge, rootReviewDiff } from '../src/adapter/dsh/local-agent-worktree.ts';
-import { reviewBatchPage, reviewPage } from '../src/adapter/dsh/root-review-pages.ts';
+import { coordinatorInspection, reviewBatchPage, reviewPage } from '../src/adapter/dsh/root-review-pages.ts';
 import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../src/core/local-agent-delivery.ts';
 import { fixture } from './fixtures/agent-merge.ts';
 
@@ -302,4 +302,32 @@ test('baseline review without a default target accepts partial staging without m
   await assert.rejects(f.review('diff', pin), /snapshot_changed/);
   f.mock.authorized = false;
   await assert.rejects(f.inspect(id), /owning session/);
+});
+
+test('compact inspection keeps file statistics, corrections and pins without repeating the assignment', async t => {
+  const f = setup(t);
+  const { id, wt } = await f.start();
+  f.finish(id);
+  const run = { ...f.tools.tracker.get(id)!, latestDeliveredCorrection: 'keep auth' };
+  const pin = await inspectRootMerge(wt, { includeDiff: false });
+  f.mock.coordinator = true;
+  const actual = await f.review('inspect', { runId: id });
+  assert.equal(actual.snapshot, pin.snapshot);
+  assert.deepEqual(actual.files, pin.files);
+  assert.ok(!('changedPaths' in actual) && !('originalRequest' in actual) && !('inlineDiffs' in actual));
+  const expanded = await f.review('inspect', { runId: id }, { includeDiff: true });
+  assert.equal(expanded.snapshot, pin.snapshot);
+  assert.equal(expanded.originalRequest, run.prompt);
+  assert.ok(Array.isArray(expanded.inlineDiffs));
+  const summary = coordinatorInspection(run, pin, 8192, true);
+  assert.equal(summary.snapshot, pin.snapshot);
+  assert.equal(summary.latestCorrection, 'keep auth');
+  assert.deepEqual(summary.files, pin.files);
+  for (const key of ['changedPaths', 'inlineDiffs', 'report', 'originalRequest']) assert.ok(!(key in summary));
+  const large = Array.from({ length: 200 }, (_, n) => ({ ...pin.files[0]!, path: '中文'.repeat(45) + n }));
+  const page = coordinatorInspection(run, { ...pin, files: large, changedPaths: large.map(f => f.path) }, 8192, true);
+  assert.ok('truncated' in page && page.truncated && page.files!.length < large.length);
+  assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 8192);
+  assert.equal(page.totalFiles, large.length);
+  assert.equal((await f.review('file_diff', summary, { path: pin.files[0]!.path })).snapshot, pin.snapshot);
 });

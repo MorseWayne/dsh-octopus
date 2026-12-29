@@ -18,6 +18,7 @@ export type ManualMergeBlockReason =
   | 'failed'
   | 'incomplete'
   | 'policy_denials'
+  | 'pending_question'
   | 'queued_prompts'
   | 'write_boundary'
   | 'invalid_receipt'
@@ -34,6 +35,7 @@ export function manualMergeBlockReason(run: Run): ManualMergeBlockReason | undef
   if (run.phase === 'killed') return 'killed';
   if (run.phase === 'failed') return 'failed';
   if (run.phase !== 'completed') return 'incomplete';
+  if (run.pendingQuestion) return 'pending_question';
   if (run.queuedPrompts?.length) return 'queued_prompts';
   if (run.receipt?.policyDenials) return 'policy_denials';
   if (run.readOnly !== false || (run.evidence && run.evidence.writeBoundary !== 'worktree')) return 'write_boundary';
@@ -64,6 +66,8 @@ export function manualMergeBlockCopy(
         title: t('wtMergeBlockedPolicyHint', { count: run.receipt?.policyDenials ?? 1 }),
         tone: 'warn',
       };
+    case 'pending_question':
+      return { label: t('taskQuestion'), title: t('wtQuestionHint'), tone: 'warn' };
     case 'queued_prompts':
       return { label: t('wtMergeBlockedQueued'), title: t('wtMergeBlockedQueuedHint'), tone: 'muted' };
     case 'invalid_receipt':
@@ -83,7 +87,7 @@ export function manualMergeBlockCopy(
 
 // Only a preliminary filter. Ownership, repository identity and permissions come from targets.
 export function manualMember(run: Run): ManualMember | undefined {
-  if (!hasPendingWorktree(run) || run.verification || run.returnedFromRunId || run.phase !== 'completed' || run.readOnly !== false || !run.sessionId?.trim() ||
+  if (!hasPendingWorktree(run) || run.pendingQuestion || run.verification || run.returnedFromRunId || run.phase !== 'completed' || run.readOnly !== false || !run.sessionId?.trim() ||
       !run.turns || !Number.isSafeInteger(run.turns) || run.turns < 1 || run.queuedPrompts?.length ||
       run.receipt?.source !== 'worker' || run.receipt.policyDenials || !['answer', 'report'].includes(run.receipt.delivery) ||
       (run.evidence && run.evidence.writeBoundary !== 'worktree')) return;

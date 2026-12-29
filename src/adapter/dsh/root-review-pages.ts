@@ -152,9 +152,8 @@ export function coordinatorInspection(
   run: LocalAgentRunSnapshot,
   pin: Awaited<ReturnType<typeof inspectRootMerge>>,
   budgetBytes = COORDINATOR_WORKTREE_PAGE_BYTES,
+  summaryOnly = false,
 ) {
-  const prompt = run.transcript?.find(item => item.id === 'user-turn-1');
-  const originalRequest = run.prompt ?? (prompt?.kind === 'user' ? prompt.text : run.description);
   const latestCorrection = run.latestDeliveredCorrection;
   const report = run.taskReport;
   const { changedPaths, files, inlineDiffs, ...identity } = pin;
@@ -167,6 +166,28 @@ export function coordinatorInspection(
       ? 'Small diff is already included in inlineDiffs. For larger or per-file views use diff or file_diff (path or paths) with run_id, turn and snapshot. Reinspect after changes.'
       : 'Use diff for the full file manifest, or file_diff with path / paths for patches. Pass run_id, turn and snapshot on every page and continue with nextOffset as offset. Reinspect after changes.',
   };
+  if (summaryOnly) {
+    // files already contains literal paths. Keep the pins and current correction even on overflow.
+    const correction = latestCorrection && preview(latestCorrection, 1000);
+    const summary = {
+      ...header,
+      diffGuide: 'Use diff for all files, file_diff for patches with run_id, turn and snapshot. Reinspect after changes.',
+      repo: run.worktree!.repoRoot,
+      ...(correction && { latestCorrection: correction }),
+      ...(correction !== latestCorrection && { correctionTruncated: true }),
+      ...(report && { outcome: report.outcome, gaps: report.gaps.length }),
+    };
+    const page = (count: number) => ({
+      ...summary, files: files.slice(0, count),
+      ...(count < changedPaths.length && { truncated: true }),
+    });
+    if (size(page(0)) > budgetBytes) throw new Error('review_path_too_long');
+    const fullPage = page(files.length);
+    if (size(fullPage) <= budgetBytes) return fullPage;
+    return page(fit(Math.min(files.length, budgetBytes), n => size(page(n)) <= budgetBytes));
+  }
+  const prompt = run.transcript?.find(item => item.id === 'user-turn-1');
+  const originalRequest = run.prompt ?? (prompt?.kind === 'user' ? prompt.text : run.description);
   // Keep request and report intact whenever they fit comfortably inside the budget.
   const full = { ...header, repo: run.worktree!.repoRoot, originalRequest, latestCorrection, report };
   const compact = size({ ...full, truncated: true, changedPaths: [] }) <= Math.floor(budgetBytes * 0.6) ? full : {

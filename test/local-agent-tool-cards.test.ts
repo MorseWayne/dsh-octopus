@@ -38,6 +38,7 @@ async function cards(locale: 'zh' | 'en' = 'en') {
 
 test('single result uses host disclosure and retains the entire delivered body, paging and sidebar', async () => {
   const h = await cards();
+  h.exports.observeLocalAgentRunsList().getSnapshot().runs = [makeRun({ runId: 'lar-1', turns: 3, description: 'Review billing' })];
   const opened: string[] = [];
   h.exports.registerLocalAgentSidebarOpener((id: string) => opened.push(id));
   const response = 'START' + 'x'.repeat(8000) + 'END';
@@ -45,11 +46,13 @@ test('single result uses host disclosure and retains the entire delivered body, 
     0, { limit: response.length, budgetBytes: 16000 });
   const render = () => h.render('Result', page);
   const closed = render();
-  assert.match(closed, /Completed · lar-1 #3/);
+  assert.match(closed, /Completed · Review billing · Turn 3/);
+  assert.doesNotMatch(closed, /lar-1/);
   assert.doesNotMatch(closed, /START|dtr-tv-card|Inspect in sidebar/);
   h.toggle();
   const open = render();
   assert.match(open, /aria-expanded="true"/);
+  assert.match(open, /lar-1/);
   assert.ok(open.includes(response));
   assert.doesNotMatch(open, /NEXT_PAGE/);
   assert.ok(open.includes('next offset: ' + response.length));
@@ -154,7 +157,12 @@ test('only the current delegate turn exposes worktree controls, settled history 
   snapshot.runs = [makeRun({ turns: 2 })];
   const render = (turn: number) => h.render('Delegate', { runId: 'run-1', status: 'background', turn, readOnly: true });
   assert.doesNotMatch(render(1), /Pending merge|Discard|Worktree/);
+  assert.match(render(1), /Turn 1 ended/);
+  assert.doesNotMatch(render(2), /Discard|data-manual-merge/);
+  h.toggle();
+  assert.doesNotMatch(render(1), /Pending merge|Discard|Open session/);
   assert.match(render(2), /Pending merge.*Discard/);
+  h.toggle();
   snapshot.runs = [makeRun({ turns: 2, worktree: makeWorktree({ status: 'merged', mergedVia: 'external' }) })];
   const merged = render(2);
   assert.match(merged, /Merged externally/);
@@ -191,4 +199,42 @@ test('worktree conflicts, discard preview and mixed stop outcomes remain unambig
   const cancelled = { results: [{ runId: 'one', status: 'requested' }, { runId: 'two', status: 'turn-mismatch' }] };
   assert.match(h.render('Cancel', cancelled), /2 runs.*1 failed.*two.*turn-mismatch/);
   assert.match(presentLocalAgentCancelResult({}, { isError: false, content: content(cancelled) })!.title!, /1\/2/);
+});
+
+test('a shared title cannot attach unrelated worktree actions and old launch receipts stay neutral', async () => {
+  const h = await cards();
+  h.exports.observeLocalAgentRunsList().getSnapshot().runs = [
+    makeRun({ runId: 'unrelated', description: 'Same name', callId: 'someone-else' }),
+  ];
+  const render = () => h.render('Delegate', { status: 'background', description: 'Same name' }, {}, { callId: 'unknown' });
+  assert.match(render(), /data-state="inactive".*Dispatched, status unavailable/);
+  h.toggle();
+  assert.doesNotMatch(render(), /unrelated|Discard|Pending merge/);
+});
+
+test('single result favors a supported conclusion and old results never link to a newer turn', async () => {
+  const h = await cards();
+  h.exports.registerLocalAgentSidebarOpener(() => assert.fail('stale launch'));
+  h.exports.observeLocalAgentRunsList().getSnapshot().runs = [makeRun({ runId: 'old', turns: 3, description: 'New task' })];
+  const render = () => h.render('Result', { status: 'completed', runId: 'old', turn: 2, description: 'Original task',
+    response: 'Long raw reply', taskReport: { runId: 'old', turn: 2, summary: 'Retry confirmed' } });
+  assert.match(render(), /Original task.*Turn 2.*Retry confirmed/);
+  assert.doesNotMatch(render(), /New task|Long raw reply/);
+  h.toggle();
+  assert.match(render(), /Long raw reply/);
+  assert.doesNotMatch(render(), /Inspect in sidebar/);
+});
+
+test('agent marks follow the executor ID across states without relabeling custom agents', async () => {
+  const h = await cards();
+  for (const status of ['background', 'completed', 'failed']) {
+    const card = h.render('Delegate', { agent: 'agy', agentLabel: 'Antigravity (AGY)', status, model: 'codex' });
+    assert.match(card, /class="oct-agent-icon" data-agent="agy"/);
+    assert.match(card, /Delegated Antigravity</);
+    assert.doesNotMatch(card, /Antigravity \(AGY\)/);
+  }
+  const custom = h.render('Delegate', { agent: 'custom-cli', agentLabel: 'Research', model: 'codex' });
+  assert.match(custom, /data-agent="custom-cli"[^>]*><svg/);
+  assert.match(custom, /Delegated Research/);
+  assert.doesNotMatch(custom, /data-agent="codex"/);
 });

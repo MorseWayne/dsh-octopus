@@ -190,10 +190,10 @@ export async function fetchLocalAgentRunDetail(
       { runId },
     );
     if (!res) return { error: 'unavailable' };
-    if (res.status === 404) return { notFound: true };
-    if (!res.ok) return { error: `HTTP ${res.status}` };
+    if (res.status === 404 || res.status === 401 || res.status === 403) return { notFound: true };
+    if (!res.ok) return { error: 'HTTP ' + res.status };
     const body = await res.json() as { run?: unknown };
-    if (body && typeof body.run === 'object' && body.run !== null) {
+    if (body && typeof body.run === 'object' && body.run !== null && (body.run as LocalAgentRunSnapshot).runId === runId) {
       return { run: body.run as LocalAgentRunSnapshot };
     }
     return { notFound: true };
@@ -243,7 +243,9 @@ export async function cancelLocalAgentRun(runId: string, turn: number): Promise<
       body: JSON.stringify({ runId, turn }),
       cache: 'no-store',
     });
-    return Boolean(res?.ok);
+    if (!res?.ok) return false;
+    const result = await res.json() as { ok?: boolean };
+    return result?.ok === true;
   } catch {
     return false;
   }
@@ -907,6 +909,11 @@ class RunDetailChannel {
   refresh = (): void => {
     if (!this.active) return;
     const gen = this.generation;
+    if (this.state.notFound) {
+      this.start();
+      this.emit(this.state);
+      return;
+    }
     const seqAtStart = this.sseSeq;
     this.fetchController?.abort();
     const ctrl = new AbortController();
@@ -978,6 +985,8 @@ class RunDetailChannel {
   private stop(): void {
     this.active = false;
     this.release();
+    // Keep the channel available for reuse, but revalidate access on a new mount.
+    this.state = { loading: true, notFound: false };
     if (!this.evictTimer) {
       this.evictTimer = setTimeout(() => {
         this.evictTimer = undefined;

@@ -254,12 +254,13 @@ AGY 在收到上游地区限制错误时，默认暂停受影响账号 **60 秒*
 ```
 
 - **能力约束提示**：仅在确需执行命令时添加 `requiresShell: true`。如需读取 Git 历史或依赖已安装依赖跑测试，须在约束中明确声明并核对执行环境；仅在自然语言提示里提及 `git log` 或测试不会自动授予相应权限。
+- **控制重复阅读**。总控分配互不重叠的调查范围，已全部覆盖时等待通知，收到结果后先建立风险矩阵。矩阵按主张列出来源任务、P0/P1/P2/P3 严重度、path:line 证据、是否冲突、证据缺口和动作。只有冲突、P0/P1 权限/金额/并发/迁移/外部身份风险、跨任务边界或明确缺证据的主张才进入复核。单轮结果最多复核 2 批、6 个文件和 12 个 path:line 范围，超出后记录未验证项并汇总。指定 `focus_files` 提供文件或行号入口，`context_from_runs` 引用已有结论。只读结论在 16 KiB 内直接随通知投递。仅在缺少证据或结论不明确时，按通知中的 `readWith` 指定任务与轮次读取详情。接到部分完成、校验失败或结论不明确的结果时先核对证据。明确要求的审查仍须执行。
 - **核心工具集**：
   - `local_agent_delegate`：发起新任务（`prompt`、可选 `cwd`、`agent`、`model`、`effort`、`constraints`）或通过 `resume_run_id` 续跑（运行中可配合 `delivery: "steer" | "queue"` 原地插话或排队）。权限逐轮核验，需要 Shell、共享工具或额外 `read_paths` 时须重新申请。
   - `local_agent_status`：查看适配器能力与当前会话并发占用。
   - `local_agent_result`：优先使用后台通知；缺少证据时按 `run_id` 或批量 `runs` 查询，支持 `turn`、`view: full | summary | content | tail` 与冷存储回查。空参数只列本会话当前工作集。`include_history: true` 包含未手动归档的留存历史（含冷存储）；`include_archived: true` 还包括手动归档记录。均限本会话。
   - `local_agent_cancel`：取消单个或批量（`runs`）任务，支持指定 `turn`。
-  - `local_agent_worktree`：查看工作树状态与审阅快照（`run_id`、可选 `turn`、小改动自动内联 Diff、支持批量 `paths`）。`preflight` 只预检所选成员。首次 `discard` 返回待确认的成员和凭据，用户明确确认后再以原样的 `members` 执行。
+  - `local_agent_worktree`：查看工作树状态与审阅快照（`run_id`、可选 `turn`、支持批量 `paths`）。总控 `inspect` 默认返回文件统计与快照。需要扩展信息和小改动补丁时传 `include_diff: true`，完整清单和指定文件补丁用 `diff`、`file_diff` 分页查看。`preflight` 只预检所选成员。首次 `discard` 返回待确认的成员和凭据，用户明确确认后再以原样的 `members` 执行。
 - **纯事件驱动异步协同**：**Octopus 总控** 并行派发独立后台任务并完成可独立推进的工作后立即结束本轮，不阻塞主会话，用户随时可以自然插话。后台任务完成或静默停滞时由宿主自动触发 `wakeOnResult` 唤醒会话；在 **Goal** 模式下，宿主于 `agent/turn-stopping` 边界零轮次消耗地等待后台任务或用户消息。
 
 ---
@@ -284,7 +285,7 @@ AGY 在收到上游地区限制错误时，默认暂停受影响账号 **60 秒*
 2. **npm CLI / Web 插件页**：运行 `dsh plugin --profile web add dsh-octopus`（或在 **插件 → 添加插件** 输入 `dsh-octopus`），可在 [npm](https://www.npmjs.com/package/dsh-octopus) 查看发布版本。
 3. **Git 源码链接安装（贡献者 / 未发布标签）**：
    ```bash
-   git clone --depth 1 --branch v3.11.0 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.12.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

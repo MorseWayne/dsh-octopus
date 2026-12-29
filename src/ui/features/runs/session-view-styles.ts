@@ -439,6 +439,12 @@ export const SESSION_VIEW_STYLES = `
   color: var(--dsw-alias-label-primary-foreground, #ffffff);
   opacity: 0.92;
 }
+.dtr-sv > .dtr-sv-wt-msg {
+  margin: 4px 12px;
+  max-height: 16dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 .dtr-sv-wt-msg {
   font-size: 11.5px;
   line-height: 1.45;

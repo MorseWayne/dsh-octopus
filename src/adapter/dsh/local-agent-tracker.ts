@@ -1012,6 +1012,7 @@ export class LocalAgentRunTracker {
       { prompt, ...(materials && { materials }), ...(context && { context }), ...(constraints && { constraints }) }, queuedItemId);
     // Keep the queue entry until acknowledgement, including across a failed preflight.
     if (queuedItemId) delete rec.snapshot.queuePaused;
+    else if (rec.snapshot.pendingQuestion && rec.snapshot.queuedPrompts?.length) rec.snapshot.queuePaused = true;
     if (recreated) {
       rec.snapshot.worktree = { ...recreated };
       rec.snapshot.cwd = recreated.path;
@@ -1642,8 +1643,8 @@ export class LocalAgentRunTracker {
         return { runId: snapshot.runId, turn, delivery: input.status };
       const queued = snapshot.queuedPrompts?.find(item => item.id.startsWith(queuePrefix));
       if (input?.status === 'accepted' || queued) {
-        const itemId = input?.queuedItemId ?? queued?.id;
-        const steered = input?.id === `steer-${key}` || itemId?.startsWith(queuePrefix + 'steer-');
+        const steered = input?.status === 'accepted' &&
+          (input.id === `steer-${key}` || input.queuedItemId?.startsWith(queuePrefix + 'steer-'));
         return { runId: snapshot.runId, turn, delivery: steered ? 'steered' : 'queued' };
       }
       if (input || transcript.some(item => item.kind === 'status' && item.id.startsWith(`removed-${queuePrefix}`)))

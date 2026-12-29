@@ -52,7 +52,7 @@ export function fixture(t: TestContext) {
   const mock = {
     additionalWritableRoots: [] as string[],
     environments: new Map<string, { resources?: ReadonlyArray<{ kind?: string; path?: string }> }>(),
-    ownerOpen: true, authorized: true, writable: true,
+    ownerOpen: true, authorized: true, writable: true, coordinator: false,
   };
   const sessionData = {
     async open(id: string, options: { mode: string; signal: AbortSignal }) {
@@ -74,7 +74,9 @@ export function fixture(t: TestContext) {
     } : undefined,
     llm: { prepareCall() { calls++; throw new Error('unexpected background review'); } }, logger: { warn(message: string) { warnings.push(message); } },
   };
-  const build = () => new LocalAgentTools(ctx as never, { config: () => cfg, root: () => mock.authorized }, {
+  const build = () => new LocalAgentTools(ctx as never, {
+    config: () => cfg, root: () => mock.authorized, mode: () => mock.coordinator ? 'coordinator' : 'standard',
+  }, {
     stateDir,
   });
   const tools = build();

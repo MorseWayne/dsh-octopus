@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { capForegroundReply, coordinatorResultPage, formatBriefPage } from '../src/adapter/dsh/coordinator-delivery.ts';
+import { capForegroundReply, coordinatorResultPage, formatBriefPage, noticeDetails } from '../src/adapter/dsh/coordinator-delivery.ts';
 import { AGY_RESULT_PAGE_BYTES, COORDINATOR_RESULT_PAGE_BYTES } from '../src/core/local-agent-delivery.ts';
 import { canResumeLocalAgentRun } from '../src/core/local-agent-runs.ts';
 import { fixture } from './fixtures/agent-merge.ts';
@@ -318,4 +318,37 @@ test('capForegroundReply gracefully degrades when taskReport alone exceeds budge
     assert.equal(capped.nextOffset, 0);
     assert.deepEqual(capped.readWith, { tool: 'local_agent_result', run_id: 'lar-huge-report', turn: 2 });
   }
+});
+
+test('coordinator shortens long answers only, preserving direct notices and actionable diagnostics', () => {
+  const response = 'start ' + '🚀'.repeat(1600) + ' conclusion';
+  const result = { runId: 'abc', turn: 5, status: 'completed' as const, response,
+    evidence: { changedFiles: ['a.ts'], changedFilesTruncated: true } };
+  const notice = noticeDetails(result, true);
+  assert.equal(notice.changedFilesTruncated, true);
+  assert.match(notice.preview!, /^start .*chars omitted.*conclusion$/s);
+  assert.ok(notice.preview!.isWellFormed());
+  assert.deepEqual(notice.readWith, { tool: 'local_agent_result', run_id: 'abc', turn: 5 });
+  assert.equal(noticeDetails(result, false).body, response);
+  assert.equal(noticeDetails({ ...result, persistenceWarning: 'storage' }, true).body, response);
+  assert.equal(noticeDetails({ ...result, status: 'failed' }, true).body, response);
+  assert.equal(noticeDetails({ ...result, pendingQuestion: {
+    source: 'ask_coordinator', question: 'choose', askedAt: 1,
+  } }, true).body, response);
+});
+
+test('an attributed read-only analysis carries the middle findings once with a bounded fallback', () => {
+  const answer = '开头'.repeat(300) + ' P1 identity.go:213 ' + '结论'.repeat(300);
+  const result = { runId: 'lar-123456789abc', turn: 2, status: 'completed' as const, response: answer,
+    receipt: { source: 'worker', delivery: 'answer', acceptance: 'not_requested', sideEffects: 'unknown' } as const,
+    evidence: { writeBoundary: 'read-only' as const } };
+  assert.deepEqual(noticeDetails(result, true), { body: answer });
+  for (const evidence of [undefined, { writeBoundary: 'worktree' as const },
+    { ...result.evidence, changedFiles: ['a.ts'] }]) {
+    assert.ok(noticeDetails({ ...result, evidence }, true).readWith);
+  }
+  const oversized = noticeDetails({ ...result, response: '🚀'.repeat(4097) }, true);
+  assert.ok(oversized.preview!.isWellFormed());
+  assert.equal(oversized.body, undefined);
+  assert.deepEqual(oversized.readWith, { tool: 'local_agent_result', run_id: result.runId, turn: 2 });
 });

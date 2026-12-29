@@ -110,10 +110,14 @@ try {
   finally { delete globalThis.window; }
   const slots = new Map(), stops = [], requestedForms = [], optionalServices = [];
   assert.ok(!client.inject.includes('remote.models') && !client.inject.includes('remote:models'));
+  const optional = new Map();
   client.apply({
     on: () => () => {}, effect: fn => stops.push(fn()), locale: { register: () => () => {}, bind: () => key => key },
     // A Host without the optional diagnostic remotes must still mount both editor slots.
-    inject: names => { optionalServices.push(names.join(',')); },
+    inject: (names, activate) => {
+      optionalServices.push(names.join(','));
+      optional.set(names.join(','), activate);
+    },
     configForms: { get: ns => { requestedForms.push(ns); return { getSnapshot: () => ({ status: 'ready', value: {}, revision: 1, writable: true }), subscribe: () => () => {} }; }, whileServed: (ns, fn) => { assert.deepEqual(ns, ['octopus']); return fn(); } },
     slots: { inject: (_, fn) => fn(), register: (options, component) => { const key = options.name + '/' + (options.key ?? options.id);
       slots.set(key, { options, component }); return () => slots.delete(key); } },
@@ -129,13 +133,44 @@ try {
     'sessions',
     'sessions,remote:agentPresets',
     'settingsNavigation',
+    'sidebarRight,sidebarRightTabs',
+    'uiConversation',
     'uiWorkspace,workspaces',
   ]);
   const detail = slots.get('plugins.bundle.config/' + pkg), settings = slots.get('settings.section/octopus');
   assert.equal(detail.options.key, pkg); assert.equal(settings.options.id, 'octopus');
   assert.equal(typeof detail.component, 'function'); assert.equal(detail.component, settings.component);
+  const dock = slots.get('conversation.input.dock/local-agent-worktrees').options;
+  assert.equal(slots.has('conversation.session.panel.section/local-agents'), false);
+  const binding = {};
+  const effect = fn => stops.push(fn());
+  optional.get('sessions')({ effect, sessions: { binding: () => binding } });
+  let notice;
+  optional.get('uiConversation')({ effect, uiConversation: { events: { register(def) {
+    assert.ok(slots.has('conversation.chat.node/' + def.kind));
+    notice = def;
+    return () => { assert.ok(slots.has('conversation.chat.node/' + def.kind)); notice = undefined; };
+  } } } });
+  assert.equal(notice.kind, 'octopus-local-notice');
+  assert.equal(notice.target, 'chat');
+  const panel = slots.get('conversation.session.panel.section/local-agents').options;
+  const state = dock.inject('main').store;
+  assert.ok(state);
+  assert.equal(panel.inject('main').store, state);
+  const opened = [];
+  optional.get('sidebarRight,sidebarRightTabs')({
+    effect,
+    sidebarRight: { mounted: { getSnapshot: () => 'main' }, openContent: (...args) => opened.push(args) },
+    sidebarRightTabs: { register: ({ kind }) => { assert.equal(kind, 'octopus-task-inspector'); return () => {}; } },
+  });
+  assert.ok(slots.has('sidebar.right.pane.tab/octopus-task-inspector'));
+  assert.ok(state.show('task'));
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0][0], 'octopus-task-inspector');
+  assert.equal(opened[0][1].sessionId, 'main');
   for (const stop of stops.reverse()) stop?.();
   assert.equal(slots.size, 0);
+  assert.equal(notice, undefined);
 
   const metrics = await import(pathToFileURL(join(installed, 'scripts', 'agy-readonly-metrics.mjs')).href);
   assert.equal(typeof metrics.readMetrics, 'function');

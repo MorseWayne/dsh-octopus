@@ -1,3 +1,4 @@
+import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import { CodexIsolatedAuth } from './CodexIsolatedAuth.tsx';
 import type { CodexActiveLogin } from '../core/local-agent-accounts.ts';
 import { codexActiveLogin } from './account-client.ts';
@@ -60,7 +61,6 @@ import type { Translate } from './settings-copy.ts';
 import {
   deriveAgentSharedToolsStatus,
   formatAgentSharedToolsBadge,
-  formatSharedToolsAgentLabel,
   listSharedToolsAgentStatuses,
   sameHostCapabilitiesConfig,
   sharedToolsBadgeClass,
@@ -667,7 +667,7 @@ export function LocalAgentsPanel({
         const freshBadge = freshnessPill(summary, t);
         const hasDraftChange = summary.hasDraftEnableChange || summary.commandPath.hasDraftPathChange ||
           entry.fastMode !== savedLocalCfg.agents[id]?.fastMode;
-        const agentLabel = formatSharedToolsAgentLabel(id, status);
+        const agentLabel = agentName(id, status?.label);
         const managed = id === 'codex';
         const codexIsolated = managed && (savedLocalCfg.codexSessionStorage ?? 'isolated') === 'isolated';
         const namedCount = id === 'codex' && status?.accounts?.filter(isNamed).length;
@@ -735,7 +735,7 @@ export function LocalAgentsPanel({
         const headRow = (
           <div className="dtr-local-card-head">
             <div className="dtr-local-card-title">
-              <h4>{agentLabel}</h4>
+              <AgentIcon id={id}/><h4>{agentLabel}</h4>
               <span className={`dtr-pill ${badgeDef.cls}`}>{t(badgeDef.key)}</span>
               {summary.version && <span className="dtr-muted">v{summary.version}</span>}
               {freshBadge && <span className={`dtr-pill ${freshBadge.cls}`}>{freshBadge.label}</span>}
@@ -997,6 +997,7 @@ export function LocalAgentsPanel({
             >
               <span className="dtr-agent-tab-head">
                 <span className="dtr-agent-tab-dot" data-tone={tab.tone} aria-hidden="true" />
+                {tab.kind === 'agent' && <AgentIcon id={tab.id}/>}
                 <span className="dtr-agent-tab-name">{tab.title}</span>
                 {tab.dirty && <span className="dtr-agent-tab-dirty" title={t('localAgentsTabDraftShort')} aria-hidden="true" />}
               </span>

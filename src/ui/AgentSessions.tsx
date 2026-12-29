@@ -1,8 +1,9 @@
+import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import { matchingOwners, type HostSearch } from './session-search.ts';
 import * as React from 'react';
 import { isSessionSafelyDeletable, sessionSummary, type SessionAction, type SessionBatchSkipReason, type SessionBatchResult, type NativePending, type NativeCleanupSummary } from '../core/agent-sessions.ts';
 import type { LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
-import { formatLocalAgentLabel, type LocalAgentsConfig, type NativeCleanup } from '../core/local-agents.ts';
+import type { LocalAgentsConfig, NativeCleanup } from '../core/local-agents.ts';
 import { sessionRequest, type createWorktreeStorageView } from './local-agent-runs-client.ts';
 import { openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
 import { ManualMergeButton } from './ManualMerge.tsx';
@@ -327,7 +328,7 @@ function SessionItem({ row, run, mode, t, busy, checked, toggle, act, show, refr
   const locale = t('language');
   const state = row.live ? 'ongoing' : row.phase === 'completed' ? 'done' : row.phase === 'failed' ? 'error' : 'stopped';
   const phase = phaseLabel(row.phase, t);
-  const detail = [row.agent && formatLocalAgentLabel(row.agent), row.model,
+  const detail = [row.agent && agentName(row.agent), row.model,
     row.turns === 1 ? t('sessionOneTurn') : t('sessionTurns', { count: row.turns }),
     row.durationMs !== undefined && formatSessionDuration(row.durationMs, locale),
     row.totalTokens !== undefined && t('sessionTokens', { count: formatCompactTokens(row.totalTokens) }),
@@ -353,6 +354,7 @@ function SessionItem({ row, run, mode, t, busy, checked, toggle, act, show, refr
         {showMerge && <ManualMergeButton t={t} className="oct-session-merge" run={run} disabled={busy} onChange={refresh}/>}
       </div>
       <div className="oct-sm-detail">
+        <AgentIcon id={row.agent}/>
         <span title={[detail, row.accountId, row.project].filter(Boolean).join(' · ')}>{detail}</span>
         {row.branch && <button className="oct-session-ref" type="button" title={t('sessionViewTrees')}
           disabled={busy} onClick={() => openWorkbench('worktrees', row.runId)}><code>{row.branch}</code></button>}
@@ -509,7 +511,7 @@ export function AgentSessions(props: Props) {
         variant="inline" size="sm" searchable={false} options={[
           { value: '', label: t('sessionAll') },
           ...[...new Set(['codex', 'agy', ...rows.flatMap(row => row.agent ? [row.agent] : [])])]
-            .map(id => ({ value: id, label: formatLocalAgentLabel(id) })),
+            .map(id => ({ value: id, label: agentName(id) })),
         ]}/>
       <div className="oct-filters" role="group" aria-label={t('sessionGroupBy')}>
         {(Object.keys(groups) as GroupBy[]).map(key => <button key={key} type="button" aria-pressed={mode === key}

@@ -572,7 +572,9 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
       },
       path: { type: 'string', description: 'Literal changed path for paginated single-file file_diff.' },
       paths: { type: 'array', items: { type: 'string' }, description: `Up to ${MAX_WORKTREE_FILE_DIFF_BATCH} literal changed paths for batch file_diff.` },
-      include_diff: { type: 'boolean', description: 'For inspect: set false to omit auto-inlined small diffs (default true).' },
+      include_diff: { type: 'boolean', description: coordinator
+        ? 'Inspect defaults to a pinned file summary. Set true for request, report and small patches.'
+        : 'For inspect: set false to omit auto-inlined small diffs (default true).' },
       target_branch: { type: 'string', description: 'For merge: optional target branch name (defaults to the repository preferred/base branch).' },
       commit_message: { type: 'string', description: 'For merge: optional squash commit message.' },
       offset: { type: 'integer', description: 'Use nextOffset for subsequent pages.' },
@@ -1130,7 +1132,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
           }, true);
           if (!queuedRes.ok) throw new PreparationRefused(queuedRes.error);
           return JSON.parse(JSON.stringify({
-            status: delivery === 'steer' ? 'steered' : 'queued',
+            status: queuedRes.steered ? 'steered' : 'queued',
             runId: resumeRunId,
             turn: queuedRes.turn ?? (existing.turns ?? 1),
             ...(queuedRes.queued !== undefined ? { queuedPromptsCount: queuedRes.queued } : {}),

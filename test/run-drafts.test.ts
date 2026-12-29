@@ -65,13 +65,14 @@ test('resume, enqueue and steer keep text until the endpoint confirms success', 
   const request = t.mock.method(globalThis, 'fetch');
   const store = new RunDraftStore();
   for (const action of ['resume', 'enqueue', 'steer'] as const) {
-    store.set('a', action);
+    store.set('a', action, 4);
     const send = () => store.send('a', store.read('a'), action === 'steer' ? 'steer' : 'send', () => action === 'resume'
       ? resumeLocalAgentRun('a', action) : queueLocalAgentAction('a', { action, prompt: action }));
     for (const response of [new Response('invalid'), Response.json({}), Response.json({ ok: false, error: 'busy' }, { status: 409 })]) {
       request.mock.mockImplementationOnce(async () => response);
       assert.equal((await send())?.ok, false);
       assert.equal(store.read('a')?.text, action);
+      assert.equal(store.read('a')?.turn, 4);
     }
     request.mock.mockImplementationOnce(async () => { throw new Error('offline'); });
     assert.equal((await send())?.ok, false);

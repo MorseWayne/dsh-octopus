@@ -296,3 +296,39 @@ test('cross-session capacity includes isolated cleanup and releases slots after 
   driver.checkAdmission(b);
   await driver.dispose();
 });
+
+test('coordinator gets a bounded conclusion and a turn-pinned path to the full report', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const notices: any[] = [];
+  const owner = { id: 'lead', status: 'idle', followup: (m: UserMessage) =>
+    notices.push(JSON.parse((m.content[0] as { text: string }).text)) } as unknown as Agent;
+  const driver = new LocalAgentTurnDriver(tracker, () => true, {}, assert.fail, () => true);
+  const runId = tracker.start({ sessionId: 'lead', category: 'deep', description: 'implementation',
+    background: true, readOnly: false, requireTaskReport: true, evidence: { changedFiles: ['a.ts', 'b.ts'] } });
+  const report = { runId, turn: 1, outcome: 'partial', summary: 'Auth boundary checked',
+    tests: { passed: 2, failed: 1, skipped: 0 }, gaps: ['integration failed', 'retry pending'],
+    changedFiles: ['a.ts'], evidence: Array(12).fill('完整验证详情'.repeat(160)) };
+  const response = 'progress\n```task-report\n' + JSON.stringify(report) + '\n```';
+  await driver.launch(owner, runId, 1, true, async () => ({ status: 'completed', runId, turn: 1, response, durationMs: 1 }));
+  const [notice] = notices;
+  assert.equal(notice.preview, report.summary);
+  assert.equal(notice.firstGap, report.gaps[0]);
+  assert.equal(notice.gapCount, 2);
+  assert.equal(notice.receipt.acceptance, 'incomplete');
+  assert.deepEqual(notice.receipt.reportedTests, report.tests);
+  assert.equal(notice.changedFilesCount, 2);
+  assert.deepEqual(notice.readWith, { tool: 'local_agent_result', run_id: runId, turn: 1, view: 'content' });
+  assert.ok(Buffer.byteLength(JSON.stringify(notice)) < 1000);
+  const saved = tracker.turnResult(runId, 1)!;
+  assert.deepEqual(saved.taskReport, report);
+  let read = '', offset = 0;
+  do {
+    const page = resultPage(saved, offset, { view: notice.readWith.view, budgetBytes: 8192 });
+    read += page.response;
+    if (!page.hasMore) break;
+    assert.ok(page.nextOffset > offset);
+    offset = page.nextOffset;
+  } while (true);
+  assert.equal(read, response);
+  await driver.dispose();
+});

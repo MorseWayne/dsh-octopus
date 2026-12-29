@@ -45,7 +45,7 @@ import { effectiveLocalAgentsConfig, genericAcpConfigFingerprint, inheritHostCon
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
 import { promptString, CATEGORY_METADATA_BOUNDARY } from '../../core/prompt-metadata.ts';
 import { scenarioRule } from '../../core/scenario-routing.ts';
-import { COORDINATOR_ASYNC_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } from '../../core/coordinator.ts';
+import { COORDINATOR_ASYNC_GUIDANCE, COORDINATOR_REVIEW_GUIDANCE, WORKTREE_REVIEW_GUIDANCE } from '../../core/coordinator.ts';
 import { APPROVED_PLAN_BRIEF_NAME } from '../../core/delegation-context.ts';
 import { installGoalTurnHold } from './goal-turn-hold.ts';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
@@ -55,6 +55,10 @@ export const name = 'octopus';
 export const inject = ['agents', 'tools', 'llm'];
 
 const RESULT_GUIDANCE =
+  'A notice body already contains the answer. Use the reported evidence directly and merge overlapping findings. ' +
+  'Follow readWith only for specific missing details, unresolved gaps or ambiguous outcomes. Pin run_id and turn. ' +
+  'For a result set, make a risk matrix before reading more source. Spend at most 2 review batches, 6 files and 12 path:line ranges on spot-checks. ' +
+  'Accept cited normal findings and record unverified gaps when the budget is exhausted. ' +
   'Rely on background notifications. Skip run queries when nothing needs attention. Do not poll. ' +
   'For missing evidence use local_agent_result by run_id or batch runs. Empty arguments list only the working set (active or unresolved runs). ' +
   'Use include_history or include_archived only when explicitly asked to revisit history.';
@@ -413,11 +417,12 @@ export class OctopusRouter {
           const lines: string[] = [];
           if (visibleTools?.has('local_agent_delegate')) {
             lines.push(
-              'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
+              'Use local_agent_delegate for research, code and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
+              COORDINATOR_REVIEW_GUIDANCE,
             );
             lines.push(
               'Agents may receive a redacted session summary. Directory entries, Skills and memory search tools indicate what can be requested. Their contents are not automatically delivered. ' +
-              'Pass user instructions, applicable project rules and confirmed constraints in context, known workspace paths in focus_files, completed upstream findings in context_from_runs and shared specs in briefs.' +
+              'Pass user instructions, project rules and constraints in context. Supply known path:line anchors in focus_files, relevant completed findings in context_from_runs and shared specs in briefs. Ask for concise findings, checks and gaps.' +
               (visibleTools?.has('local_agent_brief')
                 ? ' Manage specs via local_agent_brief. Check the automatic approved-plan.md archive for completeness and split plans over 28 KiB into smaller briefs.'
                 : '') +

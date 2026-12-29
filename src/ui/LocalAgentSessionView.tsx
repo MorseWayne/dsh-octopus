@@ -1,9 +1,10 @@
+import { AgentIcon, agentName as agentDisplayName } from './design/AgentIcon.tsx';
 import { useVisibleTime } from './features/runs/visible-time.ts';
 import { WorktreeHistory } from './WorktreeMergeNotice.tsx';
 import { ManualMergeButton } from './ManualMerge.tsx';
 import { pendingPublication } from '../core/local-agent-runs.ts';
 import { SessionMetrics, useDismissibleDetails } from './features/runs/SessionMetrics.tsx';
-import { executionLabel, phaseLabel, routeMethods, runDotState } from './octopus-labels.ts';
+import { executionLabel, taskState, routeMethods } from './octopus-labels.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import type { DelegatedApprovalPolicy } from '../core/agent-adapter.ts';
 import * as React from 'react';
@@ -15,7 +16,6 @@ import {
   type LocalAgentTranscriptItem,
 } from '../core/local-agent-runs.ts';
 import {
-  formatLocalAgentLabel,
   type LocalAgentId,
   type LocalAgentStatus,
 } from '../core/local-agents.ts';
@@ -54,10 +54,11 @@ export function LocalAgentSessionTabTitle({ t, useTabInfo }: LocalAgentSidebarTa
   const runId = parseLocalAgentRunAddress(tab.contentId);
   const run = useRunSummary(runId);
   const label = run?.sessionTitle || run?.description
-    || (run?.agent ? formatLocalAgentLabel(run.agent) : t('localAgentsPanelSectionTitle'));
+    || agentDisplayName(run?.agent, run?.agentLabel) || t('localAgentsPanelSectionTitle');
   return (
     <span className="dtr-sv-tabtitle">
-      <span className="dtr-sv-dot" data-state={runDotState(run?.phase, run?.receipt)} />
+      <span className="dtr-sv-dot" data-state={run ? taskState(run, t).tone : 'inactive'} />
+      {run && <AgentIcon id={run.agent} label={agentDisplayName(run.agent, run.agentLabel)}/>}
       <span className="dtr-sv-tabtitle-text">{label}</span>
     </span>
   );
@@ -220,7 +221,9 @@ export function LocalAgentSessionInner({
   const { run, loading, notFound, error, refresh, cancel, resume, queueAction, handoff } = useLocalAgentRunDetail(runId);
   const routeDetails = useDismissibleDetails(!!run);
   const [stopping, setStopping] = React.useState(false);
-  const { draft, setDraft, sendDraft, pending, error: draftError } = useRunDraft(runId);
+  const [queueBusy, setQueueBusy] = React.useState(false);
+  const [feedback, setFeedback] = React.useState('');
+  const { draft, setDraft, sendDraft, pending, stale, error: draftError } = useRunDraft(runId, run?.turns ?? 1);
   const [steeringQueued, setSteeringQueued] = React.useState(false);
   const sending = pending === 'send';
   const steering = pending === 'steer' || steeringQueued;
@@ -262,20 +265,20 @@ export function LocalAgentSessionInner({
   const pinnedRef = React.useRef(true);
 
   const live = run ? isLocalAgentRunLive(run.phase) : false;
-  const canSteer = !run?.resumeBlocked;
+  const canSteer = !run?.resumeBlocked && !run?.pendingQuestion && (live || !!run?.canResume);
   const effectiveCanResume = Boolean(run?.canResume);
   const canViewWorktreeDiff = true;
 
   const sendReviewFollowUp = React.useCallback(async (promptText: string): Promise<{ ok: true } | { ok: false; error: string }> => {
     pinnedRef.current = true;
     setResumeError(null);
-    const res = await resume(promptText);
+    const res = await resume(promptText, { expectedTurn: run?.turns ?? 1 });
     if (!res.ok) {
       setResumeError(res.error);
       return { ok: false, error: res.error };
     }
     return { ok: true };
-  }, [resume]);
+  }, [resume, run?.turns]);
 
   const closeReviewViews = React.useCallback(() => {
     setDiffOpen(false);
@@ -323,11 +326,10 @@ export function LocalAgentSessionInner({
   }, [run?.agent, run?.runId, run?.turns, rawAgentStatuses, handoffOpen, initialHandoff, handoffTarget, preferTransfer]);
 
   React.useEffect(() => {
-    if (!live) {
-      setStopping(false);
-      setSteeringQueued(false);
-    }
-  }, [live]);
+    setStopping(false);
+    setSteeringQueued(false);
+    setFeedback('');
+  }, [live, run?.turns]);
 
   const transcriptCount = run?.transcript?.length ?? 0;
   const lastUpdatedAt = run?.updatedAt ?? 0;
@@ -353,19 +355,20 @@ export function LocalAgentSessionInner({
 
   const handleSendFollowUp = async () => {
     const text = draft.trim();
-    if ((!text && !images.length) || sending || steering || readingImages) return;
+    if (stale || (!text && !images.length) || sending || steering || readingImages) return;
     if (!live && !effectiveCanResume) return;
     setResumeError(null);
+    setFeedback('');
     if (!live) pinnedRef.current = true;
     const options = { ...overrideOptions(), ...(images.length ? { images } : {}) };
     const res = await sendDraft('send', () => live
       ? queueAction({ action: 'enqueue', prompt: text, ...options })
-      : resume(text, options));
+      : resume(text, { ...options, expectedTurn: run?.turns ?? 1 }));
     if (res?.ok) clearImages();
   };
 
   const handleSteerNow = async (overridePrompt?: string, itemId?: string, itemModel?: string, itemEffort?: string, itemImages?: LocalAgentImageAttachment[]) => {
-    if (!canSteer) return;
+    if (!canSteer || (stale && overridePrompt === undefined)) return;
     const text = (overridePrompt ?? draft).trim();
     const activeImages = overridePrompt !== undefined ? itemImages ?? [] : images;
     if ((!text && !activeImages.length) || sending || steering || readingImages) return;
@@ -375,13 +378,19 @@ export function LocalAgentSessionInner({
     const opts = overridePrompt !== undefined
       ? { ...(itemModel ? { model: itemModel } : {}), ...(itemEffort ? { effort: itemEffort } : {}) }
       : overrideOptions();
-    const steer = () => queueAction({
-      action: 'steer',
-      prompt: text,
-      ...(activeImages.length && !itemId ? { images: activeImages } : {}),
-      ...(itemId ? { itemId } : {}),
-      ...opts,
-    });
+    setFeedback('');
+    const turn = run?.turns ?? 1;
+    const steer = async () => {
+      const result = await queueAction({
+        action: 'steer', expectedTurn: turn,
+        prompt: text,
+        ...(activeImages.length && !itemId ? { images: activeImages } : {}),
+        ...(itemId ? { itemId } : {}),
+        ...opts,
+      });
+      if (result.ok) setFeedback(t(!result.turn ? 'taskSteerWaiting' : result.turn === turn ? 'taskSteerLive' : 'taskSteerNext'));
+      return result;
+    };
     if (overridePrompt === undefined) {
       const res = await sendDraft('steer', steer);
       if (res?.ok) clearImages();
@@ -459,14 +468,36 @@ export function LocalAgentSessionInner({
     );
   }
 
-  const agentName = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : t('localAgentsPanelSectionTitle'));
+  const state = taskState(run, t);
+  const message = resumeError || draftError;
+  const actionError = message === 'selection_stale' ? t('taskStale')
+    : message === 'pending_question' ? t('taskQuestion')
+    : message === 'run_busy' ? t('taskBusy') : message?.startsWith('Delivery unknown') ? t('taskConflict') : message;
+  const manageQueue = async (action: 'clear' | 'remove' | 'resume-queue', itemId?: string) => {
+    if (queueBusy) return;
+    setQueueBusy(true);
+    setFeedback('');
+    setResumeError(null);
+    const result = await queueAction({ action, ...(itemId && { itemId }) });
+    setQueueBusy(false);
+    if (!result.ok) setResumeError(t('taskQueueError'));
+  };
+  const stop = async () => {
+    setStopping(true);
+    setResumeError(null);
+    if (!await cancel()) {
+      setStopping(false);
+      setResumeError(t('taskStopError'));
+    }
+  };
+  const agentName = agentDisplayName(run.agent, run.agentLabel) || t('localAgentsPanelSectionTitle');
   const zh = t('language') === 'zh';
   const mode = run.routeDecision?.selectionMode ?? run.selectionMode;
   const routeLabel = mode && Object.hasOwn(routeMethods, mode)
     ? t(routeMethods[mode as keyof typeof routeMethods]) : undefined;
   const modelSpec = run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : undefined;
   const account = run.accountId && displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'));
-  const workspace = run.worktree ? 'Worktree'
+  const workspace = run.worktree ? executionLabel('worktree', t)
     : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag');
   const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? run.updatedAt) - run.startedAt);
   const reviewVerdict = run.review?.status === 'reviewed'
@@ -526,7 +557,8 @@ export function LocalAgentSessionInner({
 
       <div className="dtr-sv-header">
         <div className="dtr-sv-top">
-          <span className="dtr-sv-dot" role="img" aria-label={phaseLabel(run.phase, t, run.receipt)} data-state={runDotState(run.phase, run.receipt)} />
+          <span className="dtr-sv-dot" role="img" aria-label={state.label} data-state={state.tone} />
+          <AgentIcon id={run.agent}/>
           <span className="dtr-sv-title" title={run.description}>{run.sessionTitle || run.description}</span>
           <div className="dtr-sv-actions">
             {!live && !run.resumeBlocked && readyHandoffAgents.length > 0 && (
@@ -548,12 +580,7 @@ export function LocalAgentSessionInner({
                 type="button"
                 className="dtr-sv-btn dtr-sv-btn-danger"
                 disabled={stopping}
-                onClick={() => {
-                  setStopping(true);
-                  void cancel().then(ok => {
-                    if (!ok) setStopping(false);
-                  });
-                }}
+                onClick={stop}
               >
                 {stopping ? t('localAgentsStopping') : t('localAgentsStop')}
               </button>
@@ -595,7 +622,7 @@ export function LocalAgentSessionInner({
           <details ref={routeDetails} className="oct-routing-details">
             <summary>{zh ? '选路依据' : 'Route details'}<ChevronSvg open={false}/></summary>
             <div className="oct-routing-tray oct-session-meta">
-              <p>{[phaseLabel(run.phase, t, run.receipt), agentName, modelSpec, workspace].filter(Boolean).join(' · ')}</p>
+              <p>{[state.label, agentName, modelSpec, workspace].filter(Boolean).join(' · ')}</p>
               {(parentSessionTitle || run.sessionId) && <p>{t('octopusParentSession')} · {parentSessionTitle || run.sessionId}</p>}
               {account && <p>{t('octopusAccount')} · {account}</p>}
               {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
@@ -645,7 +672,7 @@ export function LocalAgentSessionInner({
               options={agentStatuses.map(({ id, label, enabled }) => ({
                 disabled: !enabled,
                 value: id,
-                label: formatLocalAgentLabel(id, label),
+                label: agentDisplayName(id, label),
               }))}
             />
 
@@ -827,22 +854,31 @@ export function LocalAgentSessionInner({
       {showScrollBottom && <button type="button" className="dtr-sv-btn dtr-sv-scroll-bottom" aria-label={t('localAgentsScrollBottom')} onClick={() => { const el = scrollRef.current; if (el) el.scrollTop = el.scrollHeight; pinnedRef.current = true; setShowScrollBottom(false); }}>↓</button>}
       </div>
 
-      {showComposer ? (
+      {run.pendingQuestion && effectiveCanResume && <div role="status" className="dtr-sv-wt-msg">
+        <strong>{t('taskQuestion')}</strong> · {run.pendingQuestion.question}
+      </div>}
+      {stale && showComposer && <div role="alert" className="dtr-sv-wt-msg" data-tone="warning">
+        {t('taskStale')} <button className="dtr-sv-btn" type="button" onClick={() => setDraft(draft)}>{t('taskKeepDraft')}</button>
+      </div>}
+      {!stale && actionError && <div role="alert" className="dtr-sv-wt-msg" data-tone="error">{actionError}</div>}
+      {feedback && <div role="status" className="dtr-sv-wt-msg">{feedback}</div>}
+      {(showComposer || queuedPrompts.length > 0) && (
         <div className="dtr-sv-composer-shell"><div className="dtr-sv-composer">
           {queuedPrompts.length > 0 && (
             <div className="dtr-sv-queue-strip">
               <div className="dtr-sv-queue-head">
                 <span>
-                  {run.queuePaused
+                  {run.worktree?.status === 'handed_off' ? t('taskQueueLocked') : run.queuePaused
                     ? t('localAgentsQueuePaused')
                     : t('localAgentsQueueTitle', { count: queuedPrompts.length })}
                 </span>
                 <div className="dtr-sv-wt-actions" style={{ marginLeft: 0 }}>
-                  {run.queuePaused && (
+                  {run.queuePaused && canSteer && (
                     <button
                       type="button"
                       className="dtr-sv-btn dtr-sv-btn-primary"
-                      onClick={() => { void queueAction({ action: 'resume-queue' }); }}
+                      disabled={queueBusy}
+                      onClick={() => { void manageQueue('resume-queue'); }}
                     >
                       {t('localAgentsQueueResume')}
                     </button>
@@ -850,7 +886,8 @@ export function LocalAgentSessionInner({
                   <button
                     type="button"
                     className="dtr-sv-btn"
-                    onClick={() => { void queueAction({ action: 'clear' }); }}
+                    disabled={queueBusy}
+                    onClick={() => { void manageQueue('clear'); }}
                   >
                     {t('localAgentsQueueClear')}
                   </button>
@@ -865,19 +902,20 @@ export function LocalAgentSessionInner({
                       {[item.model, item.effort].filter(Boolean).join(' · ')}
                     </span>
                   )}
-                  <button
+                  {canSteer && <button
                     type="button"
                     className="dtr-sv-btn"
-                    disabled={steering}
+                    disabled={steering || queueBusy}
                     onClick={() => { void handleSteerNow(item.prompt, item.id, item.model, item.effort, item.images); }}
                   >
                     {t('localAgentsQueueSteer')}
-                  </button>
+                  </button>}
                   <button
                     type="button"
                     className="dtr-sv-btn dtr-sv-btn-danger"
-                    aria-label={t('localAgentsDiffDeleteNote')}
-                    onClick={() => { void queueAction({ action: 'remove', itemId: item.id }); }}
+                    aria-label={t('taskRemove')}
+                    disabled={queueBusy}
+                    onClick={() => { void manageQueue('remove', item.id); }}
                   >
                     ×
                   </button>
@@ -886,9 +924,7 @@ export function LocalAgentSessionInner({
             </div>
           )}
 
-          {(resumeError || draftError) && <div role="alert" className="dtr-sv-wt-msg" data-tone="error">{resumeError || draftError}</div>}
-
-          <div className="dtr-sv-composer-row">
+          {showComposer && <div className="dtr-sv-composer-row">
             {(images.length > 0 || imageError) && <div style={{ gridColumn: '1 / -1' }}>{images.length > 0 && <ImageStrip images={images} t={t} onRemove={removeImage} />}{imageError && <div role="alert">{t('localAgentsImageInvalid')}</div>}</div>}
             <textarea
               className="dtr-sv-textarea"
@@ -973,12 +1009,12 @@ export function LocalAgentSessionInner({
 
             {run.telemetry && <SessionMetrics telemetry={run.telemetry} zh={zh} />}
             <div className="dtr-sv-composer-actions">
-              {live && !draft.trim() && images.length === 0 ? <button type="button" className="dtr-sv-btn dtr-sv-btn-danger" disabled={stopping || !run.canCancel} onClick={() => { setStopping(true); void cancel().then(ok => { if (!ok) setStopping(false); }); }}>{t('localAgentsStop')}</button> : live ? (
+              {live && !draft.trim() && images.length === 0 ? <button type="button" className="dtr-sv-btn dtr-sv-btn-danger" disabled={stopping || !run.canCancel} onClick={stop}>{t('localAgentsStop')}</button> : live ? (
                 <div className="dtr-sv-send-actions">
                   <button aria-label={sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')} title={sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}
                     type="button"
                     className="dtr-sv-btn dtr-sv-btn-primary"
-                    disabled={sending || steering || readingImages || (!draft.trim() && !images.length)}
+                    disabled={stale || sending || steering || readingImages || (!draft.trim() && !images.length)}
                     onClick={() => { void handleSendFollowUp(); }}
                   >
                     <span className="dtr-send-label">{sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}</span><SendArrow/>
@@ -988,7 +1024,7 @@ export function LocalAgentSessionInner({
                     className="dtr-sv-btn"
                     aria-label={steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}
                     title={t('localAgentsQueueSteer')}
-                    disabled={!canSteer || sending || steering || readingImages || (!draft.trim() && !images.length)}
+                    disabled={stale || !canSteer || sending || steering || readingImages || (!draft.trim() && !images.length)}
                     onClick={() => { void handleSteerNow(); }}
                   >
                     <span className="dtr-send-label">{steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}</span>
@@ -999,22 +1035,23 @@ export function LocalAgentSessionInner({
                 <button aria-label={sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')} title={sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-primary"
-                  disabled={sending || readingImages || (!draft.trim() && !images.length)}
+                  disabled={stale || sending || readingImages || (!draft.trim() && !images.length)}
                   onClick={() => { void handleSendFollowUp(); }}
                 >
                   <span className="dtr-send-label">{sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}</span><SendArrow/>
                 </button>
               )}
             </div>
-          </div>
+          </div>}
         </div></div>
-      ) : (
+      )}
+      {!showComposer && (
         <div className="dtr-sv-footer">
           {run.telemetry && <SessionMetrics telemetry={run.telemetry} zh={zh} />}
           <span>
             {live
               ? t('localAgentsFooterRunning', { agent: agentName })
-              : run.receipt ? `${phaseLabel(run.phase, t, run.receipt)} · ${formatRunDuration(elapsedMs)}`
+              : run.receipt ? `${state.label} · ${formatRunDuration(elapsedMs)}`
               : run.phase === 'completed'
                 ? t('localAgentsFooterCompleted', { duration: formatRunDuration(elapsedMs) })
                 : run.phase === 'killed'

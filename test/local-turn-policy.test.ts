@@ -1321,8 +1321,11 @@ test('only an explicit not_sent result allows cancellation and a single redirect
   const { runId } = await delegate({ agent: 'codex', run_in_background: true });
   await t.waitFor(() => assert.equal(calls.length, 1));
   const redirect = () => delegate({ resume_run_id: runId, delivery: 'steer', prompt: 'redirect', run_in_background: true }, 'redirect');
-  if (origin === 'tool') await redirect();
-  else assert.ok((await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'redirect' })).ok);
+  if (origin === 'tool') assert.equal((await redirect()).status, 'queued');
+  else {
+    const result = await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'redirect', expectedTurn: 1 });
+    assert.ok(result.ok && result.queued === 1 && !result.steered);
+  }
   await wait(runId, 2);
   if (origin === 'tool') {
     const replay = await redirect();
@@ -1476,4 +1479,56 @@ test('unmountable oversized explicit references fail before a run is registered'
   await assert.rejects(delegate({ agent: 'codex', briefs: ['large.md'] }), /budget|20480/);
   assert.equal(tracker.list().length, 0);
   assert.equal(calls.length, 0);
+});
+
+test('UI replies preserve a paused queue and cannot answer another turn', async t => {
+  const { delegate, tools, tracker, wait, state, calls } = fixture(t, 'coordinator');
+  const notices: unknown[] = [];
+  Object.assign(state.owner, { status: 'idle', followup: (message: unknown) => notices.push(message) });
+  const { runId } = await delegate({ agent: 'codex' });
+  const question = t.mock.method(tools.adapterRegistry.get('codex'), 'executeTurn', async () => ({
+    response: 'please clarify', durationMs: 1, threadId: 'thread',
+    pendingQuestion: { source: 'ask_coordinator', question: 'Keep compatibility?', askedAt: Date.now() },
+  }));
+  assert.ok((await tools.resumeRunFromUi(runId, 'clarify', { expectedTurn: 1 })).ok);
+  await wait(runId, 2);
+  assert.ok(tracker.get(runId)?.pendingQuestion);
+  assert.equal(notices.length, 1);
+  assert.match(JSON.stringify(notices[0]), /Keep compatibility/);
+  question.mock.restore();
+  for (const prompt of ['first', 'second']) {
+    assert.ok((await tools.queueActionFromUi(runId, { action: 'enqueue', prompt })).ok);
+  }
+  assert.equal((await tools.queueActionFromUi(runId, { action: 'resume-queue' })).ok, false);
+  const queued = tracker.get(runId)!.queuedPrompts!;
+  assert.equal((await tools.queueActionFromUi(runId, { action: 'steer', itemId: queued[0]!.id, expectedTurn: 2 })).ok, false);
+  assert.ok((await tools.resumeRunFromUi(runId, 'yes', { expectedTurn: 2 })).ok);
+  await wait(runId, 3);
+  assert.equal(tracker.get(runId)?.queuePaused, true);
+  assert.deepEqual(tracker.get(runId)?.queuedPrompts?.map(i => i.prompt), ['first', 'second']);
+  assert.equal(tracker.get(runId)?.pendingQuestion, undefined);
+  assert.equal(notices.length, 1, 'ordinary UI answers do not wake the owner');
+  const stale = { ok: false, status: 409, error: 'selection_stale' };
+  assert.deepEqual(await tools.resumeRunFromUi(runId, 'late', { expectedTurn: 2 }), stale);
+  assert.deepEqual(await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'late', expectedTurn: 2 }), stale);
+  assert.equal(calls.length, 2);
+});
+
+test('handoff retains the receiving turn question and routes only unanswered background questions', async t => {
+  const { delegate, tools, tracker, wait, state } = fixture(t, 'coordinator');
+  const notices: unknown[] = [];
+  Object.assign(state.owner, { status: 'idle', followup: (message: unknown) => notices.push(message) });
+  const { runId } = await delegate({ agent: 'agy' });
+  const pendingQuestion = { source: 'ask_coordinator', question: 'Keep compatibility?', askedAt: Date.now() } as const;
+  tools.adapterRegistry.get('codex').executeTurn = async () => ({ response: '', durationMs: 1, pendingQuestion });
+  const next = await tools.handoffRunFromUi(runId, { targetAgent: 'codex', expectedTurn: 1, shareWorktree: false });
+  assert.ok(next.ok, JSON.stringify(next));
+  await wait(next.runId, 1);
+  assert.deepEqual(tracker.turnResult(next.runId, 1)?.pendingQuestion, pendingQuestion);
+  assert.deepEqual(tracker.get(next.runId)?.pendingQuestion, pendingQuestion);
+  assert.equal(tracker.get(runId)?.pendingQuestion, undefined);
+  assert.equal(notices.length, 1);
+  assert.match(JSON.stringify(notices[0]), new RegExp(next.runId));
+  await delegate({ resume_run_id: next.runId, prompt: 'yes', run_in_background: false });
+  assert.equal(notices.length, 1, 'foreground caller already received the question');
 });

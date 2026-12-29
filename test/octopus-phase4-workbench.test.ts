@@ -677,7 +677,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       await publish(run, foreignRun, live);
       const rows = activityList.getSnapshot();
       assert.equal(activityList.getSnapshot(), rows);
-      assert.deepEqual(Array.from(rows, row => row.status), ['done', 'running']);
+      assert.deepEqual(Array.from(rows, row => row.status), ['attention', 'running']);
       assert.equal(rows[0].onStop, undefined);
       assert.equal(rows[0].time, run.finishedAt);
       assert.equal(rows[1].time, live.startedAt);
@@ -731,7 +731,7 @@ test('shipped client registers native slots, navigates the global layout and ret
         row.action.onClick();
         assert.equal(activityList.getSnapshot()[0].text, answer.description);
         assert.doesNotMatch(renderBadge(), /unread/);
-        assert.match(renderBadge(), /done/);
+        assert.match(renderBadge(), /Unknown/);
         const current = renderTasks();
         assert.match(current, /aria-pressed="true">Current/);
         assert.match(current, />Review answer</);
@@ -840,11 +840,12 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.match(multi, />Fix menu 10</);
       assert.match(multi, />Discard</);
       const delegate = slots.get('tool.call.toolview/local_agent_delegate')!;
-      const renderDelegate = () => renderToStaticMarkup(React.createElement(delegate, {
-        t, sessionId, phase: 'result', useDisclosure: () => ({ expanded: false, toggle() {} }),
+      const renderDelegate = (expanded = false) => renderToStaticMarkup(React.createElement(delegate, {
+        t, sessionId, phase: 'result', useDisclosure: () => ({ expanded, toggle() {} }),
         block: { content: [{ type: 'text', text: JSON.stringify({ runId: 'first' }) }] },
       }));
-      assert.match(renderDelegate(), />Pending merge</);
+      assert.doesNotMatch(renderDelegate(), /data-manual-merge|Discard/);
+      assert.match(renderDelegate(true), />Pending merge</);
       for (const [via, expected] of [['external', 'Merged externally'], ['agent', 'Merged by assistant'], ['ui', 'Merged']]) {
         await publish({ ...run, worktree: { ...run.worktree, status: 'merged', mergedVia: via } });
         assert.equal(renderDock(), '');
@@ -865,7 +866,8 @@ test('shipped client registers native slots, navigates the global layout and ret
       ['reconcile', { ok: true, reconcile: { state: 'diverged' } }, /Diverged/],
     ] as const) {
       const markup = renderToStaticMarkup(React.createElement(worktreeTool, {
-        t, phase: 'result', block: { content: [{ type: 'text', text: JSON.stringify({ action, runId: 'demo', ...result }) }] },
+        t, phase: 'result', useDisclosure: () => ({ expanded: true, toggle() {} }),
+        block: { content: [{ type: 'text', text: JSON.stringify({ action, runId: 'demo', ...result }) }] },
       }));
       assert.match(markup, expected);
       assert.match(markup, /demo/);

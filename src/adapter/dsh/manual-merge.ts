@@ -48,7 +48,7 @@ function reason(error: unknown) {
   return 'verification_failed';
 }
 
-function select(host: Host, member: ManualMember, mode: 'merge' | 'cleanup' | 'recover') {
+function select(host: Host, member: ManualMember, mode: 'merge' | 'cleanup' | 'recover', newMerge = mode === 'merge') {
   host.signal.throwIfAborted();
   const { runId, sessionId, turn } = member;
   const run = host.tracker.get(runId, false);
@@ -69,6 +69,7 @@ function select(host: Host, member: ManualMember, mode: 'merge' | 'cleanup' | 'r
   }
   if (mode === 'merge' || receipt?.manual) {
     const settled = host.tracker.turnResult(runId, turn);
+    if (newMerge && (run.pendingQuestion || settled?.pendingQuestion)) throw new Error('run_ineligible');
     if (run.phase !== 'completed' || run.readOnly !== false || run.receipt?.source !== 'worker' ||
         !['answer', 'report'].includes(run.receipt.delivery) || run.receipt.policyDenials ||
         (run.evidence && run.evidence.writeBoundary !== 'worktree') ||
@@ -134,7 +135,7 @@ async function bind(host: Host, member: ManualMember, mode: Parameters<typeof se
   const id = checkoutId(wt);
   let expected = wt;
   function check(path?: string) {
-    const live = select(host, member, mode === 'merge' && expected.agentMerge?.manual ? 'recover' : mode);
+    const live = select(host, member, mode === 'merge' && expected.agentMerge?.manual ? 'recover' : mode, mode === 'merge');
     if ((mode !== 'cleanup' && !sameSource()) || !isDeepStrictEqual(live, expected) ||
         digest(common, identity(common)) !== repoId || checkoutId(live) !== id)
       throw new Error('selection_stale');

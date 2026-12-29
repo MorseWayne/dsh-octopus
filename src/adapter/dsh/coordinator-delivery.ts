@@ -1,10 +1,13 @@
 import type { SessionBriefRecord } from '../../core/delegation-context.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
+  COORDINATOR_NOTICE_HEAD_CHARS,
+  COORDINATOR_NOTICE_TAIL_CHARS,
   COORDINATOR_RESULT_PAGE_BYTES,
   DIRECT_RESULT_PAGE_BYTES,
   LIVE_PROGRESS_RECENT_EVENTS,
   LIVE_PROGRESS_SUMMARY_CHARS,
+  NOTICE_INLINE_BYTES,
   NOTICE_PREVIEW_HEAD_CHARS,
   NOTICE_PREVIEW_TAIL_CHARS,
 } from '../../core/local-agent-delivery.ts';
@@ -40,6 +43,7 @@ export const FOREGROUND_METADATA_KEYS = [
 
 const VALID_VIEWS = new Set<LocalResultView>(['full', 'summary', 'content', 'tail']);
 const MAX_COMPACT_CHANGED_FILES = 64;
+const MAX_NOTICE_CHANGED_FILES = 32;
 const MAX_COMPACT_ROUTE_SUMMARY_CHARS = 256;
 
 function jsonBytes(value: unknown): number {
@@ -76,6 +80,51 @@ export function buildHeadTailPreview(
   const tail = text.slice(tailStart);
   const omitted = Math.max(0, tailStart - head.length);
   return `${head}\n… (${omitted} chars omitted) …\n${tail}`;
+}
+
+// This is only the notification projection. The saved turn, UI and paginated result
+// retain the original response, structured evidence and complete reported gaps.
+export function noticeDetails(result: LocalAgentTurnResult, coordinator: boolean) {
+  const { runId, turn, taskReport, evidence } = result;
+  const body = result.response ?? result.error ?? '';
+  const files = evidence?.changedFiles;
+  const readWith = { tool: 'local_agent_result', run_id: runId, turn };
+  if (coordinator && result.status === 'completed' && !result.pendingQuestion && !result.persistenceWarning) {
+    const changes = {
+      ...(files && { changedFilesCount: files.length }),
+      ...(evidence?.changedFilesTruncated && { changedFilesTruncated: true }),
+    };
+    // A validated report is also present in the raw text. Never send it twice.
+    if (taskReport) {
+      const { summary, gaps, outcome } = taskReport;
+      return {
+        ...changes, outcome, preview: truncateRunText(summary, 360),
+        ...(gaps.length && { gapCount: gaps.length, firstGap: truncateRunText(gaps[0]!, 240) }),
+        readWith: { ...readWith, view: 'content' },
+      };
+    }
+    // Read-only analyses are the deliverable. Splitting them in the middle loses
+    // findings and prompts an immediate full read. Never infer read-only from an empty diff.
+    if (evidence?.writeBoundary === 'read-only' && result.receipt?.delivery === 'answer' &&
+        !files?.length && !evidence.changedFilesTruncated && Buffer.byteLength(body, 'utf8') <= NOTICE_INLINE_BYTES) {
+      return { body };
+    }
+    const preview = buildHeadTailPreview(body, COORDINATOR_NOTICE_HEAD_CHARS, COORDINATOR_NOTICE_TAIL_CHARS);
+    if (preview !== body || files?.length || evidence?.changedFilesTruncated) {
+      return { ...changes, preview, totalChars: body.length, readWith };
+    }
+    return { body };
+  }
+  const totalBytes = Buffer.byteLength(body, 'utf8');
+  const changedFiles = files?.slice(0, MAX_NOTICE_CHANGED_FILES);
+  return {
+    ...(taskReport && { taskReport }),
+    ...(changedFiles && { changedFiles }),
+    ...(files && changedFiles && files.length > changedFiles.length && { changedFilesCount: files.length }),
+    ...(totalBytes <= NOTICE_INLINE_BYTES ? { body } : {
+      totalChars: body.length, totalBytes, preview: buildHeadTailPreview(body), readWith,
+    }),
+  };
 }
 
 /** Bounded, privacy-safe live progress snapshot for an in-flight local agent turn. */

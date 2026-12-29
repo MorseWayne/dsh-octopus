@@ -255,11 +255,12 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 
 - **Capability constraints:** Add `requiresShell: true` only when command execution is needed. When Git history or installed dependencies are required (e.g., to run tests), explicitly declare those constraints and verify the executor's environment—mentioning `git log` or tests in prose does not grant capabilities.
 - **Tool suite:**
+  - For coordinator tasks, supply `focus_files` and relevant `context_from_runs` to focus investigation. Assign distinct scopes and yield when workers cover the request. After results arrive, build a risk matrix with source run, P0/P1/P2/P3 severity, cited path:line evidence, conflict, evidence gap and action. Recheck only conflicts, P0/P1 access-control/money/concurrency/migration/external-identity risks, cross-boundary claims or explicit evidence gaps. Use at most 2 review batches, 6 files and 12 path:line ranges per result set. Group independent reviews by risk and honor explicit review requests. Read-only answers up to 16 KiB arrive in full. Follow `readWith` for the exact result turn when a preview leaves gaps.
   - `local_agent_delegate`: Dispatch a new task (`prompt`, optional `cwd`, `agent`, `model`, `effort`, `constraints`) or continue an existing binding via `resume_run_id` (plus optional `delivery: "steer" | "queue"` when active). Permissions are re-evaluated every turn—request shell access, shared tools, and extra `read_paths` again as needed.
   - `local_agent_status`: Inspect adapter capabilities and active session concurrency.
   - `local_agent_result`: Prefer background notifications. For missing evidence, read by `run_id` or batch `runs` (optional `turn`, `view: full | summary | content | tail`, and cold-storage lookup). Empty arguments list only the current working set. `include_history: true` includes retained history except manual archives, even in cold storage. `include_archived: true` also includes manual archives. All reads are scoped to this session.
   - `local_agent_cancel`: Stop single (`run_id`) or batch (`runs`) tasks, with optional `turn`.
-  - `local_agent_worktree`: Inspect worktree state and review snapshots (`run_id`, optional `turn`, auto-inlined small diffs, batch `paths`).
+  - `local_agent_worktree`: Inspect worktree state and review snapshots (`run_id`, optional `turn`, batch `paths`). Coordinator `inspect` returns a pinned file summary by default. Set `include_diff: true` for the extended result and small inline patches. Use `diff` and `file_diff` to page through the manifest and patches.
 - **Async Coordinator execution:** **Octopus Coordinator** is purely event-driven: it dispatches independent background tasks in parallel, completes any standalone work, and yields immediately without blocking the session. Users can interject at any time; completion and stall notices wake the session automatically (`wakeOnResult`). In **Goal** mode, the host waits cleanly at the `agent/turn-stopping` boundary while background runs finish without consuming extra Goal rounds.
 
 ---
@@ -284,7 +285,7 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 2. **npm CLI / Web UI:** Run `dsh plugin --profile web add dsh-octopus` (or enter `dsh-octopus` in **Plugins → Add plugin**). Check available versions on [npm](https://www.npmjs.com/package/dsh-octopus).
 3. **Git Source (`link:$PWD`):** Useful for unreleased tags or local development:
    ```bash
-   git clone --depth 1 --branch v3.11.0 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.12.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build

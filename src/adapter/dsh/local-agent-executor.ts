@@ -53,6 +53,8 @@ export interface LocalAgentExecutionRequest {
   ownerSessionId?: string;
   onAgyPhase?: (phase: AgyTimingPhase) => void;
   requireTaskReport?: boolean;
+  /** Host-selected, per-turn read-only analysis under the coordinator preset. */
+  coordinatorAnalysis?: true;
   agent: LocalAgentId;
   parentAgent?: Agent;
   inWorktree?: boolean;

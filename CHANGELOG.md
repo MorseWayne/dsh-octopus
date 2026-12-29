@@ -4,6 +4,23 @@ All notable changes to **dsh-octopus** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [3.12.0] - 2026-12-29
+
+### Upgrade guidance
+
+**Octopus 3.12.0 requires DSH 0.4.0-rc.1.** Use Node.js ^24.22.3 or >=26.13.1 on Linux or WSL2.
+
+### Changed
+
+- Added the main-chat collaboration dock, linked task inspector, completed-task recap and consistent Codex, Antigravity and OpenCode icons.
+- Kept full task history in the workbench while making completion notices, delivery updates and worktree inspection summaries compact for the coordinator.
+- Added risk-matrix guidance and a bounded post-result review budget. Normal cited findings can be accepted directly, while conflicts, high-risk claims and evidence gaps receive targeted spot checks.
+- Added read-only analysis handoff guidance, final-answer filtering for Codex commentary, and bounded native tool output for coordinator analysis.
+- Stabilized runtime memory snapshots with session-start freezing so Mnemon updates do not invalidate Codex cloud-compaction prefixes.
+- Added regression coverage for main-chat transport, Claude Style rendering, delivery deltas, risk-based review guidance, analysis handoff and Codex analysis output limits.
+
 ## [3.11.0] - 2026-12-28
 
 ### Upgrade guidance

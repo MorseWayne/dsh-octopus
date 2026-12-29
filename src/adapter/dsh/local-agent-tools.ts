@@ -6,6 +6,7 @@ import { handleDelivery } from './dispatch/delivery.ts';
 import { verificationBase } from './manual-merge.ts';
 import { captureRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
 import { resolveRoutingConfig } from '../../core/routing-policy.ts';
+import { ANALYSIS_HANDOFF } from '../../core/handoff.ts';
 import { coordinatorPlanning, type sessionMode } from './coordinator-preset.ts';
 import { sessionAccess } from './session-access.ts';
 import { agyReadOnlyGuidance, availableOperations, requiredOperations, turnInputRequirements, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
@@ -256,7 +257,7 @@ export class LocalAgentTools {
     this.runner = dependencies?.runner ?? (request => this.adapterRegistry.get(request.agent).executeTurn(request));
     this.coverage = dependencies?.coverage ?? hostToolCoverage(ctx);
     this.driver = new LocalAgentTurnDriver(this.tracker, owner => this.access.root(owner),
-      dependencies?.policy ?? {}, text => this.ctx.logger.warn(text));
+      dependencies?.policy ?? {}, text => this.ctx.logger.warn(text), owner => this.access.mode?.(owner) === 'coordinator');
     this.maintenance = new LocalAgentWorktreeMaintenance({
       ctx: this.ctx,
       tracker: this.tracker,
@@ -598,6 +599,9 @@ export class LocalAgentTools {
     if (requireTaskReport) {
       // The user prompt is delivered on native resume too (system instructions may be session-scoped).
       request = { ...request, requireTaskReport, prompt: request.prompt + '\n\n' + taskReportPrompt(runId, request.turnIndex ?? 1) };
+    }
+    if (request.coordinatorAnalysis) {
+      request = { ...request, prompt: ANALYSIS_HANDOFF + '\n\n' + request.prompt };
     }
     if (worktree && request.agent === 'agy') await verifyManagedWorktree(worktree);
     const turn = request.turnIndex ?? 1;
@@ -955,6 +959,7 @@ export class LocalAgentTools {
         return;
       }
       void this.resumeRunFromUi(runId, steer.prompt, {
+        expectedTurn: turn,
         ...(steer.images?.length ? { images: steer.images } : {}),
         ...(steer.model ? { model: steer.model } : {}),
         ...(steer.effort ? { effort: steer.effort } : {}),
@@ -1006,6 +1011,7 @@ export class LocalAgentTools {
     const next = latest.queuedPrompts[0];
     if (!next) return;
     void this.resumeRunFromUi(runId, next.prompt, {
+      expectedTurn: turn,
       ...(next.images?.length ? { images: next.images } : {}),
       ...(next.model ? { model: next.model } : {}),
       ...(next.effort ? { effort: next.effort } : {}),
@@ -1181,6 +1187,7 @@ export class LocalAgentTools {
       command: chosenStatus.command ?? '',
       cliModel,
       ...(cliEffort ? { cliEffort } : {}),
+      ...(!effectiveAllowWrite && !options.requireTaskReport && this.coordinator(owner) && { coordinatorAnalysis: true }),
       prompt: wrappedPrompt,
       ...(options?.images?.length ? { images: options.images } : {}),
       ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
@@ -1254,15 +1261,13 @@ export class LocalAgentTools {
       const run = this.tracker.get(runId, false);
       if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
       if (run.sessionArchived) return { ok: false as const, status: 409, error: 'Restore this session before continuing.' };
+      if (options.expectedTurn !== undefined && options.expectedTurn !== run.turns)
+        return { ok: false as const, status: 409, error: 'selection_stale' };
       if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Run is currently active' };
       let recreated: LocalAgentWorktreeInfo | undefined;
       let opened: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>> | undefined;
       try {
-        if (options.expectedTurn !== undefined && options.expectedTurn !== run.turns)
-          return { ok: false as const, status: 409, error: 'selection_stale' };
         if (run.worktree && this.tracker.hasWorktreeReader(runId, run.worktree.path))
-          return { ok: false as const, status: 409, error: 'run_busy' };
-        if (options.expectedTurn && run.queuedPrompts?.length && !queuedItemId)
           return { ok: false as const, status: 409, error: 'run_busy' };
         const blocker = this.tracker.deliveryBlocker(runId) ?? resumeBlocker(run);
         if (blocker) return { ok: false as const, status: 400, error: blocker };
@@ -1272,7 +1277,13 @@ export class LocalAgentTools {
         const signal = foreground ? AbortSignal.any([foreground, operation.signal]) : operation.signal;
         const checkQueue = () => {
           signal.throwIfAborted();
-          if (queuedItemId && !this.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === queuedItemId))
+          const currentRun = this.tracker.get(runId, false);
+          if (!currentRun || currentRun.turns !== run.turns) throw new PreparationRefused('selection_stale');
+          if (queuedItemId && currentRun.pendingQuestion) throw new PreparationRefused('pending_question');
+          // Direct recovery can continue alongside a paused queue without draining it.
+          if (!launch.callId && !queuedItemId && !currentRun.pendingQuestion && !currentRun.queuePaused && currentRun.queuedPrompts?.length)
+            throw new PreparationRefused('run_busy');
+          if (queuedItemId && !currentRun.queuedPrompts?.some(item => item.id === queuedItemId))
             throw new PreparationRefused('Queued prompt is no longer available.');
         };
         checkQueue();
@@ -1384,7 +1395,7 @@ export class LocalAgentTools {
     const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
     const started = await this.startResumedTurn(runId, owner, prompt, options, {
       ...(queuedItemId ? { queuedItemId } : {}),
-      ...((notify ?? (existing.notifyCoordinator && (existing.deliveryGroup || options?.expectedTurn))) ? { notify: true } : {}),
+      ...((notify ?? (existing.notifyCoordinator && existing.deliveryGroup)) ? { notify: true } : {}),
     });
     return started.ok ? { ok: true, runId, turn: started.turn } : started;
   }
@@ -1995,6 +2006,7 @@ export class LocalAgentTools {
           ...this.agyTerminalOptions(finalAgent, caller, localCfg, useWorktree),
           cliModel: finalCliModel,
           ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
+          ...(source === 'coordinator' && !effectiveAllowWrite && !args.requireTaskReport && { coordinatorAnalysis: true }),
           prompt: fullPrompt,
           ...(executionImages.length ? { images: executionImages } : {}),
           ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
@@ -2224,7 +2236,9 @@ export class LocalAgentTools {
       signal?: AbortSignal;
     } = {},
   ) {
-    const review = () => this.maintenance.reviewWorktrees(owner, action, members, page);
+    const review = () => this.maintenance.reviewWorktrees(owner, action, members,
+      action === 'inspect' && !page.includeDiff && this.coordinator(owner)
+        ? { ...page, includeDiff: false, compactInspection: true } : page);
     if (members.length === 1 && ['inspect', 'diff', 'file_diff'].includes(action) &&
         this.tracker.get(members[0]!.runId, false)?.sessionId === owner.id)
       return this.withWorktreeWrite(members[0]!.runId, review);

@@ -394,8 +394,11 @@ function display(value: unknown): string {
   return safeSlice(typeof value === 'string' ? value : JSON.stringify(value), 12000);
 }
 
+// Limit individual tool outputs in the native context, never the saved final answer.
+const ANALYSIS_TOOL_OUTPUT_TOKENS = 4096;
+
 function createTranscript(emit: (item: LocalAgentTranscriptItem) => void) {
-  const messages = new Map<string, string>();
+  const messages = new Map<string, { text: string; phase: string | undefined }>();
   const items = new Map<string, LocalAgentTranscriptItem>();
   const pendingEmit = new Map<string, LocalAgentTranscriptItem>();
   const lastEmitById = new Map<string, number>();
@@ -459,13 +462,13 @@ function createTranscript(emit: (item: LocalAgentTranscriptItem) => void) {
     let next: LocalAgentTranscriptItem;
     if (type === 'agentMessage' || type === 'reasoning') {
       const kind = type === 'agentMessage' ? 'message' : 'thinking';
-      const previous = kind === 'message' ? messages.get(id) ?? '' : old?.kind === 'thinking' ? old.text : '';
+      const previous = kind === 'message' ? messages.get(id)?.text ?? '' : old?.kind === 'thinking' ? old.text : '';
       const parts = [item.summary, item.content].flatMap(value => Array.isArray(value) ? value.filter(v => typeof v === 'string') : []);
       const text = string(item.text) || parts.join('\n') || previous + delta;
       if (kind === 'message') {
         messageLength += text.length - previous.length;
         if (messageLength > 8 * 1024 * 1024) throw new Error('Codex response too large');
-        messages.set(id, text);
+        messages.set(id, { text, phase: typeof item.phase === 'string' ? item.phase : messages.get(id)?.phase });
       }
       next = { ...base, kind, text: safeSlice(text, kind === 'message' ? 16384 : 24000), streaming: !done,
         ...(done && old && { durationMs: tokenCount(item.durationMs) ?? Math.max(0, now - base.startedAt) }) };
@@ -517,7 +520,14 @@ function createTranscript(emit: (item: LocalAgentTranscriptItem) => void) {
     items.set(id, next);
     scheduleEmit(id, next, done || !isDelta || firstOutputDelta);
   }
-  return { update, flush, response: () => [...messages.values()].filter(Boolean).join('\n\n') };
+  function response(analysis: boolean) {
+    // Only suppress explicitly labeled progress when a final answer exists.
+    // Older peers send unphased messages. The streamed transcript retains every item.
+    const parts = [...messages.values()];
+    const hasFinal = analysis && parts.some(m => m.phase === 'final_answer' && m.text.trim());
+    return parts.filter(m => m.text && (!hasFinal || m.phase !== 'commentary')).map(m => m.text).join('\n\n');
+  }
+  return { update, flush, response };
 }
 
 function requiredId(value: unknown, kind: string): string {
@@ -707,6 +717,11 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       while (Object.hasOwn(inherited, bridge)) bridge = `${baseBridge}_${suffix++}`;
       config = Object.fromEntries(Object.entries(req.bridgeServerConfig).map(([k, v]) => [`mcp_servers.${bridge}.${k}`, v]));
     }
+    const analysis = req.coordinatorAnalysis === true && !req.allowWrite;
+    const configuredLimit = configObj.tool_output_token_limit;
+    if (analysis && (configuredLimit == null || (typeof configuredLimit === 'number' && configuredLimit > ANALYSIS_TOOL_OUTPUT_TOKENS))) {
+      config = { ...config, tool_output_token_limit: ANALYSIS_TOOL_OUTPUT_TOKENS };
+    }
     const rewriteBridgeLabel = (text: string | undefined): string | undefined =>
       text && bridge && bridge !== baseBridge
         ? text.replaceAll(`DSH capabilities on ${baseBridge}:`, `DSH capabilities on ${bridge}:`)
@@ -837,7 +852,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
         await Promise.race([naming, new Promise<void>(resolve => { timer = setTimeout(resolve, 500); })]);
       } finally { clearTimeout(timer); }
     }
-    const response = transcript.response();
+    const response = transcript.response(analysis);
     if (!response && policyDenials) throw new CodexAutoReviewError(policyDenials);
     if (!response) throw new Error('Codex completed without a text response');
     return { response, threadId, fastApplied, continuationMode, durationMs: Date.now() - startedAt, ...(usage ? { usage } : {}),

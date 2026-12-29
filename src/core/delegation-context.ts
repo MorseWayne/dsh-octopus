@@ -595,7 +595,7 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
     chunks.push(
       '\n\n### Inspected Worktree (READ-ONLY)',
       `\n- Target run: \`${inspected.runId}\` on branch \`${inspected.branch}\`${inspected.baseBranch ? ` (base \`${inspected.baseBranch}\`)` : ''}`,
-      '\n- Your current working directory is this isolated worktree, mounted strictly read-only for inspection. Inspect the modified files and surrounding code directly; do not attempt writes.',
+      '\n- Your current working directory is this isolated worktree, mounted strictly read-only for inspection. Start with the diff and relevant callers. Verify findings directly, expanding only as needed. Do not attempt writes.',
     );
     const details = [
       ...(inspected.description ? [`- Target task: ${redactDelegatedText(inspected.description).replace(/\s+/g, ' ').trim()}`] : []),
@@ -605,7 +605,7 @@ export function buildDelegatedContextBlock(input: BuildDelegatedContextInput): B
   }
   if (inlineContext) chunks.push(`\n\n### Confirmed Context & Constraints\n${inlineContext}`);
   if (focusFiles.length) {
-    chunks.push(`\n\n### Focus Files\n${focusFiles.map(file => `- \`${file}\``).join('\n')}`);
+    chunks.push(`\n\n### Focus Files\nStart here. Follow dependencies as needed.\n${focusFiles.map(file => `- \`${file}\``).join('\n')}`);
   }
   if (briefs.length) chunks.push('\n\n### Referenced Session Briefs');
   for (const [i, brief] of briefs.entries()) {
