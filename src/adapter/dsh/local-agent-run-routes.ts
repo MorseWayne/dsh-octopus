@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { NativeCleanupSummary } from '../../core/agent-sessions.ts';
 import { z } from 'zod';
 import { DELIVERY_PATH, type DeliveryRequest, type DeliveryResponse } from '../../core/delivery.ts';
-import { ANALYTICS_RANGES, LOCAL_AGENT_ANALYTICS_PATH, type AnalyticsDashboardSnapshot, type AnalyticsQuery } from '../../core/analytics.ts';
+import { ANALYTICS_RANGES, LOCAL_AGENT_ANALYTICS_PATH, MAX_CUSTOM_DAYS, analyticsDateSpan,
+  type AnalyticsDashboardSnapshot, type AnalyticsQuery } from '../../core/analytics.ts';
 import { accountReply, accountRoute, sameOrigin } from './account-route.ts';
 import { sessionsRoute, type ManageSessions } from './agent-sessions.ts';
 import { focuses, workloads } from '../../core/reviewed-routing.ts';
@@ -941,11 +942,16 @@ function localAgentDiscardRoute(actions: LocalAgentRouteActions) {
 
 const MAX_SELECTED_WORKTREE_CLEANUP_IDS = 500;
 
-const analyticsQuery = z.strictObject({
-  range: z.enum(ANALYTICS_RANGES).default('7d'),
+const analyticsFilters = {
+  model: z.string().trim().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
   agent: z.string().trim().min(1).max(128).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
   project: z.string().trim().min(1).max(4096).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
-});
+};
+const analyticsQuery = z.union([
+  z.strictObject({ ...analyticsFilters, range: z.enum(ANALYTICS_RANGES).default('7d') }),
+  z.strictObject({ ...analyticsFilters, range: z.literal('custom'), from: z.iso.date(), to: z.iso.date() })
+    .refine(({ from, to }) => from <= to && analyticsDateSpan(from, to) <= MAX_CUSTOM_DAYS),
+]);
 
 export function localAgentAnalyticsRoute(handle: NonNullable<LocalAgentRouteActions['analytics']>) {
   const path = '/' + LOCAL_AGENT_ANALYTICS_PATH;
@@ -964,9 +970,9 @@ export function localAgentAnalyticsRoute(handle: NonNullable<LocalAgentRouteActi
       const parsed = analyticsQuery.safeParse(params);
       if (request.signal.aborted || url.searchParams.size !== Object.keys(params).length || !parsed.success)
         return accountReply({ error: 'invalid_request' }, 400);
-      const { range, agent, project } = parsed.data;
+      const { agent, model, project, ...period } = parsed.data;
       try {
-        return accountReply(await handle({ range, ...(agent && { agent }), ...(project && { project }) }));
+        return accountReply(await handle({ ...period, ...(agent && { agent }), ...(model && { model }), ...(project && { project }) }));
       } catch {
         return accountReply({ error: 'analytics_unavailable' }, 500);
       }

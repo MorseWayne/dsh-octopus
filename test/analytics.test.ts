@@ -102,6 +102,62 @@ test('rolling day and local calendar windows include zeros and compare the prece
   }
 });
 
+test('today and inclusive custom dates follow host midnight with filtered comparisons and daily models', () => {
+  const model = 'gpt-6.2-sol';
+  const sample = (id: string, at: number) => ({ ...record(id, at), model, project: '/p' });
+  const rows = [
+    sample('before', day(-4) - 1), sample('previous', day(-4)),
+    { ...sample('excluded', day(-3)), model: 'other' },
+    sample('a', day(-2)), sample('b', day(0) - 1), sample('c', day(0)),
+    { ...sample('d', day(-2)), model: 'other' },
+    { ...sample('e', day(-2)), project: '/q' },
+    { ...sample('f', day(-2)), agent: 'agy' },
+  ];
+  const today = dashboard({ range: 'today' }, rows);
+  assert.equal(today.start, day(0));
+  assert.equal(today.overview.runs, 1);
+  const result = dashboard({ range: 'custom', from: '2026-03-08', to: '2026-03-09', model, project: '/p', agent: 'codex' }, rows);
+  assert.equal(result.start, day(-2));
+  assert.equal(result.end, day(0));
+  assert.equal(result.delta?.runs, 1);
+  assert.deepEqual(result.series.map(p => p.runs), [1, 1]);
+  assert.deepEqual(result.daily.map(p => p.date), ['2026-03-09', '2026-03-08']);
+  assert.deepEqual(result.filters.models.map(p => p.key), [model, 'other']);
+  assert.deepEqual(result.models.map(p => p.key), [model]);
+  const single = dashboard({ range: 'custom', from: '2026-03-08', to: '2026-03-08' }, rows);
+  assert.equal(single.series.length, 1);
+  assert.equal(single.overview.runs, 4);
+  assert.equal(single.daily[0].models.length, 2);
+  const history = dashboard({ range: 'custom', from: '2025-03-01', to: '2026-03-10' }, rows);
+  assert.equal(history.bucket, 'week');
+  assert.equal(history.daily.length, 6);
+});
+
+test('cost uses exclusive input/cache/output/reasoning buckets and exposes partial pricing coverage', () => {
+  const tokens = { input: 1000000, cachedRead: 1000000, cachedWrite: 1000000, output: 800000,
+    reasoning: 200000, total: 4000000, reported: true };
+  const a = { ...record('a'), model: 'gpt-6.3-astra', tokens };
+  const b = { ...record('b'), model: 'gemini-4-neon', tokens };
+  const records = [a, b, { ...a, runId: 'unknown', model: 'other' }, { ...record('missing'), model: a.model },
+    { ...a, runId: 'legacy', tokens: { ...record('legacy').tokens, reported: true, total: 42 } }];
+  const result = dashboard({ range: 'today' }, records);
+  for (const summary of [result.overview, result.daily[0], result.series[0]]) {
+    assert.equal(summary.runs, 5);
+    assert.equal(summary.pricedRuns, 2);
+    assert.equal(summary.tokenReportedRuns, 4);
+    assert.equal(summary.tokens.total, 12000042);
+    assert.equal(summary.estimatedCostUsd, 79.55);
+  }
+  for (const models of [result.models, result.daily[0].models]) {
+    assert.equal(models.find(row => row.key === a.model)?.estimatedCostUsd, 58.4);
+    assert.equal(models.find(row => row.key === b.model)?.estimatedCostUsd, 21.15);
+    assert.equal(models.find(row => row.key === 'other')?.estimatedCostUsd, null);
+  }
+  assert.equal(dashboard({ range: 'today', model: 'other' }, records).overview.estimatedCostUsd, null);
+  const zero = { ...a, tokens: { ...record('zero').tokens, reported: true } };
+  assert.equal(dashboard({ range: 'today' }, [zero]).overview.estimatedCostUsd, 0);
+});
+
 test('all history switches after 120 calendar days, empty data has no fabricated ratios', () => {
   const empty = dashboard({ range: 'all' });
   assert.equal(empty.delta, null);
@@ -145,7 +201,7 @@ test('AGY uses its own usage windows and preserves historical ownership', () => 
   for (const range of ANALYTICS_RANGES) {
     const result = buildAnalyticsSnapshot({ query: { range }, now, records: [], accountUsage });
     const usage = result.agyUsage!;
-    assert.equal(usage.totals.requests, range === '1d' ? 2 : range === '7d' ? 7 : 20);
+    assert.equal(usage.totals.requests, range === 'today' || range === '1d' ? 2 : range === '7d' ? 7 : 20);
     assert.equal(usage.accounts[0].cacheHitRate, 0.4);
     assert.equal(usage.accounts[0].historical, true);
     assert.equal(result.overview.tokens.total, 0);
@@ -248,7 +304,12 @@ test('analytics GET validates origin, range and filters, returns no-store and hi
   assert.equal(json.agent, 'codex');
   assert.equal(json.project, 'unknown');
   assert.equal((await (await get('', { 'sec-fetch-site': 'same-origin' })).json()).range, '7d');
-  for (const params of ['?range=2d', '?range=all&range=1d', '?agent=%20', '?project=x%00', '?extra=x']) {
+  const custom = await get('?range=custom&from=2026-03-10&to=2026-03-10&model=unknown');
+  assert.equal(custom.status, 200);
+  assert.equal((await custom.json()).daily[0].runs, 1);
+  for (const params of ['?model=%20', '?model=a&model=b', '?model=x%00', '?range=custom&from=2026-03-10',
+    '?range=7d&to=2026-03-10', '?range=custom&from=2026-02-29&to=2026-03-10',
+    '?range=custom&from=2026-03-10&to=2026-03-09', '?range=custom&from=1900-01-01&to=9999-12-31', '?range=2d', '?range=all&range=1d', '?agent=%20', '?project=x%00', '?extra=x']) {
     const invalid = await get(params);
     assert.equal(invalid.status, 400);
     assert.equal(invalid.headers.get('cache-control'), 'no-store');

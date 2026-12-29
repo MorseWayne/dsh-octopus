@@ -2,7 +2,7 @@
 // Only synthetic account data and mocked transports are used.
 import {
   buildAnalyticsSnapshot,
-  type AnalyticsRange,
+  type AnalyticsQuery,
   type AnalyticsRunRecord,
   type AnalyticsWorkspaceHealth,
 } from '../src/core/analytics.ts';
@@ -1192,7 +1192,7 @@ function analyticsService() {
   const now = new Date('2026-12-21T18:30:00+08:00').getTime();
   const HOUR = 3_600_000;
   const DAY = 24 * HOUR;
-  const requests: Array<{ range: string; agent?: string; project?: string }> = [];
+  const requests: AnalyticsQuery[] = [];
 
   const records: AnalyticsRunRecord[] = [];
   const projects = [
@@ -1202,8 +1202,8 @@ function analyticsService() {
   ];
   const agents = [
     { agent: 'codex', agentLabel: 'Codex', model: 'gpt-5.4' },
-    { agent: 'codex', agentLabel: 'Codex', model: 'gpt-5.3-codex' },
-    { agent: 'agy', agentLabel: 'AGY', model: 'gemini-3-pro' },
+    { agent: 'codex', agentLabel: 'Codex', model: 'gpt-6.3-astra' },
+    { agent: 'agy', agentLabel: 'AGY', model: 'gemini-4-neon' },
     { agent: 'agy', agentLabel: 'AGY', model: 'claude-sonnet-4-6' },
     { agent: 'opencode', agentLabel: 'OpenCode', model: 'kimi-k2.5' },
   ];
@@ -1395,12 +1395,10 @@ function analyticsService() {
   return {
     requests,
     handle(url: URL) {
-      const range = (url.searchParams.get('range') || '7d') as AnalyticsRange;
-      const agent = url.searchParams.get('agent') || undefined;
-      const project = url.searchParams.get('project') || undefined;
-      requests.push({ range, ...(agent ? { agent } : {}), ...(project ? { project } : {}) });
+      const query = Object.fromEntries(url.searchParams) as AnalyticsQuery;
+      requests.push(query);
       const snapshot = buildAnalyticsSnapshot({
-        query: { range, ...(agent ? { agent } : {}), ...(project ? { project } : {}) },
+        query,
         records,
         now,
         accountUsage,
@@ -1429,7 +1427,55 @@ async function analyticsFlow(fixture: Fixture, scenario: string, mock: ReturnTyp
   check(renderedText(root).includes('429 × 3'), 'AGY rate-limit highlight visible');
 
   if (scenario === 'analytics-preview') {
-    // 1. Switch range 7d -> 30d -> 7d
+    const usage = get('[data-analytics-usage]', root);
+    check(renderedText(usage).includes('$'), 'Estimated API cost shown');
+    get<HTMLButtonElement>('[data-usage-mode="day"]', usage).click();
+    await until(() => !!usage.querySelector('[data-usage-date]'), 'Daily totals');
+    get<HTMLButtonElement>('[data-usage-date] button', usage).click();
+    await until(() => !!usage.querySelector('[data-usage-model="gpt-6.3-astra"]'), 'Daily models expanded');
+    get<HTMLButtonElement>('[data-usage-model="gpt-6.3-astra"] button', usage).click();
+    await until(() => mock.requests.at(-1)?.model === 'gpt-6.3-astra' && !root.hasAttribute('data-refreshing'), 'Model selected');
+    get<HTMLButtonElement>('[data-usage-mode="model"]', usage).click();
+    await until(() => usage.querySelectorAll('[data-usage-model]').length === 1, 'Filtered model totals');
+    get<HTMLButtonElement>('[data-filter-chip="model"]', root).click();
+    await until(() => usage.querySelectorAll('[data-usage-model]').length === 5, 'Model filter cleared');
+
+    get<HTMLButtonElement>('[data-range="custom"]', root).click();
+    await until(() => !!root.querySelector('.oct-an-dates'), 'Calendar inputs');
+    const dates = () => root.querySelectorAll<HTMLInputElement>('.oct-an-dates input[type=date]');
+    const setDate = (index: number, date: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(dates()[index], date);
+      dates()[index]!.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const apply = get<HTMLButtonElement>('.oct-an-dates button', root);
+    const last = dates()[1]!.value;
+    setDate(0, '2027-01-01');
+    await until(() => apply.disabled, 'Reversed dates rejected');
+    setDate(0, last);
+    await until(() => !apply.disabled, 'Same-day range accepted');
+    apply.click();
+    await until(() => {
+      const query = mock.requests.at(-1);
+      return query?.range === 'custom' && query.from === last && query.to === last && !root.hasAttribute('data-refreshing');
+    }, 'One calendar date requested');
+    equal(root.querySelectorAll('.oct-an-chart-hit').length, 1, 'Single day trend');
+    get<HTMLButtonElement>('[data-trend-metric="cost"]', root).click();
+    await until(() => get('[data-trend-metric="cost"]', root).getAttribute('aria-selected') === 'true', 'Cost trend active');
+
+    get<HTMLButtonElement>('[data-range="single"]', root).click();
+    await until(() => dates().length === 1, 'Single day has one date picker');
+    setDate(0, '2026-12-19');
+    await until(() => dates()[0]?.value === '2026-12-19', 'Earlier date selected');
+    get<HTMLButtonElement>('.oct-an-dates button', root).click();
+    await until(() => {
+      const query = mock.requests.at(-1);
+      return query?.range === 'custom' && query.from === '2026-12-19' && query.to === query.from &&
+        !root.hasAttribute('data-refreshing');
+    }, 'Selected day applied to dashboard');
+    equal(root.querySelectorAll('.oct-an-chart-hit').length, 1, 'Selected day has one bucket');
+    equal(get('[data-range="single"]', root).getAttribute('aria-selected'), 'true', 'Single day remains selected');
+
+    // 1. Switch date presets
     get<HTMLButtonElement>('[data-range="30d"]', root).click();
     await until(() => mock.requests.some(r => r.range === '30d') && !root.hasAttribute('data-refreshing'), '30d snapshot loaded');
     get<HTMLButtonElement>('[data-range="7d"]', root).click();
@@ -1466,6 +1512,20 @@ async function analyticsFlow(fixture: Fixture, scenario: string, mock: ReturnTyp
 
   if (scenario === 'analytics-dark-preview') {
     check(document.body.hasAttribute('data-ds-dark-theme'), 'Dark theme active');
+    get<HTMLButtonElement>('[data-usage-mode="day"]', root).click();
+    get<HTMLButtonElement>('[data-trend-metric="cost"]', root).click();
+    get<HTMLButtonElement>('[data-range="single"]', root).click();
+    await until(() => !!root.querySelector('[data-usage-date]') && !!root.querySelector('.oct-an-dates'), 'Date controls open');
+    get<HTMLButtonElement>('[data-usage-date] button', root).click();
+    await until(() => !!root.querySelector('[data-usage-model]'), 'Daily breakdown in dark mode');
+    const day = get('[data-usage-date]', root);
+    const counts = day.querySelectorAll<HTMLElement>('td > span[title]');
+    equal(counts.length, 5, 'All token columns expose exact counts');
+    const values = Array.from(counts, cell => Number(cell.title.replaceAll(',', '')));
+    equal(values[0]! + values[2]!, values[4], 'Cache and reasoning are included exactly once');
+    check(counts[0]!.textContent!.endsWith('K') && counts[2]!.textContent!.endsWith('K'), 'Input/output use compact units');
+    check(renderedText(get('.oct-an-usage tfoot', root)).includes('M'), 'Total uses compact units');
+    check(!!root.querySelector('.oct-an-chart-svg path'), 'Cost bars rendered');
   }
 
   if (scenario === 'analytics-mobile-preview') {

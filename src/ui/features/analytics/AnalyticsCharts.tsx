@@ -1,6 +1,8 @@
 import * as React from 'react';
-import type { AnalyticsSeriesPoint } from '../../../core/analytics.ts';
+import { tokenSplit, type AnalyticsSeriesPoint } from '../../../core/analytics.ts';
 import {
+  type analyticsClock,
+  formatCostUsd,
   formatBucketLabel,
   formatCompactNumber,
   formatDurationCompact,
@@ -211,7 +213,7 @@ export function StackedBar({
   );
 }
 
-export type TrendMetric = 'runs' | 'tokens' | 'duration';
+export type TrendMetric = 'runs' | 'tokens' | 'cost' | 'duration';
 
 export interface ActivityTrendLabels {
   completed: string;
@@ -220,7 +222,10 @@ export interface ActivityTrendLabels {
   failed: string;
   inputTokens: string;
   cacheRead: string;
-  outputOther: string;
+  cacheWrite: string;
+  output: string;
+  unknown: string;
+  cost: string;
   wallClock: string;
   parallelSaved: string;
   hoverHint: string;
@@ -234,6 +239,7 @@ export interface ActivityTrendLabels {
 }
 
 export interface ActivityTrendChartProps {
+  clock: ReturnType<typeof analyticsClock>;
   series: readonly AnalyticsSeriesPoint[];
   bucket: 'hour' | 'day' | 'week';
   metric: TrendMetric;
@@ -257,14 +263,18 @@ function layersForPoint(point: AnalyticsSeriesPoint, metric: TrendMetric, labels
       { key: 'failed', label: labels.failed, color: 'var(--oct-an-c-danger)', value: point.failed },
     ];
   }
+  if (metric === 'cost') {
+    return [{ key: 'cost', label: labels.cost, color: 'var(--oct-an-c-primary)', value: point.estimatedCostUsd ?? 0 }];
+  }
   if (metric === 'tokens') {
-    const outputOther = point.tokens.output + point.tokens.cachedWrite + point.tokens.reasoning;
-    const sum = point.tokens.input + point.tokens.cachedRead + outputOther;
-    const inputValue = sum === 0 && point.tokens.total > 0 ? point.tokens.total : point.tokens.input;
+    const { input, cachedRead, cachedWrite } = point.tokens;
+    const { output, unclassified } = tokenSplit(point.tokens);
     return [
-      { key: 'input', label: labels.inputTokens, color: 'var(--oct-an-c-primary)', value: inputValue },
-      { key: 'cachedRead', label: labels.cacheRead, color: 'var(--oct-an-c-cache)', value: point.tokens.cachedRead },
-      { key: 'output', label: labels.outputOther, color: 'var(--oct-an-c-output)', value: outputOther },
+      { key: 'input', label: labels.inputTokens, color: 'var(--oct-an-c-primary)', value: input },
+      { key: 'cachedRead', label: labels.cacheRead, color: 'var(--oct-an-c-cache)', value: cachedRead },
+      { key: 'cachedWrite', label: labels.cacheWrite, color: 'var(--oct-an-c-warn)', value: cachedWrite },
+      { key: 'output', label: labels.output, color: 'var(--oct-an-c-output)', value: output },
+      { key: 'unknown', label: labels.unknown, color: 'var(--oct-an-c-muted)', value: unclassified },
     ];
   }
   const saved = Math.max(0, Math.min(point.totalDurationMs, point.parallelSavedMs));
@@ -337,6 +347,7 @@ function roundedTopRectPath(x: number, y: number, w: number, h: number, r: numbe
 }
 
 export function ActivityTrendChart({
+  clock,
   series,
   bucket,
   metric,
@@ -384,38 +395,20 @@ export function ActivityTrendChart({
     return { rows, yMax: niceMax(maxVal, metric) };
   }, [series, metric, labels]);
 
-  const legendItems = React.useMemo(() => {
-    if (metric === 'runs') {
-      return [
-        { key: 'completed', label: labels.completed, color: 'var(--oct-an-c-success)' },
-        { key: 'live', label: labels.live, color: 'var(--oct-an-c-primary)' },
-        { key: 'killed', label: labels.killed, color: 'var(--oct-an-c-warn)' },
-        { key: 'failed', label: labels.failed, color: 'var(--oct-an-c-danger)' },
-      ];
-    }
-    if (metric === 'tokens') {
-      return [
-        { key: 'input', label: labels.inputTokens, color: 'var(--oct-an-c-primary)' },
-        { key: 'cachedRead', label: labels.cacheRead, color: 'var(--oct-an-c-cache)' },
-        { key: 'output', label: labels.outputOther, color: 'var(--oct-an-c-output)' },
-      ];
-    }
-    return [
-      { key: 'wall', label: labels.wallClock, color: 'var(--oct-an-c-primary)' },
-      { key: 'saved', label: labels.parallelSaved, color: 'var(--oct-an-c-cache)' },
-    ];
-  }, [metric, labels]);
+  const legendItems = computed.rows[0]?.layers.filter((_, index) =>
+    metric !== 'tokens' || computed.rows.some(row => row.layers[index]!.value > 0)) ?? [];
 
   const formatYAxis = (val: number): string => {
     if (val <= 0) return '0';
     if (metric === 'tokens') return formatTokenCount(val);
+    if (metric === 'cost') return formatCostUsd(val);
     if (metric === 'duration') return formatDurationCompact(val, locale);
     return formatCompactNumber(val);
   };
 
   const count = computed.rows.length;
   const slotW = count > 0 ? plotW / count : plotW;
-  const barW = Math.max(4, Math.min(34, slotW * (count > 24 ? 0.68 : 0.56)));
+  const barW = Math.max(0.5, Math.min(34, slotW * (count > 24 ? 0.68 : 0.56)));
   const maxXTicks = Math.max(3, Math.floor(plotW / (compact ? 56 : 66)));
   const xStep = count <= maxXTicks ? 1 : Math.ceil(count / maxXTicks);
   const yTicks = [0, 0.25, 0.5, 0.75, 1];
@@ -427,7 +420,7 @@ export function ActivityTrendChart({
         {activePoint ? (
           <div className="oct-an-readout-active">
             <span className="oct-an-readout-time">
-              {formatBucketLabel(activePoint, bucket, locale, true)}
+              {formatBucketLabel(activePoint, bucket, locale, true, clock)}
             </span>
             <span className="oct-an-readout-stat">
               {labels.runs}: <strong>{formatCompactNumber(activePoint.runs)}</strong>
@@ -446,6 +439,10 @@ export function ActivityTrendChart({
               {activePoint.cacheHitRate !== null && (
                 <span> · {labels.cacheHit} {formatPercent(activePoint.cacheHitRate, 0)}</span>
               )}
+            </span>
+            <span className="oct-an-readout-stat">
+              {labels.cost}: <strong>{formatCostUsd(activePoint.estimatedCostUsd)}</strong>
+              {activePoint.pricedRuns < activePoint.runs && ` (${activePoint.pricedRuns}/${activePoint.runs})`}
             </span>
             <span className="oct-an-readout-stat">
               {labels.duration}: <strong>{formatDurationCompact(activePoint.totalDurationMs, locale)}</strong>
@@ -520,9 +517,10 @@ export function ActivityTrendChart({
             let cursorY = padTop + plotH;
 
             const bucketSummary = [
-              formatBucketLabel(row.point, bucket, locale, true),
+              formatBucketLabel(row.point, bucket, locale, true, clock),
               `${labels.runs} ${row.point.runs}`,
               `${labels.tokens} ${formatTokenCount(row.point.tokens.total)}`,
+              `${labels.cost} ${formatCostUsd(row.point.estimatedCostUsd)} (${row.point.pricedRuns}/${row.point.runs})`,
               `${labels.duration} ${formatDurationCompact(row.point.totalDurationMs, locale)}`,
             ].join(' · ');
 
@@ -604,7 +602,7 @@ export function ActivityTrendChart({
                 fill={activeIndex === idx ? 'var(--oct-text)' : 'var(--oct-text-muted)'}
                 fontWeight={activeIndex === idx ? 600 : 400}
               >
-                {formatBucketLabel(row.point, bucket, locale, false)}
+                {formatBucketLabel(row.point, bucket, locale, false, clock)}
               </text>
             );
           })}

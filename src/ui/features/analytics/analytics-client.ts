@@ -21,9 +21,14 @@ export async function fetchAnalyticsSnapshot(
     throw new Error('forbidden');
   }
   url.searchParams.set('range', query.range);
+  if (query.range === 'custom') {
+    url.searchParams.set('from', query.from);
+    url.searchParams.set('to', query.to);
+  }
   const agent = query.agent?.trim();
   const project = query.project?.trim();
   if (agent) url.searchParams.set('agent', agent);
+  if (query.model?.trim()) url.searchParams.set('model', query.model.trim());
   if (project) url.searchParams.set('project', project);
 
   const response = await fetch(url.href, {
@@ -64,8 +69,9 @@ export function formatTokenCount(value: number): string {
   const sign = value < 0 ? '-' : '';
   const abs = Math.abs(value);
   if (abs < 1_000) return `${sign}${Math.round(abs)}`;
-  if (abs < 1_000_000) return `${sign}${trimFixed(abs / 1_000, abs < 100_000 ? 1 : 0)}K`;
-  if (abs < 1_000_000_000) return `${sign}${trimFixed(abs / 1_000_000, abs < 10_000_000 ? 2 : 1)}M`;
+  // Promote at the rounding boundary to avoid displaying 1000K or 1000M.
+  if (abs < 999_500) return `${sign}${trimFixed(abs / 1_000, abs < 100_000 ? 1 : 0)}K`;
+  if (abs < 999_950_000) return `${sign}${trimFixed(abs / 1_000_000, abs < 10_000_000 ? 2 : 1)}M`;
   return `${sign}${trimFixed(abs / 1_000_000_000, 2)}B`;
 }
 
@@ -145,8 +151,23 @@ export function formatSignedDelta(
   };
 }
 
-function pad2(n: number): string {
-  return n < 10 ? `0${n}` : String(n);
+export function formatCostUsd(value: number | null): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  if (value > 0 && value < 0.0001) return '<$0.0001';
+  return '$' + value.toFixed(value > 0 && value < 0.01 ? 4 : 2);
+}
+
+// Use the same calendar as the host, including for a remote browser.
+export function analyticsClock(timeZone?: string) {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    ...(timeZone && { timeZone }), year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  return (ms: number) => {
+    const { year, month, day, hour, minute } = Object.fromEntries(
+      formatter.formatToParts(ms).map(part => [part.type, part.value]));
+    return { date: `${year}-${month}-${day}`, short: `${month}/${day}`, time: `${hour}:${minute}` };
+  };
 }
 
 export function formatBucketLabel(
@@ -154,32 +175,13 @@ export function formatBucketLabel(
   bucket: 'hour' | 'day' | 'week',
   locale: AnalyticsLocale,
   detailed = false,
+  clock = analyticsClock(),
 ): string {
-  const start = new Date(point.start);
-  const end = new Date(Math.max(point.start, point.end - 1));
-  const mm = pad2(start.getMonth() + 1);
-  const dd = pad2(start.getDate());
-  const hh = pad2(start.getHours());
-  if (bucket === 'hour') {
-    if (!detailed) return `${hh}:00`;
-    const endDate = new Date(point.end);
-    const endHh = pad2(endDate.getHours());
-    return locale === 'zh'
-      ? `${start.getMonth() + 1}月${start.getDate()}日 ${hh}:00–${endHh}:00`
-      : `${mm}/${dd} ${hh}:00–${endHh}:00`;
-  }
-  if (bucket === 'week') {
-    const endMm = pad2(end.getMonth() + 1);
-    const endDd = pad2(end.getDate());
-    if (!detailed) return `${mm}/${dd}`;
-    return locale === 'zh'
-      ? `${start.getMonth() + 1}月${start.getDate()}日 – ${end.getMonth() + 1}月${end.getDate()}日`
-      : `${mm}/${dd} – ${endMm}/${endDd}`;
-  }
-  if (!detailed) return `${mm}/${dd}`;
-  return locale === 'zh'
-    ? `${start.getFullYear()}年${start.getMonth() + 1}月${start.getDate()}日`
-    : `${start.getFullYear()}-${mm}-${dd}`;
+  const start = clock(point.start);
+  if (bucket === 'hour') return detailed
+    ? `${start.short} ${start.time}–${clock(point.end).time}` : start.time;
+  if (!detailed) return start.short;
+  return formatWindowBounds(point.start, point.end, bucket, locale, clock);
 }
 
 export function formatWindowBounds(
@@ -187,26 +189,14 @@ export function formatWindowBounds(
   endMs: number,
   bucket: 'hour' | 'day' | 'week',
   locale: AnalyticsLocale,
+  clock = analyticsClock(),
 ): string {
-  const start = new Date(startMs);
-  const end = new Date(Math.max(startMs, endMs - (bucket === 'hour' ? 0 : 1)));
-  if (bucket === 'hour') {
-    const fmt = (d: Date) => `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-    return `${fmt(start)} – ${fmt(end)}`;
-  }
-  const sameYear = start.getFullYear() === end.getFullYear();
-  if (locale === 'zh') {
-    const left = sameYear
-      ? `${start.getMonth() + 1}月${start.getDate()}日`
-      : `${start.getFullYear()}年${start.getMonth() + 1}月${start.getDate()}日`;
-    const right = `${end.getMonth() + 1}月${end.getDate()}日`;
-    return left === right ? left : `${left} – ${right}`;
-  }
-  const fmt = (d: Date, withYear: boolean) =>
-    withYear ? `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}` : `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
-  const left = fmt(start, !sameYear);
-  const right = fmt(end, !sameYear);
-  return left === right ? left : `${left} – ${right}`;
+  const start = clock(startMs);
+  const end = clock(Math.max(startMs, endMs - (bucket === 'hour' ? 0 : 1)));
+  if (bucket === 'hour') return `${start.short} ${start.time} – ${end.short} ${end.time}`;
+  const date = (iso: string) => locale === 'zh'
+    ? iso.replace(/^(\d+)-0?(\d+)-0?(\d+)$/, '$1年$2月$3日') : iso;
+  return start.date === end.date ? date(start.date) : `${date(start.date)} – ${date(end.date)}`;
 }
 
 export function formatCategoryName(key: string, locale: AnalyticsLocale): string {

@@ -24,6 +24,13 @@ DSH 0.4.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 [宿主探针](../src/adapter/dsh/host-tool-probes.ts)只在已审查的 DSH 版本读取工具层与注册表。总控、PTC、原生及显式启用的 Lazy 注册表按身份分类，预演和派单共用候选来源。未知挂载不提供额外技能目录。审批后重验定义，技能读取授权失效时中止使用该授权的执行。
 
+## 数据看板的模型用量和成本
+
+- 同源认证接口 `GET /api/octopus/analytics` 按 `runId` 合并[统计账本](../src/adapter/dsh/analytics-store.ts)与实时快照。使用任务记录的模型 ID，缺失时归入 `unknown`。续聊的累计用量归在任务开始日。任务数与供应商 API 请求数分别统计。
+- `range=today` 取 DSH 主机自然日，`1d` 保留滚动 24 小时。`range=custom&from=2026-12-01&to=2026-12-07` 包含首尾两天，起止相同可查单日。自定义区间最多 3660 天以限制趋势分桶开销。超过 120 天的趋势按周聚合，`daily` 仍按有任务的自然日返回模型明细。浏览器按返回的 `timeZone` 标注日期。`model`、`agent` 和 `project` 同时作用于当前区间和等长对比期。工作区健康与 AGY 账号用量沿用各自的数据源和窗口。
+- 输入包含未命中输入、缓存读和缓存写，输出包含普通输出和推理。每个独立分项只计一次。仅有总量的旧记录保留总量，无法归类的部分单列。看板按模型 ID 精确匹配[内置单价](../src/core/analytics-cost.ts)，用同一版价格重算所选历史数据，无额外存储或联网查询。
+- 估算基于 2026-12-29 核对的 [OpenAI](https://developers.openai.com/api/docs/pricing) 与 [Gemini](https://aistudio.google.com/docs/pricing) 标准文本价格，单位为美元/百万 Token。OpenAI 采用短上下文和 30 分钟缓存写入价，Gemini 隐式写入按普通输入价。任务账本缺少逐请求上下文长度、缓存保留期、速度档位和实际扣款。估算不含订阅、工具费用或折扣。未匹配价格、未上报或分项与总量不一致的任务不计价。`pricedRuns` 表示覆盖的任务数，完全无法估算时 `estimatedCostUsd` 为 `null`。
+
 ## 手动合入与恢复
 
 [共享契约](../src/core/manual-merge.ts)通过需认证、同源的 `POST /api/octopus/worktrees/manual-merge` 暴露。[手动合入服务](../src/adapter/dsh/manual-merge.ts)按会话、任务、轮次从 tracker 获取工作树。每个成员都要核对用户权限、写入边界、目录身份、原生登记及未完成日志。离线会话只读已保存状态，不能确认时拒绝写入。

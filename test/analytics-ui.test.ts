@@ -9,6 +9,8 @@ import {
 } from '../src/core/analytics.ts';
 import type { AccountUsageSnapshot } from '../src/core/agy-types.ts';
 import {
+  analyticsClock,
+  formatCostUsd,
   formatBucketLabel,
   formatBytes,
   formatCategoryName,
@@ -157,10 +159,23 @@ const sampleWorkspace: AnalyticsWorkspaceHealth = {
 };
 
 test('analytics formatters produce compact, tabular, null-safe outputs', () => {
+  assert.equal(formatCostUsd(null), '—');
+  assert.equal(formatCostUsd(0), '$0.00');
+  assert.equal(formatCostUsd(0.000002), '<$0.0001');
+  assert.equal(formatCostUsd(0.005), '$0.0050');
+  assert.equal(formatCostUsd(10.129), '$10.13');
+  const clock = analyticsClock('Asia/Shanghai');
+  assert.equal(clock(Date.parse('2026-12-31T16:00:00Z')).date, '2027-01-01');
   assert.equal(formatCompactNumber(0), '0');
   assert.equal(formatCompactNumber(1_250), '1.3K');
   assert.equal(formatCompactNumber(1_450_000), '1.45M');
   assert.equal(formatTokenCount(840), '840');
+  assert.equal(formatTokenCount(1_000), '1K');
+  assert.equal(formatTokenCount(519_302), '519K');
+  assert.equal(formatTokenCount(999_500), '1M');
+  assert.equal(formatTokenCount(23_653_343), '23.7M');
+  assert.equal(formatTokenCount(999_950_000), '1B');
+  assert.equal(formatTokenCount(1_230_000_000), '1.23B');
   assert.equal(formatTokenCount(12_400), '12.4K');
   assert.equal(formatTokenCount(3_850_000), '3.85M');
   assert.equal(formatDurationCompact(null, 'en'), '—');

@@ -1,9 +1,12 @@
 import * as React from 'react';
 import {
   ANALYTICS_RANGES,
+  MAX_CUSTOM_DAYS,
+  analyticsDateSpan,
+  tokenSplit,
   type AnalyticsBreakdownRow,
   type AnalyticsDashboardSnapshot,
-  type AnalyticsRange,
+  type AnalyticsPeriod,
 } from '../../../core/analytics.ts';
 import { ensureUnifiedDesignStyles } from '../../design/styles.ts';
 import { openWorkbench, type OctopusTab } from '../../octopus-navigation.ts';
@@ -12,6 +15,7 @@ import type { Translate } from '../../settings-copy.ts';
 import { formatCompactRelativeTime } from '../../workbench-grouping.ts';
 import { WorkbenchIcon } from '../../WorkbenchControls.tsx';
 import {
+  analyticsClock,
   fetchAnalyticsSnapshot,
   formatBytes,
   formatCategoryName,
@@ -24,6 +28,7 @@ import {
   type AnalyticsLocale,
   type FormattedDelta,
 } from './analytics-client.ts';
+import { ModelUsage } from './ModelUsage.tsx';
 import { ensureAnalyticsStyles } from './analytics-styles.ts';
 import {
   ActivityTrendChart,
@@ -40,6 +45,7 @@ export interface AnalyticsDashboardProps {
 }
 
 const RANGE_LABELS = {
+  today: 'anToday',
   '1d': 'anRange1d',
   '7d': 'anRange7d',
   '30d': 'anRange30d',
@@ -118,7 +124,10 @@ function DashboardSkeleton() {
 
 export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDashboardProps): React.ReactElement {
   const locale: AnalyticsLocale = t('language') === 'zh' ? 'zh' : 'en';
-  const [range, setRange] = React.useState<AnalyticsRange>('7d');
+  const [period, setPeriod] = React.useState<AnalyticsPeriod>({ range: '7d' });
+  const { range } = period;
+  const [dates, setDates] = React.useState<{ from: string; to?: string } | null>(null);
+  const [model, setModel] = React.useState('');
   const [agent, setAgent] = React.useState('');
   const [project, setProject] = React.useState('');
   const [trendMetric, setTrendMetric] = React.useState<TrendMetric>('runs');
@@ -145,7 +154,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
     setRefreshing(true);
 
     fetchAnalyticsSnapshot(
-      { range, ...(agent ? { agent } : {}), ...(project ? { project } : {}) },
+      { ...period, ...(model && { model }), ...(agent ? { agent } : {}), ...(project ? { project } : {}) },
       controller.signal,
     )
       .then(data => {
@@ -166,35 +175,24 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
       controller.abort();
       if (activeControllerRef.current === controller) activeControllerRef.current = null;
     };
-  }, [range, agent, project, refreshNonce]);
+  }, [period, model, agent, project, refreshNonce]);
 
-  const agentOptions = React.useMemo<OctopusSelectOption[]>(() => {
-    const rows = snapshot?.filters.agents ?? [];
+  const clock = React.useMemo(() => analyticsClock(snapshot?.timeZone), [snapshot?.timeZone]);
+  const activeRange = period.range === 'custom' && period.from === period.to ? 'single' : range;
+  const dateMode = dates && (dates.to === undefined ? 'single' : 'custom');
+  const span = dates ? analyticsDateSpan(dates.from, dates.to ?? dates.from) : 0;
+  const validDates = span > 0 && span <= MAX_CUSTOM_DAYS;
+  function filterOptions(rows: Array<{ key: string; label: string }> = [], current: string, all: string) {
     const options: OctopusSelectOption[] = [
-      { value: '', label: t('anAllAgents') },
-      ...rows.map(item => ({ value: item.key, label: item.label })),
+      { value: '', label: all },
+      ...rows.map(({ key, label }) => ({ value: key, label, ...(key !== label && { detail: key }) })),
     ];
-    if (agent && !rows.some(item => item.key === agent)) {
-      options.push({ value: agent, label: agent });
-    }
+    if (current && !rows.some(item => item.key === current)) options.push({ value: current, label: current });
     return options;
-  }, [snapshot?.filters.agents, agent, t]);
-
-  const projectOptions = React.useMemo<OctopusSelectOption[]>(() => {
-    const rows = snapshot?.filters.projects ?? [];
-    const options: OctopusSelectOption[] = [
-      { value: '', label: t('anAllProjects') },
-      ...rows.map(item => ({
-        value: item.key,
-        label: item.label,
-        ...(item.key !== item.label ? { detail: item.key } : {}),
-      })),
-    ];
-    if (project && !rows.some(item => item.key === project)) {
-      options.push({ value: project, label: project });
-    }
-    return options;
-  }, [snapshot?.filters.projects, project, t]);
+  }
+  const agentOptions = filterOptions(snapshot?.filters.agents, agent, t('anAllAgents'));
+  const modelOptions = filterOptions(snapshot?.filters.models, model, t('anAllModels'));
+  const projectOptions = filterOptions(snapshot?.filters.projects, project, t('anAllProjects'));
 
   const activeAgentLabel = agent
     ? snapshot?.filters.agents.find(item => item.key === agent)?.label ?? agent
@@ -204,6 +202,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
     : '';
 
   const overview = snapshot?.overview;
+  const split = overview && tokenSplit(overview.tokens);
   const delta = snapshot?.delta ?? null;
   const workspace = snapshot?.workspace;
   const agyUsage = snapshot?.agyUsage;
@@ -269,7 +268,10 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
     failed: t('anStatusFailed'),
     inputTokens: t('anTokenInput'),
     cacheRead: t('anTokenCacheRead'),
-    outputOther: t('anTokenOutputOther'),
+    cacheWrite: t('anTokenCacheWrite'),
+    output: t('anOutputTotal'),
+    unknown: t('anUnsplit'),
+    cost: t('anCost'),
     wallClock: t('anWallClock'),
     parallelSaved: t('anParallelSaved'),
     hoverHint: t('anTrendHoverHint'),
@@ -296,13 +298,15 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
   const totalStorageBytes = (workspace?.worktreeBytes ?? 0) + (workspace?.sessionBytes ?? 0);
   const pendingMerges = (workspace?.worktreesAvailable ? workspace.pendingCount : overview?.worktrees.active) ?? 0;
 
-  const hasFilters = Boolean(agent || project);
+  const hasFilters = Boolean(agent || model || project);
   const resetFilters = () => {
     if (hasFilters) {
       setAgent('');
+      setModel('');
       setProject('');
     } else if (range !== 'all') {
-      setRange('all');
+      setPeriod({ range: 'all' });
+      setDates(null);
     }
   };
 
@@ -328,7 +332,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
           <p className="oct-an-subtitle">
             {snapshot ? (
               <>
-                <span>{formatWindowBounds(snapshot.start, snapshot.end, snapshot.bucket, locale)}</span>
+                <span>{formatWindowBounds(snapshot.start, snapshot.end, snapshot.bucket, locale, clock)}</span>
                 <span aria-hidden="true">·</span>
                 <span>{t('anTrackedRuns', { count: formatCompactNumber(snapshot.overview.runs) })}</span>
               </>
@@ -346,11 +350,22 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                 type="button"
                 role="tab"
                 className="oct-ds-seg-item"
-                aria-selected={range === item}
+                aria-selected={!dates && range === item}
                 data-range={item}
-                onClick={() => setRange(item)}
+                onClick={() => { setPeriod({ range: item }); setDates(null); }}
               >
                 {t(RANGE_LABELS[item])}
+              </button>
+            ))}
+            {(['single', 'custom'] as const).map(mode => (
+              <button key={mode} type="button" role="tab" className="oct-ds-seg-item" data-range={mode}
+                aria-selected={(dateMode ?? activeRange) === mode} aria-expanded={dateMode === mode}
+                onClick={() => {
+                  const last = clock(snapshot ? snapshot.end - 1 : Date.now()).date;
+                  setDates(dateMode === mode ? null : mode === 'single' ? { from: last }
+                    : { from: clock(snapshot?.start ?? Date.now()).date, to: last });
+                }}>
+                {t(mode === 'single' ? 'anSingleDay' : 'anCustom')}
               </button>
             ))}
           </div>
@@ -364,6 +379,11 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
               onChange={setAgent}
               options={agentOptions}
             />
+          </div>
+
+          <div className="oct-an-filter-select">
+            <OctopusSelect size="sm" aria-label={t('anFilterModel')} value={model}
+              onChange={setModel} options={modelOptions} minMenuWidth={220} />
           </div>
 
           <div className="oct-an-filter-select">
@@ -392,6 +412,23 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
         </div>
       </header>
 
+      {dates && (
+        <div className="oct-an-dates" role="group" aria-label={t(dateMode === 'single' ? 'anSingleDay' : 'anCustom')}>
+          <label>{t(dateMode === 'single' ? 'anDate' : 'anFrom')} <input type="date" value={dates.from}
+            onChange={event => setDates({ ...dates, from: event.target.value })} /></label>
+          {dates.to !== undefined && (
+            <label>{t('anTo')} <input type="date" value={dates.to}
+              onChange={event => setDates({ ...dates, to: event.target.value })} /></label>
+          )}
+          <button type="button" className="oct-ds-btn" data-size="sm" data-tone="primary" disabled={!validDates}
+            onClick={() => {
+              setPeriod({ range: 'custom', from: dates.from, to: dates.to ?? dates.from });
+              setDates(null);
+            }}>{t('anApplyDates')}</button>
+          <span>{validDates ? snapshot?.timeZone : t('anInvalidDates', { max: MAX_CUSTOM_DAYS })}</span>
+        </div>
+      )}
+
       {/* Active Filter Chips */}
       {hasFilters && (
         <div className="oct-an-active-filters" role="region" aria-label={t('anActiveFilters')}>
@@ -404,6 +441,12 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
               onClick={() => setAgent('')}
             >
               <span>{t('anFilterAgent')}: {activeAgentLabel}</span>
+              <span aria-hidden="true">×</span>
+            </button>
+          )}
+          {model && (
+            <button type="button" className="oct-an-filter-chip" data-filter-chip="model" onClick={() => setModel('')}>
+              <span>{t('anFilterModel')}: {model}</span>
               <span aria-hidden="true">×</span>
             </button>
           )}
@@ -549,11 +592,13 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                   <div className="oct-an-kpi-meta">
                     {overview.tokenReportedRuns < overview.runs ? (
                       <span>{t('anTokenCoveragePartial', { reported: overview.tokenReportedRuns, total: overview.runs })}</span>
-                    ) : (
+                    ) : split?.unclassified ? (
+                      <span>{t('anUnsplit')} {formatTokenCount(split.unclassified)}</span>
+                    ) : split && (
                       <span>
                         {t('anTokenInOut', {
-                          input: formatTokenCount(overview.tokens.input + overview.tokens.cachedRead),
-                          output: formatTokenCount(overview.tokens.output),
+                          input: formatTokenCount(split.input),
+                          output: formatTokenCount(split.output),
                         })}
                       </span>
                     )}
@@ -641,6 +686,8 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
               </article>
             </div>
 
+            <ModelUsage snapshot={snapshot} t={t} onModel={setModel} />
+
             {/* Main Activity Trend Card */}
             <article className="oct-an-card" data-analytics-trend="true">
               <div className="oct-an-card-head">
@@ -651,7 +698,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                   </p>
                 </div>
                 <div className="oct-ds-segmented" role="tablist" aria-label={t('anTrendMetricLabel')}>
-                  {(['runs', 'tokens', 'duration'] as const).map(item => (
+                  {(['runs', 'tokens', 'cost', 'duration'] as const).map(item => (
                     <button
                       key={item}
                       type="button"
@@ -661,19 +708,24 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                       data-trend-metric={item}
                       onClick={() => setTrendMetric(item)}
                     >
-                      {t(item === 'runs' ? 'anMetricRuns' : item === 'tokens' ? 'anMetricTokens' : 'anMetricDuration')}
+                      {t(item === 'runs' ? 'anMetricRuns' : item === 'tokens' ? 'anMetricTokens' : item === 'cost' ? 'anMetricCost' : 'anMetricDuration')}
                     </button>
                   ))}
                 </div>
               </div>
 
-              <ActivityTrendChart
-                series={snapshot.series}
-                bucket={snapshot.bucket}
-                metric={trendMetric}
-                locale={locale}
-                labels={trendLabels}
-              />
+              {trendMetric === 'cost' && !overview.pricedRuns ? (
+                <div className="oct-an-empty oct-an-empty-inline">{t('anNoCost')}</div>
+              ) : (
+                <ActivityTrendChart
+                  clock={clock}
+                  series={snapshot.series}
+                  bucket={snapshot.bucket}
+                  metric={trendMetric}
+                  locale={locale}
+                  labels={trendLabels}
+                />
+              )}
             </article>
 
             {/* Two-Column Independent Stacks (Agents + Projects | Categories + AGY Health) */}
@@ -720,7 +772,7 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                       const share = overview.runs > 0 ? row.runs / overview.runs : 0;
                       const barPct = (row.runs / breakdownMaxRuns) * 100;
                       const isAgentFilter = breakdownMode === 'agent';
-                      const isSelected = isAgentFilter && agent === row.key;
+                      const isSelected = (isAgentFilter ? agent : model) === row.key;
                       const content = (
                         <>
                           <div className="oct-an-row-top">
@@ -751,23 +803,20 @@ export function AnalyticsDashboard({ t, onOpenTab = openWorkbench }: AnalyticsDa
                         </>
                       );
 
-                      return isAgentFilter ? (
+                      return (
                         <button
                           key={row.key}
                           type="button"
                           className="oct-an-row-item"
                           data-clickable="true"
                           data-active={isSelected ? 'true' : undefined}
-                          data-agent-row={row.key}
+                          data-agent-row={isAgentFilter ? row.key : undefined}
+                          data-model-row={isAgentFilter ? undefined : row.key}
                           aria-pressed={isSelected}
-                          onClick={() => setAgent(prev => (prev === row.key ? '' : row.key))}
+                          onClick={() => (isAgentFilter ? setAgent : setModel)(isSelected ? '' : row.key)}
                         >
                           {content}
                         </button>
-                      ) : (
-                        <div key={row.key} className="oct-an-row-item" data-model-row={row.key}>
-                          {content}
-                        </div>
                       );
                     })}
                   </div>

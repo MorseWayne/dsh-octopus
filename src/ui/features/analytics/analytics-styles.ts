@@ -101,6 +101,10 @@ export const ANALYTICS_CSS = `
   max-width: 100%;
 }
 
+.oct-an-controls .oct-ds-seg-item {
+  padding-inline: 7px;
+}
+
 .oct-an-filter-select {
   min-width: 124px;
   max-width: 196px;
@@ -146,6 +150,127 @@ export const ANALYTICS_CSS = `
 @keyframes oct-an-rotate {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+/* Calendar and model usage */
+.oct-an-dates {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12px;
+  color: var(--oct-text-muted);
+}
+
+.oct-an-dates input {
+  color: var(--oct-text);
+  background: var(--oct-bg);
+  border: 1px solid var(--oct-border-strong);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+}
+
+.oct-an-cost {
+  margin-inline-start: 6px;
+  color: var(--oct-accent);
+}
+
+.oct-an-usage-scroll {
+  overflow: auto;
+  max-height: 340px;
+}
+
+.oct-an-usage {
+  width: 100%;
+  border-spacing: 0;
+  color: var(--oct-text);
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.oct-an-usage :is(th, td) {
+  padding: 8px 10px;
+  text-align: end;
+  border-bottom: 1px solid var(--oct-border);
+}
+
+.oct-an-usage th {
+  font-weight: 550;
+}
+
+.oct-an-usage th:first-child {
+  text-align: start;
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--oct-surface);
+}
+
+.oct-an-usage :is(thead, tfoot) th:first-child {
+  background: var(--oct-surface-raised);
+  z-index: 2;
+}
+
+.oct-an-usage thead th,
+.oct-an-usage tfoot :is(th, td) {
+  position: sticky;
+  background: var(--oct-surface-raised);
+  font-weight: 600;
+}
+
+.oct-an-usage thead th {
+  top: 0;
+  color: var(--oct-text-muted);
+}
+
+.oct-an-usage tfoot :is(th, td) {
+  bottom: 0;
+  border-bottom: none;
+}
+
+.oct-an-usage tbody tr:hover {
+  background: var(--oct-surface-hover);
+}
+
+.oct-an-usage button {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 112px;
+  max-width: 260px;
+}
+
+.oct-an-usage button:is(:hover, [aria-pressed="true"], [aria-expanded="true"]) {
+  color: var(--oct-accent);
+  text-decoration: underline;
+}
+
+.oct-an-usage small {
+  display: block;
+  font-size: 11px;
+}
+
+.oct-an-usage small,
+.oct-an-usage .oct-an-subcount {
+  color: var(--oct-text-muted);
+}
+
+@media (max-width: 640px) {
+  .oct-an-dates {
+    justify-content: flex-start;
+  }
+  .oct-an-usage button {
+    max-width: 120px;
+  }
 }
 
 /* Body refresh fade */
@@ -862,12 +987,12 @@ export const ANALYTICS_CSS = `
   }
   .oct-an-controls .oct-ds-segmented {
     width: 100%;
-    justify-content: space-between;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
   .oct-an-controls .oct-ds-seg-item {
-    flex: 1 1 auto;
+    text-align: center;
     justify-content: center;
-    padding: 5px 7px;
   }
   .oct-an-filter-select {
     flex: 1 1 130px;

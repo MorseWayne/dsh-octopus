@@ -1,3 +1,5 @@
+import { localDateKey } from './agy-account-usage.ts';
+import { estimateRunCostUsd } from './analytics-cost.ts';
 import type { AccountUsageSnapshot, AccountUsageWindowKey, UsageCounter } from './agy-types.ts';
 import type { SessionSummary } from './agent-sessions.ts';
 import { isEmptyCleanedWorktree, isLocalAgentRunLive, runTokenCount,
@@ -5,13 +7,14 @@ import { isEmptyCleanedWorktree, isLocalAgentRunLive, runTokenCount,
 import { tokenCount, turnTelemetry, type LocalAgentTokens } from './local-agent-telemetry.ts';
 
 export const LOCAL_AGENT_ANALYTICS_PATH = 'api/octopus/analytics';
-export const ANALYTICS_RANGES = ['1d', '7d', '30d', '90d', 'all'] as const;
+export const ANALYTICS_RANGES = ['today', '1d', '7d', '30d', '90d', 'all'] as const;
 export type AnalyticsRange = typeof ANALYTICS_RANGES[number];
-export interface AnalyticsQuery {
-  range: AnalyticsRange;
+export type AnalyticsPeriod = { range: AnalyticsRange } | { range: 'custom'; from: string; to: string };
+export type AnalyticsQuery = AnalyticsPeriod & {
+  model?: string;
   agent?: string;
   project?: string;
-}
+};
 
 export interface AnalyticsTokenBuckets {
   input: number;
@@ -21,6 +24,12 @@ export interface AnalyticsTokenBuckets {
   reasoning: number;
   total: number;
   reported: boolean;
+}
+
+export function tokenSplit(tokens: AnalyticsTokenBuckets) {
+  const input = tokens.input + tokens.cachedRead + tokens.cachedWrite;
+  const output = tokens.output + tokens.reasoning;
+  return { input, output, unclassified: Math.max(0, tokens.total - input - output) };
 }
 
 export type AnalyticsWorktreeOutcome = 'none' | 'active' | 'merged' | 'discarded' | 'handed_off' | 'cleaned_empty' | 'failed';
@@ -44,8 +53,20 @@ export interface AnalyticsRunRecord {
   tokens: AnalyticsTokenBuckets;
 }
 
-export interface AnalyticsOverview {
+export interface AnalyticsUsage {
   runs: number;
+  tokens: AnalyticsTokenBuckets;
+  tokenReportedRuns: number;
+  estimatedCostUsd: number | null;
+  pricedRuns: number;
+}
+
+export interface AnalyticsDailyUsage extends AnalyticsUsage {
+  date: string;
+  models: Array<AnalyticsUsage & { key: string }>;
+}
+
+export interface AnalyticsOverview extends AnalyticsUsage {
   liveRuns: number;
   turns: number;
   readOnlyRuns: number;
@@ -56,8 +77,6 @@ export interface AnalyticsOverview {
   successRate: number | null;
   worktrees: Record<Exclude<AnalyticsWorktreeOutcome, 'none'>, number>;
   mergeRate: number | null;
-  tokens: AnalyticsTokenBuckets;
-  tokenReportedRuns: number;
   cacheHitRate: number | null;
   totalDurationMs: number;
   medianDurationMs: number | null;
@@ -117,11 +136,14 @@ export interface AnalyticsWorkspaceHealth {
 }
 
 export interface AnalyticsFilterOptions {
+  models: Array<{ key: string; label: string }>;
   agents: Array<{ key: string; label: string }>;
   projects: Array<{ key: string; label: string }>;
 }
 
-export interface AnalyticsDashboardSnapshot extends AnalyticsQuery {
+export type AnalyticsDashboardSnapshot = AnalyticsQuery & {
+  timeZone: string;
+  daily: AnalyticsDailyUsage[];
   generatedAt: number;
   start: number;
   end: number;
@@ -136,7 +158,7 @@ export interface AnalyticsDashboardSnapshot extends AnalyticsQuery {
   filters: AnalyticsFilterOptions;
   agyUsage?: AnalyticsAgySummary;
   workspace?: AnalyticsWorkspaceHealth;
-}
+};
 
 export interface BuildAnalyticsInput {
   query: AnalyticsQuery;
@@ -223,10 +245,38 @@ function ratio(count: number, total: number) {
   return total > 0 ? count / total : null;
 }
 
-function overview(records: readonly AnalyticsRunRecord[], now: number): AnalyticsOverview {
+function usage(records: readonly AnalyticsRunRecord[]): AnalyticsUsage {
   const tokens = buckets();
+  let tokenReportedRuns = 0, pricedRuns = 0, cost = 0;
+  for (const run of records) {
+    if (!run.tokens.reported) continue;
+    tokenReportedRuns++;
+    tokens.reported = true;
+    for (const key of ['input', 'cachedRead', 'cachedWrite', 'output', 'reasoning', 'total'] as const)
+      tokens[key] += run.tokens[key];
+    const estimate = estimateRunCostUsd(keyOf(run, 'model'), run.tokens);
+    if (estimate !== null) {
+      cost += estimate;
+      pricedRuns++;
+    }
+  }
+  return { runs: records.length, tokens, tokenReportedRuns, estimatedCostUsd: pricedRuns ? cost : null, pricedRuns };
+}
+
+// Sparse by active date and model even when the trend rolls up to weeks.
+function dailyUsage(selected: AnalyticsRunRecord[]): AnalyticsDailyUsage[] {
+  return groups(selected, 'date').map(({ key: date, runs }) => ({
+    date, ...usage(runs),
+    models: groups(runs, 'model').map(group => ({ key: group.key, ...usage(group.runs) }))
+      .sort((a, b) => b.tokens.total - a.tokens.total),
+  })).reverse();
+}
+
+function overview(records: readonly AnalyticsRunRecord[], now: number): AnalyticsOverview {
+  const totals = usage(records);
+  const { tokens } = totals;
   const worktrees = { active: 0, merged: 0, discarded: 0, handed_off: 0, cleaned_empty: 0, failed: 0 };
-  let liveRuns = 0, turns = 0, readOnlyRuns = 0, worktreeRuns = 0, tokenReportedRuns = 0;
+  let liveRuns = 0, turns = 0, readOnlyRuns = 0, worktreeRuns = 0;
   let completed = 0, failed = 0, killed = 0;
   const intervals = records.map(run => {
     turns += run.turns;
@@ -239,12 +289,6 @@ function overview(records: readonly AnalyticsRunRecord[], now: number): Analytic
       worktreeRuns++;
       worktrees[run.worktreeOutcome]++;
     }
-    if (run.tokens.reported) {
-      tokenReportedRuns++;
-      tokens.reported = true;
-      for (const key of ['input', 'cachedRead', 'cachedWrite', 'output', 'reasoning', 'total'] as const)
-        tokens[key] += run.tokens[key];
-    }
     // A resumed run retains its original start but can report only the latest execution duration.
     if (isLocalAgentRunLive(run.phase)) return { start: run.startedAt, end: now };
     const end = run.finishedAt ?? run.updatedAt;
@@ -253,9 +297,9 @@ function overview(records: readonly AnalyticsRunRecord[], now: number): Analytic
   });
   const time = computeParallelTimeStats(intervals);
   return {
-    runs: records.length, turns, liveRuns, readOnlyRuns, worktreeRuns, completed, failed, killed,
+    ...totals, turns, liveRuns, readOnlyRuns, worktreeRuns, completed, failed, killed,
     successRate: ratio(completed, records.length - liveRuns), worktrees, mergeRate: ratio(worktrees.merged, worktreeRuns),
-    tokens, tokenReportedRuns, cacheHitRate: ratio(tokens.cachedRead, tokens.input + tokens.cachedRead + tokens.cachedWrite),
+    cacheHitRate: ratio(tokens.cachedRead, tokens.input + tokens.cachedRead + tokens.cachedWrite),
     ...time, medianDurationMs: computeMedian(intervals.map(({ start, end }) => end - start)),
     avgDurationMs: ratio(time.totalDurationMs, records.length),
   };
@@ -278,10 +322,10 @@ function keyOf(run: AnalyticsRunRecord, dimension: Dimension) {
   return run[dimension]?.trim() || 'unknown';
 }
 
-function groups(records: readonly AnalyticsRunRecord[], dimension: Dimension) {
+function groups(records: readonly AnalyticsRunRecord[], dimension: Dimension | 'date') {
   const grouped = new Map<string, { key: string; label: string; runs: AnalyticsRunRecord[] }>();
   for (const run of records) {
-    const key = keyOf(run, dimension);
+    const key = dimension === 'date' ? localDateKey(run.startedAt) : keyOf(run, dimension);
     const label = dimension === 'agent' ? run.agentLabel : dimension === 'project' ? run.projectName : key;
     const group = grouped.get(key) ?? { key, label: label?.trim() || key, runs: [] };
     group.runs.push(run);
@@ -290,8 +334,8 @@ function groups(records: readonly AnalyticsRunRecord[], dimension: Dimension) {
   return [...grouped.values()];
 }
 
-function agySummary(usage: AccountUsageSnapshot, range: AnalyticsRange): AnalyticsAgySummary {
-  const window = range === '1d' ? 'today' : range === '7d' ? 'last7Days' : 'allTime';
+function agySummary(usage: AccountUsageSnapshot, range: AnalyticsPeriod['range']): AnalyticsAgySummary {
+  const window = range === 'today' || range === '1d' ? 'today' : range === '7d' ? 'last7Days' : 'allTime';
   const { totals, accounts } = usage[window];
   return {
     available: true, window, updatedAt: usage.updatedAt, totals: { ...totals },
@@ -311,18 +355,34 @@ function midnight(time: number, offset = 0) {
 }
 
 const HOUR = 3600000;
+// Count calendar dates independently of the host's 23/25-hour DST days.
+export const MAX_CUSTOM_DAYS = 3660;
+export function analyticsDateSpan(from: string, to: string): number {
+  return (Date.parse(to) - Date.parse(from)) / (24 * HOUR) + 1;
+}
+
+function analyticsWindow(period: AnalyticsPeriod, now: number, records: readonly AnalyticsRunRecord[]) {
+  if (period.range === '1d') return { start: now - 24 * HOUR, end: now, previousStart: now - 48 * HOUR };
+  if (period.range === 'all') {
+    const first = records.reduce((at, run) => Math.min(at, run.startedAt), now);
+    return { start: midnight(first), end: midnight(now, 1), previousStart: null };
+  }
+  const days = period.range === 'custom' ? analyticsDateSpan(period.from, period.to)
+    : period.range === 'today' ? 1 : parseInt(period.range, 10);
+  const end = midnight(period.range === 'custom' ? Date.parse(period.to + 'T00:00:00') : now, 1);
+  const start = midnight(end, -days);
+  return { start, end, previousStart: midnight(start, -days) };
+}
+
 export function buildAnalyticsSnapshot(input: BuildAnalyticsInput): AnalyticsDashboardSnapshot {
   const { query, now, records, accountUsage, workspace } = input;
-  const { range, agent, project } = query;
+  const { range, agent, model, project } = query;
   const eligible = records.filter(r => nonnegative(r.startedAt) && r.startedAt <= now);
-  const days = range === 'all' ? 0 : parseInt(range, 10);
-  const end = range === '1d' ? now : midnight(now, 1);
-  const start = range === '1d' ? now - 24 * HOUR : range === 'all'
-    ? midnight(eligible.reduce((first, run) => Math.min(first, run.startedAt), now)) : midnight(end, -days);
-  const previousStart = range === '1d' ? start - 24 * HOUR : midnight(start, -days);
-  const bucket = range === '1d' ? 'hour' : range === 'all' && start < midnight(end, -120) ? 'week' : 'day';
-  const matches = (r: AnalyticsRunRecord) => (!agent || keyOf(r, 'agent') === agent) && (!project || keyOf(r, 'project') === project);
-  const window = eligible.filter(r => r.startedAt >= start);
+  const { start, end, previousStart } = analyticsWindow(query, now, eligible);
+  const bucket = range === '1d' ? 'hour' : start < midnight(end, -120) ? 'week' : 'day';
+  const matches = (r: AnalyticsRunRecord) => (!agent || keyOf(r, 'agent') === agent) &&
+    (!model || keyOf(r, 'model') === model) && (!project || keyOf(r, 'project') === project);
+  const window = eligible.filter(r => r.startedAt >= start && (range === '1d' || r.startedAt < end));
   const selected = window.filter(matches).sort((a, b) => a.startedAt - b.startedAt);
   const current = overview(selected, now);
   const series: AnalyticsSeriesPoint[] = [];
@@ -340,11 +400,12 @@ export function buildAnalyticsSnapshot(input: BuildAnalyticsInput): AnalyticsDas
   const options = (dimension: Dimension) => groups(window, dimension).map(({ key, label }) => ({ key, label }))
     .sort((a, b) => a.label.localeCompare(b.label));
   return {
-    ...query, generatedAt: now, start, end, bucket, overview: current, series,
-    delta: range === 'all' ? null : delta(current, overview(eligible.filter(r =>
+    ...query, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, daily: dailyUsage(selected),
+    generatedAt: now, start, end, bucket, overview: current, series,
+    delta: previousStart === null ? null : delta(current, overview(eligible.filter(r =>
       r.startedAt >= previousStart && r.startedAt < start && matches(r)), now)),
     agents: breakdown('agent'), models: breakdown('model'), categories: breakdown('category'), projects: breakdown('project'),
-    filters: { agents: options('agent'), projects: options('project') },
+    filters: { agents: options('agent'), models: options('model'), projects: options('project') },
     ...(accountUsage && { agyUsage: agySummary(accountUsage, range) }), ...(workspace && { workspace }),
   };
 }
