@@ -7,7 +7,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillSummary } from '@deepseek-ai/dsh-skill';
 
 // Private registry layout reviewed against this exact release only.
-export const VERIFIED_DSH = '0.4.0-rc.1';
+export const VERIFIED_DSH = '0.4.1-alpha.1';
 export const isCompatibleDshVersion = (version: unknown) => version === VERIFIED_DSH;
 
 export function hostPackageSources(ctx: Context) {

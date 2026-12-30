@@ -26,7 +26,7 @@ See which tools get used and how often calls succeed or fail. Changing what the 
 
 In a new chat, start with `/octo preview scout` to preview a read-only investigation.
 
-Requires Linux (use WSL2 on Windows), Node.js 24.22.3–24.x or ≥26.13.1, and DSH 0.4.0-rc.1.
+Requires Linux (use WSL2 on Windows), Node.js 24.22.3–24.x or ≥26.13.1, and DSH 0.4.1-alpha.1.
 
 Delegated tasks may send instructions and code to your chosen provider and incur charges. Review any unmerged worktrees before disabling the plugin.
 

@@ -221,8 +221,8 @@ test('Linux read-only confinement refuses non-bwrap backends and private probes 
       /requires Linux bwrap for credential masking/,
     );
   }
-  assert.equal(isCompatibleDshVersion('0.4.0-rc.1'), true);
-  for (const version of ['0.4.0-alpha.2', '0.4.0-rc.2', '0.4.0', '0.4.3', '0.4.0-rc.1-invalid', '0.5.0', undefined])
+  assert.equal(isCompatibleDshVersion('0.4.1-alpha.1'), true);
+  for (const version of ['0.4.0-rc.1', '0.4.0-alpha.2', '0.4.0-rc.2', '0.4.0', '0.4.3', '0.4.1-alpha.1-invalid', '0.5.0', undefined])
     assert.equal(isCompatibleDshVersion(version), false);
 });
 

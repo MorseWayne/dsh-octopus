@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [3.13.0] - 2026-12-30
+
+### Upgrade guidance
+
+**Octopus 3.13.0 requires DSH `0.4.1-alpha.1`.** Use Node.js `^24.22.3 || >=26.13.1` on Linux or WSL2.
+
+### Changed
+
+- Updated the DSH dependency set, Cordis and Schemastery pins for `0.4.1-alpha.1`.
+- Updated the private DSH tool-registry gate and compatibility tests for the new host release.
+- Verified the packed plugin against the real `0.4.1-alpha.1` host with the linked local profile.
+
 ## [3.12.0] - 2026-12-29
 
 ### Upgrade guidance

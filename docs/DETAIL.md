@@ -6,7 +6,7 @@
 
 ![Octopus Coordinator splits a request into separate Git worktrees for the implementation and tests. Review the combined diff in Workbench before merging into local main.](dispatch.svg)
 
-> **Platform & compatibility:** Targets **DSH `0.4.0-rc.1`**, **Node.js 24.22.3–24.x or ≥26.13.1**, and **Linux hosts only**. Native Windows and macOS are not supported (Windows users should run DSH inside WSL2).
+> **Platform & compatibility:** Targets **DSH `0.4.1-alpha.1`**, **Node.js 24.22.3–24.x or ≥26.13.1**, and **Linux hosts only**. Native Windows and macOS are not supported (Windows users should run DSH inside WSL2).
 
 ## Table of Contents
 
@@ -30,7 +30,7 @@
 
 ## Compatibility and highlights
 
-- **Compatibility.** This branch targets DSH `0.4.0-rc.1`. Use Octopus `3.9.0` for `alpha.2` or `3.8.4` for `alpha.1`.
+- **Compatibility.** This branch targets DSH `0.4.1-alpha.1`. Use Octopus `3.9.0` for `alpha.2` or `3.8.4` for `alpha.1`.
 - **Recovery.** The workbench explains why a task cannot resume. If ownership of an older task cannot be verified, review its history and start a new task.
 - **Background work.** Stopping a session cancels its work and pauses follow-ups while keeping unmerged worktrees.
 - **Local concurrency.** Set `localAgentExecution.maxConcurrentTotal` on the Octopus plugin to cap simultaneous local turns across sessions, including cleanup reviews. The default of 0 leaves the existing per-session limit in effect (10 by default). A full router declines new work and keeps running tasks intact.
@@ -281,11 +281,11 @@ Ordinary chat requires no manual JSON parameters. The coordinator expresses requ
 
 ### Installation Options
 
-1. **DSH Plugin Market:** Search **DSH Octopus** and verify host compatibility (`DSH 0.4.0-rc.1`, `Node.js 24.22.3–24.x or ≥26.13.1`, Linux).
+1. **DSH Plugin Market:** Search **DSH Octopus** and verify host compatibility (`DSH 0.4.1-alpha.1`, `Node.js 24.22.3–24.x or ≥26.13.1`, Linux).
 2. **npm CLI / Web UI:** Run `dsh plugin --profile web add dsh-octopus` (or enter `dsh-octopus` in **Plugins → Add plugin**). Check available versions on [npm](https://www.npmjs.com/package/dsh-octopus).
 3. **Git Source (`link:$PWD`):** Useful for unreleased tags or local development:
    ```bash
-   git clone --depth 1 --branch v3.12.0 https://github.com/MorseWayne/dsh-octopus.git
+   git clone --depth 1 --branch v3.13.0 https://github.com/MorseWayne/dsh-octopus.git
    cd dsh-octopus
    npm ci
    npm run build
