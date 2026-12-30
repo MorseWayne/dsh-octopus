@@ -897,6 +897,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
     description: 'Delegate work to an OS-sandboxed local CLI agent (confined via Linux bwrap; read-only runs make zero file modifications, and worktree runs write only inside an isolated temporary Git branch without altering the main workspace or pushing remotes). Resume via resume_run_id, or steer/queue an active run. Runs in background by default.',
     parameters: {
       category: { type: 'string', description: 'Task category ID matching intent (e.g. scout, deep, code-review, debugging). Omit on resume; defaults to unspecified on new runs.' },
+      profile_id: { type: 'string', description: 'Optional role profile ID. Omit to use the profile bound to the selected scenario.' },
       prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, and checks (or follow-up / steer instruction on resume).' },
       description: { type: 'string', description: 'Optional short UI title (<=200 chars; auto-derived from prompt when omitted).' },
       context: { type: 'string', description: 'Confirmed user guidance, project rules and constraints for this turn (<=16 KiB).' },
@@ -983,6 +984,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         throw new PreparationRefused('approval_policy requires the AGY executor. Omit approval_policy for other agents.');
 
       const requestedAgent = args.agent;
+      const requestedProfileId = typeof args.profile_id === 'string' && args.profile_id.trim() ? args.profile_id.trim() : undefined;
       const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
       const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
       const explicitFast = typeof args.fast === 'boolean' ? args.fast : undefined;
@@ -1087,6 +1089,8 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         if (!existing || existing.resumeBlocked || existing.sessionId !== String(caller.id)) {
           throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": run not found.`);
         }
+        if (requestedProfileId && requestedProfileId !== existing.profileId)
+          throw new PreparationRefused('Cannot change the role profile on an in-place resume; start a new task or use handoff.');
         const categoryId = rawCategory || existing.category;
         const description = rawDescription.trim() ? rawDescription : existing.description;
         validateDelegateArgs({ category: categoryId, prompt, description });
@@ -1214,6 +1218,7 @@ export function installLocalAgentTools(host: ToolRegistrationHost): void {
         category: cat.id,
         prompt,
         description: effectiveDescription,
+        ...(requestedProfileId ? { profileId: requestedProfileId } : {}),
         ...(freshReadPaths.length ? { readPaths: freshReadPaths } : {}),
         ...(freshImages.length ? { images: freshImages } : {}),
         ...(requestedAgent ? { agent: requestedAgent } : {}),

@@ -10,9 +10,10 @@ import { localModelOptions, modelOnly } from './route-models.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { RoutingDraft, RoutingEditor } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
+import { RoleProfilesEditor } from './RoleProfilesEditor.tsx';
 
 export function hasScenarioRuleOverride(rule: ScenarioRouteRule | undefined): boolean {
-  return Boolean(rule && (rule.primary || rule.fallback || rule.effort || rule.needsLocalTarget));
+  return Boolean(rule && (rule.primary || rule.fallback || rule.effort || rule.profile || rule.needsLocalTarget));
 }
 
 export function groupCategoryOverrides(
@@ -78,6 +79,7 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
   const detailOverrideCount =
     BUILTIN_LIST.filter(c => c.id !== 'code-review' && hasScenarioRuleOverride(routes[c.id])).length +
     draft.custom.filter(c => hasScenarioRuleOverride(routes[c.id])).length;
+  const profiles = Object.values(draft.profiles ?? {});
 
   const formatEndpointLabel = (e: RouteEndpoint | undefined, showAutoAccount = false, fallbackNone = false): string => {
     if (!e) return t(fallbackNone ? 'routeNone' : 'octopusAuto');
@@ -100,10 +102,17 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
   ) {
     const rule = routes[id] ?? {};
     const hasOverride = hasScenarioRuleOverride(rule);
+    const boundProfile = rule.profile ? draft.profiles?.[rule.profile] : undefined;
     const supported = efforts(rule.primary ?? rule.fallback);
     const savedLock = rule.effort && rule.effort!=='auto' && !supported.includes(rule.effort);
     function edit(key: "primary" | "fallback" | "effort", value: string) {
       editor.setScenarioRule(id,editScenarioRule(rule,key,value,efforts));
+    }
+    function editProfile(value: string) {
+      const next = { ...rule };
+      if (value) next.profile = value;
+      else delete next.profile;
+      editor.setScenarioRule(id, next);
     }
     return <div className="dtr-scenario-row" key={id}>
       <div className="dtr-scenario-name">
@@ -121,9 +130,13 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
             </button>
           </span>}
         </strong>
-        {(meta || (clearable && hasOverride)) && (
+        {(meta || (clearable && hasOverride) || profiles.length > 0) && (
           <div className="dtr-scenario-meta">
             {meta}
+            {boundProfile && <span className="dtr-muted" data-role-profile={boundProfile.profileId}>
+              {locale === 'zh' ? '角色' : 'Role'}: <code>{boundProfile.profileId}</code> · {boundProfile.name} · {boundProfile.memoryMode === 'disabled' ?
+                (locale === 'zh' ? '记忆关闭' : 'memory off') : (locale === 'zh' ? 'Mnemon 只读' : 'Mnemon read-only')}
+            </span>}
             {clearable && hasOverride && (
               <button
                 type="button"
@@ -135,6 +148,13 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
                 {t('scenarioClearOverride')}
               </button>
             )}
+            {profiles.length > 0 && <span className="dtr-scenario-profile-select">
+              <OctopusSelect disabled={disabled} size="sm" aria-label={name + ' · ' + (locale === 'zh' ? '角色' : 'Role')}
+                value={rule.profile ?? ''} onChange={editProfile}
+                options={[{ value: '', label: locale === 'zh' ? '无角色' : 'No role' }, ...profiles.filter(profile => profile.enabled).map(profile => ({
+                  value: profile.profileId, label: `${profile.name} (${profile.profileId})`,
+                }))]}/>
+            </span>}
           </div>
         )}
       </div>
@@ -206,6 +226,20 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
         <button type="button" disabled={busy} onClick={() => void refreshModels()}>{t('routeRefresh')}</button>
       </div>
     </div>
+    {profiles.length > 0 && <details className="dtr-advanced" open>
+      <summary>{locale === 'zh' ? '角色配置与记忆状态' : 'Role profiles and memory status'}</summary>
+      <div className="dtr-muted">
+        {locale === 'zh' ? '角色只补充职责和输出契约，模型与账号仍由下方路由决定。Mnemon 由宿主负责存储和写入。' :
+          'Profiles add responsibilities and output contracts. Models and accounts remain controlled by the route below. DSH owns Mnemon storage and writes.'}
+      </div>
+      {profiles.map(profile => <div className="dtr-scenario-meta" key={profile.profileId} data-role-profile-card={profile.profileId}>
+        <code>{profile.profileId}</code><span>{profile.name}</span><span>r{profile.revision}</span>
+        <span className={profile.enabled ? 'dtr-pill' : 'dtr-pill dtr-pill-muted'}>{profile.enabled ?
+          (locale === 'zh' ? '启用' : 'enabled') : (locale === 'zh' ? '停用' : 'disabled')}</span>
+        <span className="dtr-pill">{profile.memoryMode === 'disabled' ?
+          (locale === 'zh' ? 'Mnemon 关闭' : 'Mnemon off') : (locale === 'zh' ? 'Mnemon 只读' : 'Mnemon read-only')}</span>
+      </div>)}
+    </details>}
     <fieldset className="dtr-participants" aria-describedby={participationHint}>
       <legend>{t('routeParticipants')}</legend>
       <div className="dtr-participant-options">
@@ -303,5 +337,6 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
       {draft.custom.map(c => row(c.id, c.name || c.id, undefined, undefined, <code className="dtr-muted">{c.id}</code>, true))}
       {children}
     </details>
+    <RoleProfilesEditor draft={draft} editor={editor} disabled={disabled} locale={locale}/>
   </section>;
 }

@@ -49,7 +49,7 @@ Enable the plugin, restart DSH if prompted, then open **Dispatch Center → Agen
 | --- | --- |
 | **Smart Multi-Agent Routing** | Dispatch across Codex CLI, embedded AGY, and OpenCode (ACP) with 13+ scenario categories, dry-run route previews, and unified DSH/AGY adaptive tool exposure (`16 KiB` soft budget). |
 | **Parallel Isolated Worktrees** | Split fixes and tests into independent Git worktrees, inspect side-by-side diffs with line comments, and land verified changes in a single squash commit via **Batch merge**. |
-| **Event-Driven Async Flow** | Launch parallel background runs and yield immediately without blocking chat; steer mid-run, receive `wakeOnResult` notifications, and hold **Goal** mode boundaries with zero extra rounds. |
+| **Event-Driven Async Flow** | Background dispatch returns immediately. Steer mid-run and receive `wakeOnResult` notifications. **Goal** mode and Mnemon readers can keep the current turn open without polling. |
 | **Defense-in-Depth Guardrails** | Linux `bwrap` confinement, Codex native Auto-review, step-identity reverse MCP bridge checks, `requiresStrictReadOnly` filtering, and Plan-mode enforcement. |
 
 ---

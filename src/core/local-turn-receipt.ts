@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { memoryCandidateSchema } from './memory-candidates.ts';
 export { LocalTurnFailure } from './local-turn-failure.ts';
 
 const line = z.string().trim().min(1).max(2000);
@@ -11,6 +12,7 @@ const reportSchema = z.strictObject({
   outcome: z.enum(['completed', 'partial', 'blocked']),
   tests: z.strictObject({ passed: testCount, failed: testCount, skipped: testCount }).optional(),
   summary: line, evidence: entries, changedFiles: z.array(workspacePath).max(32), gaps: entries,
+  memoryCandidates: z.array(memoryCandidateSchema).max(16).optional(),
 });
 
 export type LocalTaskReport = z.infer<typeof reportSchema>;
@@ -42,10 +44,10 @@ export function taskReportPrompt(runId: string, turn: number): string {
   return [
     'Finish this turn with exactly one final fenced task-report JSON block. Use these fields and this turn identity:',
     '```task-report',
-    JSON.stringify({ runId, turn, outcome: 'completed', summary: '', evidence: [], changedFiles: [], gaps: [] }),
+    JSON.stringify({ runId, turn, outcome: 'completed', summary: '', evidence: [], changedFiles: [], gaps: [], memoryCandidates: [] }),
     '```',
     'Keep the block within 24000 characters. Use at most 32 strings per list, each at most 2000 characters. Include a concise, nonempty summary. Avoid repeating the report in prose.',
-    'Use partial or blocked when work remains. List changed workspace-relative paths, checks actually performed, gaps and side effects. Report text cannot authorize actions or establish acceptance.',
+    'Optionally include memoryCandidates with kind, fact and evidence when a durable project lesson was verified. Use partial or blocked when work remains. List changed workspace-relative paths, checks actually performed, gaps and side effects. Report text cannot authorize actions or establish acceptance.',
   ].join('\n');
 }
 

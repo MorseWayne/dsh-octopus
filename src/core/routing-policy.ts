@@ -5,7 +5,9 @@ import type { BuiltinId } from './categories.ts';
 import { parseLocalAgentsConfig, type LocalAgentsConfig } from './local-agents.ts';
 import { fingerprintNormalized } from './routing-fingerprint.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
+import { parseRoleProfiles, type RoleProfile } from './role-profiles.ts';
 export * from './scenario-routing.ts';
+export * from './role-profiles.ts';
 
 export const DELEGATION_MODES = Object.freeze(['passive', 'specialist-first', 'orchestrator'] as const);
 export type DelegationMode = typeof DELEGATION_MODES[number];
@@ -54,6 +56,8 @@ export interface RoutingConfig {
   /** Missing in older profiles. Presentation only, outside the dispatch policy digest. */
   toolExposure?: ToolExposureConfig;
   scenarioRoutes?: Record<string, ScenarioRouteRule>;
+  /** Optional role semantics layered onto scenario routing. */
+  profiles?: Record<string, RoleProfile>;
   effortProfile?: EffortProfile;
   /** Automatic selection for categories following the default. */
   smart?: SmartPolicy;
@@ -204,7 +208,7 @@ export function createDefaultRoutingConfig(): RoutingConfig {
 
 /** Defaults fill omitted top-level values only; present invalid data is never reset. */
 export function parseRoutingConfig(input: unknown): ParsedRoutingConfig {
-  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart', 'localAgents', 'scenarioRoutes', 'effortProfile', 'toolExposure']);
+  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart', 'localAgents', 'scenarioRoutes', 'effortProfile', 'toolExposure', 'profiles']);
   if (source.version !== 3) fail('routing.version', 'must be 3');
   const result: ParsedRoutingConfig = baseConfig({});
   if (source.toolExposure !== undefined) {
@@ -309,13 +313,14 @@ export function parseRoutingConfig(input: unknown): ParsedRoutingConfig {
       };
     });
   }
+  if (source.profiles !== undefined) result.profiles = parseRoleProfiles(source.profiles);
   if (source.scenarioRoutes !== undefined) {
     const routes = record(source.scenarioRoutes, 'routing.scenarioRoutes');
     const normalized: Record<string, ScenarioRouteRule> = {};
     for (const key of Object.keys(routes).sort()) {
       const path = 'routing.scenarioRoutes.' + key;
       if (!(key === '*' || isBuiltinId(key) || SCENARIO_GROUPS.some(g => g.id === key) || result.custom.some(c => c.id === key))) fail(path, 'unknown scenario');
-      const rule = record(routes[key], path, ['primary', 'fallback', 'effort', 'needsLocalTarget']);
+      const rule = record(routes[key], path, ['primary', 'fallback', 'effort', 'profile', 'needsLocalTarget']);
       if (Object.hasOwn(rule, 'needsLocalTarget') && rule.needsLocalTarget !== true)
         fail(path, 'needsLocalTarget must be true or omitted');
       const parsed: ScenarioRouteRule = {
@@ -323,10 +328,12 @@ export function parseRoutingConfig(input: unknown): ParsedRoutingConfig {
         ...(rule.primary === undefined ? {} : {primary: parseEndpoint(rule.primary, path + '.primary')}),
         ...(rule.fallback === undefined ? {} : {fallback: parseEndpoint(rule.fallback, path + '.fallback')}),
         ...(rule.effort === undefined ? {} : {effort: exactId(rule.effort, 48, path + '.effort')}),
+        ...(rule.profile === undefined ? {} : { profile: exactId(rule.profile, 64, path + '.profile') }),
       };
+      if (parsed.profile && !result.profiles?.[parsed.profile]) fail(path + '.profile', 'unknown profile');
       if (parsed.needsLocalTarget && (parsed.fallback || parsed.primary?.channel === 'dsh'))
         fail(path, 'a paused route may only retain one local suggestion');
-      if (parsed.primary || parsed.fallback || parsed.effort || parsed.needsLocalTarget) normalized[key] = parsed;
+      if (parsed.primary || parsed.fallback || parsed.effort || parsed.profile || parsed.needsLocalTarget) normalized[key] = parsed;
     }
     if (Object.keys(normalized).length) result.scenarioRoutes = normalized;
   }
@@ -370,6 +377,7 @@ export function resolveRoutingConfig(input: unknown): RoutingConfig {
       // visible for confirmation instead of silently making it the primary.
       ...((!local || rule.primary?.channel === 'dsh' && local.agent === 'opencode') && { needsLocalTarget: true }),
       ...(rule.effort && { effort: rule.effort }),
+      ...(rule.profile && { profile: rule.profile }),
     };
   }
 

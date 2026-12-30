@@ -444,6 +444,11 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const category = (typeof data?.category === 'string' ? data.category : undefined)
     ?? liveRun?.category
     ?? (typeof args.category === 'string' ? args.category : undefined);
+  const profileId = (typeof data?.profileId === 'string' ? data.profileId : undefined) ?? liveRun?.profileId;
+  const profileRevision = (typeof data?.profileRevision === 'number' ? data.profileRevision : undefined) ?? liveRun?.profileRevision;
+  const memoryMode = (typeof data?.memoryMode === 'string' ? data.memoryMode : undefined) ?? liveRun?.memoryMode;
+  const memoryToolNames = (Array.isArray(data?.memoryToolNames) ? data.memoryToolNames.filter((item): item is string => typeof item === 'string') : undefined)
+    ?? liveRun?.memoryToolNames;
   // A background receipt can precede a worktree downgrade. Use one boundary source,
   // including the absence of a worktree, instead of combining two points in time.
   const boundarySource = isBackground && resultRunId && liveRun?.runId === resultRunId ? liveRun : data;
@@ -532,6 +537,8 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             )}
             {[liveRun?.accountId ?? data?.accountId, liveRun?.evidence?.approvalPolicy ?? (data?.evidence as { approvalPolicy?: unknown })?.approvalPolicy].map((item, i) => typeof item === 'string' && <span key={i}>{item}</span>)}
             {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
+            {profileId && <span><span className="dtr-tv-fact-k">{t('localAgentsFactRole')}</span>{profileId}{profileRevision !== undefined ? ` · r${profileRevision}` : ''}</span>}
+            {profileId && <span><span className="dtr-tv-fact-k">{t('localAgentsFactMemory')}</span>{memoryMode === 'disabled' ? 'disabled' : memoryToolNames?.length ? `read-only · ${memoryToolNames.join(', ')}` : 'read-only policy'}</span>}
             {(mode || isBackground) && <span>
               <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
               {[mode, isBackground && t('localAgentsBackgroundTag')].filter(Boolean).join(' · ')}

@@ -330,6 +330,24 @@ test('scenario editor renders seven primary rows, removes duplicate code-review 
   }
 });
 
+test('code-review exposes its only role picker on the primary row before and after binding', async () => {
+  const { ScenarioRoutes } = await loadUiModule('src/ui/ScenarioRoutes.tsx');
+  const { routingConfigToDraft } = await import('../src/ui/routing-editor.ts');
+  const reviewer = { profileId: 'reviewer', name: 'Reviewer', revision: 1, purpose: 'Review',
+    responsibilities: ['Verify'], memoryMode: 'enabled', enabled: true };
+  for (const dict of [en, zh]) for (const bound of [false, true]) {
+    const draft = routingConfigToDraft({ version: 3, profiles: { reviewer },
+      scenarioRoutes: { 'code-review': { effort: 'high', ...(bound && { profile: 'reviewer' }) } } });
+    const html = renderToStaticMarkup(React.createElement(ScenarioRoutes, { t: makeT(dict), draft, editor: {}, disabled: false }));
+    const label = dict === zh ? '代码审查 · 角色' : 'Code review · Role';
+    assert.equal(html.split('aria-label="' + label + '"').length - 1, 1);
+    const [main, detail] = html.split('<summary>' + dict.scenarioDetail);
+    assert.ok(main!.includes(label));
+    assert.equal(main!.includes('data-role-profile="reviewer"'), bound);
+    assert.ok(!detail!.includes(label));
+  }
+});
+
 test('editing a scenario clears only an incompatible lock on a changed selection, including unknown models',async ()=>{
   const {editScenarioRule}=await loadUiModule('src/ui/ScenarioRoutes.tsx');
   const endpoint=(model:string)=>({channel:'local',agent:'codex',model});

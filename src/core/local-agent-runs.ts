@@ -4,6 +4,8 @@ import { sha256 } from './sha256.ts';
 import type { LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
 export type { LocalAgentTokens, LocalAgentTurnTelemetry, LocalAgentRunTelemetry } from './local-agent-telemetry.ts';
 import type { RouteDecision } from './route-decision.ts';
+import type { RoleMemoryMode } from './role-profiles.ts';
+import type { MemoryCandidate } from './memory-candidates.ts';
 import type { TurnInputRequirements, WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalPendingQuestion, LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
 export type { LocalPendingQuestion, LocalTurnReceipt, LocalTaskReport } from './local-turn-receipt.ts';
@@ -34,6 +36,8 @@ export interface LocalAgentPreviewRequest extends WorkspaceRequirements, TurnInp
   sessionId?: string;
   cwd?: string;
   category?: string;
+  /** Explicit role profile override. Scenario binding remains the default. */
+  profileId?: string;
   agent?: string;
   accountId?: string;
   model?: string;
@@ -117,6 +121,9 @@ export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
 
 export interface LocalAgentPreviewSelection {
   sharedHostTools?: string[];
+  profileId?: string;
+  profileRevision?: number;
+  memoryMode?: RoleMemoryMode;
   workspaceOperations?: readonly WorkspaceRequirement[];
   agent: string;
   agentLabel: string;
@@ -642,6 +649,7 @@ export interface LocalAgentRunSnapshot {
   appliedPolicy?: LocalAgentPolicySnapshot;
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
+  memoryCandidates?: MemoryCandidate[];
   pendingQuestion?: LocalPendingQuestion;
   requireTaskReport?: boolean;
   evidence?: LocalAgentRunEvidence;
@@ -652,6 +660,11 @@ export interface LocalAgentRunSnapshot {
   sessionId?: string;
   background: boolean;
   category: string;
+  profileId?: string;
+  profileRevision?: number;
+  memoryMode?: RoleMemoryMode;
+  /** Mnemon read-only tools exposed to this dispatch, when a bridge was opened. */
+  memoryToolNames?: string[];
   description: string;
   sessionTitle?: string;
   sessionArchived?: boolean;

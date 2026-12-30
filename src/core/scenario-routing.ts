@@ -8,6 +8,8 @@ export interface ScenarioRouteRule {
   primary?: RouteEndpoint;
   fallback?: RouteEndpoint;
   effort?: string;
+  /** Stable role profile selected with the scenario route. */
+  profile?: string;
   /** The user must choose or confirm a replacement before automatic routing. */
   needsLocalTarget?: true;
 }
@@ -35,9 +37,10 @@ export function scenarioRule(routes: Record<string, ScenarioRouteRule> | undefin
   const rules = [routes?.[category], group && routes?.[group.id], routes?.['*']];
   const endpoints = rules.find(rule => rule?.needsLocalTarget || rule?.primary || rule?.fallback);
   const effort = rules.find(rule => rule?.effort)?.effort;
+  const profile = rules.find(rule => rule?.profile)?.profile;
   // A paused migration row shadows broader rules. Its saved suggestion is UI-only.
-  if (endpoints?.needsLocalTarget) return { needsLocalTarget: true as const, ...(effort && { effort }) } as ScenarioRouteRule;
-  return endpoints || effort ? {...endpoints,...(effort && {effort})} : undefined;
+  if (endpoints?.needsLocalTarget) return { needsLocalTarget: true as const, ...(effort && { effort }), ...(profile && { profile }) } as ScenarioRouteRule;
+  return endpoints || effort || profile ? {...endpoints,...(effort && {effort}), ...(profile && { profile })} : undefined;
 }
 export const EFFORT_PRESETS = {
   balanced: { light: 'low', standard: 'high', heavy: 'xhigh' },

@@ -20,6 +20,8 @@ export interface LocalAgentBridgeBinding {
   readonly hostToolNames?: readonly string[];
   startUsage?(): void;
   readonly skillGrant?: AbortSignal;
+  /** Aborted when the last read-only Mnemon tool is withdrawn. */
+  readonly memoryGrant?: AbortSignal;
   checkGrants?(): void;
   /** Withdraw shared tools immediately when the turn is cancelled, before runner teardown. */
   revoke?(): void;

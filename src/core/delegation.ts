@@ -2,6 +2,7 @@ import type { ActiveCategory } from './active-registry.ts';
 import { HANDOFF } from './handoff.ts';
 import { CATEGORY_METADATA_BOUNDARY, CUSTOM_EXPECTED_EVIDENCE, promptString } from './prompt-metadata.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
+import { roleProfilePrompt, type RoleProfile } from './role-profiles.ts';
 
 export interface DelegateArgs { category: string; prompt?: string; description?: string; }
 export const DELEGATE_FIELDS: readonly string[] = ['category', 'prompt', 'description'];
@@ -36,6 +37,7 @@ export function validateDelegateArgs(args: DelegateArgs): void {
 
 export interface BuildCategoryPromptOptions {
   readonly contextGuidance?: string;
+  readonly roleProfile?: RoleProfile;
 }
 
 export function buildCategoryPrompt(
@@ -48,9 +50,11 @@ export function buildCategoryPrompt(
     : `Deliverable: ${category.purposeEn}`;
   const evidence = category.origin === 'custom' ? CUSTOM_EXPECTED_EVIDENCE : category.deliverableCheckEn ?? CUSTOM_EXPECTED_EVIDENCE;
   const contextGuidance = options?.contextGuidance?.trim();
+  const roleGuidance = options?.roleProfile ? roleProfilePrompt(options.roleProfile) : undefined;
   return [
     `[Task category: ${category.id}]`, purpose,
     `Expected evidence: ${evidence}`,
+    ...(roleGuidance ? [roleGuidance] : []),
     ...(category.id === 'scout' && category.avoidEn ? [`Avoid (not for): ${category.avoidEn}`] : []),
     'Hand-back: stay within scope; if prerequisites, interfaces, or constraints contradict the brief, stop and report the blocker with evidence instead of expanding scope.',
     ...(contextGuidance ? [contextGuidance] : []),

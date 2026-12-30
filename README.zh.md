@@ -49,7 +49,7 @@
 | --- | --- |
 | **智能多代理路由与统一工具曝光** | 统一调度 Codex CLI、内置 AGY 与 OpenCode（ACP），内置 13 类场景路由与零成本预演，DSH/AGY 双端共用 `16 KiB` 自适应工具预算与调用统计。 |
 | **独立工作树并行开发** | 修复与测试拆进互不干扰的 Git Worktree，宽屏对照审阅 Net Diff 并行内批注，通过 **批量合入** 一次生成干净的 Squash 提交。 |
-| **纯事件驱动异步协同** | 后台并行派单后立即让出对话轮次，不阻塞交互；随时 `Steer` 纠偏、接收 `wakeOnResult` 自动唤醒，并在 **Goal** 模式下零轮次消耗等待收口。 |
+| **纯事件驱动异步协同** | 后台并行派单立即返回，可随时 `Steer` 纠偏，由 `wakeOnResult` 唤醒。**Goal** 等待与 Mnemon 只读授权可保留当前轮次，无需轮询。 |
 | **纵深安全与沙箱围栏** | Linux `bwrap` 隔离、Codex 原生 Auto-review、反向 MCP 桥接步骤身份校验、`requiresStrictReadOnly` 严格只读过滤与计划模式硬拦截。 |
 
 ---

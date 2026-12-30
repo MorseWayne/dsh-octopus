@@ -32,14 +32,65 @@ function hasLiveBackgroundRuns(tracker: LocalAgentRunTracker, sessionId: string)
   return tracker.list(sessionId).some(run => run.background && isLocalAgentRunLive(run.phase));
 }
 
+function hasInput(agent: Agent): boolean {
+  return agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.some(isWakeableInboxMessage);
+}
+
+async function waitForInputOrStop(ctx: Context, owner: Agent, stop: AbortSignal) {
+  if (stop.aborted || hasInput(owner)) return;
+  const wake = Promise.withResolvers<void>();
+  const done = () => wake.resolve();
+  const off = ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    if (agent === owner && (owner.inbox.nextTurn.length > 0 || isWakeableInboxMessage(message))) done();
+  });
+  stop.addEventListener('abort', done, { once: true });
+  try {
+    if (!stop.aborted && !hasInput(owner)) await wake.promise;
+  } finally {
+    stop.removeEventListener('abort', done);
+    off();
+  }
+}
+
+/** A Worker runs outside DSH. Mnemon releases the owner's View at turn/end.
+ * Subscribe before asynchronous checkout/bridge setup, then narrow the wait to
+ * the actual read grant. Never delay another turn, a user message, or teardown. */
+export function holdMnemonTurn(ctx: Context, owner: Agent, run: AbortSignal, lifetime: AbortSignal) {
+  const boundary = ctx.agents?.turnBoundaryOf?.(owner.session);
+  if (!boundary || boundary.openTurnStartSeq === null) return;
+  const { lastTurn } = boundary;
+  const released = new AbortController();
+  const release = () => released.abort();
+  let grant: AbortSignal | undefined;
+  const off = ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
+    if (agent !== owner || turn !== lastTurn || released.signal.aborted) return;
+    await waitForInputOrStop(ctx, owner, AbortSignal.any([signal, run, lifetime, released.signal]));
+  }, { prepend: true });
+  return {
+    isCurrent() {
+      const current = ctx.agents.turnBoundaryOf(owner.session);
+      return current.lastTurn === lastTurn && current.openTurnStartSeq !== null;
+    },
+    bind(signal: AbortSignal | undefined) {
+      if (!signal || signal.aborted) return release();
+      grant = signal;
+      grant.addEventListener('abort', release, { once: true });
+    },
+    [Symbol.dispose]() {
+      grant?.removeEventListener('abort', release);
+      release();
+      off();
+    },
+  };
+}
+
 /**
  * Holds a Goal-mode turn boundary ONLY while:
  * 1. An armed active Goal owns this live root agent,
  * 2. One or more background local agent turns are still running for this session, and
  * 3. No user/IM/skill/notice message is waiting in either inbox queue.
  *
- * Ordinary interactive conversations are completely unaffected: their turns close cleanly
- * to `idle`, allowing natural user interjection while `wakeOnResult` resumes on settlement.
+ * Outside Goal mode only a turn-scoped Mnemon reader can request its own wait.
  */
 export function installGoalTurnHold(
   ctx: Context,
@@ -50,37 +101,19 @@ export function installGoalTurnHold(
   return ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
     if (!agent || !isLiveRoot(agent) || signal.aborted || lifetime.aborted) return;
     if (!hasArmedActiveGoal(ctx, agent)) return;
-    if (agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.some(isWakeableInboxMessage)) return;
+    if (hasInput(agent)) return;
     if (!hasLiveBackgroundRuns(tracker, String(agent.id))) return;
 
-    const wake = Promise.withResolvers<void>();
-    const done = () => wake.resolve();
-    const offInbox = ctx.on('agent/inbox/inserted', ({ agent: target, message }) => {
-      if (target !== agent) return;
-      if (agent.inbox.nextTurn.length > 0 || isWakeableInboxMessage(message)) done();
-    });
+    const settled = new AbortController();
     const offTracker = tracker.subscribe(change => {
       if (change.sessionId && change.sessionId !== String(agent.id)) return;
-      if (!hasLiveBackgroundRuns(tracker, String(agent.id))) done();
+      if (!hasLiveBackgroundRuns(tracker, String(agent.id))) settled.abort();
     });
-    const combined = AbortSignal.any([signal, lifetime]);
-    combined.addEventListener('abort', done, { once: true });
     try {
-      // Re-check after subscribing to close any race between check and subscribe.
-      if (
-        combined.aborted ||
-        !hasArmedActiveGoal(ctx, agent) ||
-        agent.inbox.nextTurn.length > 0 ||
-        agent.inbox.nextStep.some(isWakeableInboxMessage) ||
-        !hasLiveBackgroundRuns(tracker, String(agent.id))
-      ) {
-        return;
-      }
-      await wake.promise;
+      if (!hasArmedActiveGoal(ctx, agent) || !hasLiveBackgroundRuns(tracker, String(agent.id))) return;
+      await waitForInputOrStop(ctx, agent, AbortSignal.any([signal, lifetime, settled.signal]));
     } finally {
-      combined.removeEventListener('abort', done);
       offTracker();
-      offInbox();
     }
   }, { prepend: true });
 }

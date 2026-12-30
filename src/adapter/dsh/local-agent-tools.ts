@@ -1,4 +1,6 @@
 import { bridgeUsage } from './bridge-usage.ts';
+import { holdMnemonTurn } from './goal-turn-hold.ts';
+import { isMnemonReadOnlyTool, MNEMON_READ_ONLY_TOOLS, resolvePermittedBridgeToolNames } from '../../core/host-tool-policy.ts';
 import { WorkspaceSessionWork } from './workspace-session-work.ts';
 import { deliveryMember } from '../../core/delivery.ts';
 import { deliveryDiff } from './delivery-publication.ts';
@@ -23,6 +25,7 @@ import type { ToolStep } from '@deepseek-ai/dsh-tools';
 import { DEFAULT_FALLBACK_CATEGORY_ID, resolveActiveRegistry, resolveDefaultCategoryId } from '../../core/active-registry.ts';
 import type { ContextRunRef } from '../../core/delegation-context.ts';
 import { buildCategoryPrompt, validateDelegateArgs } from '../../core/delegation.ts';
+import { resolveRoleProfile, roleProfilePrompt, type RoleProfile } from '../../core/role-profiles.ts';
 import {
   bindTurnDelegatedContext, openTurnContext, resolveInspectedWorktree,
   type BoundTurnContext, type ResolvedTurnDelegatedContext,
@@ -174,6 +177,13 @@ export {
   LOCAL_AGENT_CANCEL_TOOL,
   LOCAL_AGENT_WORKTREE_TOOL,
 };
+
+function roleCapabilities(localCfg: LocalAgentsConfig, mode: RoleProfile['memoryMode'] | undefined) {
+  const policy = effectiveHostCapabilitiesConfig(localCfg.hostCapabilities);
+  if (mode !== 'disabled') return policy;
+  // Individually opted-in tools must not restore a role's disabled memory access.
+  return { ...policy, mnemonReadOnly: false, allowedTools: policy.allowedTools.filter(name => !isMnemonReadOnlyTool(name)) };
+}
 
 export type LocalAgentRunner = (request: LocalAgentExecutionRequest) => Promise<LocalAgentExecutionResult>;
 
@@ -792,9 +802,11 @@ export class LocalAgentTools {
     opened?: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>,
     bound?: BoundTurnContext,
     parentWorkspace?: string,
+    roleMemoryMode?: RoleProfile['memoryMode'],
   ): Promise<T> {
     const capabilities = opened ?? await this.openTurnBridge(
-      signal, executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, constraints, originatingStep, bound, parentWorkspace);
+      signal, executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, constraints, originatingStep, bound, parentWorkspace,
+      roleMemoryMode);
     try {
       const { bridge, supplement, additionalReadRoots, context } = capabilities;
       return await fn(bridge, supplement, additionalReadRoots, context);
@@ -805,7 +817,8 @@ export class LocalAgentTools {
 
   private async openTurnBridge(signal: AbortSignal, executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
     cwd: string, readOnlyRun: boolean, explicitReadPaths?: readonly string[], approvalPolicy?: DelegatedApprovalPolicy,
-    constraints: BridgeConstraints = {}, originatingStep?: ToolStep, bound?: BoundTurnContext, parentWorkspace?: string) {
+    constraints: BridgeConstraints = {}, originatingStep?: ToolStep, bound?: BoundTurnContext, parentWorkspace?: string,
+    roleMemoryMode?: RoleProfile['memoryMode']) {
     const { requiresMcpBridge, requiresStrictReadOnly } = constraints;
     const adapter = this.adapterRegistry.get(executor);
     const manifest = adapter.manifest;
@@ -853,7 +866,7 @@ export class LocalAgentTools {
       if (requiresMcpBridge) throw new PreparationRefused(`${manifest.label} has no compatible host tool bridge.`);
       return run();
     }
-    const policy = effectiveHostCapabilitiesConfig(localCfg.hostCapabilities);
+    const policy = roleCapabilities(localCfg, roleMemoryMode);
     if (!policy.enabled || typeof this.ctx.tools?.getAll !== 'function') {
       return await run();
     }
@@ -883,7 +896,7 @@ export class LocalAgentTools {
           // while separately checking the checkout path itself.
           this.checkParent(owner, 'read-only', authTarget);
           if (authTarget !== cwd) this.checkWorkspace(cwd);
-          return effectiveHostCapabilitiesConfig(current.hostCapabilities);
+          return roleCapabilities(current, roleMemoryMode);
         },
       });
     } catch (err) {
@@ -1040,6 +1053,7 @@ export class LocalAgentTools {
     const routing = this.access.config();
     const fingerprint = routingConfigFingerprint(routing);
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
+    const roleProfile = resolveRoleProfile(routing.profiles, run.profileId, run.profileId);
     const storage = run.nativeStorage ?? 'shared';
     if (storage !== 'shared' && storage !== 'isolated') throw new PreparationRefused('Invalid original session storage.');
     const discovery = storage === sessionStorageFor(localCfg, agent, run.accountId)
@@ -1122,7 +1136,7 @@ export class LocalAgentTools {
     const evidence: LocalAgentRunEvidence = { approvalPolicy: approval, writeBoundary: boundary,
       ...(run.accountId && { accountId: run.accountId }), ...(run.threadId && { threadId: run.threadId }) };
     const checkExecutor = () => this.checkExecutor(agent, localCfg, status, boundary, constraints);
-    return { agent, owner, cwd, localCfg, status, boundary, approval, evidence, constraints, route, displayModel, displayEffort,
+    return { agent, owner, cwd, localCfg, roleProfile, status, boundary, approval, evidence, constraints, route, displayModel, displayEffort,
       cliModel: selection?.cliModel ?? '', cliEffort: selection?.cliEffort, fastOpts, checkPolicy,
       recheck: () => { recheck(); checkExecutor(); } };
   }
@@ -1137,9 +1151,15 @@ export class LocalAgentTools {
     },
   ): Promise<CompletedLocalTurn> {
     const { runId } = existing;
-    const { owner, agent, localCfg, status: chosenStatus, displayModel, displayEffort, cliModel, cliEffort,
+    const { owner, agent, localCfg, roleProfile, status: chosenStatus, displayModel, displayEffort, cliModel, cliEffort,
       fastOpts, route, approval: resumeApprovalPolicy } = plan;
     const { bridge, supplement, additionalReadRoots } = capabilities;
+    using memory = owner && existing.turnCallId && bridge?.memoryGrant
+      ? holdMnemonTurn(this.ctx, owner, runSignal, this.lifetime.signal) : undefined;
+    memory?.bind(bridge?.memoryGrant);
+    if (roleProfile) this.tracker.updateMeta(runId, {
+      memoryToolNames: bridge?.hostToolNames?.filter(isMnemonReadOnlyTool) ?? [],
+    });
     plan.checkPolicy();
     const effectiveCwd = existing.worktree?.path ?? plan.cwd;
     const effectiveAllowWrite = plan.boundary !== 'read-only';
@@ -1150,9 +1170,11 @@ export class LocalAgentTools {
       this.tracker.upsertTranscript(runId, { kind: 'status', id: `cold-recovery-${turn}`, at: Date.now(),
         title: 'In-place cold recovery on a fresh thread', detail: effectiveCwd });
     }
-    const wrappedPrompt = effectiveAllowWrite
-      ? prompt
-      : `${READ_ONLY_BOUNDARY}\n\n${prompt}`;
+    const wrappedPrompt = [
+      roleProfile ? roleProfilePrompt(roleProfile) : undefined,
+      effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY,
+      prompt,
+    ].filter(Boolean).join('\n\n');
     const label = `${formatLocalAgentLabel(agent, existing.agentLabel)} · ${displayModel}${displayEffort ? ` (${displayEffort})` : ''} (turn ${turn}) running…`;
     this.tracker.setPhase(runId, 'running', label, false);
     this.driver.noteActivity(runId, { kind: 'phase', summary: label });
@@ -1331,7 +1353,7 @@ export class LocalAgentTools {
         signal.throwIfAborted();
         const capabilities = opened = await this.openTurnBridge(signal, plan.agent, owner, plan.localCfg, cwd,
           plan.boundary === 'read-only', readPaths, plan.approval, plan.constraints, launch.originatingStep,
-          run.threadId ? binding.nativeView : binding.bound, worktree?.repoRoot ?? plan.cwd);
+          run.threadId ? binding.nativeView : binding.bound, worktree?.repoRoot ?? plan.cwd, plan.roleProfile?.memoryMode);
         const resolvedResumeContext = capabilities.context;
         if (run.threadId && !delivery.mounted) binding.recheck();
         const prompts = recoveryPrompts(run, delivery, prompt, evidence, resolvedResumeContext, binding.bound, current);
@@ -1515,6 +1537,12 @@ export class LocalAgentTools {
     const requestedEffort = args.effort?.trim();
     const accountId = args.accountId;
     const rule = scenarioRule(registry.config.scenarioRoutes, cat.id);
+    const requestedProfileId = args.profileId?.trim();
+    if (requestedProfileId && !registry.config.profiles?.[requestedProfileId])
+      throw new PreparationRefused(`Unknown role profile "${requestedProfileId}".`);
+    const roleProfile = resolveRoleProfile(registry.config.profiles, requestedProfileId, rule?.profile);
+    if (requestedProfileId && !roleProfile)
+      throw new PreparationRefused(`Role profile "${requestedProfileId}" is disabled.`);
     if (rule?.needsLocalTarget && !requestedAgent && !requestedModel)
       throw new PreparationRefused('Select a local agent for this legacy route in Scenario routing.');
     const strictReadOnly = Boolean(args.requiresStrictReadOnly || args.constraints?.requiresStrictReadOnly);
@@ -1600,7 +1628,7 @@ export class LocalAgentTools {
     };
     const decisionContext = { configDigest: registry.configDigest, category: cat.id, scenario, rule, difficulty: args.difficulty };
     return { cat, localCfg, approvalPolicy, requestedWorktree, initialAllowWrite, autoWorktree, decisionContext,
-      constraints, prepare, assertPolicy, writeBoundary };
+      constraints, prepare, assertPolicy, writeBoundary, roleProfile, requestedProfileId };
   }
 
   private resolveTaskDirectory(caller: Agent | undefined, cwd: string | undefined): string {
@@ -1663,11 +1691,12 @@ export class LocalAgentTools {
       if (hostMcpBridgeKind(selection.agent, manifest) !== 'shared') sharedHostTools = [];
       else if (caller && typeof this.ctx.tools?.getAll === 'function') {
         try {
-          sharedHostTools = previewBridgeTools(this.ctx, caller, effectiveHostCapabilitiesConfig(route.localCfg.hostCapabilities),
+          sharedHostTools = previewBridgeTools(this.ctx, caller, roleCapabilities(route.localCfg, route.roleProfile?.memoryMode),
             readOnly, route.constraints.requiresStrictReadOnly, this.coverage);
         } catch { /* An unavailable registry gives no estimate. Dispatch still performs its own checks. */ }
       }
       const result: LocalAgentPreviewSelection = { ...selection,
+        ...(route.roleProfile ? { profileId: route.roleProfile.profileId, profileRevision: route.roleProfile.revision, memoryMode: route.roleProfile.memoryMode } : {}),
         ...(sharedHostTools && { sharedHostTools }),
         workspaceOperations: operations,
         agentLabel: selection.explanation.chosen.label,
@@ -1741,7 +1770,7 @@ export class LocalAgentTools {
         constraints: { ...args.constraints, writeMode: 'read-only' },
       };
     }
-    const { cat, localCfg, requestedWorktree, initialAllowWrite, autoWorktree, writeBoundary, approvalPolicy, constraints, prepare, assertPolicy: checkConfig, decisionContext } =
+    const { cat, localCfg, requestedWorktree, initialAllowWrite, autoWorktree, writeBoundary, approvalPolicy, constraints, prepare, assertPolicy: checkConfig, decisionContext, roleProfile } =
       this.prepareRoute({ ...routeArgs, ...turnInputRequirements(routeArgs.images, routeArgs.readPaths),
         ...(routeArgs.images?.length && { requiresImage: true }) }, caller);
     const assertPolicy = () => {
@@ -1809,7 +1838,7 @@ export class LocalAgentTools {
       opened = constraints.requiresMcpBridge && !requestedWorktree
         ? await this.openTurnBridge(signal, finalAgent, caller, localCfg, baseCwd, !initialAllowWrite,
           explicitReadPaths, approvalPolicy, constraints, originatingStep, bound,
-          inspectedTarget?.worktree.repoRoot ?? baseCwd) : undefined;
+          inspectedTarget?.worktree.repoRoot ?? baseCwd, roleProfile?.memoryMode) : undefined;
     } catch (error) {
       disposeUiHandle();
       throw error;
@@ -1867,6 +1896,7 @@ export class LocalAgentTools {
         ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
         cwd: baseCwd, cwdIdentity: directWorkspaceIdentity(baseCwd),
         routeDecision: decision(), routeSummary: selection.explanation.summary, evidence: initialEvidence,
+        ...(roleProfile ? { profileId: roleProfile.profileId, profileRevision: roleProfile.revision, memoryMode: roleProfile.memoryMode } : {}),
         nativeStorage: sessionStorageFor(localCfg, finalAgent, chosen.accountId),
         agent: finalAgent, agentLabel: chosen.label, model: finalModel, effort: finalEffort ?? null,
         cliModel: finalCliModel, ...(finalCliEffort && { cliEffort: finalCliEffort }),
@@ -1883,6 +1913,12 @@ export class LocalAgentTools {
     // Both modes use the same runner and tracker; neither registers a native job.
     const executePipeline = async (runSignal: AbortSignal): Promise<CompletedLocalTurn> => {
       runSignal.throwIfAborted();
+      // Foreground calls can detach. Their stop hook is only reached if the
+      // worker is still running when the host would otherwise end its turn.
+      const mayRead = caller && callId && hostMcpBridgeKind(finalAgent, this.adapterRegistry.manifest(finalAgent)) === 'shared'
+        && [...resolvePermittedBridgeToolNames(MNEMON_READ_ONLY_TOOLS, roleCapabilities(localCfg, roleProfile?.memoryMode),
+          !initialAllowWrite, constraints.requiresStrictReadOnly)].some(name => this.ctx.tools?.getRegistration?.(name, caller));
+      using memory = caller && mayRead ? holdMnemonTurn(this.ctx, caller, runSignal, this.lifetime.signal) : undefined;
       assertPolicy();
       this.checkParent(caller, writeBoundary, inspectedTarget?.worktree.repoRoot ?? baseCwd);
       const executionImages = startImages.length
@@ -1975,8 +2011,13 @@ export class LocalAgentTools {
       runSignal.throwIfAborted();
       let appliedPolicy: LocalAgentPolicySnapshot | undefined;
       const execution = await this.withTurnCapabilityBridge(runSignal, finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, explicitReadPaths, async (bridge, supplement, additionalReadRoots, context) => {
+        memory?.bind(bridge?.memoryGrant);
+        if (roleProfile) this.tracker.updateMeta(runId, {
+          memoryToolNames: bridge?.hostToolNames?.filter(isMnemonReadOnlyTool) ?? [],
+        });
         const categoryPrompt = buildCategoryPrompt(cat, prompt, {
           ...(context.contextGuidance && { contextGuidance: context.contextGuidance }),
+          ...(roleProfile ? { roleProfile } : {}),
         });
         const fullPrompt = [boundaryLine, categoryPrompt, context.built?.text].filter(Boolean).join('\n\n');
         this.recordTurnContext(runId, 1, context);
@@ -2021,7 +2062,8 @@ export class LocalAgentTools {
           ...(bridge ? { capabilityBridge: bridge } : {}),
         });
       }, approvalPolicy, constraints, originatingStep, opened, bound,
-        worktreeInfo?.repoRoot ?? inspectedTarget?.worktree.repoRoot ?? baseCwd);
+        worktreeInfo?.repoRoot ?? inspectedTarget?.worktree.repoRoot ?? baseCwd,
+        memory && !memory.isCurrent() ? 'disabled' : roleProfile?.memoryMode);
 
       if (appliedPolicy || execution.continuationMode || execution.fastApplied !== undefined) {
         this.tracker.updateMeta(runId, {
@@ -2084,6 +2126,8 @@ export class LocalAgentTools {
         ...(requestedWorktree ? { worktreeRequested: true } : {}),
         ...(snap?.evidence ? { evidence: snap.evidence } : {}),
         ...(snap?.accountId ? { accountId: snap.accountId } : {}),
+        ...(snap?.profileId ? { profileId: snap.profileId, ...(snap.profileRevision !== undefined ? { profileRevision: snap.profileRevision } : {}),
+          ...(snap.memoryMode ? { memoryMode: snap.memoryMode } : {}), ...(snap.memoryToolNames?.length ? { memoryToolNames: snap.memoryToolNames } : {}) } : {}),
         ...(snap?.routeSummary ? { routeSummary: snap.routeSummary } : {}),
         agent: finalAgent, agentLabel: chosen.label,
       }));

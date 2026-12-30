@@ -209,6 +209,7 @@ export class LocalAgentTurnDriver {
       // the same usage-free result boundary as background notices.
       delete payload.usage;
       if (saved.taskReport) payload.taskReport = saved.taskReport;
+      if (saved.memoryCandidates) payload.memoryCandidates = saved.memoryCandidates;
       if (saved.pendingQuestion) {
         payload.pendingQuestion = saved.pendingQuestion;
         payload.needsCoordinatorReply = true;

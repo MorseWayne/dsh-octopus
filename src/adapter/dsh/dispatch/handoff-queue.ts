@@ -36,6 +36,7 @@ import { turnInputRequirements } from '../../../core/local-task-capabilities.ts'
 import { captureRouteDecision, type RouteDecision } from '../../../core/route-decision.ts';
 import { routingConfigFingerprint, type RoutingConfig } from '../../../core/routing-policy.ts';
 import { scenarioRule } from '../../../core/scenario-routing.ts';
+import { resolveRoleProfile, roleProfilePrompt } from '../../../core/role-profiles.ts';
 import type { AgentAdapterRegistry } from '../../agents/registry.ts';
 import { deliveryRequirements, MAX_QUEUE_CHARS, UNKNOWN_DELIVERY } from '../local-agent-delivery.ts';
 import type { LocalAgentDiscovery } from '../local-agent-discovery.ts';
@@ -129,7 +130,8 @@ export interface HandoffQueueHost {
   ): Promise<CompletedLocalTurn>;
   openTurnBridge(signal: AbortSignal, executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
     cwd: string, readOnly: boolean, explicit: undefined, approval: DelegatedApprovalPolicy, constraints: TaskConstraints,
-    step: undefined, bound: BoundTurnContext | undefined, parentWorkspace: string | undefined): Promise<{
+    step: undefined, bound: BoundTurnContext | undefined, parentWorkspace: string | undefined,
+    roleMemoryMode?: 'inherit' | 'enabled' | 'disabled'): Promise<{
       bridge: LocalAgentBridgeBinding | undefined;
       supplement: string | undefined;
       additionalReadRoots: readonly string[];
@@ -482,6 +484,7 @@ async function commitHandoff(
   markRequested(selection);
   const { model: chosenModel, effort: chosenEffort, cliModel, cliEffort, selectionMode } = selection;
   const rule = scenarioRule(routing.scenarioRoutes, source.category);
+  const roleProfile = resolveRoleProfile(routing.profiles, source.profileId, rule?.profile);
   const configDigest = resolveActiveRegistry(routing).configDigest;
   const decision = () => captureRouteDecision({ source: 'handoff', configDigest, category: source.category,
     rule, scenario, writeBoundary, constraints, request: { ...req, agent: req.targetAgent }, selection });
@@ -493,7 +496,7 @@ async function commitHandoff(
   const evidence = await recoveryEvidence(source, result?.response ?? source.response ?? source.responsePreview);
   const fastOpts = host.resolveCodexFastOptions(req.targetAgent, localCfg, targetStatus, chosenModel, selection.accountId);
   const opened = await host.openTurnBridge(signal, req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite,
-    undefined, approvalPolicy, constraints, undefined, binding.bound, worktree?.repoRoot ?? effectiveCwd);
+    undefined, approvalPolicy, constraints, undefined, binding.bound, worktree?.repoRoot ?? effectiveCwd, roleProfile?.memoryMode);
   let admitted: string | undefined;
   try {
     const intro = [
@@ -514,6 +517,7 @@ async function commitHandoff(
       ...(source.sessionId ? { sessionId: source.sessionId } : {}),
       background: true,
       category: source.category,
+      ...(roleProfile ? { profileId: roleProfile.profileId, profileRevision: roleProfile.revision, memoryMode: roleProfile.memoryMode } : {}),
       description: source.description,
       prompt: req.prompt ?? '',
       readOnly: !effectiveAllowWrite,
@@ -537,6 +541,11 @@ async function commitHandoff(
     });
 
     admitted = newRunId;
+    if (roleProfile && opened.bridge?.hostToolNames) {
+      host.tracker.updateMeta(newRunId, {
+        memoryToolNames: opened.bridge.hostToolNames.filter(name => name.startsWith('mnemon_')),
+      });
+    }
     host.recordTurnContext(newRunId, 1, opened.context);
     if (transferredWorktree) {
       host.tracker.upsertTranscript(sourceRunId, {
@@ -550,7 +559,7 @@ async function commitHandoff(
     }
 
     const boundaryLine = transferredWorktree ? WORKTREE_BOUNDARY : READ_ONLY_BOUNDARY;
-    const fullPrompt = `${boundaryLine}\n\n${handoffPrompt}`;
+    const fullPrompt = [roleProfile ? roleProfilePrompt(roleProfile) : undefined, boundaryLine, handoffPrompt].filter(Boolean).join('\n\n');
     const targetCommand = targetStatus.command ?? '';
     void host.launchManagedTurn(owner, newRunId, 1, !!transferredWorktree && !!source.notifyCoordinator, async (runSignal) => {
       host.tracker.setPhase(

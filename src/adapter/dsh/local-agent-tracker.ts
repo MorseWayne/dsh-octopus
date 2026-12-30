@@ -13,6 +13,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { DelegatedContextSummary } from '../../core/delegation-context.ts';
+import type { RoleMemoryMode } from '../../core/role-profiles.ts';
+import { extractMemoryCandidates, normalizeMemoryCandidates } from '../../core/memory-candidates.ts';
 import {
   canClearSettledRun, compareLocalAgentRuns, visibleInSession, finalWorktreeReceipt,
   canResumeLocalAgentRun,
@@ -99,6 +101,10 @@ export interface StartTrackedRunInput extends InputContent {
   callId?: string;
   background: boolean;
   category: string;
+  profileId?: string;
+  profileRevision?: number;
+  memoryMode?: RoleMemoryMode;
+  memoryToolNames?: string[];
   description: string;
   delegatedContext?: DelegatedContextSummary;
   images?: LocalAgentImageAttachment[];
@@ -608,6 +614,7 @@ export class LocalAgentRunTracker {
           snapshot.worktree.agentMerge = committed.agentMerge;
         if (committed?.telemetry) snapshot.telemetry = committed.telemetry;
         if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
+        if (committed?.memoryCandidates) snapshot.memoryCandidates = committed.memoryCandidates;
         if (committed?.pendingQuestion) snapshot.pendingQuestion = committed.pendingQuestion;
         if (wasLive) {
           delete snapshot.resultPendingTurn;
@@ -752,6 +759,10 @@ export class LocalAgentRunTracker {
       ...(input.callId ? { callId: input.callId } : {}),
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       background: input.background,
+      ...(input.profileId ? { profileId: input.profileId } : {}),
+      ...(input.profileRevision !== undefined ? { profileRevision: input.profileRevision } : {}),
+      ...(input.memoryMode ? { memoryMode: input.memoryMode } : {}),
+      ...(input.memoryToolNames?.length ? { memoryToolNames: [...input.memoryToolNames] } : {}),
       ...(input.requireTaskReport ? { requireTaskReport: true } : {}),
       category: input.category,
       description: truncateRunText(input.description, 200),
@@ -1024,6 +1035,7 @@ export class LocalAgentRunTracker {
     delete rec.snapshot.receipt;
     delete rec.snapshot.returnedFromRunId;
     delete rec.snapshot.taskReport;
+    delete rec.snapshot.memoryCandidates;
     delete rec.snapshot.pendingQuestion;
     delete rec.snapshot.resultPendingTurn;
     delete rec.snapshot.readPaths;
@@ -1102,7 +1114,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'deliveryGroup' | 'requireTaskReport' | 'evidence' | 'appliedPolicy' | 'delegatedContext' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'deliveryGroup' | 'requireTaskReport' | 'evidence' | 'appliedPolicy' | 'delegatedContext' | 'accountId' | 'routeSummary' | 'routeDecision' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied' | 'profileId' | 'profileRevision' | 'memoryMode' | 'memoryToolNames'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);
@@ -1118,6 +1130,7 @@ export class LocalAgentRunTracker {
     if (patch.routeDecision) rec.snapshot.routeDecision = structuredClone(patch.routeDecision);
     if (patch.appliedPolicy) rec.snapshot.appliedPolicy = { ...patch.appliedPolicy, additionalReadRoots: [...patch.appliedPolicy.additionalReadRoots] };
     if (patch.delegatedContext) rec.snapshot.delegatedContext = deepCloneJson(patch.delegatedContext);
+    if (patch.memoryToolNames) rec.snapshot.memoryToolNames = [...patch.memoryToolNames];
     if (patch.worktree) rec.snapshot.worktree = { ...patch.worktree };
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
     rec.snapshot.updatedAt = Date.now();
@@ -1375,6 +1388,9 @@ export class LocalAgentRunTracker {
       : assessed.receipt;
     const taskReport = assessed.taskReport;
     if (taskReport) rec.snapshot.taskReport = taskReport;
+    const memoryCandidates = normalizeMemoryCandidates(taskReport?.memoryCandidates ?? extractMemoryCandidates(outcome.response ?? ''));
+    if (memoryCandidates.length) rec.snapshot.memoryCandidates = memoryCandidates;
+    else delete rec.snapshot.memoryCandidates;
     if (outcome.pendingQuestion) {
       rec.snapshot.pendingQuestion = deepCloneJson(outcome.pendingQuestion);
     } else {
@@ -1477,6 +1493,7 @@ export class LocalAgentRunTracker {
       runId, turn, status: outcome.phase, receipt,
       ...(rec.snapshot.telemetry && { telemetry: rec.snapshot.telemetry }),
       ...(taskReport ? { taskReport } : {}),
+      ...(memoryCandidates.length ? { memoryCandidates } : {}),
       ...(outcome.pendingQuestion ? { pendingQuestion: deepCloneJson(outcome.pendingQuestion) } : {}),
       ...(rec.snapshot.turnCallId ? { callId: rec.snapshot.turnCallId } : {}),
       ...(rec.snapshot.evidence ? { evidence: deepCloneJson(rec.snapshot.evidence) } : {}),
@@ -2323,6 +2340,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean, omitEvents
     ...snapshot,
     ...(decision && { routeDecision: decision }),
     ...(includeDetail && taskReport ? { taskReport: structuredClone(taskReport) } : {}),
+    ...(snapshot.memoryCandidates ? { memoryCandidates: structuredClone(snapshot.memoryCandidates) } : {}),
     ...(snapshot.pendingQuestion ? { pendingQuestion: deepCloneJson(snapshot.pendingQuestion) } : {}),
     ...(snapshot.receipt ? { receipt: structuredClone(snapshot.receipt) } : {}),
     ...(snapshot.evidence ? { evidence: deepCloneJson(snapshot.evidence) } : {}),
@@ -2332,6 +2350,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean, omitEvents
     ...(snapshot.verification && { verification: structuredClone(snapshot.verification) }),
     ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
     ...(snapshot.delegatedContext ? { delegatedContext: deepCloneJson(snapshot.delegatedContext) } : {}),
+    ...(snapshot.memoryToolNames ? { memoryToolNames: [...snapshot.memoryToolNames] } : {}),
     ...(snapshot.readPaths ? { readPaths: [...snapshot.readPaths] } : {}),
     ...(snapshot.appliedPolicy ? {
       appliedPolicy: {

@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { createDefaultLocalAgentsConfig, type LocalAgentStatus } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { LocalAgentDiscovery, localAgentHostToolsRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
@@ -253,6 +255,7 @@ let threadTitle = null;
 let threadStartParams = null;
 let turnStartParams = null;
 let steeredTexts = [];
+let hasRoleProfile = false;
 const send = obj => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
 
 async function callStdioBridge(cfg) {
@@ -285,11 +288,13 @@ createInterface({ input: process.stdin }).on('line', async line => {
     send({ id: msg.id, result: { config: { service_tier: null, mcp_servers: {} } } });
   } else if (msg.method === 'thread/start') {
     threadStartParams = msg.params;
+    hasRoleProfile = JSON.stringify(threadStartParams).includes('[Role profile: backend');
     send({ id: msg.id, result: { thread: { id: 'thr-fast-1' } } });
   } else if (msg.method === 'mcpServerStatus/list') {
     send({ id: msg.id, result: { data: [{ name: 'dsh_octopus', runtimeStatus: 'connected' }] } });
   } else if (msg.method === 'turn/start') {
     turnStartParams = msg.params;
+    hasRoleProfile = hasRoleProfile || JSON.stringify(turnStartParams).includes('[Role profile: backend');
     send({ id: msg.id, result: { turn: { id: 'turn-live-1', status: 'inProgress' } } });
     // Wait briefly so caller can exercise live in-place turn/steer!
   } else if (msg.method === 'thread/name/set') {
@@ -304,9 +309,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
       turnServiceTier: turnStartParams.serviceTier,
       sandboxType: turnStartParams.sandboxPolicy?.type,
       hasDevInstructions: String(threadStartParams.developerInstructions || '').includes('Memory Candidates'),
+      hasRoleProfile,
       steeredTexts,
       bridgeOut,
-    });
+    }) + '\\n### Memory Candidates\\n- [runtime-rule] Release verification compares the built commit and Pod version (evidence: deploy.md:42)';
     send({ method: 'item/completed', params: { threadId: 'thr-fast-1', turnId: 'turn-live-1', item: { id: 'm1', type: 'agentMessage', text: report } } });
     send({ method: 'turn/completed', params: { threadId: 'thr-fast-1', turn: { id: 'turn-live-1', status: 'completed' } } });
   }
@@ -320,6 +326,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       const { ctx } = host;
       const rootAgent = await host.lead('sess-e2e-codex');
       const queries: string[] = [];
+      const writes: Record<string, unknown>[] = [];
       ctx.tools.register(defineTool({
         name: 'mnemon_recall', description: 'Read-only memory',
         parameters: { query: { type: 'string', required: true } },
@@ -329,7 +336,17 @@ createInterface({ input: process.stdin }).on('line', async line => {
           return 'recalled:' + args.query;
         },
       }));
+      ctx.tools.register(defineTool({
+        name: 'mnemon_remember', description: 'Official durable memory write',
+        parameters: { fact: { type: 'string', required: true } },
+        output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+        execute: async args => { writes.push(args as Record<string, unknown>); return 'written'; },
+      }));
       const routing = createDefaultRoutingConfig();
+      routing.profiles = { backend: {
+        profileId: 'backend', revision: 1, name: 'Backend', purpose: 'Backend delivery',
+        responsibilities: ['API contract'], outputContract: 'Report evidence and gaps', memoryMode: 'enabled', enabled: true,
+      } };
       routing.localAgents = {
         ...createDefaultLocalAgentsConfig(),
         codexSessionStorage: 'shared',
@@ -370,6 +387,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
           description: 'Scout with Fast mode and bridge',
           prompt: 'Inspect architecture via Mnemon',
           agent: 'codex',
+          profile_id: 'backend',
           run_in_background: true,
         },
         { agent: rootAgent, callId: 'call-c1', signal: new AbortController().signal },
@@ -402,12 +420,14 @@ createInterface({ input: process.stdin }).on('line', async line => {
       assert.equal(finalSnap?.fastApplied, true);
       assert.equal(finalSnap?.continuationMode, 'new_thread');
 
-      const parsedReport = JSON.parse(finalSnap?.response ?? '{}') as {
+      const [reportJson] = (finalSnap?.response ?? '{}').split('\n### Memory Candidates');
+      const parsedReport = JSON.parse(reportJson ?? '{}') as {
         threadTitle: string;
         threadServiceTier: string;
         turnServiceTier: string;
         sandboxType: string;
         hasDevInstructions: boolean;
+        hasRoleProfile: boolean;
         steeredTexts: string[];
         bridgeOut: string;
       };
@@ -416,9 +436,21 @@ createInterface({ input: process.stdin }).on('line', async line => {
       assert.equal(parsedReport.turnServiceTier, 'priority');
       assert.equal(parsedReport.sandboxType, 'readOnly');
       assert.equal(parsedReport.hasDevInstructions, true);
+      assert.equal(parsedReport.hasRoleProfile, true);
       assert.deepEqual(parsedReport.steeredTexts, ['Focus on memory bridge']);
       assert.equal(parsedReport.bridgeOut, 'recalled:architecture');
       assert.deepEqual(queries, ['architecture']);
+      assert.equal(finalSnap?.profileId, 'backend');
+      assert.deepEqual(finalSnap?.memoryCandidates, [{
+        kind: 'runtime-rule', fact: 'Release verification compares the built commit and Pod version', evidence: 'deploy.md:42',
+      }]);
+      const writeStep = ToolStep.capture(ctx.tools, rootAgent);
+      const written = await ctx.tools.execute({ agent: rootAgent, signal: host.signals.signal, toolStep: writeStep, calls: [{
+        type: 'tool-call', id: ToolCallId('mnemon-confirmed-write'), name: 'mnemon_remember',
+        arguments: JSON.stringify({ fact: finalSnap!.memoryCandidates![0]!.fact }),
+      }] });
+      assert.equal(written.results[0]!.result.isError, false);
+      assert.deepEqual(writes, [{ fact: 'Release verification compares the built commit and Pod version' }]);
       assert.ok(!(await rootAgent.session.readEvents()).some(event =>
         event.type === 'tool/call' && event.data.name === 'mnemon_recall'), 'Worker calls must not enter the parent log');
     } finally {

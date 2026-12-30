@@ -634,6 +634,7 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
   const { ctx, agent, lifetime } = options;
   const { eager, lazy } = tools;
   const grants = new Map([...eager.keys(), ...lazy.keys()].map(name => [name, new AbortController()]));
+  const memory = [...grants.keys()].some(isMnemonReadOnlyTool) ? new AbortController() : undefined;
   const subscriptions: (() => void)[] = [];
   let revokedAll = false;
   let verifyMount: (() => boolean) | undefined;
@@ -643,6 +644,7 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
     eager.delete(name);
     lazy.delete(name);
     grant?.abort();
+    if (memory && isMnemonReadOnlyTool(name) && ![...grants.keys()].some(isMnemonReadOnlyTool)) memory.abort();
   };
   const dispose = () => {
     revokedAll = true;
@@ -692,6 +694,10 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
           if (agent.session !== session) return;
           const type = String(event.type);
           if (type === 'workspace-root/change' || type === 'agent-preset/selected') dispose();
+          else if (type === 'turn/end' && memory) {
+            // A delegated reader must never pick up the View of a subsequent user turn.
+            for (const name of grants.keys()) if (isMnemonReadOnlyTool(name)) withdraw(name);
+          }
           else if (type === 'plan/mode') refresh();
         }, { global: true }));
       }
@@ -700,7 +706,7 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
     refresh();
   } catch (error) { dispose(); throw error; }
   return {
-    refresh, dispose, signal: (name: string) => grants.get(name)?.signal,
+    refresh, dispose, memoryGrant: memory?.signal, signal: (name: string) => grants.get(name)?.signal,
     watchMount(verify: () => boolean) { verifyMount = verify; },
     beforeLaunch: refreshMount,
   };
@@ -994,6 +1000,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
     lazyToolNames: [...lazy.keys()],
     get skillReadRoots() { return hasTool('skill') ? skillInfo.readRoots : []; },
     ...(skillGrant && skillInfo.readRoots.length && hasTool('skill') ? { skillGrant } : {}),
+    ...(shared.memoryGrant && { memoryGrant: shared.memoryGrant }),
     checkGrants: shared.beforeLaunch,
     hostToolNames,
     hostToolsCount: hostToolNames.length,
@@ -1033,7 +1040,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
         ...(hasTool('skill') ? ['Load DSH skills on demand with skill.', ...skills] : []),
         ...(lazy.size ? [`Use dsh_discover_tools and dsh_call_tool for ${lazy.size} additional tools. ${lazyToolNames(lazy)}`] : []),
         ...(hasMnemon ? [
-          'Memory access is READ-ONLY. If you discover durable new project conventions, architectural invariants, or verified root-cause lessons, append a concise section at the very end for the main DSH assistant to review and persist:',
+          'Memory access is READ-ONLY. If you discover durable new project conventions, architectural invariants, or verified root-cause lessons, report them for the main DSH assistant to review and persist. When a task-report JSON block is required, put them in memoryCandidates as {kind, fact, evidence}; otherwise append this bounded footer:',
           '### Memory Candidates', '- [project-doc | runtime-rule | memory-space] <fact> (evidence: <path:line>)',
         ] : []),
       ].join('\n');

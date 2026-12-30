@@ -540,6 +540,9 @@ export function capForegroundReply(
         ...(saved.taskReport === undefined && reply.taskReport !== undefined
           ? { taskReport: reply.taskReport as NonNullable<LocalAgentTurnResult['taskReport']> }
           : {}),
+        ...(saved.memoryCandidates === undefined && reply.memoryCandidates !== undefined
+          ? { memoryCandidates: reply.memoryCandidates as NonNullable<LocalAgentTurnResult['memoryCandidates']> }
+          : {}),
         ...preservedMeta,
       }
     : {
@@ -549,6 +552,7 @@ export function capForegroundReply(
         ...(authoritativeResponse !== undefined ? { response: authoritativeResponse } : {}),
         ...(reply.receipt !== undefined ? { receipt: reply.receipt as NonNullable<LocalAgentTurnResult['receipt']> } : {}),
         ...(reply.taskReport !== undefined ? { taskReport: reply.taskReport as NonNullable<LocalAgentTurnResult['taskReport']> } : {}),
+        ...(reply.memoryCandidates !== undefined ? { memoryCandidates: reply.memoryCandidates as NonNullable<LocalAgentTurnResult['memoryCandidates']> } : {}),
         ...(reply.persistenceWarning !== undefined ? { persistenceWarning: String(reply.persistenceWarning) } : {}),
         ...(reply.routeSummary !== undefined ? { routeSummary: String(reply.routeSummary) } : {}),
         ...(reply.evidence !== undefined ? { evidence: reply.evidence as NonNullable<LocalAgentTurnResult['evidence']> } : {}),

@@ -1,5 +1,6 @@
 import type { LocalAgentRunTelemetry, WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 import type { LocalPendingQuestion, LocalTaskReport, LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
+import type { MemoryCandidate } from '../../core/memory-candidates.ts';
 import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import type { SessionStorage } from '../../core/agent-sessions.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -16,6 +17,7 @@ export interface LocalAgentTurnResult {
   agentMerge?: WorktreeAgentMerge;
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
+  memoryCandidates?: MemoryCandidate[];
   pendingQuestion?: LocalPendingQuestion;
   callId?: string;
   evidence?: LocalAgentRunEvidence;
@@ -220,6 +222,7 @@ export class LocalAgentTurnHistory {
       ...(data.telemetry ? { telemetry: data.telemetry } : {}),
       ...(data.callId ? { callId: data.callId } : {}),
       ...(data.taskReport ? { taskReport: data.taskReport } : {}),
+      ...(data.memoryCandidates ? { memoryCandidates: data.memoryCandidates } : {}),
       ...(data.pendingQuestion ? { pendingQuestion: data.pendingQuestion } : {}),
       ...(data.receipt ? { receipt: data.receipt } : {}),
       ...(data.evidence ? { evidence: data.evidence } : {}),

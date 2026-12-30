@@ -50,6 +50,7 @@ export interface CustomCategoryDraft {
 export interface RoutingDraft {
   toolExposure?: NonNullable<RoutingConfig['toolExposure']>;
   scenarioRoutes?: NonNullable<RoutingConfig['scenarioRoutes']>;
+  profiles?: NonNullable<RoutingConfig['profiles']>;
   effortProfile?: NonNullable<RoutingConfig['effortProfile']>;
   localAgents?: LocalAgentsConfig;
   behavior: RoutingBehavior;
@@ -205,6 +206,7 @@ function draftFromConfig(config: RoutingConfig, persistedCustomIds?: ReadonlySet
   }));
   return {
     ...(config.scenarioRoutes && {scenarioRoutes: structuredClone(config.scenarioRoutes)}),
+    ...(config.profiles && {profiles: structuredClone(config.profiles)}),
     ...(config.toolExposure && { toolExposure: structuredClone(config.toolExposure) }),
     ...(config.effortProfile && {effortProfile: structuredClone(config.effortProfile)}),
     behavior: { ...config.behavior },
@@ -236,6 +238,7 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
   return resolveRoutingConfig({
     version: 3,
     ...(draft.scenarioRoutes && {scenarioRoutes: draft.scenarioRoutes}),
+    ...(draft.profiles && {profiles: draft.profiles}),
     ...(draft.toolExposure && { toolExposure: draft.toolExposure }),
     ...(draft.effortProfile && {effortProfile: draft.effortProfile}),
     behavior: draft.behavior,
@@ -554,7 +557,7 @@ export class RoutingEditor {
     const draft = this.state.draft;
     if (!draft) return;
     const routes = {...draft.scenarioRoutes};
-    if (rule.needsLocalTarget || rule.primary || rule.fallback || rule.effort) routes[id] = rule;
+    if (rule.needsLocalTarget || rule.primary || rule.fallback || rule.effort || rule.profile) routes[id] = rule;
     else delete routes[id];
     this.edit({...draft,scenarioRoutes:routes});
   }

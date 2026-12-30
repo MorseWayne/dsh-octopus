@@ -23,6 +23,7 @@ export function fingerprintNormalized(config: ParsedRoutingConfig): string {
     ...(config.preference === undefined ? {} : { preference: config.preference }),
     ...(config.candidatePool === undefined ? {} : { candidatePool: config.candidatePool }),
     ...(config.scenarioRoutes && { scenarioRoutes: config.scenarioRoutes }),
+    ...(config.profiles && { profiles: Object.fromEntries(Object.entries(config.profiles).sort(([a], [b]) => a.localeCompare(b))) }),
     ...(config.effortProfile && { effortProfile: config.effortProfile }),
     ...(localAgents === undefined ? {} : { localAgents }),
   });
