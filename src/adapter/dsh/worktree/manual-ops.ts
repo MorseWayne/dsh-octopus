@@ -19,7 +19,12 @@ import { normalizeWorktreeRelativePath } from "../../../core/local-agents.ts";
 import { execFileAsync, runNativeGit, nativeGitEnv, GIT_TIMEOUT_MS, WORKTREE_BRANCH_PREFIX, runGit, runGitBuffer, runGitOk, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
 import { snapshotPathspec, InvalidDiffPath, trackedChanges, applyNumstat } from "./diff.ts";
 
-export async function ensureGitAuthorFlags(repoDir: string): Promise<string[]> {
+export interface GitAuthorIdentity {
+  name: string;
+  email: string;
+}
+
+async function readGitAuthorIdentity(repoDir: string): Promise<GitAuthorIdentity | undefined> {
   try {
     const config = await runGit(repoDir, ['config', '-z', '--get-regexp', '^user\\.(name|email)$']);
     // Like git config <key>, the last value in the effective config wins.
@@ -28,17 +33,35 @@ export async function ensureGitAuthorFlags(repoDir: string): Promise<string[]> {
       const newline = row.indexOf('\n');
       if (newline > 0) values.set(row.slice(0, newline), row.slice(newline + 1).trim());
     }
-    if (values.get('user.name') && values.get('user.email')) return [];
+    const name = values.get('user.name');
+    const email = values.get('user.email');
+    if (name && email) return { name, email };
   } catch { /* missing author config */ }
-  return ['-c', 'user.name=DSH Octopus', '-c', 'user.email=octopus@local'];
+  return undefined;
+}
+
+function authorConfigFlags(identity: GitAuthorIdentity): string[] {
+  return ['-c', `user.name=${identity.name}`, '-c', `user.email=${identity.email}`];
+}
+
+export async function ensureGitAuthorFlags(repoDir: string): Promise<string[]> {
+  const identity = await readGitAuthorIdentity(repoDir);
+  return identity ? authorConfigFlags(identity) : ['-c', 'user.name=DSH Octopus', '-c', 'user.email=octopus@local'];
+}
+
+async function requireGitAuthorIdentity(repoDir: string): Promise<GitAuthorIdentity> {
+  const identity = await readGitAuthorIdentity(repoDir);
+  if (!identity) throw new Error('git_identity_missing');
+  return identity;
 }
 
 interface SnapshotOptions {
   dir: string;
   env: NodeJS.ProcessEnv;
+  snapshotAuthorFlags: string[];
 }
 
-function isolateObjects(opts: SnapshotOptions, common: string) {
+function isolateObjects(opts: Pick<SnapshotOptions, 'dir' | 'env'>, common: string) {
   const objects = join(opts.dir, 'objects');
   mkdirSync(objects);
   Object.assign(opts.env, { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: join(common, 'objects') });
@@ -49,7 +72,7 @@ export async function withMergeWorkspace<T>(repo: string, isolatedObjects: boole
   try {
     const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', LC_ALL: 'C' };
     if (isolatedObjects) isolateObjects({ dir, env }, await commonGitDirectory(repo));
-    return await task({ dir, env });
+    return await task({ dir, env, snapshotAuthorFlags: await ensureGitAuthorFlags(repo) });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -60,7 +83,30 @@ function workspaceGit(repo: string, args: string[], env: NodeJS.ProcessEnv) {
   return runGit(repo, [...workspaceGitFlags, ...args], GIT_TIMEOUT_MS, env);
 }
 
-const snapshotAuthor = ['-c', 'commit.gpgSign=false', '-c', 'user.name=DSH Octopus', '-c', 'user.email=octopus@local'];
+const IDENTITY_ENV_KEYS = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL'] as const;
+
+function commitTreeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const key of IDENTITY_ENV_KEYS) delete clean[key];
+  return clean;
+}
+
+function commitTreeFlags(authorFlags: string[]): string[] {
+  return ['-c', 'commit.gpgSign=false', ...authorFlags];
+}
+
+async function commitTree(repo: string, env: NodeJS.ProcessEnv, authorFlags: string[], args: string[]): Promise<string> {
+  return (await workspaceGit(repo, [...commitTreeFlags(authorFlags), 'commit-tree', ...args], commitTreeEnv(env))).stdout.trim();
+}
+
+async function verifyCommitIdentity(repo: string, env: NodeJS.ProcessEnv, commit: string, expected: GitAuthorIdentity): Promise<void> {
+  const output = (await workspaceGit(repo, ['show', '-s', '--format=%an%x00%ae%x00%cn%x00%ce', commit], env)).stdout.replace(/\r?\n$/, '');
+  const [authorName, authorEmail, committerName, committerEmail] = output.split('\0');
+  if (authorName !== expected.name || authorEmail !== expected.email ||
+      committerName !== expected.name || committerEmail !== expected.email) {
+    throw new Error('git_identity_mismatch');
+  }
+}
 
 async function snapshotTree(repo: string, head: string, specs: string[], opts: SnapshotOptions, staged = true) {
   const index = join(mkdtempSync(join(opts.dir, 'snapshot-')), 'index');
@@ -397,9 +443,8 @@ export async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOpt
     // already describes the complete candidate, including new files.
     mergedTree = tree;
   } else if (!external) {
-    const source = tree === headTree ? head : (await git(info.path, [
-      ...snapshotAuthor, 'commit-tree', tree, '-p', head, '-m', 'Worktree merge snapshot',
-    ])).trim();
+    const source = tree === headTree ? head : await commitTree(info.path, opts.env, opts.snapshotAuthorFlags,
+      [tree, '-p', head, '-m', 'Worktree merge snapshot']);
     const origin = base === info.baselineCommit ? info.baseCommit : base;
     const moved = new Set(origin === main ? [] : await paths(origin, main));
     // A partially adopted patch needs history checks only on its remaining paths.
@@ -549,6 +594,8 @@ export async function withManualCandidate<T>(
   if (!members.length) throw new Error('empty_selection');
   const repo = members[0]!.worktree.repoRoot;
   return withMergeWorkspace(repo, true, async opts => {
+    const publicationIdentity = await requireGitAuthorIdentity(repo);
+    const publicationAuthorFlags = authorConfigFlags(publicationIdentity);
     // Inspect every member before combining the selected snapshots.
     const sources: Awaited<ReturnType<typeof integrationSource>>[] = [];
     for (const member of members) {
@@ -571,7 +618,8 @@ export async function withManualCandidate<T>(
       if (plan.external) throw new Error('already_merged');
       let tree = plan.mergedTree;
       if (candidate !== main) {
-        const patch = await git([...snapshotAuthor, 'commit-tree', tree, '-p', main, '-m', 'Selected worktree']);
+        const patch = await commitTree(repo, opts.env, opts.snapshotAuthorFlags,
+          [tree, '-p', main, '-m', 'Selected worktree']);
         const merged = await mergeTrees(repo, main, candidate, patch, opts);
         if (merged.conflicted) {
           const error = new MergeDecisionRequired('conflict', merged.conflicts, sources[i]!.snapshot, sources[i]!.common);
@@ -582,9 +630,10 @@ export async function withManualCandidate<T>(
         }
         tree = merged.tree;
       }
-      candidate = await git([...snapshotAuthor, 'commit-tree', tree, '-p', main, '-m',
-        message ?? ('Integrate ' + members.map(m => m.worktree.branch).join(', '))]);
+      candidate = await commitTree(repo, opts.env, publicationAuthorFlags,
+        [tree, '-p', main, '-m', message ?? ('Integrate ' + members.map(m => m.worktree.branch).join(', '))]);
     }
+    if (candidate !== main) await verifyCommitIdentity(repo, opts.env, candidate, publicationIdentity);
     if (candidate !== main && members.length > 1) await git(['diff', '--check', main, candidate]);
     if (candidate !== main && sources[0]!.destination.checkout) {
       // Only the final combined delta matters. The real publisher repeats this

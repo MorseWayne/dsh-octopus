@@ -5,6 +5,58 @@ import test from 'node:test';
 import { advanceTarget } from '../src/adapter/dsh/checkout-sync.ts';
 import { fixture } from './fixtures/agent-merge.ts';
 
+test('squash merge uses the target repository Git identity for Author and Committer', async t => {
+  const f = fixture(t);
+  const globalConfig = join(f.stateDir, '..', 'gitconfig');
+  writeFileSync(globalConfig, '[user]\n\tname = quzhihao\n\temail = quzhihao@legoutech.com\n');
+  const previousGlobal = process.env.GIT_CONFIG_GLOBAL;
+  const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  t.after(() => {
+    if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
+    if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+    else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
+  });
+  f.git(f.repo, 'config', '--local', '--unset-all', 'user.name');
+  f.git(f.repo, 'config', '--local', '--unset-all', 'user.email');
+  const { id, member } = await f.start();
+  f.finish(id);
+
+  const result = await f.publish([member]);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(
+    f.git(f.repo, 'show', '-s', '--format=%an|%ae|%cn|%ce', result.commit),
+    'quzhihao|quzhihao@legoutech.com|quzhihao|quzhihao@legoutech.com',
+  );
+});
+
+test('squash merge refuses to publish when the target has no Git identity', async t => {
+  const f = fixture(t);
+  const globalConfig = join(f.stateDir, '..', 'empty-gitconfig');
+  writeFileSync(globalConfig, '');
+  const previousGlobal = process.env.GIT_CONFIG_GLOBAL;
+  const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  t.after(() => {
+    if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
+    if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+    else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
+  });
+  f.git(f.repo, 'config', '--local', '--unset-all', 'user.name');
+  f.git(f.repo, 'config', '--local', '--unset-all', 'user.email');
+  const { id, member } = await f.start();
+  f.finish(id);
+
+  const result = await f.preflight([member]);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error, 'git_identity_missing');
+  assert.equal(f.git(f.repo, 'rev-parse', 'main'), f.base);
+});
+
 test('local targets are explicit even with an origin default, and an unchecked branch never touches HEAD', async t => {
   const f = fixture(t);
   f.git(f.repo, 'branch', 'master');

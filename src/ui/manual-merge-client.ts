@@ -99,6 +99,7 @@ export function mergeError(code: string, t: Translate) {
     case 'run_ineligible': case 'already_merged_or_pending': case 'checkout_has_another_owner': return t('mmIneligible');
     case 'checkout_has_local_files': case 'unpublished_baseline': return t('mmUpdated');
     case 'resolution_requires_builtin_git': case 'repository_checks_required': return t('mmHook');
+    case 'git_identity_missing': case 'git_identity_mismatch': return t('mmGitIdentity');
     case 'diff_check_failed': return t('mmCheckFailed');
     default: return t('mmVerification');
   }
