@@ -135,9 +135,11 @@ test('squash commits only the selected paths and preserves unrelated staged and 
     cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
   git('init', '-q');
+  git('config', '--local', 'user.name', 'Test');
+  git('config', '--local', 'user.email', 'test@local');
   writeFileSync(join(repo, 'tracked'), 'base');
   git('add', '.');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-qm', 'base');
+  git('commit', '-qm', 'base');
   const info = await createLocalAgentWorktree(repo, 'clean', join(root, 'runs'));
   assert.equal(info.baselineCommit, undefined);
   assert.equal(info.syncedDirtyFiles, undefined);
@@ -147,6 +149,7 @@ test('squash commits only the selected paths and preserves unrelated staged and 
   writeFileSync(join(repo, 'tracked'), 'dirty');
   await applyCandidate(info, 'requested message');
   assert.equal(git('log', '-1', '--format=%s'), 'requested message');
+  assert.equal(git('log', '-1', '--format=%an <%ae>|%cn <%ce>'), 'Test <test@local>|Test <test@local>');
   assert.equal(git('show', 'HEAD:new'), 'agent');
   assert.equal(git('show', 'HEAD:tracked'), 'base');
   assert.equal(git('show', ':tracked'), 'staged');
