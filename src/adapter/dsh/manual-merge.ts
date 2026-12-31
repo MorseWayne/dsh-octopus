@@ -13,6 +13,7 @@ import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import { CleanupIncomplete, markManualRetention, checkManualSource, commonGitDirectory, isStrictPhysicalChild, MergeDecisionRequired,
   recheckRootMerge, removeManualWorktree, verifyManagedWorktree, withManualCandidate } from './local-agent-worktree.ts';
 import { localTargets, recordedTarget, targetHead, targetRef } from './smart-merge-target.ts';
+import { retainedDirectoryVersion } from './worktree/storage.ts';
 
 export interface ManualHost {
   tracker: LocalAgentRunTracker;
@@ -212,7 +213,7 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
     if (dest.checkout !== r.checkoutSync.checkout || dest.identity !== r.checkoutSync.identity) throw new Error('checkout_changed');
     await verifyPublishedPlan(tree.repoRoot, r.checkoutSync, false, keepBranch);
     authorized = tree;
-    await removeManualWorktree(tree, host.baseDir, r.manual, commit, check, authorize, () => {
+    await removeManualWorktree(tree, host.baseDir, r.manual, commit, check, authorize, retainedDirectoryVersion, () => {
       removed = true;
       const { cleanupReason: _cleared, ...cleanReceipt } = r;
       save(host, [entry.change({ ...tree, directoryRemovedAt: Date.now(), agentMerge: { ...cleanReceipt, cleanup: 'removed' } })]);

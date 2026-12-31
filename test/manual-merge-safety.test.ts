@@ -1,6 +1,6 @@
 import { ChildProcess, execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { closeSync, openSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Writable } from 'node:stream';
 import test, { type TestContext } from 'node:test';
@@ -219,6 +219,69 @@ test('stored manual cleanup guards live readers, ignored files and stale selecti
   assert.equal(f.git(f.repo, 'rev-parse', 'refs/heads/' + f.wt.branch), f.base);
   assert.equal(current().worktree?.agentMerge?.cleanup, 'removed');
   assert.equal(current().worktree?.mergeCommit, result.commit);
+});
+
+for (const state of ['committed', 'untracked', 'staged', 'late write', 'late ignored file', 'late staging'] as const)
+test('manual merge TTL checks the isolated checkout before removal: ' + state, async t => {
+  const f = await task(t);
+  const nested = join(f.wt.path, 'src', 'nested');
+  mkdirSync(join(nested, 'private'), { recursive: true });
+  const file = join(nested, 'accepted');
+  writeFileSync(file, 'old');
+  if (state === 'committed' || state === 'staged') f.git(f.wt.path, 'add', '.');
+  if (state === 'committed') f.git(f.wt.path, 'commit', '-qm', 'worker');
+  const head = f.git(f.wt.path, 'rev-parse', 'HEAD');
+  const result = await f.publish(f.members);
+  assert.ok(result.ok, JSON.stringify(result));
+  const fd = openSync(file, 'r+');
+  t.after(() => closeSync(fd));
+  let checks = 0, edited = false;
+  const removals: string[][] = [];
+  type Options = { args: string[]; cwd?: string };
+  const proto = ChildProcess.prototype as ChildProcess & { spawn(options: Options): number };
+  const spawn = proto.spawn;
+  t.mock.method(proto, 'spawn', function (this: ChildProcess, options: Options) {
+    const { args, cwd } = options;
+    if (args.includes('worktree') && args.includes('remove')) removals.push(args);
+    // Inject real writes after the last extras check at the moved path.
+    if (cwd?.includes('/.manual-cleanup-') && args.includes('ls-files') && args.includes('--others') &&
+        ++checks === 2 && state.startsWith('late')) {
+      this.once('close', () => {
+        if (state === 'late write') writeSync(fd, 'new', 0);
+        else if (state === 'late ignored file') writeFileSync(join(cwd, 'src/nested/private/new'), 'keep');
+        else f.git(cwd, 'add', 'src/nested/accepted');
+        edited = true;
+      });
+    }
+    return spawn.call(this, options);
+  });
+  f.local.worktreeAutoCleanDays = 1;
+  const merged = f.tools.tracker.get(f.id)!.worktree!;
+  const sweep = await f.tools.runScheduledWorktreeMaintenance(merged.mergedAt! + 86_400_000);
+  assert.equal(checks, 2, f.warnings.join('\n'));
+  assert.equal(f.git(f.repo, 'rev-parse', f.wt.branch), head);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), result.commit);
+  assert.equal(readFileSync(join(f.repo, 'src/nested/accepted'), 'utf8'), 'old');
+  const stored = f.build().tracker.sessionWorktree(f.id)!;
+  if (state.startsWith('late')) {
+    assert.ok(edited);
+    assert.deepEqual(sweep.cleaned, []);
+    assert.deepEqual(removals, []);
+    if (state === 'late write') assert.equal(readFileSync(file, 'utf8'), 'new');
+    else if (state === 'late ignored file') assert.equal(readFileSync(join(nested, 'private/new'), 'utf8'), 'keep');
+    else assert.equal(f.git(f.wt.path, 'diff', '--cached', '--name-only'), 'src/nested/accepted');
+    assert.equal(f.git(f.wt.path, 'rev-parse', 'HEAD'), head);
+    assert.equal(stored.agentMerge?.cleanup, 'retained');
+    assert.equal(stored.agentMerge?.cleanupReason, 'checkout_changed');
+    assert.equal(stored.directoryRemovedAt, undefined);
+  } else {
+    assert.deepEqual(sweep.cleaned, ['test'], f.warnings.join('\n'));
+    assert.equal(removals.length, 1);
+    assert.equal(removals[0]!.includes('--force'), state !== 'committed');
+    assert.equal(existsSync(f.wt.path), false);
+    assert.equal(stored.agentMerge?.cleanup, 'removed');
+  }
+  assert.ok(!readdirSync(dirname(f.wt.path)).some(name => name.startsWith('.manual-cleanup-')));
 });
 
 test('an interrupted cleanup journal blocks another removal even with an intact merge receipt', async t => {

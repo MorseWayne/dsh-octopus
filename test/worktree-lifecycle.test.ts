@@ -77,15 +77,22 @@ function makeFixture(t: TestContext, prefix = 'wt-lifecycle-') {
   return { root, repo, stateDir, baseDir };
 }
 
-function makeTools(stateDir: string, options?: { tracker?: LocalAgentRunTracker; autoCleanDays?: number; cleanupAfterMerge?: boolean }) {
+function makeTools(stateDir: string, options?: { writableRepo?: string; tracker?: LocalAgentRunTracker; autoCleanDays?: number; cleanupAfterMerge?: boolean }) {
   const routing = createDefaultRoutingConfig();
   routing.localAgents = {
     ...createDefaultLocalAgentsConfig(),
     worktreeCleanupAfterMerge: options?.cleanupAfterMerge ?? false,
     ...(options?.autoCleanDays !== undefined ? { worktreeAutoCleanDays: options.autoCleanDays } : {}),
   };
+  const owner = { id: baseRunInput.sessionId, session: { id: baseRunInput.sessionId, inheritedEventCount: 0,
+    header: { id: baseRunInput.sessionId, version: 4, createdAt: 1, isSeeded: false } } };
   return new LocalAgentTools(
-    { logger: { warn() {} } } as never,
+    { logger: { warn() {} }, ...(options?.writableRepo && {
+      agents: { get: (id: string) => id === owner.id ? owner : undefined },
+      get: (key: string) => key === 'sessionPersistence' ? { persistenceId: stateDir }
+        : key === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write', workspaceRoot: options.writableRepo }) }
+        : undefined,
+    }) } as never,
     { config: () => routing, root: () => true },
     { stateDir, ...(options?.tracker ? { tracker: options.tracker } : {}) },
   );
@@ -392,9 +399,24 @@ test('reconcile handles missing worktree directories cleanly across branch state
   assert.match(tracker.get(noRepoId)?.worktree?.reconcileDetail ?? '', /unavailable/);
 });
 
+test('a historical session without a binding or session services cannot release a checkout', async t => {
+  const { repo, stateDir, baseDir } = makeFixture(t);
+  const worktree = await createLocalAgentWorktree(repo, 'legacy-unbound', baseDir);
+  const tracker = new LocalAgentRunTracker({ storagePath: join(stateDir, 'local-agent-runs.json') });
+  const id = tracker.start({ ...baseRunInput, worktree });
+  tracker.finish(id, { phase: 'completed' });
+  await tracker.dispose();
+  for (const [day, options] of [[8, {}], [9, { writableRepo: repo }]] as const) {
+    const tools = makeTools(stateDir, options);
+    assert.deepEqual((await tools.runScheduledWorktreeMaintenance(Date.now() + day * DAY)).cleaned, []);
+    assert.ok(existsSync(worktree.path) && branchExists(repo, worktree.branch));
+    assert.equal(tools.tracker.sessionWorktree(id)?.status, 'active');
+  }
+});
+
 test('empty runs survive settlement, cache pressure and refresh until their retention expires', async t => {
   const { repo, stateDir, baseDir } = makeFixture(t);
-  const tools = makeTools(stateDir);
+  const tools = makeTools(stateDir, { writableRepo: repo });
   const { tracker } = tools;
 
   const emptyCompleted = await createLocalAgentWorktree(repo, 'empty-ok', baseDir);
@@ -902,7 +924,7 @@ test('local_agent_worktree allows only session-local read-only review', async t 
 test('empty report-required turns use the same TTL and legacy autoClean cannot bypass it', async t => {
   const { repo, stateDir, baseDir } = makeFixture(t);
   const wt = await createLocalAgentWorktree(repo, 'missing-report', baseDir);
-  const tools = makeTools(stateDir);
+  const tools = makeTools(stateDir, { writableRepo: repo });
   const id = tools.tracker.start({ ...baseRunInput, agent: 'agy', worktree: wt, requireTaskReport: true });
   tools.tracker.finish(id, { phase: 'completed', response: 'I will inspect it.' });
   assert.equal(tools.tracker.get(id)?.receipt?.acceptance, 'incomplete');

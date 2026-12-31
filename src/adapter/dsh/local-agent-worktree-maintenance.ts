@@ -3,7 +3,6 @@ import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
-import { deliveryBatches } from '../../core/delivery.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../../core/local-agent-delivery.ts';
 import {
@@ -25,10 +24,10 @@ import {
   type WorktreeStorageItem,
   type WorktreeStorageSnapshot,
 } from '../../core/local-agent-runs.ts';
-import type { ManualMember } from '../../core/manual-merge.ts';
+import { MAX_MANUAL_MEMBERS, type ManualMember } from '../../core/manual-merge.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import { coordinatorWorktreeActions, pageItems } from './coordinator-delivery.ts';
-import { cleanupVerifications } from './delivery-publication.ts';
+import { cleanupExpiredVerifications } from './delivery-publication.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import {
   cleanupWorktrees,
@@ -761,7 +760,8 @@ export class LocalAgentWorktreeMaintenance {
     if (!days || start === undefined || start > now - days * MS_PER_DAY ||
         (item.runId && (this.deps.pendingSteers.has(item.runId) || this.deps.steeringRuns.has(item.runId))))
       throw new Error('retention_changed');
-    return this.deps.tracker.assertCleanupOwner(item, run);
+    if (run?.sessionId && (!this.deps.verifyOwner || !this.deps.writeGuard)) throw new Error('target_write_denied');
+    this.deps.tracker.assertCleanupOwner(item, run);
   }
 
   private async cleanExpired(base: string, now: number, item: WorktreeStorageItem, run?: LocalAgentRunSnapshot) {
@@ -770,7 +770,7 @@ export class LocalAgentWorktreeMaintenance {
     const keys = item.repoRoot ? [item.repoRoot, 'git:' + common] : [item.path];
     await this.withWorktreeWrites(keys, async () => {
       const check = () => this.checkExpiry(now, item, run);
-      const bound = check();
+      check();
       if (item.repoRoot && (!common || !gitWorktreesIdle(common))) throw new Error('repository_busy');
       if (run?.worktree && tracker.hasCheckoutRecovery(run.worktree)) throw new Error('recovery_pending');
       const receipt = run?.worktree?.agentMerge;
@@ -783,13 +783,18 @@ export class LocalAgentWorktreeMaintenance {
         await cleanupStoredManual(this.manualHost(base, undefined, check), run, true);
         return;
       }
-      const scope = run?.sessionId && (bound || this.deps.ctx.get?.('sessionData'))
+      if (run?.sessionId && (!item.repoRoot || !common)) throw new Error('target_write_denied');
+      const scope = run?.sessionId
         ? await this.manualHost(base).authorize({ runId: run.runId, sessionId: run.sessionId, turn: run.turns! })
         : undefined;
+      const checkScope = () => {
+        if (scope) scope.check([item.repoRoot!, common!]);
+      };
+      checkScope();
       await removeSafeStorageItem(item, base, run, () => {
         check();
         if (run?.worktree && tracker.hasCheckoutRecovery(run.worktree)) throw new Error('recovery_pending');
-        if (item.repoRoot && common) scope?.check([item.repoRoot, common]);
+        checkScope();
       }, undefined, run?.worktree?.mergedVia === 'agent');
       this.markCleanedRunInTracker(item, true);
     }, 'background');
@@ -819,15 +824,28 @@ export class LocalAgentWorktreeMaintenance {
 
       // Verification candidates are sibling commits, not ancestors of the
       // published squash. Only the original delivery proof can release them.
-      for (const batch of deliveryBatches(inventory.runs)) {
+      // A source with an already removed checkout may no longer be in the
+      // storage inventory. Resolve its receipt by ID under the verifier's lock.
+      const groups = new Map<string, LocalAgentRunSnapshot[]>();
+      for (const run of inventory.runs) {
+        const sources = run.verification?.sources;
+        if (!run.sessionId || !run.worktree || !Array.isArray(sources) || !sources.length ||
+            run.phase !== 'completed' || run.turns !== 1 || run.worktree.status !== 'active' ||
+            sources.length > MAX_MANUAL_MEMBERS || sources.some(id => typeof id !== 'string' || !id) ||
+            (retentionStart(run) ?? Infinity) > cutoff) continue;
+        const key = JSON.stringify([run.worktree.repoRoot, run.sessionId, [...sources].sort()]);
+        const group = groups.get(key) ?? [];
+        group.push(run);
+        groups.set(key, group);
+      }
+      for (const due of groups.values()) {
         if (lifetime.signal.aborted) break;
-        const due = batch.delivery.checks.filter(c => {
-          const run = runs.get(c.runId);
-          return c.reported && c.status === 'retained' && run?.verification && (retentionStart(run) ?? Infinity) <= cutoff;
-        });
-        if (!due.length) continue;
         try {
-          await this.withWorktreeWrite(batch.members[0]!.runId, async () => {
+          const first = due[0]!;
+          const root = first.worktree!.repoRoot;
+          const common = await commonGitDirectory(root);
+          await this.withWorktreeWrites([root, 'git:' + common], async () => {
+            if (!gitWorktreesIdle(common)) throw new Error('repository_busy');
             const check = (id: string) => {
               const run = runs.get(id), tree = run?.worktree;
               if (!tree?.directoryIdentity || !run?.turns || !run.sessionId || tracker.hasCheckoutRecovery(tree))
@@ -838,10 +856,8 @@ export class LocalAgentWorktreeMaintenance {
                 worktreeStatus: tree.status, classification: 'empty',
               }, run);
             };
-            const results = await cleanupVerifications(this.manualHost(base, undefined, check),
-              batch.sessionId, batch.batchId, batch.commit, new Set(due.map(c => c.runId)));
-            for (const c of due) if (results?.some(r => r.runId === c.runId && r.status === 'removed'))
-              cleaned.push(basename(runs.get(c.runId)!.worktree!.path));
+            const removed = await cleanupExpiredVerifications(this.manualHost(base, undefined, check), due);
+            for (const id of removed ?? []) cleaned.push(basename(runs.get(id)!.worktree!.path));
           }, 'background');
         } catch { /* Leave unverifiable batches intact. */ }
       }

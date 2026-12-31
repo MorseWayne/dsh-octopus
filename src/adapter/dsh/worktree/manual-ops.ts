@@ -203,7 +203,8 @@ function assertNoRepositoryChecks(directories: string[]) {
 
 /** Build the review from Git objects. Rebuilding a dirty snapshot may give it a
  * different commit timestamp, so bind the decision to tree, index and parent IDs. */
-async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOptions, mode: 'inspect' | 'plan' | 'recheck' = 'plan', name?: string) {
+async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOptions, mode: 'inspect' | 'plan' | 'recheck' = 'plan',
+  name?: string, observe?: ObserveDirectory) {
   if (!info.directoryIdentity || !isMergeOid(info.baseCommit) ||
       (info.baselineCommit !== undefined && !isMergeOid(info.baselineCommit)))
     throw new Error('uncertain_baseline');
@@ -219,6 +220,12 @@ async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOpt
     });
   const { common, admin, indexPath, head, headTree, main, targetTree, hooks } =
     await verifyIntegrationCheckout(info, target.oid);
+  // The linked worktree's index lives outside the moved directory. Watch
+  // its parent before checking locks and reading the index for removal.
+  if (observe) {
+    const st = lstatSync(admin, { bigint: true });
+    observe(admin, st.dev, st.ino);
+  }
   if (existsSync(indexPath + '.lock') || existsSync(join(admin, 'locked')) || existsSync(join(admin, 'HEAD.lock')) ||
       !lstatSync(indexPath).isFile() || realpathSync(indexPath) !== indexPath) throw new Error('git_lock_busy');
   if (mode !== 'plan') isolateObjects(opts, common);
@@ -775,18 +782,23 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
     await validate(path);
     await check();
     let removal: ReturnType<typeof git>;
-    const monitor = transaction.session && watchQuarantine();
+    const monitor = watchQuarantine();
     try {
-      await validate(path, monitor?.observe);
+      // Git checks the worker HEAD, even for a snapshot published by squash.
+      // Status only selects the flag. The watched validation below must still
+      // prove the entire snapshot, and a refused removal is never retried.
+      const force = !!transaction.session || (await workspaceGit(path,
+        ['--no-optional-locks', 'status', '--porcelain', '-z', '-unormal'], process.env)).stdout !== '';
+      await validate(path, monitor.observe);
       await assertSoleBranchCheckout(info.repoRoot, info.branch, path);
+      await monitor.drain();
       if (directoryIdentity(path) !== info.directoryIdentity || realpathSync(path) !== path) throw new Error('checkout_changed');
-      if (monitor) await monitor.drain();
       transaction.guard(path);
-      monitor?.check();
+      monitor.check();
       // Start Git before tearing down a potentially large set of watches.
       removing = true;
-      removal = git(['worktree', 'remove', '--force', path]);
-    } finally { monitor?.close(); }
+      removal = git(['worktree', 'remove', ...(force ? ['--force'] : []), path]);
+    } finally { monitor.close(); }
     await removal;
     if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('checkout_changed');
     transaction.session?.directoryRemoved();
@@ -956,11 +968,11 @@ export async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, ba
 }
 
 export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualProof, commit: string,
-    cleanup = false, keepBranch = false, pinnedTarget?: string) {
+    cleanup = false, keepBranch = false, pinnedTarget?: string, observe?: ObserveDirectory) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
     const active = { ...info, status: 'active' as const };
     const name = proof.targetRef.slice('refs/heads/'.length);
-    const source = await integrationSource(active, opts, 'recheck', name);
+    const source = await integrationSource(active, opts, 'recheck', name, observe);
     if (source.targetRef !== proof.targetRef) throw new Error('target_changed');
     if (cleanup && keepBranch && !pinnedTarget) await assertPublishedTarget(info.repoRoot, commit, source.main);
     else if (source.main !== (pinnedTarget ?? commit)) throw new Error('target_changed');
@@ -980,7 +992,8 @@ export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualPro
 }
 
 export function removeManualWorktree(info: LocalAgentWorktreeInfo, baseDir: string, proof: ManualProof,
-  commit: string, check: CleanupCheck, authorize: () => void, onRemoved: () => void, keepBranch = false) {
+  commit: string, check: CleanupCheck, authorize: () => void,
+  inventory: (path: string, observe: ObserveDirectory) => Promise<string>, onRemoved: () => void, keepBranch = false) {
   return withWorktreePathLock(info.path, async () => {
     await check();
     assertCleanupAllowed(baseDir, info.path, true);
@@ -988,8 +1001,11 @@ export function removeManualWorktree(info: LocalAgentWorktreeInfo, baseDir: stri
         !isStrictPhysicalChild(baseDir, info.path) || dirname(info.path) !== baseDir ||
         info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path)) throw new Error('checkout_changed');
     const tip = await checkManualSource(info, proof, commit, true, keepBranch);
-    const validate = async (path: string) => {
-      await checkManualSource({ ...info, path }, proof, commit, true, keepBranch, tip);
+    const validate = async (path: string, observe?: ObserveDirectory) => {
+      // Subscribe to every physical directory before Git rereads the files.
+      // An incomplete inventory must abort even if the Git proof still matches.
+      if (observe) await inventory(path, observe);
+      await checkManualSource({ ...info, path }, proof, commit, true, keepBranch, tip, observe);
     };
     await reserveCleanup(info, proof, tip, async (finish, locked) => {
       const transaction = { finish, onRemoved, guard() { locked(); authorize(); } };

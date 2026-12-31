@@ -2019,8 +2019,61 @@ export class LocalAgentRunTracker {
     }
     if (!record || !expected || record.ownerDeleted || expected.finishedAt !== record.snapshot.finishedAt ||
         !isDeepStrictEqual(expected.worktree, record.snapshot.worktree)) throw new Error('run_changed');
+    // A missing historical binding must never turn a session task into an orphan.
+    if (record.snapshot.sessionId !== undefined && (!record.binding || !record.snapshot.sessionId ||
+        record.binding.header.id !== record.snapshot.sessionId || record.binding.header.createdAt > record.snapshot.startedAt))
+      throw new Error('target_write_denied');
     this.assertRunPersisted(id);
-    return !!record.binding;
+  }
+
+  // Read only the source shards named by the verification. Opening them as
+  // sessions would evict other members of a batch larger than the hot cache.
+  verificationSource(id: string, verificationId: string) {
+    const verifier = this.records.get(verificationId);
+    const hot = this.records.get(id);
+    const source = hot ?? this.store?.readSession(id);
+    const run = source?.snapshot, tree = run?.worktree;
+    if (!verifier?.binding || !source?.binding || source.ownerDeleted || this.sessionLocks.has(id) ||
+        !sameBinding(source.binding, verifier.binding) || !run || run.sessionId !== verifier.snapshot.sessionId ||
+        run.phase !== 'completed' || run.queuedPrompts?.length || run.sessionArchived || !tree ||
+        this.hasCheckoutRecovery(tree) || hasCheckoutBackups(tree)) throw new Error('receipt_changed');
+    if (!hot) {
+      const row = this.store?.saved.get(id);
+      if (!row || row.owner !== run.sessionId || row.turns !== run.turns || row.phase !== run.phase ||
+          row.worktreeStatus !== tree.status || row.worktreePath !== tree.path || row.branch !== tree.branch ||
+          row.project !== tree.repoRoot || row.archived || row.pending || row.recovery)
+        throw new Error('history_unavailable');
+    }
+    return hot ? cloneSnapshot(hot, false, true) : run;
+  }
+
+  // Publish the worktree and turn receipts in one manifest, preserving cold
+  // membership. Stage cold edits before touching any hot history.
+  updateVerificationReceipts(changes: { runId: string; worktree: LocalAgentWorktreeInfo }[]) {
+    const edits: SessionEdits = new Map();
+    const hot = [];
+    for (const { runId, worktree } of changes) {
+      const record = this.records.get(runId);
+      const saved = record ? undefined : this.store?.readSession(runId);
+      const run = record?.snapshot ?? saved?.snapshot;
+      const receipt = worktree.agentMerge;
+      if (!run || !receipt || this.sessionLocks.has(runId)) throw new Error('receipt_changed');
+      const snapshot = { ...run, worktree, updatedAt: Date.now() };
+      if (record) {
+        hot.push({ record, receipt, previous: run.worktree!.agentMerge! });
+        edits.set(runId, { snapshot });
+      } else {
+        const history = new LocalAgentTurnHistory(runId, this.storagePath, saved!.turnIndex);
+        history.recordMerge(receipt);
+        edits.set(runId, { ...saved, snapshot, turnIndex: history.index() });
+      }
+    }
+    for (const { record, receipt } of hot) record.history.recordMerge(receipt);
+    try { this.commitSessionEdits(edits); }
+    catch (error) {
+      for (const { record, previous } of hot) record.history.recordMerge(previous);
+      throw error;
+    }
   }
 
   markColdDirectoryRemoved(id: string, path: string) {

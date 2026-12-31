@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import SandboxPolicy, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
+import { NativeHarness } from './helpers.ts';
+import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
+import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { runDetailPath } from './run-store-fixture.ts';
 import { fixture } from './fixtures/agent-merge.ts';
 import { verifyPublishedPlan } from '../src/adapter/dsh/checkout-sync.ts';
 import { verificationBase } from '../src/adapter/dsh/manual-merge.ts';
@@ -159,6 +164,37 @@ test('a reverted external merge, a new commit and unknown status cannot grant de
   for (const wt of tasks) assert.ok(existsSync(wt.path) && f.git(f.repo, 'branch', '--list', wt.branch));
 });
 
+test('closed DSH sessions use the persisted sandbox mode and original binding after restart', async t => {
+  const f = fixture(t);
+  const h = await NativeHarness.create({}, { mountRouter: false });
+  t.after(() => h.close());
+  h.fibers.push(await h.ctx.plugin(SandboxPolicy, { mode: 'workspace-write', workspaceRoot: h.directory }));
+  const repo = join(h.directory, 'repo');
+  cpSync(f.repo, repo, { recursive: true });
+  const build = () => new LocalAgentTools(h.ctx, { config: createDefaultRoutingConfig, root: () => true }, { stateDir: f.stateDir });
+  const tools = build();
+  for (const mode of ['workspace-write', 'read-only'] as const) {
+    const owner = await h.lead();
+    const worktree = await createLocalAgentWorktree(repo, mode, join(f.stateDir, 'worktrees'));
+    const id = tools.tracker.start({ sessionId: owner.id, background: true, readOnly: false, category: 'deep',
+      description: 'history', worktree });
+    tools.tracker.finish(id, { phase: 'completed' });
+    tools.stopMaintenanceTimers();
+    setSandboxMode(owner.session, mode);
+    await h.handles.pop()!.dispose();
+    assert.equal(h.ctx.agents.get(owner.id), undefined);
+    assert.equal(h.ctx.sessions.get(owner.id), undefined);
+    const data = await h.ctx.sessionData.open(owner.id, { mode: 'read' });
+    assert.equal(data.getStates(['sandboxMode']).states.sandboxMode, mode);
+  }
+  await tools.tracker.dispose();
+  const restarted = build();
+  const result = await restarted.runScheduledWorktreeMaintenance(Date.now() + 8 * DAY);
+  assert.deepEqual(result.cleaned, ['workspace-write']);
+  assert.ok(existsSync(join(f.stateDir, 'worktrees', 'read-only')));
+  assert.ok(f.git(repo, 'branch', '--list', 'octopus/read-only'));
+});
+
 test('disabled maintenance, revoked permissions and a last-minute TTL change fail closed', async t => {
   const f = fixture(t);
   const { wt, id } = await f.start();
@@ -225,35 +261,46 @@ for (const change of ['unrelated', 'revert', 'rewritten', 'same file'] as const)
   });
 }
 
-test('a published verification checkout needs its own expired task and matching delivery proof', async t => {
+async function publishedVerification(t: TestContext, names = ['test'], checksToRun = ['verify']) {
   const f = fixture(t);
-  const { id, member } = await f.start();
   const tracker = f.tools.tracker;
   const title = 'Batch';
-  tracker.updateMeta(id, { deliveryGroup: title });
-  f.finish(id);
+  const tasks = [];
+  for (const name of names) {
+    const task = await f.start(name, name + '.txt');
+    tracker.updateMeta(task.id, { deliveryGroup: title });
+    f.finish(task.id);
+    tasks.push(task);
+  }
+  const members = tasks.map(task => task.member);
   const targetRef = 'refs/heads/main';
-  const ready = await f.request({ action: 'preflight', members: [member], targetRef, strategy: 'squash',
+  const ready = await f.request({ action: 'preflight', members, targetRef, strategy: 'squash',
     deliveryGroup: title, commitMessage: 'Publish batch' });
   assert.ok(ready.ok, JSON.stringify(ready));
   const worktreeBaseDir = join(f.stateDir, 'worktrees');
-  const base = await verificationBase(f.tools.manualHost(worktreeBaseDir), [member], targetRef, ready.candidateTree, f.base);
+  const base = await verificationBase(f.tools.manualHost(worktreeBaseDir), members, targetRef, ready.candidateTree, f.base);
   const checks = [];
-  for (const name of ['verify', 'dirty']) {
+  for (const name of checksToRun) {
     const worktree = await createLocalAgentWorktree(f.repo, name, { worktreeBaseDir, verificationBase: base });
     const runId = tracker.start({ sessionId: f.owner.id, background: true, agent: 'codex', category: 'deep', description: 'Test',
       worktree, requireTaskReport: true, readOnly: false, evidence: { changedFiles: [], writeBoundary: 'worktree' },
-      verification: { group: title, sources: [id], sourceTurns: [1], tree: ready.candidateTree, head: f.base,
+      verification: { group: title, sources: tasks.map(task => task.id), sourceTurns: tasks.map(() => 1), tree: ready.candidateTree, head: f.base,
         targetRef, repoId: base.repoId, candidateCommit: base.commit } });
     tracker.finish(runId, { phase: 'completed', response: '```task-report\n' + JSON.stringify({
       runId, turn: 1, outcome: 'completed', summary: 'ok', changedFiles: [], evidence: ['node --test'], gaps: [],
     }) + '\n```' });
     f.tools.stopMaintenanceTimers();
     if (name === 'dirty') writeFileSync(join(worktree.path, 'private'), 'keep');
-    checks.push(worktree);
+    checks.push({ ...worktree, runId });
   }
   const published = await f.request({ ...ready.plan, action: 'commit' });
   assert.ok(published.ok, JSON.stringify(published));
+  return { f, tasks, checks, tracker };
+}
+
+test('a published verification checkout needs its own expired task and matching delivery proof', async t => {
+  const { f, checks, tasks, tracker } = await publishedVerification(t, ['test'], ['verify', 'dirty']);
+  const id = tasks[0]!.id;
   assert.deepEqual((await f.tools.runScheduledWorktreeMaintenance()).cleaned, []);
   assert.ok(checks.every(w => existsSync(w.path)));
   f.git(f.repo, 'commit', '--allow-empty', '-qm', 'advance');
@@ -262,6 +309,125 @@ test('a published verification checkout needs its own expired task and matching 
   assert.equal(existsSync(checks[0]!.path), false);
   assert.equal(readFileSync(join(checks[1]!.path, 'private'), 'utf8'), 'keep');
 });
+
+function evictSource(tracker: LocalAgentTools['tracker'], cold: string) {
+  for (let i = 0; i < 45 && tracker.get(cold); i++) {
+    const id = tracker.start({ background: true, readOnly: true, category: 'deep', description: 'evict oldest' });
+    tracker.finish(id, { phase: 'completed' });
+  }
+  tracker.flushToDisk();
+  assert.equal(tracker.get(cold), undefined);
+}
+
+test('a cold source and a hot peer retain edits while the verification and both receipts are settled', async t => {
+  const { f, tasks, checks, tracker } = await publishedVerification(t, ['cold', 'hot']);
+  for (const { wt } of tasks) writeFileSync(join(wt.path, 'keep'), 'post-merge');
+  const cold = tasks[0]!.id;
+  evictSource(tracker, cold);
+  assert.ok(tracker.get(tasks[1]!.id));
+  f.mock.ownerOpen = false;
+  const host = f.build();
+  assert.equal(host.tracker.get(cold), undefined);
+  assert.deepEqual((await host.runScheduledWorktreeMaintenance(Date.now() + 8 * DAY)).cleaned, ['verify']);
+  assert.equal(existsSync(checks[0]!.path), false);
+  assert.equal(f.git(f.repo, 'branch', '--list', checks[0]!.branch), '');
+  const restored = f.build().tracker;
+  assert.equal(restored.get(cold), undefined);
+  assert.equal(restored.sessionWorktree(checks[0]!.runId)?.status, 'discarded');
+  for (const { wt, id } of tasks) {
+    assert.equal(readFileSync(join(wt.path, 'keep'), 'utf8'), 'post-merge');
+    const receipt = restored.sessionWorktree(id)?.agentMerge;
+    assert.equal(receipt?.manual?.delivery?.checks[0]?.status, 'removed');
+    assert.deepEqual(restored.turnResult(id, 1, true)?.agentMerge, receipt);
+  }
+});
+
+test('a failed batch manifest write leaves both hot and cold turn receipts unchanged', async t => {
+  const { f, tasks, tracker } = await publishedVerification(t, ['cold', 'hot'], ['dirty']);
+  for (const { wt } of tasks) writeFileSync(join(wt.path, 'keep'), 'post-merge');
+  const [cold, hot] = tasks.map(r => r.id);
+  evictSource(tracker, cold!);
+  const host = f.build();
+  const before = tasks.map(r => host.tracker.sessionWorktree(r.id)!.agentMerge);
+  const store = host.tracker['store']!;
+  const commit = store.commit.bind(store);
+  let failed = false;
+  t.mock.method(store, 'commit', (...args: Parameters<typeof commit>) => {
+    if (args[0].has(cold!) && args[0].has(hot!)) {
+      failed = true;
+      throw new Error('receipt_persistence_failed');
+    }
+    return commit(...args);
+  });
+  assert.deepEqual((await host.runScheduledWorktreeMaintenance(Date.now() + 8 * DAY)).cleaned, []);
+  assert.ok(failed);
+  for (const current of [host.tracker, f.build().tracker]) {
+    assert.deepEqual(tasks.map(r => current.sessionWorktree(r.id)?.agentMerge), before);
+    assert.deepEqual(tasks.map(r => current.turnResult(r.id, 1, true)?.agentMerge), before);
+  }
+});
+
+test('a verification can outlive its source checkout and use its cold receipt on the next sweep', async t => {
+  const { f, tasks, checks, tracker } = await publishedVerification(t, ['source'], ['dirty']);
+  const { id, wt } = tasks[0]!;
+  const now = Date.now();
+  assert.deepEqual((await f.tools.runScheduledWorktreeMaintenance(now + 8 * DAY)).cleaned, ['source']);
+  assert.equal(existsSync(wt.path), false);
+  evictSource(tracker, id);
+  rmSync(join(checks[0]!.path, 'private'));
+  const host = f.build();
+  assert.ok(!host.tracker.worktreeInventory().runs.some(r => r.runId === id));
+  assert.deepEqual((await host.runScheduledWorktreeMaintenance(now + 9 * DAY)).cleaned, ['dirty']);
+  const receipt = f.build().tracker.sessionWorktree(id)?.agentMerge;
+  assert.equal(receipt?.cleanup, 'removed');
+  assert.equal(receipt.manual?.delivery?.checks[0]?.status, 'removed');
+});
+
+test('a cold source with a mismatched turn receipt cannot release the verification', async t => {
+  const { f, tasks, checks, tracker } = await publishedVerification(t);
+  const { id, wt } = tasks[0]!;
+  writeFileSync(join(wt.path, 'keep'), 'post-merge');
+  const path = join(f.stateDir, 'local-agent-runs.json');
+  evictSource(tracker, id);
+  const file = runDetailPath(path, id);
+  const shard = JSON.parse(readFileSync(file, 'utf8'));
+  delete shard.turnIndex[0].agentMerge;
+  writeFileSync(file, JSON.stringify(shard));
+  const host = f.build();
+  assert.equal(host.tracker.get(id), undefined);
+  assert.deepEqual((await host.runScheduledWorktreeMaintenance(Date.now() + 8 * DAY)).cleaned, []);
+  assert.ok(existsSync(checks[0]!.path) && f.git(f.repo, 'branch', '--list', checks[0]!.branch));
+});
+
+for (const late of [false, true]) {
+  test('verification retains a clean in-progress Git merge ' + (late ? 'after ref preparation' : 'before cleanup'), async t => {
+    const { f, tasks, checks, tracker } = await publishedVerification(t);
+    writeFileSync(join(tasks[0]!.wt.path, 'keep'), 'post-merge');
+    const check = checks[0]!;
+    const sibling = f.git(check.path, 'commit-tree', 'HEAD^{tree}', '-p', f.base, '-m', 'concurrent');
+    const merge = () => f.git(check.path, 'merge', '--no-commit', '--no-ff', sibling);
+    if (late) {
+      const lock = join(f.repo, '.git', 'refs', 'heads', check.branch + '.lock');
+      const original = tracker.assertCleanupOwner;
+      let started = false;
+      t.mock.method(tracker, 'assertCleanupOwner', function (...args) {
+        if (!started && args[0].runId === check.runId && existsSync(lock)) {
+          started = true;
+          merge();
+        }
+        return original.apply(this, args);
+      });
+    } else merge();
+    const now = Date.now();
+    assert.deepEqual((await f.tools.runScheduledWorktreeMaintenance(now + 8 * DAY)).cleaned, []);
+    assert.equal(f.git(check.path, 'rev-parse', 'MERGE_HEAD'), sibling);
+    assert.equal(f.git(check.path, 'status', '--porcelain'), '');
+    assert.equal(f.git(f.repo, 'rev-parse', check.branch), check.baseCommit);
+    assert.equal(tracker.sessionWorktree(check.runId)?.status, 'active');
+    f.git(check.path, 'merge', '--abort');
+    assert.deepEqual((await f.tools.runScheduledWorktreeMaintenance(now + 9 * DAY)).cleaned, ['verify']);
+  });
+}
 
 test('a real cache eviction keeps an old directory tied to the recent task end', async t => {
   const f = fixture(t);

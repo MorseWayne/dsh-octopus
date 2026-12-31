@@ -178,10 +178,10 @@ async function storageInventory(root: string, source?: Awaited<ReturnType<typeof
   return { sizeBytes: total, digest: hash?.digest('hex') };
 }
 
-// Record-only deletion never authorizes Git cleanup. Bind metadata for
-// tracked, ignored and temporary files without opening or hashing their bytes.
-export async function retainedDirectoryVersion(root: string) {
-  const { digest } = await storageInventory(root, 'retain');
+// Cover tracked, ignored and temporary entries without opening their files.
+// A complete metadata walk alone never authorizes Git cleanup.
+export async function retainedDirectoryVersion(root: string, observe?: ObserveDirectory) {
+  const { digest } = await storageInventory(root, 'retain', observe);
   if (!digest) throw new Error('checkout_changed');
   return digest;
 }
