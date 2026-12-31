@@ -18,6 +18,8 @@ This release supersedes `3.14.0` (not published to npm) and includes all changes
 
 - **Worktree manual discard**: Fixed false rejection of manual worktree discard when Git refreshes the `.git` pointer file timestamp during `git worktree move` (such as on Git 2.56.1), while preserving `.git` pointer content and ownership validation.
 
+- **Fresh DSH installations**: Keep main-session tool usage available when optional worker storage is missing or starts later. Support both Cordis `4.3.1-alpha.1` and `4.3.1-alpha.2` on the same DSH release.
+
 ## [3.14.0] - 2026-12-31
 
 > Not published to npm; superseded by `3.14.1`, which includes all changes below.
