@@ -1,6 +1,6 @@
 import { cleanupForgotten, nativeDescriptor } from './native-cleanup.ts';
 import { z } from 'zod';
-import { SESSION_PATH, cleanTitle, nativeTitle, DEFAULT_TITLE_PREFIX, type SessionAction, type SessionResult } from '../../core/agent-sessions.ts';
+import { SESSION_PATH, cleanTitle, nativeTitle, DEFAULT_TITLE_PREFIX, type ForceDeleteAction, type SessionAction, type SessionResult } from '../../core/agent-sessions.ts';
 import { localAgentEnabled, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import type { AgentAdapterRegistry } from '../agents/registry.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -11,8 +11,12 @@ const target = { runId: z.string().regex(/^lar-[a-f0-9]{12}$/), turn: z.number()
 const targets = z.array(z.strictObject(target)).min(1).max(500);
 const force = z.boolean().optional().default(false);
 const nativeCleanup = z.enum(['none', 'archive', 'delete']).optional();
+const mode = z.enum(['keep', 'discard']);
 const actions = z.union([
   z.strictObject({ action: z.literal('list') }),
+  z.strictObject({ action: z.literal('previewForceDelete'), mode, targets }),
+  z.strictObject({ action: z.literal('confirmForceDelete'), mode,
+    targets: z.array(z.strictObject({ ...target, token: z.string().min(1).max(100) })).min(1).max(500) }),
   z.strictObject({ action: z.enum(['retryNative', 'dismissNative']), id: z.string().uuid() }),
   z.strictObject({ action: z.enum(['batchArchive', 'batchRestore']), targets }),
   z.strictObject({ action: z.literal('batchForget'), targets, force, nativeCleanup, onlySettled: z.boolean().optional() }),
@@ -44,7 +48,7 @@ export function sessionsRoute(manage: ManageSessions) {
 }
 
 // Only a tracked run can supply an account, workspace or native thread ID.
-export async function manageSession(input: Exclude<SessionAction, { action: 'list' }>,
+export async function manageSession(input: Exclude<SessionAction, { action: 'list' } | ForceDeleteAction>,
   tracker: LocalAgentRunTracker, registry: AgentAdapterRegistry, config: LocalAgentsConfig,
   signal: AbortSignal, busy?: ReadonlySet<string>, cleanup?: ForceForget, stateDir?: string): Promise<SessionResult> {
   signal.throwIfAborted();

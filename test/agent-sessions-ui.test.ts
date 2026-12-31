@@ -157,7 +157,10 @@ test('each row defaults to safe deletion and requires consent for live, active a
     assert.equal(button.disabled, false);
     h.click('Delete ' + row.title);
     if (row.activeWorktree || row.live || row.pending) {
-      assert.equal(h.control('Delete').disabled, true);
+      assert.equal(h.render().controls.find(c => c.tag === 'button' && c.text === 'Delete'), undefined);
+      assert.doesNotMatch(h.render().html, /Sessions to delete · 0|Estimated space freed · 0 B/);
+      const forceBtn = h.render().controls.find(c => c.tag === 'button' && c.text === h.t('sessionForceEntry'));
+      assert.equal(Boolean(forceBtn), row.activeWorktree && !row.live && !row.pending);
       if (row.live) {
         h.click(h.t('sessionStopOnly'));
         await tick();
@@ -208,7 +211,9 @@ for (const mode of ['owner', 'project'] as const) test(mode + ' headers protect 
   if (mode === 'project') h.click('By project');
   h.click('Collapse all');
   h.click((mode === 'owner' ? 'Delete all' : 'Delete group') + ' · 2');
-  assert.equal(h.control('Delete').disabled, true);
+  assert.equal(h.render().controls.find(c => c.tag === 'button' && c.text === 'Delete'), undefined);
+  assert.doesNotMatch(h.render().html, /Sessions to delete · 0|Estimated space freed · 0 B|Worktrees and branches will be kept/);
+  assert.ok(h.control(h.t('sessionForceEntry')));
   assert.ok(h.render().html.includes(h.t('sessionOwnerSafeHint')));
   assert.match(h.render().html, /Protected sessions skipped · 2/);
   assert.equal(h.posts.length, 1);
@@ -363,7 +368,9 @@ test('actions dialog protects unfinished work while preserving archive behavior'
   for (const title of ['Protected', 'Queued', 'In progress']) {
     h.click('Manage ' + title);
     h.click('Delete session');
-    assert.equal(h.control('Delete').disabled, true);
+    assert.equal(h.render().controls.find(c => c.tag === 'button' && c.text === 'Delete'), undefined);
+    const forceBtn = h.render().controls.find(c => c.tag === 'button' && c.text === h.t('sessionForceEntry'));
+    assert.equal(Boolean(forceBtn), title === 'Protected');
     h.click('Cancel');
   }
   h.click('Manage Protected');

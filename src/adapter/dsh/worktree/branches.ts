@@ -15,7 +15,7 @@ type Candidate = { item: ResidualBranch; owner?: SessionSummary; common: string 
 
 // A detached checkout may still reserve its branch for a rebase or bisect.
 // Fail closed on incomplete or redirected administration directories.
-function idle(common: string, prepared = false) {
+export function gitWorktreesIdle(common: string, prepared = false, admin = common) {
   const linked = join(common, 'worktrees');
   const dirs = [common];
   if (lstatSync(linked, { throwIfNoEntry: false })) {
@@ -24,7 +24,7 @@ function idle(common: string, prepared = false) {
   }
   return dirs.every(dir => realpathSync.native(dir) === dir &&
     // Verifying the checked-out target in update-ref also reserves its HEAD.
-    [...(prepared && dir === common ? [] : ['HEAD.lock']), 'rebase-apply', 'rebase-merge', 'BISECT_START', 'sequencer', 'MERGE_HEAD', 'CHERRY_PICK_HEAD']
+    [...(prepared && dir === admin ? [] : ['HEAD.lock']), 'rebase-apply', 'rebase-merge', 'BISECT_START', 'sequencer', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']
       .every(name => !lstatSync(join(dir, name), { throwIfNoEntry: false })));
 }
 
@@ -44,7 +44,7 @@ async function inspectRepository(repoRoot: string, common: string, roots: Set<st
     if (sym) symbolic.add(ref.slice(11));
   }
   const checkouts = worktrees.split('\0\0').filter(Boolean).map(row => row.split('\0'));
-  const ready = !incomplete && idle(common);
+  const ready = !incomplete && gitWorktreesIdle(common);
   const result: Candidate[] = [];
   const comparisons = new Map<string, ResidualBranch['comparison']>();
   const contained = new Map<string, Set<string>>();
@@ -176,7 +176,7 @@ export async function removeResidual(candidate: Candidate | undefined, token: st
     check();
     const current = tracker.sessions().find(r => r.runId === owner.runId);
     if (!current || current.turns !== owner.turns || current.owner !== owner.owner || current.live || current.pending ||
-        current.archived || current.project !== owner.project || current.branch !== owner.branch || !idle(common, prepared))
+        current.archived || current.project !== owner.project || current.branch !== owner.branch || !gitWorktreesIdle(common, prepared))
       throw new Error('selection_stale');
   };
   guard();

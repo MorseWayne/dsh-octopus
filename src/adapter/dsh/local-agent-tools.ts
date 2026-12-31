@@ -260,7 +260,7 @@ export class LocalAgentTools {
         }
       },
     });
-    this.tracker.bindSessions(this.sessionWork);
+    this.tracker.bindSessions(this.sessionWork, this.worktreeBaseDir);
     this.analytics = dependencies?.analytics;
     this.analytics?.store.backfillFromTracker(this.tracker);
     this.analytics?.store.attachTracker(this.tracker);

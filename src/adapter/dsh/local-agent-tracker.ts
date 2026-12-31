@@ -7,7 +7,10 @@ import {
 import { runTelemetry, turnTelemetry, type LocalAgentRunTelemetry } from '../../core/local-agent-telemetry.ts';
 import { nativeDescriptor, type NativeDescriptor } from './native-cleanup.ts';
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
-import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason, type SessionSummary } from '../../core/agent-sessions.ts';
+import type { ManualHost } from './manual-merge.ts';
+import { checkoutRecoveryCheck } from './worktree/force-remove.ts';
+import { inspectOrDiscardSession } from './worktree/session-delete.ts';
+import { sessionSummary, type ForceDeleteAction, type ForceDeleteItem, type SessionBatchResult, type SessionBatchSkipReason, type SessionSummary } from '../../core/agent-sessions.ts';
 import { assessLocalDelivery, type LocalPendingQuestion, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
@@ -198,8 +201,15 @@ function settleTranscriptItems(transcript: LocalAgentTranscriptItem[], phase: 'c
 export class LocalAgentRunTracker {
   private workspace?: WorkspaceSessionWork;
 
-  bindSessions(sessions: WorkspaceSessionWork) {
+  private recoveryCheck = checkoutRecoveryCheck();
+
+  bindSessions(sessions: WorkspaceSessionWork, worktreeBaseDir?: string) {
     this.workspace = sessions;
+    if (worktreeBaseDir) this.recoveryCheck = checkoutRecoveryCheck(worktreeBaseDir);
+  }
+
+  hasCheckoutRecovery(tree: LocalAgentWorktreeInfo) {
+    return tree.agentMerge?.cleanup === 'partial' || this.recoveryCheck(tree);
   }
 
   private ownerBlock(rec: Pick<StoredRun, 'binding' | 'ownerDeleted' | 'snapshot'>): ResumeBlock | undefined {
@@ -249,6 +259,7 @@ export class LocalAgentRunTracker {
     this.onRunEvicted = options?.onRunEvicted;
     if (options?.storagePath) {
       this.storagePath = options.storagePath;
+      this.recoveryCheck = checkoutRecoveryCheck(join(dirname(options.storagePath), 'worktrees'));
       this.store = new LocalAgentRunStore(options.storagePath);
       this.loadFromDisk();
     }
@@ -1865,7 +1876,8 @@ export class LocalAgentRunTracker {
   delete(runId: string): boolean {
     const rec = this.records.get(runId);
     if (!rec || this.imagePins.has(runId) || (rec.snapshot.worktree && (pendingPublication(rec.snapshot.worktree) || hasCheckoutBackups(rec.snapshot.worktree)))) return false;
-    if (this.loadFailed || this.sessionLocks.has(runId)) return false;
+    if (this.loadFailed || this.sessionLocks.has(runId) ||
+        (rec.snapshot.worktree && this.hasCheckoutRecovery(rec.snapshot.worktree))) return false;
     this.commitSessionEdits(new Map([[runId, null]]));
     return true;
   }
@@ -2026,8 +2038,8 @@ export class LocalAgentRunTracker {
     if (force) return;
     if (run.queuedPrompts?.length || (run.worktree && pendingPublication(run.worktree))) return 'pending';
     if (forget) {
+      if (run.worktree && (hasCheckoutBackups(run.worktree) || this.hasCheckoutRecovery(run.worktree))) return 'recovery';
       if (run.worktree?.status === 'active') return 'active_worktree';
-      if (run.worktree && (hasCheckoutBackups(run.worktree) || run.worktree.agentMerge?.cleanup === 'partial')) return 'recovery';
       if (hasOutstandingLocalAgentWork(run)) return 'pending';
       if (this.imagePins.has(run.runId)) return 'busy';
     }
@@ -2058,6 +2070,99 @@ export class LocalAgentRunTracker {
     }
     this.dispatchChange(changes.length === 1 ? changes[0]! : { ...changes[0]!, batch: changes });
     return freedBytes;
+  }
+
+  // Read the actual shard for a cold selection without promoting it. The
+  // summary index also protects branch-only peers whose directories are gone.
+  private forceDeleteCandidate(runId: string, turn: number) {
+    if (!this.store || this.loadFailed || this.store.incomplete) throw new Error('unreadable');
+    const hot = this.records.get(runId);
+    const record = hot ?? this.store.readSession(runId);
+    if (!record) throw new Error('missing');
+    const run = record.snapshot;
+    const reason = this.sessionBlocker(run, turn, false);
+    if (reason) throw new Error(reason);
+    const tree = run.worktree;
+    if (tree?.status !== 'active' || run.sessionArchived || !['completed', 'failed', 'killed'].includes(run.phase))
+      throw new Error('unsupported');
+    if (this.imagePins.has(runId) || hot?.cancelling) throw new Error('busy');
+    if (run.pendingQuestion || run.resultPendingTurn === turn || tree.agentMerge?.status === 'processing')
+      throw new Error('pending');
+    if (hasCheckoutBackups(tree) || tree.agentMerge?.cleanup === 'partial' || tree.agentMerge?.recoveryError ||
+        tree.directoryRemovedAt || tree.handedOffToRunId) throw new Error('recovery');
+    if (tree.agentMerge || 'openCodeEdit' in tree || 'openCodeNative' in tree) throw new Error('unsafe');
+    const delivery = hot?.delivery ?? restoreDelivery(record.delivery, run, { ...run });
+    if (delivery.blocked || delivery.inputs.some(i => i.status === 'sending' || i.status === 'unknown'))
+      throw new Error('recovery');
+    const binding = record.binding;
+    if (!run.sessionId || !Number.isSafeInteger(run.startedAt) || !binding || binding.header.id !== run.sessionId || record.ownerDeleted ||
+        !this.workspace || this.workspace.blocked(run.sessionId)) throw new Error('unauthorized');
+    if (!hot) {
+      const row = this.store.saved.get(runId);
+      if (!row || row.owner !== run.sessionId || row.turns !== turn || row.phase !== run.phase ||
+          row.project !== tree.repoRoot || row.worktreePath !== tree.path || row.branch !== tree.branch ||
+          row.worktreeStatus !== tree.status || row.archived !== !!run.sessionArchived) throw new Error('changed');
+    }
+    if (this.hasWorktreeReader(runId, tree.path)) throw new Error('shared');
+    for (const { snapshot: other } of this.records.values()) {
+      if (other.runId === runId) continue;
+      if (other.worktree && other.worktree.status !== 'handed_off' &&
+          (other.worktree.path === tree.path || other.worktree.branch === tree.branch ||
+           other.worktree.directoryIdentity === tree.directoryIdentity)) throw new Error('shared');
+      if (isLocalAgentRunLive(other.phase) && other.cwd?.startsWith(tree.path + sep)) throw new Error('shared');
+    }
+    for (const peer of this.store.saved.values()) {
+      if (peer.runId !== runId && peer.worktreeStatus !== 'handed_off' &&
+          (peer.worktreePath === tree.path || peer.branch === tree.branch)) throw new Error('shared');
+    }
+    for (const retained of this.store.retained.values()) {
+      if (retained.path === tree.path || retained.branch === tree.branch) throw new Error('shared');
+    }
+    const version = createHash('sha256').update(JSON.stringify([binding, sessionSummary(run), run.updatedAt, tree])).digest('hex');
+    return { run, version };
+  }
+
+  async forceDeleteSessions(input: ForceDeleteAction, host: ManualHost | undefined,
+    busy: ReadonlySet<string>, keys: ReadonlySet<string>) {
+    const forceItems: ForceDeleteItem[] = [];
+    const seen = new Set<string>();
+    for (const target of input.targets) {
+      const { runId, turn } = target;
+      if (seen.has(runId)) continue;
+      seen.add(runId);
+      const confirm = input.action === 'confirmForceDelete';
+      const item: ForceDeleteItem = { runId, turn,
+        ...(confirm && { recordDeleted: false, worktreeDeleted: false, branchDeleted: false }) };
+      forceItems.push(item);
+      if (busy.has(runId) || this.sessionLocks.has(runId)) { item.reason = 'busy'; continue; }
+      this.sessionLocks.add(runId);
+      try {
+        if (!host || host.tracker !== this) throw new Error('unauthorized');
+        const token = 'token' in target ? target.token : undefined;
+        if (confirm ? !token : token !== undefined) throw new Error('stale');
+        const { run, version } = this.forceDeleteCandidate(runId, turn);
+        const current = () => {
+          const next = this.forceDeleteCandidate(runId, turn);
+          if (version !== next.version) throw new Error('changed');
+          return next.run;
+        };
+        const receipt = await inspectOrDiscardSession(host, keys, run, version, current, input.mode, item, token);
+        if (!confirm) continue;
+        if (!receipt || (input.mode === 'discard' && !(item.worktreeDeleted && item.branchDeleted))) throw new Error('unsafe');
+        receipt.guard();
+        this.commitSessionEdits(new Map([[runId, null]]), input.mode === 'keep');
+        item.recordDeleted = true;
+        receipt.clearJournal?.();
+      } catch (error) {
+        const code = error instanceof Error ? error.message : '';
+        item.reason = code === 'partial' || item.worktreeDeleted || item.branchDeleted ? 'partial' :
+          code === 'target_write_denied' ? 'unauthorized' : code === 'branch_checked_out_elsewhere' ? 'branch_in_use' :
+          code === 'run_busy' ? 'busy' : ['checkout_changed', 'selection_stale', 'target_changed'].includes(code) ? 'changed' :
+          ['missing', 'stale', 'live', 'pending', 'busy', 'unreadable', 'recovery', 'unauthorized', 'shared',
+            'changed', 'branch_in_use', 'unsupported'].includes(code) ? code : 'unsafe';
+      } finally { this.sessionLocks.delete(runId); }
+    }
+    return { sessions: this.sessions(), forceItems };
   }
 
   async batchEditSessions(action: SessionBatchResult['action'], targets: Array<{ runId: string; turn: number }>,
@@ -2263,6 +2368,7 @@ export class LocalAgentRunTracker {
     while (this.records.size - toEvict.length > MAX_RETAINED_RUNS && settled.length > 0) {
       const oldest = settled.shift()!;
       const id = oldest.snapshot.runId;
+      if (oldest.snapshot.worktree && this.hasCheckoutRecovery(oldest.snapshot.worktree)) continue;
       if (this.store && this.keepSession(oldest.snapshot)) {
         // A failed flush may still have expired turns awaiting publication.
         if (this.loadFailed || (this.indexWarning && this.dirty.has(id)) || oldest.history.hasPendingWrites()) continue;

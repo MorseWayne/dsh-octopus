@@ -661,11 +661,13 @@ export async function run(scenario: string) {
   const accounts = scenario.startsWith('accounts') ? accountService() : undefined;
   const analyticsPreview = scenario === 'analytics-preview' || scenario === 'analytics-dark-preview' || scenario === 'analytics-mobile-preview';
   const analyticsMock = analyticsPreview ? analyticsService() : undefined;
+  const forceDeletePreview = scenario === 'force-delete-preview' || scenario === 'force-delete-result-preview';
+  const forceDeleteMock = forceDeletePreview ? forceDeleteService() : undefined;
   const toolsPreview = scenario === 'tools-preview' || scenario === 'tools-mobile-preview';
   const unified = scenario.startsWith('unified-');
   const catalog = scenario === 'unified-catalog';
   const presetPreview = unified || toolsPreview || scenario === 'work-style-preview' || scenario === 'work-style-mobile-preview';
-  const layout = scenario === 'shared' || presetPreview || scenario === 'guard' || !!accounts || analyticsPreview;
+  const layout = scenario === 'shared' || presetPreview || scenario === 'guard' || !!accounts || analyticsPreview || forceDeletePreview;
   let probes = 0;
   Object.assign(window, {
     fetch: async (url: URL | string, init?: RequestInit) => {
@@ -696,7 +698,11 @@ export async function run(scenario: string) {
       }
       if (requestUrl.origin === origin && init?.method === 'GET' && requestUrl.pathname === '/api/octopus/runs/stream') return new Response(null, { status: 503 });
       if (requestUrl.origin === origin && init?.method === 'GET' && requestUrl.pathname === '/api/octopus/runs') return Response.json({ runs: [] });
+      if (requestUrl.origin === origin && init?.method === 'GET' && requestUrl.pathname === '/api/octopus/worktrees' && forceDeleteMock) {
+        return forceDeleteMock.handleSizes();
+      }
       if (requestUrl.origin === origin && init?.method === 'POST' && requestUrl.pathname === '/api/octopus/sessions') {
+        if (forceDeleteMock) return forceDeleteMock.handle(JSON.parse(String(init.body)));
         equal(JSON.parse(String(init.body)), { action: 'list' }, 'Only session listing is allowed in this fixture');
         return Response.json({ sessions: [] });
       }
@@ -756,7 +762,7 @@ export async function run(scenario: string) {
     XMLHttpRequest:deny('XHR'), WebSocket:deny('WebSocket'), EventSource:undefined,
   });
   const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '' };
-  const capture = analyticsPreview ? 'analytics' : presetPreview ? 'presets' : scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker'
+  const capture = analyticsPreview ? 'analytics' : forceDeletePreview ? 'force-delete' : presetPreview ? 'presets' : scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker'
     : accounts && scenario.endsWith('preview') ? 'accounts' : undefined;
   try {
     const locale = scenario === 'narrow' || scenario === 'medium' || scenario === 'guard' || scenario === 'accounts-narrow' ||
@@ -767,6 +773,9 @@ export async function run(scenario: string) {
       if (analyticsPreview && analyticsMock) {
         await analyticsFlow(fixture, scenario, analyticsMock);
         steps.push('Analytics dashboard KPIs, SVG trend chart, breakdowns, filters, and responsive layout verified.');
+      } else if (forceDeletePreview && forceDeleteMock) {
+        await forceDeleteFlow(fixture, scenario, forceDeleteMock);
+        steps.push(`Force-delete ${scenario === 'force-delete-preview' ? 'two-tier preflight' : '3-state mixed result'} dialog verified.`);
       } else {
       if (layout) {
         await until(() => document.querySelector('.oct-launch > details > summary'), 'settings launcher');
@@ -1543,4 +1552,140 @@ async function analyticsFlow(fixture: Fixture, scenario: string, mock: ReturnTyp
     check(box.scrollWidth <= box.clientWidth + 1,
       `Horizontal overflow detected in ${box.className}: scrollWidth=${box.scrollWidth} > clientWidth=${box.clientWidth}`);
   }
+}
+
+function forceDeleteService() {
+  const now = new Date('2026-12-31T12:00:00+08:00').getTime();
+  let sessions = [
+    {
+      runId: 'lar-fd0000000001', owner: 'primary', title: '重构会话鉴权边界', agent: 'codex', model: 'gpt-5.4',
+      project: '/tmp/fixture-demo-repo', branch: 'octopus/feat-auth-cleanup', updatedAt: now - 15 * 60_000,
+      turns: 3, phase: 'completed', archived: false, live: false, pending: false,
+      worktreeStatus: 'active', worktreePath: '/tmp/fixture-worktrees/feat-auth-cleanup', activeWorktree: true,
+      durationMs: 142_000, totalTokens: 48_200, storageBytes: 420_000,
+    },
+    {
+      runId: 'lar-fd0000000002', owner: 'primary', title: '修复缓存并发竞争', agent: 'agy', model: 'gemini-4-neon',
+      project: '/tmp/fixture-demo-repo', branch: 'octopus/fix-cache-race', updatedAt: now - 40 * 60_000,
+      turns: 2, phase: 'failed', archived: false, live: false, pending: false,
+      worktreeStatus: 'active', worktreePath: '/tmp/fixture-worktrees/fix-cache-race', activeWorktree: true,
+      durationMs: 88_000, totalTokens: 19_400, storageBytes: 185_000,
+    },
+    {
+      runId: 'lar-fd0000000003', owner: 'primary', title: '补充文档与示例（已合入）', agent: 'codex', model: 'gpt-5.4',
+      project: '/tmp/fixture-demo-repo', branch: 'octopus/merged-docs', updatedAt: now - 90 * 60_000,
+      turns: 1, phase: 'completed', archived: false, live: false, pending: false,
+      worktreeStatus: 'merged', activeWorktree: false, durationMs: 32_000, totalTokens: 8_100, storageBytes: 64_000,
+    },
+    {
+      runId: 'lar-fd0000000004', owner: 'primary', title: '正在运行的回归扫描', agent: 'agy', model: 'gemini-4-neon',
+      project: '/tmp/fixture-demo-repo', updatedAt: now - 10_000,
+      turns: 1, phase: 'running', archived: false, live: true, pending: false,
+      activeWorktree: false, durationMs: 12_000, storageBytes: 32_000,
+    },
+  ];
+  const calls: Array<{ action: string; mode?: string }> = [];
+
+  return {
+    calls,
+    handleSizes() {
+      return Response.json({
+        items: [
+          { runId: 'lar-fd0000000001', sizeBytes: 18 * 1024 ** 2 },
+          { runId: 'lar-fd0000000002', sizeBytes: 9 * 1024 ** 2 },
+        ],
+      });
+    },
+    handle(input: { action: string; mode?: 'keep' | 'discard'; targets?: Array<{ runId: string; turn: number; token?: string }> }) {
+      calls.push({ action: input.action, ...(input.mode ? { mode: input.mode } : {}) });
+      if (input.action === 'list') return Response.json({ sessions });
+      if (input.action === 'previewForceDelete') {
+        const forceItems = (input.targets ?? []).map(req => {
+          if (req.runId === 'lar-fd0000000001') {
+            return {
+              runId: req.runId, turn: req.turn, token: `tok-${input.mode}-1`,
+              path: '/tmp/fixture-worktrees/feat-auth-cleanup', branch: 'octopus/feat-auth-cleanup',
+              ...(input.mode === 'discard' ? { changedFiles: 3, unmergedCommits: 2 } : {}),
+            };
+          }
+          if (req.runId === 'lar-fd0000000002') {
+            return {
+              runId: req.runId, turn: req.turn, token: `tok-${input.mode}-2`,
+              path: '/tmp/fixture-worktrees/fix-cache-race', branch: 'octopus/fix-cache-race',
+              ...(input.mode === 'discard' ? { changedFiles: 1, unmergedCommits: 1 } : {}),
+            };
+          }
+          if (req.runId === 'lar-fd0000000003') {
+            return { runId: req.runId, turn: req.turn, reason: 'unsupported', branch: 'octopus/merged-docs' };
+          }
+          return { runId: req.runId, turn: req.turn, reason: 'live' };
+        });
+        return Response.json({ sessions, forceItems });
+      }
+      if (input.action === 'confirmForceDelete') {
+        sessions = sessions.filter(s => s.runId !== 'lar-fd0000000001');
+        return Response.json({
+          sessions,
+          forceItems: [
+            {
+              runId: 'lar-fd0000000001', turn: 3, branch: 'octopus/feat-auth-cleanup',
+              recordDeleted: true, worktreeDeleted: true, branchDeleted: true,
+            },
+            {
+              runId: 'lar-fd0000000002', turn: 2, branch: 'octopus/fix-cache-race',
+              recordDeleted: false, worktreeDeleted: true, reason: 'partial',
+            },
+          ],
+        });
+      }
+      return Response.json({ sessions });
+    },
+  };
+}
+
+async function forceDeleteFlow(fixture: Fixture, scenario: string, mock: ReturnType<typeof forceDeleteService>) {
+  const { t } = fixture;
+  await until(() => document.querySelector('.oct-launch nav button'), 'launcher ready');
+  button(t('octopusLaunchTasks'), get('#fixture')).click();
+  fixture.unmount('fixture');
+  const host = fixture.mount('fixture', 'main');
+  await until(() => host.querySelector('.oct-tabs button'), 'workbench mounted');
+  button(t('sessionTab'), host).click();
+  await until(() => host.querySelectorAll('.oct-sm-row').length === 4, 'synthetic sessions rendered');
+
+  const selectAll = get<HTMLInputElement>(`input[aria-label="${t('sessionSelectAll')}"]`, host);
+  selectAll.click();
+  await until(() => !!host.querySelector('.oct-sm-bulk'), 'bulk selection bar visible');
+  button(t('sessionBatchForget'), host).click();
+  await until(() => !!host.querySelector('.oct-modal'), 'delete modal opened');
+
+  const modal = () => get('.oct-modal', host);
+  button(t('sessionForceEntry'), modal()).click();
+  await until(() => renderedText(modal()).includes(t('sessionForceKeepTitle')) && !modal().querySelector('.oct-force-loading'),
+    'keep-mode force preflight loaded');
+  check(!button(t('sessionForceConfirmKeep'), modal()).classList.contains('oct-danger'), 'Tier 1 confirm is not red');
+
+  const discardRadio = get<HTMLInputElement>(`input[aria-label="${t('sessionForceDiscardTitle')}"]`, modal());
+  discardRadio.click();
+  await until(() => renderedText(modal()).includes('/tmp/fixture-worktrees/feat-auth-cleanup') &&
+    renderedText(modal()).includes('3 个改动文件') && !modal().querySelector('.oct-force-loading'),
+    'discard-mode preflight details loaded');
+  const discardConfirm = button(t('sessionForceConfirmDiscard'), modal());
+  check(discardConfirm.classList.contains('oct-danger') && !discardConfirm.disabled, 'Tier 2 red confirm ready');
+  check(renderedText(modal()).includes('非活跃工作树'), 'Residual branch skip reason visible');
+  check(modal().scrollWidth <= modal().clientWidth + 1, 'Force-delete preview modal has no horizontal overflow');
+
+  if (scenario === 'force-delete-preview') {
+    equal(mock.calls.some(c => c.action === 'confirmForceDelete'), false, 'Preview scenario does not execute deletion');
+    return;
+  }
+
+  discardConfirm.click();
+  await until(() => renderedText(modal()).includes(t('sessionForceResultHeading')), 'force-delete result screen rendered');
+  const resultText = renderedText(modal());
+  check(resultText.includes('记录已删') && resultText.includes('记录未删') && resultText.includes('分支状态不确定'),
+    '3-state partial facts rendered');
+  check(resultText.includes('隔离区目录和 Git'), 'Uncertain quarantine/Git guidance visible');
+  check(resultText.includes('预检已跳过'), 'Preflight-skipped items preserved in result view');
+  check(modal().scrollWidth <= modal().clientWidth + 1, 'Force-delete result modal has no horizontal overflow');
 }

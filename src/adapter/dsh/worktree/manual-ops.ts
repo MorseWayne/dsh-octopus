@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { spawn, type ChildProcess } from "node:child_process";
 import { finished } from "node:stream/promises";
-import { mkdtempSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { watch as watchDirectory, type FSWatcher, mkdtempSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -692,45 +692,111 @@ export async function assertSoleBranchCheckout(repo: string, branch: string, exp
 }
 
 export type CleanupCheck = () => void | Promise<void>;
-type CleanupTransaction = { guard(): void; finish(): Promise<void>; onRemoved(): void };
+type CleanupTransaction = {
+  guard(location?: string): void;
+  finish(): Promise<void>;
+  onRemoved(): void;
+  session?: {
+    head: string;
+    directoryRemoved(): void;
+    beforeRestore(location: string): Promise<void>;
+    retainJournal(clear: () => void): void;
+  };
+};
 
 export class CleanupIncomplete extends Error {
   constructor(reason: 'cleanup_quarantined' | 'cleanup_branch_pending' | 'cleanup_unconfirmed' | 'cleanup_receipt_pending') { super(reason); }
 }
 
+export type ObserveDirectory = (path: string, dev: bigint, ino: bigint) => void;
+
+// Linux directory watches also report writes through descriptors opened
+// before the move. Subscribe before reading each directory, never recursively.
+// Bound both libuv handles and their lifetime inside the prepared transaction.
+const MAX_QUARANTINE_WATCHES = 4096;
+function watchQuarantine() {
+  const watchers: FSWatcher[] = [];
+  const deadline = performance.now() + GIT_TIMEOUT_MS;
+  let invalid = false;
+  const invalidate = () => { invalid = true; };
+  const close = () => {
+    clearTimeout(timer);
+    for (const watcher of watchers.splice(0)) watcher.close();
+  };
+  const timer = setTimeout(() => { invalidate(); close(); }, GIT_TIMEOUT_MS);
+  timer.unref();
+  const check = () => {
+    if (invalid || performance.now() >= deadline) throw new Error('checkout_changed');
+  };
+  const observe: ObserveDirectory = (path, dev, ino) => {
+    check();
+    if (watchers.length >= MAX_QUARANTINE_WATCHES) throw new Error('watch_limit');
+    const physical = () => {
+      const st = lstatSync(path, { bigint: true });
+      if (!st.isDirectory() || st.dev !== dev || st.ino !== ino || realpathSync.native(path) !== path)
+        throw new Error('checkout_changed');
+    };
+    physical();
+    const watcher = watchDirectory(path, { persistent: false, recursive: false }, invalidate);
+    watchers.push(watcher);
+    watcher.on('error', invalidate).on('close', invalidate);
+    physical();
+  };
+  return {
+    observe, check, close,
+    async drain() {
+      // Allow an I/O poll even when the last stat completed in a poll callback.
+      await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
+      if (!watchers.length) throw new Error('watch_unavailable');
+      check();
+    },
+  };
+}
+
 // A failure before removal may return only the same registered directory to
 // an empty original location. A replacement or ambiguous move keeps the log.
 async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCheck,
-  validate: (moved: string) => Promise<void>, transaction: CleanupTransaction) {
+  validate: (moved: string, observe?: ObserveDirectory) => Promise<void>, transaction: CleanupTransaction) {
   await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
-  const git = (args: string[]) => workspaceGit(info.repoRoot, args, process.env);
+  const git = (args: string[]) => transaction.session ? runNativeGit(info.repoRoot, args) :
+    workspaceGit(info.repoRoot, args, process.env);
   const dir = mkdtempSync(join(dirname(info.path), '.manual-cleanup-'));
   const path = join(dir, basename(info.path));
   const log = join(dir, 'cleanup.json');
   const journal = { original: info.path, quarantined: path, branch: info.branch, identity: info.directoryIdentity,
-    head: info.mergedSourceCommit ?? info.baselineCommit ?? info.baseCommit, commit: info.mergeCommit,
+    head: transaction.session?.head ?? info.mergedSourceCommit ?? info.baselineCommit ?? info.baseCommit, commit: info.mergeCommit,
     batchId: info.agentMerge?.batchId };
   const clear = () => { unlinkSync(log); rmdirSync(dir); };
   let removing = false, committed = false;
   try {
     writeFileSync(log, JSON.stringify(journal), { flag: 'wx', mode: 0o600 });
-    transaction.guard();
+    transaction.guard(info.path);
     await git(['worktree', 'move', info.path, path]);
     await validate(path);
     await check();
-    await validate(path);
-    await assertSoleBranchCheckout(info.repoRoot, info.branch, path);
-    if (directoryIdentity(path) !== info.directoryIdentity || realpathSync(path) !== path) throw new Error('checkout_changed');
-    transaction.guard();
-    removing = true;
-    await git(['worktree', 'remove', '--force', path]);
+    let removal: ReturnType<typeof git>;
+    const monitor = transaction.session && watchQuarantine();
+    try {
+      await validate(path, monitor?.observe);
+      await assertSoleBranchCheckout(info.repoRoot, info.branch, path);
+      if (directoryIdentity(path) !== info.directoryIdentity || realpathSync(path) !== path) throw new Error('checkout_changed');
+      if (monitor) await monitor.drain();
+      transaction.guard(path);
+      monitor?.check();
+      // Start Git before tearing down a potentially large set of watches.
+      removing = true;
+      removal = git(['worktree', 'remove', '--force', path]);
+    } finally { monitor?.close(); }
+    await removal;
     if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('checkout_changed');
+    transaction.session?.directoryRemoved();
     await assertSoleBranchCheckout(info.repoRoot, info.branch, null);
     transaction.guard();
     await transaction.finish();
     committed = true;
     transaction.onRemoved();
-    clear();
+    if (transaction.session) transaction.session.retainJournal(clear);
+    else clear();
     if (info.agentMerge?.manual && info.directoryIdentity) {
       try { rmdirSync(retentionPath(dirname(info.path), info.path, info.directoryIdentity)); }
       catch { /* Leftover retention markers confer no permission. */ }
@@ -743,6 +809,7 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
         if (lstatSync(info.path, { throwIfNoEntry: false }) || realpathSync(path) !== path ||
             directoryIdentity(path) !== info.directoryIdentity) throw new Error('checkout_changed');
         await verifyManagedWorktree({ ...info, status: 'active', path });
+        await transaction.session?.beforeRestore(path);
         await git(['worktree', 'move', path, info.path]);
       }
       if (directoryIdentity(info.path) !== info.directoryIdentity || realpathSync(info.path) !== info.path ||
@@ -755,6 +822,52 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
     } catch { throw new CleanupIncomplete(existsSync(path) ? 'cleanup_quarantined' : 'cleanup_unconfirmed'); }
     throw error;
   }
+}
+
+// Session deletion must hold both refs through the directory removal. It also
+// renews the original owner's grant before committing the branch transaction.
+export type DiscardReservation = {
+  head: string; targetRef: string; targetHead: string;
+  beforePrepare(): void;
+  guard(location?: string): void;
+  renew(): Promise<void>;
+  retainJournal(clear: () => void): void;
+  directoryRemoved(): void;
+  branchRemoving(): void;
+  branchRemoved(): void;
+};
+
+export async function removeSessionWorktree(w: LocalAgentWorktreeInfo, baseDir: string, reservation: DiscardReservation,
+  recheck: (path?: string, observe?: ObserveDirectory) => Promise<void>) {
+  if (w.status !== 'active' || w.agentMerge || pendingPublication(w) || !w.directoryIdentity ||
+      dirname(w.path) !== baseDir || !isStrictPhysicalChild(baseDir, w.path) ||
+      w.branch !== WORKTREE_BRANCH_PREFIX + basename(w.path)) throw new Error('unverified_directory');
+  await withWorktreePathLock(w.path, async () => {
+    await reservation.renew();
+    reservation.beforePrepare();
+    await reserveCleanup(w, reservation, reservation.targetHead, async (finish, locked) => {
+      const guard = (location?: string) => { reservation.guard(location); locked(); };
+      await reservation.renew();
+      await recheck();
+      assertCleanupAllowed(baseDir, w.path);
+      guard(w.path);
+      await quarantineCheckout(w, reservation.renew, recheck, {
+        guard,
+        session: {
+          ...reservation,
+          async beforeRestore(location) { await reservation.renew(); guard(location); },
+        },
+        async finish() {
+          await reservation.renew();
+          await assertSoleBranchCheckout(w.repoRoot, w.branch, null);
+          guard();
+          reservation.branchRemoving();
+          await finish();
+        },
+        onRemoved: reservation.branchRemoved,
+      });
+    });
+  });
 }
 
 // Every destructive path compares the exact ref seen during inspection. Do

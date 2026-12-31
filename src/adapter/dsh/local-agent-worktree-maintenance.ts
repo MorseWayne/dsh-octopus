@@ -207,7 +207,7 @@ export class LocalAgentWorktreeMaintenance {
 
   // Acquire the union once. Nested per-run locks would deadlock for two
   // sessions sharing a checkout. Leave occupied keys to their current owner.
-  async withSessionWrites<T>(runIds: string[], action: (busy: ReadonlySet<string>) => Promise<T>): Promise<T> {
+  async withSessionWrites<T>(runIds: string[], action: (busy: ReadonlySet<string>, keys: ReadonlySet<string>) => Promise<T>): Promise<T> {
     const roots = new Map<string, string | undefined>();
     const busy = new Set<string>();
     for (const id of new Set(runIds)) {
@@ -237,7 +237,7 @@ export class LocalAgentWorktreeMaintenance {
         const current = this.deps.tracker.get(id, false);
         if (current && current.worktree?.repoRoot !== root) busy.add(id);
       }
-      return action(busy);
+      return action(busy, keys);
     });
   }
 
@@ -332,7 +332,10 @@ export class LocalAgentWorktreeMaintenance {
       return { cleaned: false, run: current };
     }
 
-    if (current.worktree.agentMerge?.turn === (current.turns ?? 1)) return { cleaned: false, run: current };
+    // A moved checkout can look missing or fully integrated. Neither
+    // observation closes a task whose cleanup still has recovery evidence.
+    if (current.worktree.agentMerge?.turn === (current.turns ?? 1) ||
+        this.deps.tracker.hasCheckoutRecovery(current.worktree)) return { cleaned: false, run: current };
     const now = Date.now();
     const { reconcileDetail: _previousDetail, ...worktree } = current.worktree;
     const reconciled = { ...worktree, ...(outcome.detail !== undefined && { reconcileDetail: outcome.detail }) };
@@ -350,6 +353,7 @@ export class LocalAgentWorktreeMaintenance {
             const live = this.deps.tracker.get(runId, false);
             if (
               !live ||
+              this.deps.tracker.hasCheckoutRecovery(expected) ||
               this.deps.tracker.hasWorktreeReader(runId, expected.path) || live.phase !== current.phase ||
               live.worktree?.status !== (outcome.state === 'merged_external' ? 'merged' : 'active') ||
               live.turns !== current.turns ||

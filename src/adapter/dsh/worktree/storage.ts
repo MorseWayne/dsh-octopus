@@ -6,7 +6,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { isLocalAgentRunLive, isMergeOid, pendingPublication, hasCheckoutBackups, currentStorageOwner, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo, type WorktreeCleanupResult, type WorktreeStorageClassification, type WorktreeStorageItem, type WorktreeStorageSnapshot } from "../../../core/local-agent-runs.ts";
 import { RECONCILE_GIT_TIMEOUT_MS, MAX_COPY_TOTAL_ENTRIES, MAX_ABSORPTION_FILE_BYTES, MAX_DIR_SCAN_DEPTH, MAX_DIR_SCAN_ENTRIES, MAX_STORAGE_HASH_BYTES, WORKTREE_BRANCH_PREFIX, type WorktreeReconcileOutcome, type WorktreeStorageScanOptions, type WorktreeCleanupEntryInput, type WorktreeCleanupOptions, runNativeGit, runGit, runGitBuffer, runGitOk, sanitizeWorktreeId, isWithinRoot, directoryIdentity, verifyManagedWorktree, commonGitDirectory, isStrictPhysicalChild } from "./git-primitives.ts";
-import { deleteBranchAt, workspaceGitFlags, assertCleanupAllowed, coverageRetentionPath, withWorktreePathLock, assertSoleBranchCheckout, type CleanupCheck, inspectIntegratedWorktree, checkManualSource, removeIntegratedWorktree } from "./manual-ops.ts";
+import { removeSessionWorktree, type DiscardReservation, type ObserveDirectory, deleteBranchAt, workspaceGitFlags, assertCleanupAllowed, coverageRetentionPath, withWorktreePathLock, assertSoleBranchCheckout, type CleanupCheck, inspectIntegratedWorktree, checkManualSource, removeIntegratedWorktree } from "./manual-ops.ts";
 import { resolveBaseBranchRef, areCommitsPatchEquivalent, summarizeDiffFiles, collectChangedFilesAgainst, reconcileLocalAgentWorktree } from "./reconcile.ts";
 
 export function computeDirectorySizeBytes(dirPath: string): number {
@@ -88,14 +88,22 @@ async function storageIndex(item: WorktreeStorageItem) {
 // Piggyback on the existing size walk. Include ignored and untracked files,
 // modes, links and empty directories. Never follow a link to collect bytes.
 // A partial size estimate is useful for display but cannot authorize deletion.
-async function storageInventory(root: string, index?: Awaited<ReturnType<typeof storageIndex>>) {
+async function storageInventory(root: string, source?: Awaited<ReturnType<typeof storageIndex>> | 'retain',
+  observe?: ObserveDirectory) {
+  // Open file descriptors survive Git's move. Re-stat earlier entries after
+  // the last content walk, bounded by the same entry limit and batch size.
+  const versions: Array<{ path: string; ino: bigint; ctime: bigint }> | undefined = observe ? [] : undefined;
   let total = 0, entriesSeen = 0, bytes = 0, files = 0;
-  let hash = index?.hash;
+  const metadataOnly = source === 'retain';
+  const index = source === 'retain' ? undefined : source;
+  let hash = metadataOnly ? createHash('sha256').update('retain:') : index?.hash;
   let buffer: Buffer | undefined;
   const walk = async (current: string, depth: number): Promise<void> => {
     if (depth > MAX_DIR_SCAN_DEPTH || entriesSeen >= MAX_DIR_SCAN_ENTRIES) { hash = undefined; return; }
     const dir = await lstat(current, { bigint: true });
     if (!dir.isDirectory() || realpathSync.native(current) !== current) throw new Error('checkout_changed');
+    observe?.(current, dir.dev, dir.ino);
+    if (depth === 0) versions?.push({ path: current, ino: dir.ino, ctime: dir.ctimeNs });
     const entries = await readdir(current, { withFileTypes: true, encoding: 'utf8' });
     entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     if (entries.length && index?.emptyOnly) hash = undefined;
@@ -113,12 +121,13 @@ async function storageInventory(root: string, index?: Awaited<ReturnType<typeof 
         if (st.dev !== dir.dev) { hash = undefined; continue; }
         if (st.isFile()) total += Number(st.size);
         if (!hash) continue;
+        versions?.push({ path: full, ino: st.ino, ctime: st.ctimeNs });
         hash.update(JSON.stringify([path, st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].map(String)));
         if (entry.name.toLowerCase() === '.git') {
           if (path !== '.git' || !st.isFile()) hash = undefined;
           continue;
         }
-        if (st.isDirectory()) continue;
+        if (st.isDirectory() || metadataOnly) continue;
         if (st.isSymbolicLink()) {
           hash.update(readlinkSync(full, { encoding: 'buffer' })).update('\0');
           continue;
@@ -155,9 +164,26 @@ async function storageInventory(root: string, index?: Awaited<ReturnType<typeof 
   };
   try {
     await walk(root, 0);
+    if (hash && versions) {
+      for (let offset = 0; offset < versions.length; offset += 32) {
+        const stable = await Promise.all(versions.slice(offset, offset + 32).map(async entry => {
+          const now = await lstat(entry.path, { bigint: true });
+          return now.ino === entry.ino && now.ctimeNs === entry.ctime;
+        }));
+        if (stable.includes(false)) { hash = undefined; break; }
+      }
+    }
     if (index?.unchanged && !index.unchanged()) hash = undefined;
   } catch { hash = undefined; }
   return { sizeBytes: total, digest: hash?.digest('hex') };
+}
+
+// Record-only deletion never authorizes Git cleanup. Bind metadata for
+// tracked, ignored and temporary files without opening or hashing their bytes.
+export async function retainedDirectoryVersion(root: string) {
+  const { digest } = await storageInventory(root, 'retain');
+  if (!digest) throw new Error('checkout_changed');
+  return digest;
 }
 
 export async function computeDirectorySizeBytesAsync(dirPath: string): Promise<number> {
@@ -411,10 +437,10 @@ async function mapStorage<T, R>(values: T[], visit: (value: T) => Promise<R>): P
   return result;
 }
 
-function cleanupToken(item: WorktreeStorageItem, runs: readonly LocalAgentRunSnapshot[], digest: string) {
+function cleanupToken(item: WorktreeStorageItem, runs: readonly LocalAgentRunSnapshot[], digest: string, location = item.path) {
   if (!currentStorageOwner(item, runs) || item.detail === 'unpublished_baseline') return;
-  const stat = lstatSync(item.path, { bigint: true, throwIfNoEntry: false });
-  if (!stat?.isDirectory() || stat.dev + '/' + stat.ino !== item.directoryIdentity || realpathSync(item.path) !== item.path) return;
+  const stat = lstatSync(location, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isDirectory() || stat.dev + '/' + stat.ino !== item.directoryIdentity || realpathSync(location) !== location) return;
   const run = item.runId ? runs.find(r => r.runId === item.runId) : undefined;
   return createHash('sha256').update(JSON.stringify([digest, item.id, item.path, item.directoryIdentity, String(stat.birthtimeNs),
     item.repoRoot, item.branch, item.targetOid, item.runId, item.sessionId, item.runTurn, item.runPhase, item.worktreeStatus,
@@ -425,7 +451,7 @@ function cleanupToken(item: WorktreeStorageItem, runs: readonly LocalAgentRunSna
 // A direct discard must cover the same bytes as a storage cleanup, including
 // ignored files. A review diff alone cannot authorize destructive removal.
 export async function discardSelection(run: LocalAgentRunSnapshot, baseDir: string, readRuns: () => readonly LocalAgentRunSnapshot[],
-    expected?: string, check: () => void = () => {}) {
+    expected?: string, check: () => void = () => {}, reservation?: DiscardReservation) {
   const w = run.worktree;
   if (!w?.directoryIdentity || w.status !== 'active' || !run.turns ||
       !isStrictPhysicalChild(baseDir, w.path) || w.branch !== WORKTREE_BRANCH_PREFIX + basename(w.path))
@@ -443,10 +469,15 @@ export async function discardSelection(run: LocalAgentRunSnapshot, baseDir: stri
   assertCleanupAllowed(baseDir, w.path);
   if (expected !== undefined) {
     item.cleanupToken = expected;
-    await cleanupWorktreeEntry({ path: w.path, repoRoot: w.repoRoot, branch: w.branch }, baseDir, async () => {
-      await recheckStorageSelection(item, readRuns);
+    const recheck = async (location = w.path, observe?: ObserveDirectory) => {
+      await recheckStorageSelection(item, readRuns, location, observe);
       check();
-    });
+    };
+    if (reservation) {
+      await removeSessionWorktree(w, baseDir, reservation, recheck);
+    } else {
+      await cleanupWorktreeEntry({ path: w.path, repoRoot: w.repoRoot, branch: w.branch }, baseDir, recheck);
+    }
     return expected;
   }
   const { digest } = await storageInventory(w.path, await storageIndex(item));
@@ -456,11 +487,14 @@ export async function discardSelection(run: LocalAgentRunSnapshot, baseDir: stri
   return token;
 }
 
-async function recheckStorageSelection(item: WorktreeStorageItem, readRuns: () => readonly LocalAgentRunSnapshot[]) {
+async function recheckStorageSelection(item: WorktreeStorageItem, readRuns: () => readonly LocalAgentRunSnapshot[],
+  location = item.path, observe?: ObserveDirectory) {
   if (!item.cleanupToken || !currentStorageOwner(item, readRuns())) throw new Error('selection_stale');
-  const index = await storageIndex(item);
-  const { digest } = await storageInventory(item.path, index);
-  if (!digest || cleanupToken(item, readRuns(), digest) !== item.cleanupToken) throw new Error('selection_stale');
+  // Git moves the same directory. Compare bytes at its physical location
+  // while keeping the original path and owner in the signed selection.
+  const index = await storageIndex({ ...item, path: location });
+  const { digest } = await storageInventory(location, index, observe);
+  if (!digest || cleanupToken(item, readRuns(), digest, location) !== item.cleanupToken) throw new Error('selection_stale');
 }
 
 export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): Promise<WorktreeStorageSnapshot> {

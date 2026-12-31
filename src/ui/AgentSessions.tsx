@@ -1,7 +1,7 @@
 import { AgentIcon, agentName } from './design/AgentIcon.tsx';
 import { matchingOwners, type HostSearch } from './session-search.ts';
 import * as React from 'react';
-import { isSessionSafelyDeletable, sessionSummary, type SessionAction, type SessionBatchSkipReason, type SessionBatchResult, type NativePending, type NativeCleanupSummary } from '../core/agent-sessions.ts';
+import { isSessionSafelyDeletable, sessionSummary, type SessionBatchSkipReason, type SessionBatchResult, type SessionSummary, type NativePending, type NativeCleanupSummary } from '../core/agent-sessions.ts';
 import type { LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 import type { LocalAgentsConfig, NativeCleanup } from '../core/local-agents.ts';
 import { sessionRequest, type createWorktreeStorageView } from './local-agent-runs-client.ts';
@@ -13,6 +13,8 @@ import { WorkbenchIcon, WorkbenchModal } from './WorkbenchControls.tsx';
 import { phaseLabel } from './octopus-labels.ts';
 import { formatCompactRelativeTime, type WorkbenchSessions } from './workbench-grouping.ts';
 import type { Translate } from './settings-copy.ts';
+import { ForceDeleteView } from './ForceDeleteView.tsx';
+import { isForceDeleteCandidate, isRegularBatchAction, type RegularSessionAction } from './agent-sessions-force-contract.ts';
 import {
   filterSessions, formatBytes, formatCompactTokens, formatSessionDuration, groupSessions, selectPreset, sessionOverview, sessionRows,
   type GroupBy, type Preset, type SessionFilter, type SessionRow, type SortBy, type SortDir,
@@ -27,7 +29,7 @@ type Props = {
 };
 type Dialog = { kind: 'actions' | 'rename' | 'nativeArchive'; row: SessionRow }
   | { kind: 'forget' | 'batchForget'; items: SessionRow[]; label?: string };
-type Act = (input: SessionAction) => void;
+type Act = (input: RegularSessionAction) => void;
 const groups = { owner: 'sessionOwnerMode', project: 'sessionProjectMode', flat: 'sessionFlat' } as const;
 const sorts = { updatedAt: 'sessionUpdated', createdAt: 'sessionCreated', storageBytes: 'sessionSize', turns: 'sessionTurnCount' } as const;
 const filters = { all: 'octopusAll', live: 'octopusRunning', completed: 'localAgentsPhaseCompleted',
@@ -87,6 +89,22 @@ function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: D
   const [message, notify] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const pending = React.useRef<AbortController | null>(null);
+  const dialogLocked = React.useRef(false);
+  const setDialogLocked = React.useCallback((locked: boolean) => {
+    dialogLocked.current = locked;
+  }, []);
+  const applyForceSessions = React.useCallback((sessions: SessionSummary[]) => {
+    setRows(sessions);
+  }, []);
+  const finishForceDelete = React.useCallback((sessions: SessionSummary[], deletedIds: ReadonlySet<string>, summaryText: string) => {
+    setRows(sessions);
+    const selected = workbenchNavigation.snapshot().selectedRunId;
+    if (selected && deletedIds.has(selected)) selectWorkbenchRun();
+    notify(summaryText);
+    setSkipped([]);
+    reload(n => n + 1);
+    refresh();
+  }, [refresh]);
   React.useEffect(() => {
     if (!storageView) return;
     let active = true;
@@ -96,7 +114,7 @@ function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: D
     return () => { active = false; };
   }, [storageView, revision]);
 
-  const act = React.useCallback(async (input: SessionAction) => {
+  const act = React.useCallback(async (input: RegularSessionAction) => {
     if (pending.current) return;
     const controller = new AbortController();
     pending.current = controller;
@@ -104,11 +122,15 @@ function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: D
     if (input.action !== 'list') { notify(''); setSkipped([]); }
     let batch: SessionBatchResult | undefined;
     try {
-      // The route accepts at most 500 targets. Keep the original turn on every
-      // chunk and apply each receipt immediately, even if a later request fails.
-      const length = 'targets' in input ? input.targets.length : 1;
+      // The route accepts at most 500 targets for regular batch actions. Keep the
+      // original turn on every chunk and apply each receipt immediately, even if a
+      // later request fails. Force-delete actions are narrowed out and chunked separately.
+      const batchInput = isRegularBatchAction(input) ? input : undefined;
+      const length = batchInput ? batchInput.targets.length : 1;
       for (let offset = 0; offset < length; offset += 500) {
-        const request = 'targets' in input ? { ...input, targets: input.targets.slice(offset, offset + 500) } : input;
+        const request: RegularSessionAction = batchInput
+          ? { ...batchInput, targets: batchInput.targets.slice(offset, offset + 500) }
+          : input;
         const result = await sessionRequest(request, controller.signal);
         if (controller.signal.aborted) return;
         setRows(result.sessions);
@@ -118,24 +140,27 @@ function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: D
           return;
         }
         if (request.action === 'list') {
-          // Close a stale confirmation instead of applying it to a new turn.
-          setDialog(previous => {
-            if (!previous) return previous;
-            const latest = new Map(result.sessions.map(item => [item.runId, item]));
-            const items = 'items' in previous ? previous.items : [previous.row];
-            return items.every(item => {
-              const next = latest.get(item.runId);
-              return next && next.threadId === item.threadId && next.agent === item.agent && next.accountId === item.accountId &&
-                (next.nativeStorage ?? 'shared') === (item.nativeStorage ?? 'shared') && next.turns === item.turns && next.archived === item.archived &&
-                next.live === item.live && next.pending === item.pending && next.activeWorktree === item.activeWorktree &&
-                next.recovery === item.recovery && next.outstanding === item.outstanding && next.ownerState === item.ownerState && next.worktreeStatus === item.worktreeStatus && next.branch === item.branch;
-            }) ? previous : undefined;
-          });
+          // Close a stale normal confirmation instead of applying it to a new turn.
+          // Force-delete mode stays open so it can mark its preflight stale or show results.
+          if (!dialogLocked.current) {
+            setDialog(previous => {
+              if (!previous) return previous;
+              const latest = new Map(result.sessions.map(item => [item.runId, item]));
+              const items = 'items' in previous ? previous.items : [previous.row];
+              return items.every(item => {
+                const next = latest.get(item.runId);
+                return next && next.threadId === item.threadId && next.agent === item.agent && next.accountId === item.accountId &&
+                  (next.nativeStorage ?? 'shared') === (item.nativeStorage ?? 'shared') && next.turns === item.turns && next.archived === item.archived &&
+                  next.live === item.live && next.pending === item.pending && next.activeWorktree === item.activeWorktree &&
+                  next.recovery === item.recovery && next.outstanding === item.outstanding && next.ownerState === item.ownerState && next.worktreeStatus === item.worktreeStatus && next.branch === item.branch;
+              }) ? previous : undefined;
+            });
+          }
           return;
         }
         if (request.action === 'open') { openWorkbench('tasks', request.runId); return; }
         const selected = workbenchNavigation.snapshot().selectedRunId;
-        if ('targets' in request) {
+        if (isRegularBatchAction(request)) {
           const part = result.batch;
           if (!part) throw new Error('session_unavailable');
           batch ??= { action: part.action, requested: 0, succeeded: 0, skipped: [], freedBytes: 0 };
@@ -172,7 +197,7 @@ function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: D
         pending.current = null;
         setBusy(false);
         if (input.action === 'forget' || input.action === 'batchForget') reload(n => n + 1);
-        if (input.action !== 'list') { setDialog(undefined); refresh(); }
+        if (input.action !== 'list') { dialogLocked.current = false; setDialog(undefined); refresh(); }
       }
     }
   }, [refresh, t]);
@@ -191,12 +216,23 @@ function useSessions({ runs, refresh, t, storageView }: Props, initialDialog?: D
     }
   }, [version, busy, act]);
   return { rows, storage, skipped, pendingNative, dialog, setDialog, message, notify, busy, act,
+    applyForceSessions, finishForceDelete, setDialogLocked,
+    refreshList: () => { refresh(); void act({ action: 'list' }); },
     reload: () => { notify(''); reload(n => n + 1); refresh(); void act({ action: 'list' }); } };
 }
 
-function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
+function SessionDialog({
+  dialog, show, close, act, t, busy, defaultCleanup, allowForceDelete = false,
+  liveRows = [], onForceSessions, onForceDone, onForceLock, onForceRefreshOnly,
+}: {
   defaultCleanup: NativeCleanup;
   dialog: Dialog; show: (dialog: Dialog) => void; close: () => void; act: Act; t: Translate; busy: boolean;
+  allowForceDelete?: boolean;
+  liveRows?: readonly SessionSummary[];
+  onForceSessions?: (sessions: SessionSummary[]) => void;
+  onForceDone?: (sessions: SessionSummary[], deletedIds: ReadonlySet<string>, summaryText: string) => void;
+  onForceLock?: (locked: boolean) => void;
+  onForceRefreshOnly?: () => void;
 }) {
   const row = 'row' in dialog ? dialog.row : undefined;
   const codex = row?.agent === 'codex' && !!row.threadId;
@@ -204,24 +240,75 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
   const [native, setNative] = React.useState(codex);
   const [nativeCleanup, setNativeCleanup] = React.useState<NativeCleanup>('none');
   const [copied, setCopied] = React.useState('');
-  const heading = t(dialog.kind === 'actions' ? 'sessionMore' : dialog.kind === 'rename' ? 'sessionRename'
-    : dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : dialog.kind === 'forget' ? 'sessionConfirmOne' : 'sessionConfirm');
+  const [forceStage, setForceStage] = React.useState<'normal' | 'preview' | 'result'>('normal');
+  const [forceSubmitting, setForceSubmitting] = React.useState(false);
+
+  const onForceLockRef = React.useRef(onForceLock);
+  onForceLockRef.current = onForceLock;
+  React.useEffect(() => () => { onForceLockRef.current?.(false); }, []);
+
+  const items = 'items' in dialog ? dialog.items : [];
+  const stats = sessionOverview(items);
+  const itemsToDelete = items.filter(isSessionSafelyDeletable);
+  const deletableStats = sessionOverview(itemsToDelete);
+  const protectedItems = items.filter(item => !isSessionSafelyDeletable(item));
+  const forceCandidates = items.filter(isForceDeleteCandidate);
+  const canOfferForceDelete = allowForceDelete && 'items' in dialog && forceCandidates.length > 0;
+  const linked = itemsToDelete.some(item => item.threadId && (item.agent === 'codex' || item.agent === 'agy'));
+  const deletion = { force: false, nativeCleanup: linked ? nativeCleanup : 'none' } as const;
+  const label = 'items' in dialog ? dialog.label : dialog.row.title;
+
+  const safeClose = React.useCallback(() => {
+    if (busy || forceSubmitting) return;
+    onForceLock?.(false);
+    close();
+  }, [busy, close, forceSubmitting, onForceLock]);
+
+  const handleForceSessions = React.useCallback((sessions: SessionSummary[]) => {
+    onForceSessions?.(sessions);
+  }, [onForceSessions]);
+
+  const handleForceDone = React.useCallback((sessions: SessionSummary[], deletedIds: ReadonlySet<string>, summaryText: string) => {
+    onForceDone?.(sessions, deletedIds, summaryText);
+  }, [onForceDone]);
+
+  const handleForceRefreshOnly = React.useCallback(() => {
+    onForceRefreshOnly?.();
+  }, [onForceRefreshOnly]);
+
+  const handleOpenWorktrees = React.useCallback((runId: string) => {
+    safeClose();
+    openWorkbench('worktrees', runId);
+  }, [safeClose]);
+
+  const enterForceMode = () => {
+    if (busy || forceSubmitting || !canOfferForceDelete) return;
+    onForceLock?.(true);
+    setForceStage('preview');
+  };
+
+  const leaveForceMode = React.useCallback(() => {
+    if (busy || forceSubmitting) return;
+    onForceLock?.(false);
+    setForceStage('normal');
+  }, [busy, forceSubmitting, onForceLock]);
+
+  const heading = forceStage === 'preview'
+    ? t(dialog.kind === 'forget' ? 'sessionForceHeadingOne' : 'sessionForceHeading')
+    : forceStage === 'result'
+    ? t('sessionForceResultHeading')
+    : t(dialog.kind === 'actions' ? 'sessionMore' : dialog.kind === 'rename' ? 'sessionRename'
+      : dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : dialog.kind === 'forget' ? 'sessionConfirmOne' : 'sessionConfirm');
   const copy = async (id: string) => {
     try { await navigator.clipboard.writeText(id); setCopied(t('sessionCopied')); }
     catch { setCopied(t('sessionCopyFailed')); }
   };
-  const items = 'items' in dialog ? dialog.items : [];
-  const stats = sessionOverview(items);
-  const itemsToDelete = items.filter(isSessionSafelyDeletable);
-  const protectedItems = items.filter(item => !isSessionSafelyDeletable(item));
-  const linked = itemsToDelete.some(item => item.threadId && (item.agent === 'codex' || item.agent === 'agy'));
-  const deletion = { force: false, nativeCleanup: linked ? nativeCleanup : 'none' } as const;
-  const label = 'items' in dialog ? dialog.label : dialog.row.title;
-  return <WorkbenchModal title={heading} close={close}>
+
+  return <WorkbenchModal title={heading} close={safeClose}>
     <div className="oct-modal-head"><h2>{heading}</h2>
-      <button type="button" className="oct-icon-button" aria-label={t('octopusClose')} disabled={busy} onClick={close}>×</button>
+      <button type="button" className="oct-icon-button" aria-label={t('octopusClose')} disabled={busy || forceSubmitting} onClick={safeClose}>×</button>
     </div>
-    {label && dialog.kind !== 'rename' && <strong className="oct-sm-subject">{label}</strong>}
+    {label && dialog.kind !== 'rename' && forceStage === 'normal' && <strong className="oct-sm-subject">{label}</strong>}
     {row && dialog.kind === 'actions' && <div className="oct-sm-actions">
       <div><code>{row.runId}</code><button type="button" onClick={() => void copy(row.runId)}>{t('sessionCopyRun')}</button></div>
       {row.threadId && <div><code aria-label={t('sessionIdLabel')}>{row.threadId}</code>
@@ -248,16 +335,22 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
         onChange={event => setTitle(event.currentTarget.value)} /></label>
       {codex && <label className="oct-discard-option"><input type="checkbox" aria-label={t('sessionNativeName')} checked={native}
         onChange={event => setNative(event.currentTarget.checked)}/>{t('sessionNativeName')}</label>}
-      <div className="oct-modal-actions"><button type="button" onClick={close}>{t('localAgentsWorktreeCancel')}</button>
+      <div className="oct-modal-actions"><button type="button" onClick={safeClose}>{t('localAgentsWorktreeCancel')}</button>
         <button disabled={busy || !title.trim()} type="submit">{heading}</button></div>
     </form>}
-    {'items' in dialog && <>
-      <div className="oct-sm-estimate" aria-live="polite">
-        <strong>{t('sessionEstimate', { count: itemsToDelete.length })}</strong>
-        <span>{t('sessionDeleteSize', { size: formatBytes(stats.reclaimableBytes) })}</span>
+    {'items' in dialog && forceStage === 'normal' && <>
+      {itemsToDelete.length > 0 ? <>
+        <div className="oct-sm-estimate" aria-live="polite">
+          <strong>{t('sessionEstimate', { count: itemsToDelete.length })}</strong>
+          <span>{t('sessionDeleteSize', { size: formatBytes(stats.reclaimableBytes) })}</span>
+          {protectedItems.length > 0 && <span>{t('sessionProtected', { count: protectedItems.length })}</span>}
+        </div>
+        <p>{t('sessionForgetHint')}</p>
+      </> : <div className="oct-sm-estimate oct-sm-blocked" aria-live="polite">
+        <strong>{t('sessionNoSafeDelete')}</strong>
         {protectedItems.length > 0 && <span>{t('sessionProtected', { count: protectedItems.length })}</span>}
-      </div>
-      {itemsToDelete.length > 0 && <p>{t('sessionForgetHint')}</p>}
+        <p>{t(canOfferForceDelete ? 'sessionNoSafeForceHint' : 'sessionNoSafeOnlyBlockedHint')}</p>
+      </div>}
       <div className="oct-cleanup-preview">
         {items.map(item => <div key={item.runId}>
           <div><strong>{item.title}</strong>
@@ -272,8 +365,11 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
             <button type="button" disabled={busy} onClick={() => act({ ...target(item), action: 'open' })}>{t('wtOpenRun')}</button>}
         </div>)}
       </div>
-      {stats.worktrees > 0 && <p className="oct-keep">{t('sessionKeepTrees')} <button type="button" disabled={busy}
-        onClick={() => { close(); openWorkbench('worktrees', items.length === 1 ? items[0]?.runId : undefined); }}>
+      {deletableStats.worktrees > 0 && <p className="oct-keep">{t('sessionKeepTrees')} <button type="button" disabled={busy}
+        onClick={() => { safeClose(); openWorkbench('worktrees', items.length === 1 ? items[0]?.runId : undefined); }}>
+        {t('sessionViewTrees')}</button></p>}
+      {itemsToDelete.length === 0 && stats.worktrees > 0 && <p className="oct-keep"><button type="button" disabled={busy}
+        onClick={() => { safeClose(); openWorkbench('worktrees', items.length === 1 ? items[0]?.runId : undefined); }}>
         {t('sessionViewTrees')}</button></p>}
       {linked && <>
         <NativeCleanupSelect t={t} value={nativeCleanup} onChange={setNativeCleanup} disabled={busy}/>
@@ -284,15 +380,24 @@ function SessionDialog({ dialog, show, close, act, t, busy, defaultCleanup }: {
       </>}
       <p className="oct-sm-owner-note">{t('sessionOwnerSafeHint')}</p>
     </>}
+    {'items' in dialog && forceStage !== 'normal' && <ForceDeleteView
+      items={items} liveRows={liveRows} t={t}
+      onBack={leaveForceMode} onClose={safeClose}
+      onSessions={handleForceSessions} onDone={handleForceDone}
+      onRefreshOnly={handleForceRefreshOnly}
+      onBusyChange={setForceSubmitting} onStageChange={setForceStage}
+      onOpenWorktrees={handleOpenWorktrees}/>}
     {dialog.kind === 'nativeArchive' && <p>{t('sessionNativeHint')}</p>}
-    {dialog.kind !== 'actions' && dialog.kind !== 'rename' && <div className="oct-modal-actions">
-      <button type="button" disabled={busy} onClick={close}>{t('localAgentsWorktreeCancel')}</button>
-      <button type="button" className="oct-danger" disabled={busy || ('items' in dialog && !itemsToDelete.length)}
+    {dialog.kind !== 'actions' && dialog.kind !== 'rename' && forceStage === 'normal' && <div className="oct-modal-actions">
+      <button type="button" disabled={busy} onClick={safeClose}>{t('localAgentsWorktreeCancel')}</button>
+      {canOfferForceDelete && <button type="button" className="oct-force-trigger" disabled={busy}
+        onClick={enterForceMode}>{t('sessionForceEntry')}</button>}
+      {(dialog.kind === 'nativeArchive' || itemsToDelete.length > 0) && <button type="button" className="oct-danger" disabled={busy}
         onClick={() => {
           if (dialog.kind === 'nativeArchive') act({ action: 'nativeArchive', ...target(dialog.row) });
           else if (dialog.kind === 'forget') act({ action: 'forget', ...target(itemsToDelete[0]!), ...deletion });
           else act({ action: 'batchForget', targets: itemsToDelete.map(target), ...deletion });
-        }}>{t(dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : 'octopusDeleteAction')}</button>
+        }}>{t(dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : 'octopusDeleteAction')}</button>}
     </div>}
   </WorkbenchModal>;
 }
@@ -307,7 +412,7 @@ export function WorkbenchDeleteDialog({ targets, group, close, ...props }: Props
     const items = sessionRows(targets.map(sessionSummary), props.sessionsById, props.storageView?.cached()?.items, t);
     return { kind: group ? 'batchForget' : 'forget', items };
   });
-  const { dialog, busy, act, message, skipped } = useSessions(props, initial);
+  const { rows, dialog, busy, act, message, skipped, applyForceSessions, finishForceDelete, setDialogLocked, refreshList } = useSessions(props, initial);
   if (!dialog) return <WorkbenchModal title={t('sessionResult')} close={close}>
     <p role="status">{message || t('sessionFailed')}</p>
     <Skipped items={skipped} t={t}/>
@@ -315,6 +420,8 @@ export function WorkbenchDeleteDialog({ targets, group, close, ...props }: Props
   </WorkbenchModal>;
   return <SessionDialog dialog={dialog} t={t} busy={busy} close={() => { if (!busy) close(); }}
     show={() => {}} defaultCleanup={props.localAgentsConfig?.nativeCleanupOnForget ?? 'archive'}
+    allowForceDelete={!group} liveRows={rows} onForceSessions={applyForceSessions}
+    onForceDone={finishForceDelete} onForceLock={setDialogLocked} onForceRefreshOnly={refreshList}
     act={input => {
       if (input.action === 'open') { close(); openWorkbench('tasks', input.runId); return; }
       void act(input.action === 'batchForget' ? { ...input, onlySettled: true } : input);
@@ -376,7 +483,8 @@ function SessionItem({ row, run, mode, t, busy, checked, toggle, act, show, refr
 export function AgentSessions(props: Props) {
   const { t, runs, refresh, sessionsById, localAgentsConfig } = props;
   const isolatedCodex = (localAgentsConfig?.codexSessionStorage ?? 'isolated') === 'isolated';
-  const { rows, storage, act, busy, dialog, setDialog, message, notify, reload, skipped, pendingNative } = useSessions(props);
+  const { rows, storage, act, busy, dialog, setDialog, message, notify, reload, skipped, pendingNative,
+    applyForceSessions, finishForceDelete, setDialogLocked, refreshList } = useSessions(props);
   const [query, setQuery] = React.useState('');
   const [includeHost, setIncludeHost] = React.useState(false);
   const [matches, setMatches] = React.useState<{ text: string; search: HostSearch; ids?: Set<string>; complete?: boolean }>();
@@ -608,7 +716,12 @@ export function AgentSessions(props: Props) {
           toggle={checked => toggle([row], checked)} act={act} show={setDialog} refresh={refresh}/>)}
       </section>;
     })}
-    {dialog && <SessionDialog key={dialog.kind} dialog={dialog} show={setDialog} close={() => { if (!busy) setDialog(undefined); }}
-      defaultCleanup={localAgentsConfig?.nativeCleanupOnForget ?? 'archive'} act={act} t={t} busy={busy}/>}
+    {dialog && <SessionDialog
+      key={dialog.kind + ':' + ('items' in dialog ? dialog.items.map(i => i.runId).join(',') : dialog.row.runId)}
+      dialog={dialog} show={setDialog} close={() => { if (!busy) { setDialogLocked(false); setDialog(undefined); } }}
+      defaultCleanup={localAgentsConfig?.nativeCleanupOnForget ?? 'archive'}
+      allowForceDelete liveRows={rows} onForceSessions={applyForceSessions}
+      onForceDone={finishForceDelete} onForceLock={setDialogLocked} onForceRefreshOnly={refreshList}
+      act={act} t={t} busy={busy}/>}
   </section>;
 }

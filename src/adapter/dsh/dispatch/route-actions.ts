@@ -49,7 +49,7 @@ export interface RouteActionsHost {
   readonly worktreeBaseDir: string | undefined;
   config(): RoutingConfig;
   withWorktreeWrite<T>(runId: string, fn: () => Promise<T>): Promise<T>;
-  withSessionWrites<T>(runIds: string[], fn: (busy: ReadonlySet<string>) => Promise<T>): Promise<T>;
+  withSessionWrites<T>(runIds: string[], fn: (busy: ReadonlySet<string>, keys: ReadonlySet<string>) => Promise<T>): Promise<T>;
   startRunFromUi(req: LocalAgentStartRequest, workbench?: Request): ReturnType<NonNullable<LocalAgentRouteActions['start']>>;
   previewRoute(req: LocalAgentPreviewRequest, signal?: AbortSignal, owner?: undefined, workbench?: Request): ReturnType<NonNullable<LocalAgentRouteActions['preview']>>;
   resumeRunFromUi(runId: string, prompt: string, options?: LocalAgentResumeOptions): ReturnType<NonNullable<LocalAgentRouteActions['resume']>>;
@@ -113,6 +113,12 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
       if (input.action === 'list') {
         const pendingNative = host.tracker.pendingNative();
         return { sessions: host.tracker.sessions(), ...(pendingNative.length && { pendingNative }) };
+      }
+      if (input.action === 'previewForceDelete' || input.action === 'confirmForceDelete') {
+        const base = host.worktreeBaseDir;
+        const scope = base ? host.manualHost(base, AbortSignal.any([signal, host.lifetimeSignal])) : undefined;
+        return host.withSessionWrites(input.targets.map(t => t.runId), (busy, keys) =>
+          host.tracker.forceDeleteSessions(input, scope, busy, keys));
       }
       const manage = (busy?: ReadonlySet<string>) => manageSession(
         input,

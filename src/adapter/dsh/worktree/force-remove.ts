@@ -30,13 +30,42 @@ function remove(path: string) {
   return true;
 }
 
-function quarantines(base: string, tree: LocalAgentWorktreeInfo) {
+function quarantineNames(base: string) {
+  return readdirSync(base, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() &&
+      (entry.name.startsWith('.manual-cleanup-') || entry.name.startsWith('.opencode-publish-')))
+    .map(entry => entry.name);
+}
+
+// Cache only candidate names for this managed root. A new quarantine
+// changes the parent directory. Always check the actual receipt/identity:
+// files inside a quarantine can change without touching its parent.
+export function checkoutRecoveryCheck(base?: string) {
+  let generation: string | undefined;
+  let names: string[] = [];
+  return (tree: LocalAgentWorktreeInfo) => {
+    if (!base || dirname(tree.path) !== base) return false;
+    try {
+      const root = lstatSync(base, { bigint: true, throwIfNoEntry: false });
+      if (!root) { generation = undefined; return false; }
+      if (!root.isDirectory() || realpathSync.native(base) !== base) return true;
+      const current = [root.dev, root.ino, root.ctimeNs, root.mtimeNs, root.nlink].join('/');
+      if (generation !== current) {
+        names = quarantineNames(base);
+        generation = current;
+      }
+      return checkoutQuarantines(base, tree, names).length > 0;
+    } catch { return true; }
+  };
+}
+
+function checkoutQuarantines(base: string, tree: LocalAgentWorktreeInfo, candidates?: string[]) {
   const dirs: string[] = [];
   if (!physical(base)) return dirs;
-  for (const entry of readdirSync(base, { withFileTypes: true })) {
-    const legacy = entry.name === '.opencode-publish-' + basename(tree.path);
-    if (!entry.isDirectory() || (!legacy && !entry.name.startsWith('.manual-cleanup-'))) continue;
-    const dir = join(base, entry.name);
+  for (const name of candidates ?? quarantineNames(base)) {
+    if (name.startsWith('.opencode-publish-') && name !== '.opencode-publish-' + basename(tree.path)) continue;
+    const dir = join(base, name);
+    if (!physical(dir)?.isDirectory()) continue;
     const log = join(dir, 'cleanup.json');
     const info = stat(log);
     // The journal may have been lost after the move. Only the original
@@ -74,7 +103,7 @@ async function removeCheckout(tree: LocalAgentWorktreeInfo, base: string, backup
   const id = basename(path);
   if (path !== join(base, id) || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(id) ||
       branch !== WORKTREE_BRANCH_PREFIX + id || isWithinRoot(base, repoRoot)) throw new Error('unsafe_checkout');
-  const dirs = quarantines(base, tree);
+  const dirs = checkoutQuarantines(base, tree);
   const paths = [path, ...dirs.map(dir => join(dir, id))];
   const existing = paths.filter(candidate => {
     if (!physical(dirname(candidate)) || !physical(candidate)) return false;

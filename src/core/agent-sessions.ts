@@ -68,7 +68,17 @@ export type SessionBatchResult = {
 export type NativePending = {
   id: string; runId: string; agent: string; accountId?: string; action: 'archive' | 'delete'; canRetry: boolean;
 };
+export type ForceDeleteItem = {
+  runId: string; turn: number; token?: string; reason?: string;
+  path?: string; branch?: string; changedFiles?: number; unmergedCommits?: number;
+  /** For partial results an absent flag means unknown, never assume intact. */
+  recordDeleted?: boolean; worktreeDeleted?: boolean; branchDeleted?: boolean;
+};
+export type ForceDeleteAction =
+  | { action: 'previewForceDelete'; mode: 'keep' | 'discard'; targets: Array<{ runId: string; turn: number }>; runId?: never }
+  | { action: 'confirmForceDelete'; mode: 'keep' | 'discard'; targets: Array<{ runId: string; turn: number; token: string }>; runId?: never };
 export type SessionAction =
+  | ForceDeleteAction
   | { action: 'retryNative' | 'dismissNative'; id: string; runId?: never }
   | { action: 'list' }
   | { action: 'batchForget'; onlySettled?: boolean | undefined; targets: Array<{ runId: string; turn: number }>; nativeCleanup?: NativeCleanup | undefined; force?: boolean; runId?: never }
@@ -76,4 +86,4 @@ export type SessionAction =
   | { action: 'stop' | 'open' | 'archive' | 'restore' | 'sync' | 'nativeArchive' | 'nativeRestore'; runId: string; turn: number }
   | { action: 'forget'; runId: string; turn: number; nativeCleanup?: NativeCleanup | undefined; force?: boolean }
   | { action: 'rename'; runId: string; turn: number; title: string; native: boolean };
-export type SessionResult = { pendingNative?: NativePending[]; nativeCleanup?: NativeCleanupSummary; sessions: SessionSummary[]; batch?: SessionBatchResult; freedWorktree?: boolean; native?: 'named' | 'imported' | 'archived' | 'restored' };
+export type SessionResult = { forceItems?: ForceDeleteItem[]; pendingNative?: NativePending[]; nativeCleanup?: NativeCleanupSummary; sessions: SessionSummary[]; batch?: SessionBatchResult; freedWorktree?: boolean; native?: 'named' | 'imported' | 'archived' | 'restored' };
