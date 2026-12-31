@@ -1,6 +1,7 @@
-import { ChildProcess, execFileSync } from 'node:child_process';
+import { ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import assert from 'node:assert/strict';
-import { closeSync, openSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { Dir, closeSync, openSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Writable } from 'node:stream';
 import test, { type TestContext } from 'node:test';
@@ -233,8 +234,8 @@ test('manual merge TTL checks the isolated checkout before removal: ' + state, a
   const head = f.git(f.wt.path, 'rev-parse', 'HEAD');
   const result = await f.publish(f.members);
   assert.ok(result.ok, JSON.stringify(result));
-  const fd = openSync(file, 'r+');
-  t.after(() => closeSync(fd));
+  let fd = state === 'late write' ? openSync(file, 'r+') : undefined;
+  t.after(() => { if (fd !== undefined) closeSync(fd); });
   let checks = 0, edited = false;
   const removals: string[][] = [];
   type Options = { args: string[]; cwd?: string };
@@ -247,7 +248,11 @@ test('manual merge TTL checks the isolated checkout before removal: ' + state, a
     if (cwd?.includes('/.manual-cleanup-') && args.includes('ls-files') && args.includes('--others') &&
         ++checks === 2 && state.startsWith('late')) {
       this.once('close', () => {
-        if (state === 'late write') writeSync(fd, 'new', 0);
+        if (state === 'late write') {
+          writeSync(fd!, 'new', 0);
+          closeSync(fd!);
+          fd = undefined; // The watch must catch this even without a live descriptor.
+        }
         else if (state === 'late ignored file') writeFileSync(join(cwd, 'src/nested/private/new'), 'keep');
         else f.git(cwd, 'add', 'src/nested/accepted');
         edited = true;
@@ -282,6 +287,97 @@ test('manual merge TTL checks the isolated checkout before removal: ' + state, a
     assert.equal(stored.agentMerge?.cleanup, 'removed');
   }
   assert.ok(!readdirSync(dirname(f.wt.path)).some(name => name.startsWith('.manual-cleanup-')));
+});
+
+for (const handle of ['file', 'directory', 'cwd'] as const)
+test('manual merge TTL preserves a child capable of writing after the final check via ' + handle, async t => {
+  const f = await task(t);
+  const dir = join(f.wt.path, 'nested');
+  mkdirSync(dir);
+  const file = join(dir, 'accepted');
+  writeFileSync(file, 'old');
+  const result = await f.publish(f.members);
+  assert.ok(result.ok);
+  // The parent closes its copy. Nothing is written until the sweep has returned.
+  const fd = handle === 'file' ? openSync(file, 'r+') : handle === 'directory' ? openSync(dir, 'r') : undefined;
+  const redirect = handle === 'file' ? '>&3' : handle === 'directory' ? '>/proc/self/fd/3/accepted' : '>accepted';
+  const child = spawn('sh', ['-c', 'read signal && printf new ' + redirect], {
+    cwd: handle === 'cwd' ? dir : f.repo, stdio: ['pipe', 'ignore', 'inherit', fd ?? 'ignore'],
+  });
+  if (fd !== undefined) closeSync(fd);
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  await once(child, 'spawn');
+  const closed = once(child, 'close');
+  const merged = f.tools.tracker.get(f.id)!.worktree!;
+  f.local.worktreeAutoCleanDays = 1;
+  const sweep = await f.tools.runScheduledWorktreeMaintenance(merged.mergedAt! + 86_400_000);
+  child.stdin!.end('write\n');
+  const [code] = await closed;
+  assert.deepEqual(sweep.cleaned, []);
+  assert.equal(code, 0);
+  assert.equal(readFileSync(file, 'utf8'), 'new');
+  assert.equal(readFileSync(join(f.repo, 'nested/accepted'), 'utf8'), 'old');
+  assert.equal(f.git(f.repo, 'rev-parse', f.wt.branch), f.base);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), result.commit);
+  const stored = f.build().tracker.sessionWorktree(f.id)!;
+  assert.equal(stored.agentMerge?.cleanup, 'retained');
+  assert.equal(stored.directoryRemovedAt, undefined);
+  assert.ok(!readdirSync(dirname(f.wt.path)).some(name => name.startsWith('.manual-cleanup-')));
+});
+
+test('manual merge TTL retries a clean checkout after our own private index handle closes', async t => {
+  const f = await task(t);
+  f.git(f.wt.path, 'add', '.');
+  f.git(f.wt.path, 'commit', '-qm', 'worker');
+  const result = await f.publish(f.members);
+  assert.ok(result.ok);
+  const head = f.git(f.wt.path, 'rev-parse', 'HEAD');
+  const index = join(f.git(f.wt.path, 'rev-parse', '--absolute-git-dir'), 'index');
+  const before = readFileSync(index);
+  const merged = f.tools.tracker.get(f.id)!.worktree!;
+  f.local.worktreeAutoCleanDays = 1;
+  const fd = openSync(index, 'r+');
+  try {
+    assert.deepEqual((await f.tools.runScheduledWorktreeMaintenance(merged.mergedAt! + 86_400_000)).cleaned, []);
+    assert.deepEqual(readFileSync(index), before);
+    assert.equal(f.tools.tracker.get(f.id)!.worktree!.agentMerge?.cleanup, 'retained');
+  } finally { closeSync(fd); }
+  assert.deepEqual((await f.tools.runScheduledWorktreeMaintenance(merged.mergedAt! + 2 * 86_400_000)).cleaned, ['test']);
+  assert.equal(f.git(f.repo, 'rev-parse', f.wt.branch), head);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), result.commit);
+  assert.equal(existsSync(f.wt.path), false);
+});
+
+test('only expiry in quarantine checks procfs and an incomplete check retains the snapshot', async t => {
+  const f = await task(t);
+  const read = Dir.prototype.readSync;
+  let scans = 0, isolated = false;
+  t.mock.method(Dir.prototype, 'readSync', function (this: Dir) {
+    if (this.path === '/proc') {
+      scans++;
+      isolated = !existsSync(f.wt.path) && readdirSync(dirname(f.wt.path)).some(name => name.startsWith('.manual-cleanup-'));
+      throw Object.assign(new Error('private-proc-path'), { code: 'EACCES' });
+    }
+    return read.call(this);
+  });
+  const result = await f.publish(f.members);
+  assert.ok(result.ok);
+  const merged = f.tools.tracker.get(f.id)!.worktree!;
+  f.local.worktreeAutoCleanDays = 2;
+  await f.tools.inspectWorktrees();
+  assert.deepEqual((await f.tools.runScheduledWorktreeMaintenance(merged.mergedAt! + 86_400_000)).cleaned, []);
+  assert.equal(scans, 0);
+  assert.deepEqual((await f.tools.runScheduledWorktreeMaintenance(merged.mergedAt! + 2 * 86_400_000)).cleaned, []);
+  assert.equal(scans, 1);
+  assert.ok(isolated && existsSync(f.wt.path));
+  const host = f.tools['manualHost'](dirname(f.wt.path));
+  const run = host.tracker.get(f.id, false)!;
+  assert.equal(run.worktree?.agentMerge?.cleanupReason, 'checkout_changed');
+  assert.doesNotMatch(f.warnings.join('\n'), /private-proc-path/);
+  await host.lock([f.repo], () => cleanupStoredManual(host, run));
+  assert.equal(scans, 1);
+  assert.equal(existsSync(f.wt.path), false);
+  assert.equal(f.git(f.repo, 'rev-parse', f.wt.branch), f.base);
 });
 
 test('an interrupted cleanup journal blocks another removal even with an intact merge receipt', async t => {

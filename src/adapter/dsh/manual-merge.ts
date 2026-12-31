@@ -14,6 +14,7 @@ import { CleanupIncomplete, markManualRetention, checkManualSource, commonGitDir
   recheckRootMerge, removeManualWorktree, verifyManagedWorktree, withManualCandidate } from './local-agent-worktree.ts';
 import { localTargets, recordedTarget, targetHead, targetRef } from './smart-merge-target.ts';
 import { retainedDirectoryVersion } from './worktree/storage.ts';
+import type { ManualCleanupMode } from './worktree/manual-ops.ts';
 
 export interface ManualHost {
   tracker: LocalAgentRunTracker;
@@ -176,7 +177,7 @@ function verifyProof(entry: Bound, proof: ManualProof) {
     throw new Error('receipt_changed');
 }
 
-async function cleanup(host: Host, member: ManualMember, batchId: string, commit: string, keepBranch = false): Promise<ManualCleanupItem> {
+async function cleanup(host: Host, member: ManualMember, batchId: string, commit: string, mode: ManualCleanupMode = 'cleanup'): Promise<ManualCleanupItem> {
   let removed = false;
   let selected: LocalAgentWorktreeInfo | undefined;
   let authorized: LocalAgentWorktreeInfo | undefined;
@@ -211,13 +212,13 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
     };
     const check = async () => { await entry.renew(); authorize(); };
     if (dest.checkout !== r.checkoutSync.checkout || dest.identity !== r.checkoutSync.identity) throw new Error('checkout_changed');
-    await verifyPublishedPlan(tree.repoRoot, r.checkoutSync, false, keepBranch);
+    await verifyPublishedPlan(tree.repoRoot, r.checkoutSync, false, mode !== 'cleanup');
     authorized = tree;
     await removeManualWorktree(tree, host.baseDir, r.manual, commit, check, authorize, retainedDirectoryVersion, () => {
       removed = true;
       const { cleanupReason: _cleared, ...cleanReceipt } = r;
       save(host, [entry.change({ ...tree, directoryRemovedAt: Date.now(), agentMerge: { ...cleanReceipt, cleanup: 'removed' } })]);
-    }, keepBranch);
+    }, mode);
     return { ...member, status: 'removed' };
   } catch (error) {
     const result = cleanupFailure(host, member, error, removed);
@@ -266,12 +267,12 @@ function cleanupFailure(host: Host, member: ManualMember, error: unknown, remove
 
 // Called only while the storage service owns the repository locks.
 // Retain the branch and reject ignored files unless the caller explicitly requests branch deletion.
-export async function cleanupStoredManual(host: Host, run: LocalAgentRunSnapshot, keepBranch = true) {
+export async function cleanupStoredManual(host: Host, run: LocalAgentRunSnapshot, mode: ManualCleanupMode = 'release') {
   const receipt = run.worktree?.agentMerge;
   if (!receipt?.manual || !receipt.commit || !receipt.batchId || !run.sessionId || !run.turns) throw new Error('invalid_receipt');
   if (!isDeepStrictEqual(host.tracker.get(run.runId, false)?.worktree, run.worktree)) throw new Error('selection_stale');
   const result = await cleanup(host, { runId: run.runId, sessionId: run.sessionId, turn: run.turns },
-    receipt.batchId, receipt.commit, keepBranch);
+    receipt.batchId, receipt.commit, mode);
   if (result.status !== 'removed') throw new Error(result.reason ?? 'cleanup_unconfirmed');
 }
 

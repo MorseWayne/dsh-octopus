@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { spawn, type ChildProcess } from "node:child_process";
 import { finished } from "node:stream/promises";
-import { watch as watchDirectory, type FSWatcher, mkdtempSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { watch as watchDirectory, type FSWatcher, mkdtempSync, copyFileSync, existsSync, lstatSync, mkdirSync, opendirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -699,7 +699,9 @@ export async function assertSoleBranchCheckout(repo: string, branch: string, exp
 }
 
 export type CleanupCheck = () => void | Promise<void>;
+export type ManualCleanupMode = 'cleanup' | 'release' | 'expiry';
 type CleanupTransaction = {
+  expiry?: boolean;
   guard(location?: string): void;
   finish(): Promise<void>;
   onRemoved(): void;
@@ -717,12 +719,72 @@ export class CleanupIncomplete extends Error {
 
 export type ObserveDirectory = (path: string, dev: bigint, ino: bigint) => void;
 
+// A move doesn't revoke a writer's fd, dirfd or cwd. Inspect only procfs
+// links, including our own. Treat even read-only references as busy rather
+// than opening files or racing a second lookup of a recycled descriptor.
+async function assertQuarantineIdle(root: string, admin: string) {
+  const uid = process.geteuid?.();
+  const deadline = performance.now() + 500;
+  const exiting: string[] = [];
+  let entries = 0, self = false;
+  async function* numbers(path: string) {
+    const dir = opendirSync(path);
+    try {
+      for (let entry; (entry = dir.readSync());) {
+        if (++entries > 65_536 || performance.now() >= deadline) throw new Error();
+        if (entries % 256 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+        if (/^\d+$/.test(entry.name)) yield entry.name;
+      }
+    } finally { dir.closeSync(); }
+  }
+  function checkLink(link: string) {
+    const target = readlinkSync(link);
+    if (target === root || target.startsWith(root + '/') || target === admin || target.startsWith(admin + '/'))
+      throw new Error();
+  }
+  try {
+    if (process.platform !== 'linux' || uid === undefined) throw new Error();
+    for await (const pid of numbers('/proc')) {
+      const proc = '/proc/' + pid;
+      if (lstatSync(proc, { throwIfNoEntry: false })?.uid !== uid) continue;
+      try {
+        checkLink(proc + '/cwd');
+        for await (const fd of numbers(proc + '/fd')) {
+          const link = proc + '/fd/' + fd;
+          try { checkLink(link); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || lstatSync(link, { throwIfNoEntry: false })) throw error;
+          }
+        }
+        if (pid === String(process.pid)) self = true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ESRCH') throw error;
+        if (lstatSync(proc, { throwIfNoEntry: false })) exiting.push(pid);
+      }
+    }
+    // A dying process loses cwd before its parent reaps it. Give the parent
+    // one chance to do so, then require proof that every such PID is gone.
+    if (exiting.length) {
+      await new Promise<void>(resolve => setTimeout(resolve, 10));
+      for (const pid of exiting) {
+        if (performance.now() >= deadline || lstatSync('/proc/' + pid, { throwIfNoEntry: false })) throw new Error();
+      }
+    }
+    if (!self || performance.now() >= deadline) throw new Error();
+  } catch {
+    // Neither procfs errors nor link targets may reach logs or receipts.
+    throw new Error('checkout_changed');
+  }
+}
+
 // Linux directory watches also report writes through descriptors opened
 // before the move. Subscribe before reading each directory, never recursively.
 // Bound both libuv handles and their lifetime inside the prepared transaction.
 const MAX_QUARANTINE_WATCHES = 4096;
-function watchQuarantine() {
+function watchQuarantine(root: string) {
   const watchers: FSWatcher[] = [];
+  let admin: string | undefined;
   const deadline = performance.now() + GIT_TIMEOUT_MS;
   let invalid = false;
   const invalidate = () => { invalid = true; };
@@ -748,9 +810,15 @@ function watchQuarantine() {
     watchers.push(watcher);
     watcher.on('error', invalidate).on('close', invalidate);
     physical();
+    // Only the private Git directory is watched outside the checkout.
+    if (path !== root && !path.startsWith(root + '/')) admin = path;
   };
   return {
     observe, check, close,
+    async checkHandles() {
+      if (!admin) throw new Error('checkout_changed');
+      await assertQuarantineIdle(root, admin);
+    },
     async drain() {
       // Allow an I/O poll even when the last stat completed in a poll callback.
       await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
@@ -781,8 +849,7 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
     await git(['worktree', 'move', info.path, path]);
     await validate(path);
     await check();
-    let removal: ReturnType<typeof git>;
-    const monitor = watchQuarantine();
+    const monitor = watchQuarantine(path);
     try {
       // Git checks the worker HEAD, even for a snapshot published by squash.
       // Status only selects the flag. The watched validation below must still
@@ -792,14 +859,16 @@ async function quarantineCheckout(info: LocalAgentWorktreeInfo, check: CleanupCh
       await validate(path, monitor.observe);
       await assertSoleBranchCheckout(info.repoRoot, info.branch, path);
       await monitor.drain();
+      if (transaction.expiry) {
+        await monitor.checkHandles();
+        await monitor.drain();
+      }
       if (directoryIdentity(path) !== info.directoryIdentity || realpathSync(path) !== path) throw new Error('checkout_changed');
       transaction.guard(path);
       monitor.check();
-      // Start Git before tearing down a potentially large set of watches.
       removing = true;
-      removal = git(['worktree', 'remove', ...(force ? ['--force'] : []), path]);
+      await git(['worktree', 'remove', ...(force ? ['--force'] : []), path]);
     } finally { monitor.close(); }
-    await removal;
     if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('checkout_changed');
     transaction.session?.directoryRemoved();
     await assertSoleBranchCheckout(info.repoRoot, info.branch, null);
@@ -993,7 +1062,8 @@ export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualPro
 
 export function removeManualWorktree(info: LocalAgentWorktreeInfo, baseDir: string, proof: ManualProof,
   commit: string, check: CleanupCheck, authorize: () => void,
-  inventory: (path: string, observe: ObserveDirectory) => Promise<string>, onRemoved: () => void, keepBranch = false) {
+  inventory: (path: string, observe: ObserveDirectory) => Promise<string>, onRemoved: () => void, mode: ManualCleanupMode = 'cleanup') {
+  const keepBranch = mode !== 'cleanup';
   return withWorktreePathLock(info.path, async () => {
     await check();
     assertCleanupAllowed(baseDir, info.path, true);
@@ -1008,7 +1078,7 @@ export function removeManualWorktree(info: LocalAgentWorktreeInfo, baseDir: stri
       await checkManualSource({ ...info, path }, proof, commit, true, keepBranch, tip, observe);
     };
     await reserveCleanup(info, proof, tip, async (finish, locked) => {
-      const transaction = { finish, onRemoved, guard() { locked(); authorize(); } };
+      const transaction = { finish, onRemoved, expiry: mode === 'expiry', guard() { locked(); authorize(); } };
       await check();
       await validate(info.path);
       await check();

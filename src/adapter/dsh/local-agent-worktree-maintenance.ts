@@ -702,7 +702,7 @@ export class LocalAgentWorktreeMaintenance {
         } }),
         cleanManual: async run => {
           if (inventory.cold.has(run.runId) && !tracker.openSession(run.runId)) throw new Error('history_unavailable');
-          await cleanupStoredManual(host, run, options.mode === 'release');
+          await cleanupStoredManual(host, run, options.mode === 'release' ? 'release' : 'cleanup');
         },
         ...(options.mode !== 'safe' && { selections: options.selections }),
         onItemCleaned: item => this.markCleanedRunInTracker(item, options.mode !== 'safe'),
@@ -780,7 +780,7 @@ export class LocalAgentWorktreeMaintenance {
         // The publication service verifies the stored turn, source, target and
         // owner again under its ref transaction, including after quarantine.
         if (item.cold && !tracker.openSession(run.runId)) throw new Error('history_unavailable');
-        await cleanupStoredManual(this.manualHost(base, undefined, check), run, true);
+        await cleanupStoredManual(this.manualHost(base, undefined, check), run, 'expiry');
         return;
       }
       if (run?.sessionId && (!item.repoRoot || !common)) throw new Error('target_write_denied');
