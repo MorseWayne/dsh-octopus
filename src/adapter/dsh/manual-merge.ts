@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { accessSync, constants, lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { cleanupVerifications } from './delivery-publication.ts';
 import { deliveryOpen, deliveryStatus, matchesVerification, verificationReported } from '../../core/delivery.ts';
@@ -10,7 +10,6 @@ import { hasCheckoutBackups, hasPublicationJournal, isLocalAgentRunLive, isMerge
   type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo, type WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 import { advanceTarget, CheckoutConflict, finishCheckoutSync, restoreCheckoutBackups, targetCheckout, verifyCommitOnly, verifyPublishedPlan, verifyRevertParent } from './checkout-sync.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
-import { writePrivateJson } from './local-agent-turn-history.ts';
 import { CleanupIncomplete, markManualRetention, checkManualSource, commonGitDirectory, isStrictPhysicalChild, MergeDecisionRequired,
   recheckRootMerge, removeManualWorktree, verifyManagedWorktree, withManualCandidate } from './local-agent-worktree.ts';
 import { localTargets, recordedTarget, targetHead, targetRef } from './smart-merge-target.ts';
@@ -57,10 +56,11 @@ function select(host: Host, member: ManualMember, mode: 'merge' | 'cleanup' | 'r
       !wt || wt.handedOffToRunId || wt.acknowledgedWithoutProof ||
       !wt.directoryIdentity || dirname(wt.path) !== host.baseDir || wt.branch !== 'octopus/' + basename(wt.path))
     throw new Error('selection_stale');
-  if (isLocalAgentRunLive(run.phase) || run.queuedPrompts?.length) throw new Error('run_busy');
+  if (isLocalAgentRunLive(run.phase) || run.queuedPrompts?.length ||
+      (mode !== 'recover' && host.tracker.hasWorktreeReader(runId, wt.path))) throw new Error('run_busy');
   const receipt = wt.agentMerge;
   if (mode === 'merge') {
-    if (run.verification || run.returnedFromRunId || host.tracker.hasWorktreeReader(runId, wt.path)) throw new Error('run_busy');
+    if (run.verification || run.returnedFromRunId) throw new Error('run_busy');
     if (wt.status !== 'active' || wt.mergedAt || wt.mergeCommit || wt.mergedVia || wt.mergedSourceCommit ||
         wt.discardedAt || wt.directoryRemovedAt || receipt?.verified || receipt?.cleanup === 'removed' ||
         hasPublicationJournal(wt) || receipt?.status === 'merged' || (receipt && (receipt.turn !== turn ||
@@ -168,20 +168,6 @@ function complete(entry: Bound, receipt: WorktreeAgentMerge, commit: string) {
       verified: true, outcome: receipt.outcome === 'already_integrated' ? 'already_integrated' : 'newly_merged', cleanup: 'retained', reason: 'integration_verified' } });
 }
 
-function preference(host: Host, value?: boolean) {
-  const file = join(dirname(host.baseDir), 'manual-merge.json');
-  if (value !== undefined) {
-    if (typeof value !== 'boolean') throw new Error('invalid_request');
-    writePrivateJson(file, { autoCleanup: value });
-  }
-  try {
-    const st = lstatSync(file);
-    return st.isFile() && st.nlink === 1 && st.size < 1024 && realpathSync(file) === file &&
-      (process.platform === 'win32' || (st.uid === process.getuid?.() && !(st.mode & 0o077))) &&
-      JSON.parse(readFileSync(file, 'utf8')).autoCleanup === true;
-  } catch { return false; }
-}
-
 function verifyProof(entry: Bound, proof: ManualProof) {
   const { runId, sessionId, turn } = entry.member;
   if (proof.repoId !== entry.repoId || proof.checkoutId !== entry.id || proof.runId !== runId ||
@@ -189,7 +175,7 @@ function verifyProof(entry: Bound, proof: ManualProof) {
     throw new Error('receipt_changed');
 }
 
-async function cleanup(host: Host, member: ManualMember, batchId: string, commit: string, automatic: boolean, keepBranch = false): Promise<ManualCleanupItem> {
+async function cleanup(host: Host, member: ManualMember, batchId: string, commit: string, keepBranch = false): Promise<ManualCleanupItem> {
   let removed = false;
   let selected: LocalAgentWorktreeInfo | undefined;
   let authorized: LocalAgentWorktreeInfo | undefined;
@@ -197,7 +183,7 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
     const tree = select(host, member, 'cleanup');
     const r = tree.agentMerge;
     if (tree.status !== 'merged' || tree.mergedVia !== 'ui' || tree.mergeCommit !== commit ||
-        r?.stage !== 'complete' || !r.manual || !r.snapshot || r.actor !== 'user' || !r.verified || r.status !== 'merged' || r.turn !== member.turn ||
+        r?.stage !== 'complete' || !r.manual || !r.snapshot || r.actor !== 'user' || r.verified !== true || r.status !== 'merged' || r.turn !== member.turn ||
         r.batchId !== batchId || r.commit !== commit || r.plannedCommit !== commit || r.checkoutSync?.commit !== commit ||
         r.outcome !== 'newly_merged' || r.revertSync || r.plannedRevert || r.revertedBy || r.backupsRestored ||
         !r.targetBranch || r.manual.targetRef !== targetRef(recordedTarget(r)) ||
@@ -209,13 +195,16 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
       return { ...member, status: 'removed' };
     }
     if (r.cleanup === 'partial') return { ...member, status: 'partial', reason: r.cleanupReason ?? 'cleanup_unconfirmed' };
+    if (r.cleanup !== 'retained' || tree.mergeStrategy !== 'squash' || tree.discardedAt || tree.directoryRemovedAt)
+      throw new Error('invalid_receipt');
+    if (r.recoveryError) throw new Error('publication_pending');
+    if (host.tracker.hasCheckoutRecovery(tree)) throw new Error('cleanup_quarantined');
     selected = tree;
     const entry = await bind(host, member, 'cleanup');
     verifyProof(entry, r.manual);
     if (tree.mergedSourceCommit !== r.manual.head || !isDeepStrictEqual(tree, entry.wt)) throw new Error('source_changed');
     const dest = await targetCheckout(tree.repoRoot, r.manual.targetRef);
     const authorize = () => {
-      if (automatic && !preference(host)) throw new Error('cleanup_disabled');
       entry.check(dest.checkout ?? undefined);
       host.signal.throwIfAborted();
     };
@@ -241,14 +230,14 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
       try { save(host, [{ runId: member.runId, worktree: next }]); }
       catch { /* The durable removal journal remains available for inspection. */ }
     }
-    return recordCleanupFailure(host, result, selected, batchId, commit, automatic);
+    return recordCleanupFailure(host, result, selected, batchId, commit);
   }
 }
 
 // Authorization and repository lock acquisition can fail before cleanup starts.
 // Only annotate the exact selected receipt, even if an await allowed another edit.
 function recordCleanupFailure(host: Host, result: ManualCleanupItem, selected: LocalAgentWorktreeInfo | undefined,
-  batchId: string, commit: string, automatic: boolean): ManualCleanupItem {
+  batchId: string, commit: string): ManualCleanupItem {
   const { runId, sessionId, turn, reason } = result;
   const run = host.tracker.get(runId, false);
   const receipt = selected?.agentMerge;
@@ -259,7 +248,7 @@ function recordCleanupFailure(host: Host, result: ManualCleanupItem, selected: L
     try { save(host, [{ runId, worktree: { ...selected, agentMerge: { ...receipt, cleanupReason: reason } } }]); }
     catch { /* Keep the cleanup outcome available even if persistence failed. */ }
   }
-  if (reason) host.logWarn?.(`Manual merge ${automatic ? 'auto-cleanup' : 'cleanup'} ${result.status} for ${runId}: ${reason}`);
+  if (reason) host.logWarn?.(`Manual merge cleanup ${result.status} for ${runId}: ${reason}`);
   return result;
 }
 
@@ -275,11 +264,13 @@ function cleanupFailure(host: Host, member: ManualMember, error: unknown, remove
 }
 
 // Called only while the storage service owns the repository locks.
-export async function cleanupStoredManual(host: Host, run: LocalAgentRunSnapshot, keepBranch = false) {
+// Retain the branch and reject ignored files unless the caller explicitly requests branch deletion.
+export async function cleanupStoredManual(host: Host, run: LocalAgentRunSnapshot, keepBranch = true) {
   const receipt = run.worktree?.agentMerge;
   if (!receipt?.manual || !receipt.commit || !receipt.batchId || !run.sessionId || !run.turns) throw new Error('invalid_receipt');
+  if (!isDeepStrictEqual(host.tracker.get(run.runId, false)?.worktree, run.worktree)) throw new Error('selection_stale');
   const result = await cleanup(host, { runId: run.runId, sessionId: run.sessionId, turn: run.turns },
-    receipt.batchId, receipt.commit, false, keepBranch);
+    receipt.batchId, receipt.commit, keepBranch);
   if (result.status !== 'removed') throw new Error(result.reason ?? 'cleanup_unconfirmed');
 }
 
@@ -317,20 +308,19 @@ async function submit(host: Host, entries: Bound[], request: Extract<ManualMerge
       const { main, commit, snapshots, destination } = candidate;
       if (candidate.common !== first.common) throw new Error('checkout_changed');
       check(destination.checkout ?? undefined);
-      const autoCleanup = preference(host);
-      const group = digest(request.deliveryGroup, members, snapshots, candidate.tree, request.commitMessage, autoCleanup, entries.map(e => [e.createdAt, e.wt.agentMerge]));
+      const group = digest(request.deliveryGroup, members, snapshots, candidate.tree, request.commitMessage, entries.map(e => [e.createdAt, e.wt.agentMerge]));
       const selected = members.map((m, i) => ({ ...m, snapshot: digest(group, snapshots[i]) }));
       if (request.action === 'preflight') {
         return { ok: true, action: 'preflight', plan: { ...(request.deliveryGroup && { deliveryGroup: request.deliveryGroup }), members: selected, targetRef: request.targetRef,
           targetCommit: main, strategy: 'squash', ...(request.commitMessage && { commitMessage: request.commitMessage }) },
-          paths: candidate.paths, autoCleanup, candidateTree: candidate.tree,
+          paths: candidate.paths, candidateTree: candidate.tree,
           ...(request.includeDiff ? await candidate.review() : {}) };
       }
       if (request.targetCommit !== main || !isDeepStrictEqual(request.members, selected)) throw new Error('snapshot_changed');
       const batchId = randomUUID();
       const title = request.deliveryGroup;
       const delivery: PublishedDelivery | undefined = title ? {
-        group: title, tree: candidate.tree, fileCount: candidate.paths.length, autoCleanup,
+        group: title, tree: candidate.tree, fileCount: candidate.paths.length,
         ...await candidate.stats().catch(() => undefined),
         checks: host.tracker.list(first.member.sessionId)
           .filter(r => !r.sessionArchived && r.turns && matchesVerification(r, members, title, request.targetRef, main, candidate.tree, first.repoId))
@@ -404,12 +394,8 @@ async function submit(host: Host, entries: Bound[], request: Extract<ManualMerge
         }
         throw error;
       }
-      const items: ManualCleanupItem[] = [];
-      for (const member of members) items.push(autoCleanup ? await cleanup(host, member, batchId, commit, true)
-        : { ...member, status: 'retained' });
-      const checks = autoCleanup && delivery?.checks.length
-        ? await cleanupVerifications(host, first.member.sessionId, batchId, commit, () => preference(host))
-        : delivery?.checks;
+      const items = members.map(member => ({ ...member, status: 'retained' as const }));
+      const checks = delivery?.checks;
       return { ok: true, action: 'commit', batchId, commit, items, ...(checks?.length && { checks }) };
     });
 }
@@ -436,11 +422,6 @@ export async function verificationBase(host: Host, members: ManualMember[], targ
 export async function manualMerge(host: Host, request: ManualMergeRequest): Promise<ManualMergeResult> {
   try {
     host.signal.throwIfAborted();
-    if (request.action === 'settings') {
-      const autoCleanup = preference(host, request.autoCleanup);
-      if (request.autoCleanup !== undefined && autoCleanup !== request.autoCleanup) throw new Error('settings_not_saved');
-      return { ok: true, action: 'settings', autoCleanup };
-    }
     if (request.action === 'restore_backups') {
       const entry = await bind(host, request.member, 'recover');
       const { wt, common } = entry;
@@ -470,9 +451,9 @@ export async function manualMerge(host: Host, request: ManualMergeRequest): Prom
           wt = select(host, m, 'cleanup');
           (await host.authorize(m, wt)).check([wt.repoRoot]);
           const common = await commonGitDirectory(wt.repoRoot);
-          items.push(await host.lock([wt.repoRoot, 'git:' + common], () => cleanup(host, m, request.batchId, request.commit, false)));
+          items.push(await host.lock([wt.repoRoot, 'git:' + common], () => cleanup(host, m, request.batchId, request.commit)));
         } catch (error) {
-          items.push(recordCleanupFailure(host, cleanupFailure(host, m, error), wt, request.batchId, request.commit, false));
+          items.push(recordCleanupFailure(host, cleanupFailure(host, m, error), wt, request.batchId, request.commit));
         }
       }
       const first = members[0]!;
@@ -594,7 +575,5 @@ export async function recoverPublished(host: Host, members: ManualMember[]) {
       return e.change({ ...e.wt, agentMerge: { ...history, revertedBy: commit, status: 'merged',
         stage: 'complete', stageAt: Date.now(), reason: 'reverted_by_user' } });
     }));
-    if (!reverting && journal.manual?.delivery?.autoCleanup && journal.batchId && preference(host))
-      await cleanupVerifications(host, members[0]!.sessionId, journal.batchId, commit, () => preference(host));
   });
 }

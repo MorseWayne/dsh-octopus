@@ -123,7 +123,7 @@ export interface LocalAgentsConfig {
   worktreeSharedDirs?: string[];
   /** Optional setup command executed inside newly created isolated worktrees. */
   worktreeSetupCommand?: string;
-  /** Days before clean orphan worktree directories are automatically removed (0 disables TTL auto-cleanup; default 7). */
+  /** Retention in days since task completion, verified merge or orphan inactivity (0 disables automatic cleanup, default 7). */
   worktreeAutoCleanDays?: number;
   worktreeAutoAgentMerge?: boolean;
   worktreeMergeRepairRounds?: number;

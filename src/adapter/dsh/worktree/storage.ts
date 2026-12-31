@@ -497,6 +497,17 @@ async function recheckStorageSelection(item: WorktreeStorageItem, readRuns: () =
   if (!digest || cleanupToken(item, readRuns(), digest, location) !== item.cleanupToken) throw new Error('selection_stale');
 }
 
+// A missing task or merge timestamp cannot be replaced by directory mtime.
+export function retentionStart(run: LocalAgentRunSnapshot): number | undefined {
+  const tree = run.worktree;
+  if (!tree || run.sessionArchived || !['completed', 'failed', 'killed'].includes(run.phase) || run.queuedPrompts?.length ||
+      tree.directoryRemovedAt || tree.handedOffToRunId || tree.acknowledgedWithoutProof ||
+      pendingPublication(tree) || hasCheckoutBackups(tree) || tree.agentMerge?.recoveryError) return;
+  const at = tree.status === 'merged' ? tree.mergedAt :
+    tree.status === 'active' && !tree.agentMerge && !tree.mergedAt && !tree.mergedSourceCommit ? run.finishedAt : undefined;
+  return at && Number.isSafeInteger(at) && at > 0 ? at : undefined;
+}
+
 export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): Promise<WorktreeStorageSnapshot> {
   const baseDir = options.baseDir ? resolve(options.baseDir) : '';
   const scannedAt = Date.now();
@@ -529,7 +540,8 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
       entries = await readdir(baseDir, { withFileTypes: true, encoding: 'utf8' });
     } catch { /* unreadable baseDir */ }
     const repos: OrphanRepositories = new Map();
-    const dirs = entries.filter(entry => !entry.isSymbolicLink() && entry.isDirectory() && !entry.name.startsWith('.manual-cleanup-'));
+    const dirs = entries.filter(entry => !entry.isSymbolicLink() && entry.isDirectory() &&
+      !entry.name.startsWith('.manual-cleanup-') && !entry.name.startsWith('.opencode-publish-'));
     const rows = await mapStorage(dirs, async (entry): Promise<WorktreeStorageItem | undefined> => {
       const dirName = entry.name;
       const dirPath = join(baseDir, dirName);
@@ -542,8 +554,21 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
       const dirMtime = dirStat ? Math.round(dirStat.mtimeMs) : scannedAt;
 
       const run = byPath.get(resolvedPath);
-      if (options.orphanCutoff !== undefined && (run || !dirStat || dirMtime > options.orphanCutoff ||
-          options.incomplete || options.retained?.has(dirPath))) return;
+      const cutoff = options.cleanupCutoff;
+      if (cutoff !== undefined) {
+        if (options.incomplete || options.retained?.has(dirPath) || !dirStat?.isDirectory()) return;
+        if (!run) {
+          if (dirName.startsWith('.') || dirStat.mtimeMs > cutoff) return;
+        } else {
+          const start = retentionStart(run);
+          if (!start || run.verification) return;
+          if (start > cutoff) {
+            // A fresh active task may have been merged outside the host.
+            if (run.worktree?.status === 'active' && !options.cold?.has(run.runId)) await inspect(run, run.worktree);
+            return;
+          }
+        }
+      }
       if (run?.worktree) {
         const wt = run.worktree;
         const baseItem = {
@@ -575,6 +600,8 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
           };
         } else {
           const rec = await inspect(run, { ...wt, path: dirPath });
+          // First detection of external integration starts a new retention period.
+          if (cutoff !== undefined && rec.state !== 'empty') return;
           const safeToAutoClean = rec.state === 'empty'
             || rec.state === 'merged_external'
             || (rec.state === 'missing' && (rec.branchMerged === true || rec.branchExists !== true || rec.hasUnmergedCommits !== true));
@@ -616,13 +643,14 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
 
   // Surface settled active runs whose directory is already missing from disk so callers can reconcile/clean them.
   for (const run of options.runs) {
-    if (options.orphanCutoff !== undefined) break;
+    if (options.cleanupCutoff !== undefined && options.cold?.has(run.runId)) continue;
     const wt = run.worktree;
     if (!wt || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) continue;
     const resolvedPath = resolve(wt.path);
     if (seenPaths.has(resolvedPath) || existsSync(resolvedPath)) continue;
     seenPaths.add(resolvedPath);
     const rec = await inspect(run, wt);
+    if (options.cleanupCutoff !== undefined) continue;
     const dirName = basename(resolvedPath) || sanitizeWorktreeId(run.runId);
     const id = usedIds.has(dirName) ? run.runId : dirName;
     usedIds.add(id);
@@ -661,12 +689,35 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
       assertCleanupAllowed(baseDir, item.path, !!info?.agentMerge?.manual);
       if (info?.agentMerge?.manual) {
         const r = info.agentMerge;
-        if (!r.verified || !r.checkoutSync || !r.commit || r.commit !== info.mergeCommit ||
+        if ((options.cleanupCutoff !== undefined && r.cleanup !== 'retained') || !r.verified || !r.checkoutSync || !r.commit || r.commit !== info.mergeCommit ||
             r.revertedBy || r.revertSync || r.plannedRevert || r.stage !== 'complete') throw new Error('invalid_receipt');
-        await verifyPublishedPlan(info.repoRoot, r.checkoutSync);
-        await checkManualSource(info, info.agentMerge.manual, r.commit, true, true);
-        item.targetOid = r.commit;
-      } else if (info) item.targetOid = (await inspectIntegratedWorktree(info, baseDir)).main;
+        const tip = await verifyPublishedPlan(info.repoRoot, r.checkoutSync, false, true);
+        await checkManualSource(info, info.agentMerge.manual, r.commit, true, true, tip);
+        item.targetOid = tip;
+      } else if (info) {
+        const { head, main, targetRef } = await inspectIntegratedWorktree(info, baseDir);
+        if (options.cleanupCutoff !== undefined) {
+          if (!targetRef.startsWith('refs/heads/') || targetRef === 'refs/heads/' + info.branch)
+            throw new Error('invalid_target');
+          if (info.status === 'active' && item.runId && head !== (info.baselineCommit ?? info.baseCommit))
+            throw new Error('source_changed');
+          if (info.status === 'merged') {
+            // A historical label (including legacy AI acknowledgement) is not proof.
+            if (!isMergeOid(info.mergeCommit) || info.mergedSourceCommit !== head) throw new Error('invalid_receipt');
+            if (info.mergedVia === 'agent') {
+              const r = info.agentMerge;
+              if (!r?.verified || r.stage !== 'complete' || r.turn !== item.runTurn || r.outcome !== 'newly_merged' ||
+                  r.commit !== info.mergeCommit || r.plannedCommit !== r.commit || r.checkoutSync?.commit !== r.commit ||
+                  r.cleanup !== 'retained' || r.backupsRestored) throw new Error('invalid_receipt');
+              await verifyPublishedPlan(info.repoRoot, r.checkoutSync, true, true);
+            } else if (info.mergedVia !== 'external' || info.agentMerge) throw new Error('invalid_receipt');
+            const fresh = await reconcileLocalAgentWorktree({ ...info, status: 'active' });
+            if (fresh.state !== 'merged_external' || fresh.sourceCommit !== head || fresh.targetCommit !== main)
+              throw new Error('external_merge_unverified');
+          }
+        }
+        item.targetOid = main;
+      }
     } catch (error) {
       item.safeToAutoClean = false;
       item.detail = error instanceof Error ? error.message : 'unverified_directory';
@@ -678,7 +729,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
   });
   await mapStorage(items, async item => {
     if (item.classification === 'missing') return;
-    if (options.orphanCutoff !== undefined && !item.safeToAutoClean) return;
+    if (options.cleanupCutoff !== undefined && !item.safeToAutoClean) return;
     const eligible = !options.summaryOnly && !item.protectedReason && (!item.runId || !unverified.has(item.runId)) && currentStorageOwner(item, options.runs);
     const index = eligible ? await storageIndex(item).catch(() => undefined) : undefined;
     const { sizeBytes, digest } = await storageInventory(item.path, index);
@@ -759,7 +810,7 @@ export async function removeSafeStorageItem(item: WorktreeStorageItem, baseDir: 
   if (run?.worktree && pendingPublication(run.worktree)) throw new Error('publication_pending');
   const info = storageCleanupWorktree(item, run);
   if (info) {
-    if (checkExpiry) {
+    if (checkExpiry && !run) {
       // A merged checkout can outlive its run record. The independent age
       // policy may reclaim an unused orphan, never backfill a merge cleanup.
       const ref = 'refs/heads/' + info.branch;

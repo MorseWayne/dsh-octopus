@@ -66,7 +66,6 @@ import {
   sharedToolsBadgeClass,
 } from './shared-tools-status.ts';
 import { readStoredAgentsToolTab, writeStoredAgentsToolTab } from './workbench-layout.ts';
-import { ManualCleanupSetting } from './ManualMerge.tsx';
 
 type CopyKey = Parameters<Translate>[0];
 
@@ -587,14 +586,11 @@ export function LocalAgentsPanel({
           <h3 id={`${instance}-wt-automation`}>{t('wtAutomationTitle')}</h3>
           <p className="dtr-muted">{t('wtAutomationHint')}</p>
         </div>
-        <div className="dtr-card dtr-wt-automation-card">
-          <ManualCleanupSetting t={t} disabled={disabled}/>
-          <label className="dtr-toggle-row">
-            {t('worktreeSyncUncommitted')}
-            <input type="checkbox" role="switch" checked={localCfg.worktreeSyncUncommitted === true} disabled={disabled}
-              onChange={event => onChange({ ...localCfg, worktreeSyncUncommitted: event.currentTarget.checked })}/>
-          </label>
-        </div>
+        <label className="dtr-card dtr-toggle-row">
+          {t('worktreeSyncUncommitted')}
+          <input type="checkbox" role="switch" checked={localCfg.worktreeSyncUncommitted === true} disabled={disabled}
+            onChange={event => onChange({ ...localCfg, worktreeSyncUncommitted: event.currentTarget.checked })}/>
+        </label>
       </section>
       </fieldset>
       <section className="dtr-section dtr-local-shared-entry" aria-labelledby={`${instance}-basics-shared-tools`}>

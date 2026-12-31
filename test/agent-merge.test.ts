@@ -25,8 +25,9 @@ test('authenticated manual merge refuses implicit selection, paths, unsupported 
     { targetRef: 'HEAD' }, { targetRef: 'refs/remotes/origin/main' }, { targetRef: 'refs/heads/octopus/test' },
     { members: [{ ...member, path: f.repo }] }, { members: [{ ...member, sessionId: '' }] }])
     assert.equal((await f.request({ ...input, ...extra })).status, 400);
-  assert.equal((await f.request({ action: 'settings', autoCleanup: true, writePolicy: 'worktree' })).status, 400);
-  assert.equal((await f.request({ action: 'settings' })).autoCleanup, false);
+  for (const rejected of [{ action: 'settings' }, { action: 'settings', autoCleanup: true }, { ...input, autoCleanup: true }])
+    assert.equal((await f.request(rejected)).status, 400);
+  assert.equal(existsSync(join(f.stateDir, 'manual-merge.json')), false);
 });
 
 test('legacy switches have no effects, cross-session members squash once with no live root and unchanged source indices', async t => {
@@ -41,7 +42,7 @@ test('legacy switches have no effects, cross-session members squash once with no
   f.mock.ownerOpen = false;
   assert.equal(f.tools.tracker.get(a.id)?.worktree?.agentMerge, undefined);
   const preview = await f.request({ action: 'preflight', members, strategy: 'squash', targetRef: 'refs/heads/main', commitMessage: 'Ship both' });
-  assert.equal(preview.autoCleanup, false);
+  assert.equal('autoCleanup' in preview, false);
   assert.deepEqual(preview.paths, ['one', 'two']);
   const commit = { action: 'commit', ...preview.plan };
   assert.equal((await f.request({ ...commit, members: commit.members.slice(1) })).error, 'snapshot_changed');
@@ -99,7 +100,7 @@ test('cleanup skips ignored files but rechecks the batch, working tree and index
   assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), commit);
 });
 
-test('automatic cleanup after restart retains late files and removes ignored build output only for the right run', async t => {
+test('legacy cleanup preference cannot alter preflight or trigger cleanup after restart', async t => {
   const f = fixture(t);
   writeFileSync(join(f.repo, '.gitignore'), 'private\nlib/\n');
   f.git(f.repo, 'commit', '-qam', 'ignore build output');
@@ -108,32 +109,37 @@ test('automatic cleanup after restart retains late files and removes ignored bui
   mkdirSync(join(b.wt.path, 'lib'));
   writeFileSync(join(b.wt.path, 'lib/index.js'), 'generated');
   f.finish(a.id); f.finish(b.id);
-  assert.equal((await f.request({ action: 'settings', autoCleanup: true })).autoCleanup, true);
+  const preview = await f.preflight([a.member]);
+  const legacy = join(f.stateDir, 'manual-merge.json');
+  writeFileSync(legacy, '{"autoCleanup":true}', { mode: 0o600 });
   const host = f.build();
-  assert.equal((await f.request({ action: 'settings' }, host)).autoCleanup, true);
   const update = host.tracker.updateWorktrees.bind(host.tracker);
   t.mock.method(host.tracker, 'updateWorktrees', (changes: Parameters<typeof update>[0]) => {
     update(changes);
     if (changes[0]?.runId === a.id && changes[0].worktree.agentMerge?.verified)
       writeFileSync(join(a.wt.path, 'after'), 'keep');
   });
-  const failed = await f.publish([a.member], 'main', host);
-  assert.equal(failed.ok, true);
-  assert.equal(failed.items[0].status, 'retained');
-  assert.equal(failed.items[0].reason, 'source_changed');
+  const first = await f.request({ action: 'commit', ...preview.plan }, host);
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.deepEqual(first.items, [{ ...a.member, status: 'retained' }]);
+  assert.equal(host.tracker.get(a.id)?.worktree?.agentMerge?.cleanupReason, undefined);
+  const clean = (batchId: string) => f.request({ action: 'cleanup', members: [a.member], commit: first.commit, batchId }, host);
+  assert.equal((await clean(first.batchId)).items[0].reason, 'source_changed');
   assert.equal(host.tracker.get(a.id)?.worktree?.agentMerge?.cleanupReason, 'source_changed');
-  assert.ok(f.warnings.some(w => w.includes('auto-cleanup') && w.includes(a.id) && w.includes('source_changed')));
-  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), failed.commit);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), first.commit);
   assert.equal(readFileSync(join(a.wt.path, 'after'), 'utf8'), 'keep');
   const other = await f.publish([b.member], 'main', host);
-  assert.equal(other.items[0].status, 'removed', JSON.stringify(other));
+  assert.deepEqual(other.items, [{ ...b.member, status: 'retained' }]);
+  assert.equal(readFileSync(legacy, 'utf8'), '{"autoCleanup":true}');
+  assert.equal(readFileSync(join(b.wt.path, 'lib/index.js'), 'utf8'), 'generated');
+  const explicit = await f.request({ action: 'cleanup', members: [b.member], commit: other.commit, batchId: other.batchId }, host);
+  assert.equal(explicit.items[0].status, 'removed', JSON.stringify(explicit));
   assert.ok(!existsSync(b.wt.path));
   assert.equal(f.git(f.repo, 'ls-tree', 'HEAD', 'private', 'lib'), '');
   unlinkSync(join(a.wt.path, 'after'));
-  const clean = (batchId: string) => f.request({ action: 'cleanup', members: [a.member], commit: failed.commit, batchId }, host);
   assert.equal((await clean(other.batchId)).items[0].reason, 'invalid_receipt');
   assert.equal(host.tracker.get(a.id)?.worktree?.agentMerge?.cleanupReason, 'source_changed');
-  assert.equal((await clean(failed.batchId)).items[0].reason, 'target_changed');
+  assert.equal((await clean(first.batchId)).items[0].reason, 'target_changed');
   assert.ok(existsSync(a.wt.path));
 });
 

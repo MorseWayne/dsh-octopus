@@ -19,7 +19,7 @@ export async function sendManual(input: ManualMergeRequest, signal?: AbortSignal
     const abort = () => controller.abort();
     if (signal?.aborted) abort();
     signal?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, input.action === 'settings' || input.action === 'targets' ? 15000 : 120000);
+    const timer = setTimeout(abort, input.action === 'targets' ? 15000 : 120000);
     const body = await requestManualMerge(input, controller.signal).finally(() => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
@@ -40,11 +40,8 @@ export async function sendManual(input: ManualMergeRequest, signal?: AbortSignal
       return failure;
     }
     if (body?.ok !== true || body.action !== input.action) return invalid;
-    if (input.action === 'settings' && body.action === 'settings' && typeof body.autoCleanup === 'boolean' &&
-        (input.autoCleanup === undefined || body.autoCleanup === input.autoCleanup)) return body;
     if (input.action === 'restore_backups')
       return body.action === 'restore_backups' && body.commit === input.commit ? body : invalid;
-    if (input.action === 'settings') return invalid;
     const matches = (list: ManualMember[]) => Array.isArray(list) && list.length === input.members.length &&
       list.every((m, i) => same(m, input.members[i]!));
     if (body.action === 'targets' && matches(body.targets) && body.targets.every(target =>
@@ -56,7 +53,7 @@ export async function sendManual(input: ManualMergeRequest, signal?: AbortSignal
           (body.candidateTree === undefined || isMergeOid(body.candidateTree)) &&
           p?.deliveryGroup === input.deliveryGroup && p?.targetRef === input.targetRef && isMergeOid(p.targetCommit) && p.strategy === 'squash' &&
           p.commitMessage === input.commitMessage && matches(p.members) && p.members.every(m => validPin(m.snapshot)) &&
-          typeof body.autoCleanup === 'boolean' && Array.isArray(body.paths) && body.paths.length &&
+          Array.isArray(body.paths) && body.paths.length &&
           body.paths.every(path => typeof path === 'string')) return body;
     }
     if ('checks' in body && (!Array.isArray(body.checks) || body.checks.some(c => !c || typeof c.runId !== 'string' ||
@@ -104,21 +101,6 @@ export function mergeError(code: string, t: Translate) {
     default: return t('mmVerification');
   }
 }
-
-type Preference = { value?: boolean; pending?: 'read' | 'write'; error?: boolean };
-let preference: Preference = {};
-const listeners = new Set<() => void>();
-const notify = (next: Preference) => { preference = next; listeners.forEach(f => f()); };
-export const cleanupPreference = {
-  get: () => preference,
-  subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-  async update(value?: boolean) {
-    if (preference.pending || (value !== undefined && preference.value === undefined)) return;
-    notify({ ...preference, pending: value === undefined ? 'read' : 'write', error: false });
-    const result = await sendManual({ action: 'settings', autoCleanup: value });
-    notify(result.ok && result.action === 'settings' ? { value: result.autoCleanup } : { error: true });
-  },
-};
 
 type Phase = 'targets' | 'choose' | 'checking' | 'ready' | 'error' | 'committing' | 'unknown' | 'refreshing' |
   'ask' | 'cleaning' | 'retained' | 'cleaned';
@@ -228,7 +210,7 @@ export class ManualFlow {
     if (phase !== 'ready' || !ready || ready !== expected || this.submitted || this.invalidated) return;
     if (this.runs.some(pendingFor)) return this.invalidate();
     const pending: PendingMerge = {
-      targetRef: ready.plan.targetRef, targetCommit: ready.plan.targetCommit, autoCleanup: ready.autoCleanup, repoId: this.repoId,
+      targetRef: ready.plan.targetRef, targetCommit: ready.plan.targetCommit, repoId: this.repoId,
       members: ready.plan.members.map((m, i) => {
         const tree = this.runs[i]!.worktree!;
         return { runId: m.runId, sessionId: m.sessionId, turn: m.turn, snapshot: m.snapshot,
@@ -249,7 +231,7 @@ export class ManualFlow {
     refreshMergeRuns(this.members);
     if (result.ok && result.action === 'commit') {
       replacePending(pending);
-      return this.accept(result, ready.autoCleanup);
+      return this.accept(result);
     }
     if (result.ok || ['connection', 'invalid_response', 'publication_unconfirmed', 'invalid_receipt_response'].includes(result.error)) {
       const witness = { ...pending,
@@ -323,7 +305,7 @@ export class ManualFlow {
     }
     replacePending(sent);
     const checks = matched[0]?.worktree?.agentMerge?.manual?.delivery?.checks;
-    this.accept({ ok: true, action: 'commit', batchId, commit, items, ...(checks && { checks }) }, sent.autoCleanup);
+    this.accept({ ok: true, action: 'commit', batchId, commit, items, ...(checks && { checks }) });
   }
 
   async recheck() {
@@ -344,11 +326,11 @@ export class ManualFlow {
     this.patch({ phase: 'choose', refs, targetRef, pending: undefined, failure: undefined, message: '' });
     if (targetRef) await this.edit(targetRef, '');
   }
-  private accept(result: Success, automatic: boolean) {
+  private accept(result: Success) {
     const remaining = result.items.filter(i => i.status === 'retained');
     const partial = [...(this.state.partial ?? []), ...result.items.filter(i => i.status === 'partial')];
     this.patch({ result, remaining, partial, pending: undefined, failure: undefined, phase: partial.length ? 'retained' : !remaining.length ? 'cleaned'
-      : automatic || remaining.some(i => i.reason) ? 'retained' : 'ask' });
+      : result.action === 'cleanup' || remaining.some(i => i.reason) ? 'retained' : 'ask' });
   }
   async clean() {
     const { phase, remaining, result } = this.state;
@@ -358,6 +340,6 @@ export class ManualFlow {
     const res = await sendManual({ action: 'cleanup', members, batchId: result.batchId, commit: result.commit });
     refreshMergeRuns(members);
     if (!res.ok || res.action !== 'cleanup') return this.patch({ phase: 'retained', failure: res.ok ? invalid : res });
-    this.accept(res, true);
+    this.accept(res);
   }
 }

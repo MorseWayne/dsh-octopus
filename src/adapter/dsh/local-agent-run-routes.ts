@@ -852,7 +852,6 @@ export function manualMergeRoute(actions: LocalAgentRouteActions) {
     commitMessage: z.string().max(500).refine(v => !!v.trim() && !v.includes('\0')).optional(),
   };
   const schema = z.discriminatedUnion('action', [
-    z.strictObject({ action: z.literal('settings'), autoCleanup: z.boolean().optional() }),
     z.strictObject({ action: z.literal('targets'), members }),
     z.strictObject({ action: z.literal('preflight'), members, includeDiff: z.boolean().optional(), ...plan }),
     z.strictObject({ action: z.literal('commit'), ...plan, targetCommit: oid,

@@ -43,7 +43,7 @@ function quarantineNames(base: string) {
 export function checkoutRecoveryCheck(base?: string) {
   let generation: string | undefined;
   let names: string[] = [];
-  return (tree: LocalAgentWorktreeInfo) => {
+  return (tree: RecoveryIdentity) => {
     if (!base || dirname(tree.path) !== base) return false;
     try {
       const root = lstatSync(base, { bigint: true, throwIfNoEntry: false });
@@ -59,7 +59,9 @@ export function checkoutRecoveryCheck(base?: string) {
   };
 }
 
-function checkoutQuarantines(base: string, tree: LocalAgentWorktreeInfo, candidates?: string[]) {
+type RecoveryIdentity = { path: string; branch?: string; directoryIdentity?: string | undefined };
+
+function checkoutQuarantines(base: string, tree: RecoveryIdentity, candidates?: string[]) {
   const dirs: string[] = [];
   if (!physical(base)) return dirs;
   for (const name of candidates ?? quarantineNames(base)) {

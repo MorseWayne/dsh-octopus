@@ -1,5 +1,5 @@
 import { reviewTarget, targetHead, targetRef } from "../smart-merge-target.ts";
-import { CheckoutConflict, checkTargetAvailable, targetCheckout, assertResolverGitConfig, checkoutDelta, checkoutFields } from "../checkout-sync.ts";
+import { assertPublishedTarget, CheckoutConflict, checkTargetAvailable, targetCheckout, assertResolverGitConfig, checkoutDelta, checkoutFields } from "../checkout-sync.ts";
 import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -930,7 +930,7 @@ export async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, ba
       info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path)) throw new Error('unverified_directory');
   const { head } = await verifyIntegrationCheckout(info);
   await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
-  const targetRef = info.agentMerge && (info.mergedVia === 'agent' || info.agentMerge.manual || info.agentMerge.targetBranch) ? (await reviewTarget(info)).oid
+  const targetRef = info.agentMerge && (info.mergedVia === 'agent' || info.agentMerge.manual || info.agentMerge.targetBranch) ? (await reviewTarget(info)).ref
     : info.baseBranch && info.baseBranch !== 'HEAD' ? 'refs/heads/' + info.baseBranch : 'HEAD';
   const extra = await assertOrdinaryIndex(info.path, process.env, 'all');
   const ref = 'refs/heads/' + info.branch;
@@ -946,12 +946,7 @@ export async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, ba
     throw new Error('unmerged_commits');
   if (info.mergedSourceCommit && info.mergedSourceCommit !== head) throw new Error('source_changed');
   await assertPublishedBaseline(info, head, integrated);
-  // An ancestor alone cannot prove that a later commit did not undo the merge.
-  if (verifiedSquashOrAgentMerge && integrated !== main) {
-    const touched = (await workspaceGit(info.repoRoot, ['diff', '--no-renames', '--name-only', '-z', integrated + '^', integrated], process.env)).stdout;
-    const later = new Set((await workspaceGit(info.repoRoot, ['diff', '--no-renames', '--name-only', '-z', integrated, main], process.env)).stdout.split('\0'));
-    if (touched.split('\0').some(path => path && later.has(path))) throw new Error('target_changed');
-  }
+  if (verifiedSquashOrAgentMerge) await assertPublishedTarget(info.repoRoot, integrated, main);
   if (extra.some(path => !isSetupLink(info, path)) ||
       (await runGit(info.path, ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.trustctime=true',
         '-c', 'core.checkStat=default', 'status', '--porcelain', '-uall'])).stdout)
@@ -960,15 +955,18 @@ export async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, ba
   return { head, ref, targetRef, main };
 }
 
-export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualProof, commit: string, cleanup = false, keepBranch = false) {
+export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualProof, commit: string,
+    cleanup = false, keepBranch = false, pinnedTarget?: string) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
     const active = { ...info, status: 'active' as const };
     const name = proof.targetRef.slice('refs/heads/'.length);
     const source = await integrationSource(active, opts, 'recheck', name);
-    if (source.main !== commit || source.targetRef !== proof.targetRef) throw new Error('target_changed');
+    if (source.targetRef !== proof.targetRef) throw new Error('target_changed');
+    if (cleanup && keepBranch && !pinnedTarget) await assertPublishedTarget(info.repoRoot, commit, source.main);
+    else if (source.main !== (pinnedTarget ?? commit)) throw new Error('target_changed');
     if (source.adminId !== proof.adminId || source.head !== proof.head || source.tree !== proof.tree || source.index !== proof.index ||
         proof.seal !== undefined) throw new Error('source_changed');
-    if (!cleanup) return;
+    if (!cleanup) return source.main;
     await assertSoleBranchCheckout(info.repoRoot, info.branch, info.path);
     await assertPublishedBaseline(info, source.head, commit);
     // Compare non-ignored extras against the accepted tree without writing the source index.
@@ -977,6 +975,7 @@ export function checkManualSource(info: LocalAgentWorktreeInfo, proof: ManualPro
     await workspaceGit(info.path, ['read-tree', proof.tree], env);
     const extra = await assertOrdinaryIndex(info.path, env, keepBranch ? 'all' : 'non-ignored');
     if (extra.some(path => !isSetupLink(info, path))) throw new Error('checkout_has_local_files');
+    return source.main;
   });
 }
 
@@ -988,13 +987,16 @@ export function removeManualWorktree(info: LocalAgentWorktreeInfo, baseDir: stri
     if (info.status !== 'merged' || info.mergeCommit !== commit || info.mergedSourceCommit !== proof.head ||
         !isStrictPhysicalChild(baseDir, info.path) || dirname(info.path) !== baseDir ||
         info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path)) throw new Error('checkout_changed');
-    await checkManualSource(info, proof, commit, true, keepBranch);
-    await reserveCleanup(info, proof, commit, async (finish, locked) => {
+    const tip = await checkManualSource(info, proof, commit, true, keepBranch);
+    const validate = async (path: string) => {
+      await checkManualSource({ ...info, path }, proof, commit, true, keepBranch, tip);
+    };
+    await reserveCleanup(info, proof, tip, async (finish, locked) => {
       const transaction = { finish, onRemoved, guard() { locked(); authorize(); } };
       await check();
-      await checkManualSource(info, proof, commit, true, keepBranch);
+      await validate(info.path);
       await check();
-      return quarantineCheckout(info, check, path => checkManualSource({ ...info, path }, proof, commit, true, keepBranch), transaction);
+      return quarantineCheckout(info, check, validate, transaction);
     }, keepBranch);
   });
 }
@@ -1081,10 +1083,10 @@ export async function readCombinedPatch(repo: string, parent: string, commit: st
 // Only a host-created verification commit can use this proof. The final squash
 // and the candidate must both be direct children of the reviewed parent.
 export function removeVerificationCheckout(info: LocalAgentWorktreeInfo, baseDir: string,
-    expected: { targetRef: string; head: string; tree: string; commit: string; candidate: string },
+    expected: { targetRef: string; head: string; tree: string; commit: string; candidate: string; tip: string },
     check: CleanupCheck, authorize: () => void, onRemoved: () => void) {
   return withWorktreePathLock(info.path, async () => {
-    const { head, tree, candidate, commit, targetRef: target } = expected;
+    const { head, tree, candidate, commit, tip, targetRef: target } = expected;
     if (!info.directoryIdentity || dirname(info.path) !== resolve(baseDir) ||
         !isStrictPhysicalChild(baseDir, info.path) || info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path) ||
         info.status !== 'active' || info.agentMerge || info.baselineCommit || info.baseCommit !== candidate ||
@@ -1094,11 +1096,11 @@ export function removeVerificationCheckout(info: LocalAgentWorktreeInfo, baseDir
     const validate = async () => {
       assertCleanupAllowed(baseDir, info.path);
       const actual = await verifyIntegrationCheckout(info, target);
-      if (actual.head !== candidate || actual.main !== commit || actual.headTree !== tree ||
-          actual.targetTree !== tree || directoryIdentity(info.path) !== info.directoryIdentity) throw new Error('source_changed');
+      if (actual.head !== candidate || actual.main !== tip || actual.headTree !== tree ||
+          directoryIdentity(info.path) !== info.directoryIdentity) throw new Error('source_changed');
       for (const id of new Set([candidate, commit])) {
-        const line = (await workspaceGit(info.repoRoot, ['rev-list', '--parents', '-1', id], env)).stdout.trim();
-        if (line !== id + ' ' + head) throw new Error('source_changed');
+        const line = (await workspaceGit(info.repoRoot, ['show', '--no-patch', '--format=%T %P', id], env)).stdout.trim();
+        if (line !== tree + ' ' + head) throw new Error('source_changed');
       }
       await assertResolverGitConfig(info.path);
       const extra = await assertOrdinaryIndex(info.path, env, 'all');
@@ -1109,7 +1111,8 @@ export function removeVerificationCheckout(info: LocalAgentWorktreeInfo, baseDir
     };
     await check();
     await validate();
-    await reserveCleanup(info, { targetRef: target, head: candidate }, commit, async (finish, locked) => {
+    await assertPublishedTarget(info.repoRoot, commit, tip);
+    await reserveCleanup(info, { targetRef: target, head: candidate }, tip, async (finish, locked) => {
       await validate();
       await check();
       locked();

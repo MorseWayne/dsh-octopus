@@ -1,18 +1,17 @@
-import { existsSync, statSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
+import { deliveryBatches } from '../../core/delivery.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { COORDINATOR_WORKTREE_PAGE_BYTES } from '../../core/local-agent-delivery.ts';
 import {
-  DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
-  effectiveLocalAgentsConfig,
+  effectiveLocalAgentsConfig, MAX_WORKTREE_AUTO_CLEAN_DAYS,
   type LocalAgentWritePolicy,
   type LocalAgentsConfig,
 } from '../../core/local-agents.ts';
 import {
-  canResumeLocalAgentRun,
   hasCheckoutBackups,
   isLocalAgentRunLive,
   pendingPublication,
@@ -22,13 +21,14 @@ import {
   type WorktreeCleanupRequest,
   type WorktreeCleanupResult,
   type WorktreeReconcileState,
+  type WorktreeOwnerSelection,
   type WorktreeStorageItem,
   type WorktreeStorageSnapshot,
 } from '../../core/local-agent-runs.ts';
 import type { ManualMember } from '../../core/manual-merge.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import { coordinatorWorktreeActions, pageItems } from './coordinator-delivery.ts';
-import { retainWorktree } from './local-agent-inputs.ts';
+import { cleanupVerifications } from './delivery-publication.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import {
   cleanupWorktrees,
@@ -37,7 +37,6 @@ import {
   isStrictPhysicalChild,
   reclaimOrphanWorktreeArtifacts,
   reconcileLocalAgentWorktree,
-  removeIntegratedWorktree,
   removeSafeStorageItem,
   rootReviewDiff,
   scanWorktreeStorage,
@@ -47,15 +46,14 @@ import {
 import { cleanupStoredManual, manualMerge, recoverPublished, recoveryFailure } from './manual-merge.ts';
 import { mergeScope } from './manual-merge-policy.ts';
 import { coordinatorInspection, reviewBatchPage, reviewPage, reviewStatus } from './root-review-pages.ts';
-import { inspectBranches, removeResidual } from './worktree/branches.ts';
-import { discardSelection } from './worktree/storage.ts';
+import { gitWorktreesIdle, inspectBranches, removeResidual } from './worktree/branches.ts';
+import { discardSelection, retentionStart } from './worktree/storage.ts';
 import { parseSmartCleanupVerdicts } from './worktree-smart-cleanup.ts';
 
 type Agent = NonNullable<ToolExecution['agent']>;
 type WorktreeWriteKind = 'exclusive' | 'background';
 
 const STARTUP_WORKTREE_RECONCILE_DELAY_MS = 2_000;
-const PERIODIC_WORKTREE_RECONCILE_INTERVAL_MS = 30 * 60_000;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const RECONCILE_STATES = new Set<WorktreeReconcileState>([
   'pending_changes',
@@ -94,8 +92,9 @@ export class LocalAgentWorktreeMaintenance {
   // A background write at the tail of a queue must not hide an earlier exclusive write.
   private readonly exclusiveWrites = new Map<string, Promise<unknown>>();
   private readonly manualLocks = new Set<string>();
-  private startupReconcileTimer: ReturnType<typeof setTimeout> | undefined;
-  private periodicReconcileTimer: ReturnType<typeof setInterval> | undefined;
+  private maintenanceTimer: ReturnType<typeof setTimeout> | undefined;
+  private maintenanceDay = -Infinity;
+  private sweeping = false;
   private readonly inspections = new Map<string, Promise<WorktreeStorageSnapshot>>();
 
   constructor(deps: WorktreeMaintenanceDeps) {
@@ -126,33 +125,56 @@ export class LocalAgentWorktreeMaintenance {
   private readAutoCleanDays(): number {
     try {
       const cfg = this.deps.config();
-      return effectiveLocalAgentsConfig(cfg?.localAgents).worktreeAutoCleanDays;
+      const days = effectiveLocalAgentsConfig(cfg?.localAgents).worktreeAutoCleanDays;
+      return Number.isSafeInteger(days) && days > 0 && days <= MAX_WORKTREE_AUTO_CLEAN_DAYS ? days : 0;
     } catch {
-      return DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
+      return 0; // An unreadable configuration cannot grant permission to delete.
     }
   }
 
   startMaintenanceTimers(): void {
     void this.recoverCheckouts().catch(error => this.deps.ctx.logger.warn(String(error)));
-    this.startupReconcileTimer = setTimeout(() => {
-      this.startupReconcileTimer = undefined;
-      void this.runScheduledWorktreeMaintenance().catch(() => {});
-    }, STARTUP_WORKTREE_RECONCILE_DELAY_MS);
-    this.startupReconcileTimer.unref();
-    this.periodicReconcileTimer = setInterval(() => {
-      void this.runScheduledWorktreeMaintenance().catch(() => {});
-    }, PERIODIC_WORKTREE_RECONCILE_INTERVAL_MS);
-    this.periodicReconcileTimer.unref();
+    this.scheduleMaintenance(STARTUP_WORKTREE_RECONCILE_DELAY_MS);
+  }
+
+  scheduleMaintenance(delay = 0): void {
+    if (this.deps.lifetime.signal.aborted || this.maintenanceTimer || this.sweeping) return;
+    this.maintenanceTimer = setTimeout(() => {
+      this.maintenanceTimer = undefined;
+      void this.runScheduledWorktreeMaintenance().catch(error => this.deps.ctx.logger.warn(String(error)));
+    }, delay);
+    this.maintenanceTimer.unref();
+  }
+
+  // Claim the local calendar day before starting any Git or inventory reads.
+  // Exclusive creation also covers simultaneous hosts and interrupted sweeps.
+  private claimMaintenanceDay(now: number): boolean {
+    const day = new Date(now).setHours(0, 0, 0, 0);
+    const root = this.deps.stateDir;
+    if (!root || !Number.isFinite(day) || day <= this.maintenanceDay) return false;
+    const dir = join(root, 'worktree-maintenance');
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!isStrictPhysicalChild(root, dir)) return false;
+      const markers = readdirSync(dir).filter(name => /^\d+\.day$/.test(name));
+      if (markers.some(name => parseInt(name, 10) >= day)) return false;
+      writeFileSync(join(dir, day + '.day'), '', { flag: 'wx', mode: 0o600 });
+      for (const name of markers) {
+        try { unlinkSync(join(dir, name)); } catch { /* A stale claim cannot authorize another sweep. */ }
+      }
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') this.deps.ctx.logger.warn(String(error));
+      return false;
+    } finally {
+      this.maintenanceDay = day;
+    }
   }
 
   stopMaintenanceTimers(): void {
-    if (this.startupReconcileTimer) {
-      clearTimeout(this.startupReconcileTimer);
-      this.startupReconcileTimer = undefined;
-    }
-    if (this.periodicReconcileTimer) {
-      clearInterval(this.periodicReconcileTimer);
-      this.periodicReconcileTimer = undefined;
+    if (this.maintenanceTimer) {
+      clearTimeout(this.maintenanceTimer);
+      this.maintenanceTimer = undefined;
     }
     for (const timer of this.pendingReconcileTimers.values()) {
       clearImmediate(timer);
@@ -170,29 +192,18 @@ export class LocalAgentWorktreeMaintenance {
       if (
         run.worktree?.agentMerge ||
         this.deps.pendingSteers.has(runId) ||
-        (run.phase === 'completed' && !run.queuePaused && run.queuedPrompts?.length)
+        this.deps.steeringRuns.has(runId) || run.queuedPrompts?.length
       ) {
         return;
       }
       void this.withWorktreeWrite(
         runId,
-        () => this.reconcileSingleRunLocked(runId, { autoClean: !retainWorktree(run), preserveResumableEmpty: true }),
+        () => this.reconcileSingleRunLocked(runId),
         'background',
       ).catch(() => {});
     });
     handle.unref();
     this.pendingReconcileTimers.set(runId, handle);
-  }
-
-  async reconcileEvictedWorktree(worktree: LocalAgentWorktreeInfo): Promise<void> {
-    if (this.deps.lifetime.signal.aborted) return;
-    try {
-      const outcome = await reconcileLocalAgentWorktree(worktree);
-      if (this.deps.lifetime.signal.aborted) return;
-      if (outcome.state === 'empty' && this.deps.worktreeBaseDir) {
-        await removeIntegratedWorktree(worktree, this.deps.worktreeBaseDir);
-      }
-    } catch { /* Leave unreachable/dirty evicted worktrees intact for storage inspection. */ }
   }
 
   // Serialize Host mutations through tracker persistence. Another tab may be
@@ -265,7 +276,7 @@ export class LocalAgentWorktreeMaintenance {
     }
   }
 
-  manualHost(baseDir: string, signal?: AbortSignal) {
+  manualHost(baseDir: string, signal?: AbortSignal, checkCleanup?: (id: string) => void) {
     const guards = new Map<string, () => void>();
     const lifetime = signal ? AbortSignal.any([this.deps.lifetime.signal, signal]) : this.deps.lifetime.signal;
     return {
@@ -284,6 +295,7 @@ export class LocalAgentWorktreeMaintenance {
           createdAt: scope.createdAt,
           check: (paths: string[]) => {
             if (this.deps.pendingSteers.has(runId) || this.deps.steeringRuns.has(runId)) throw new Error('run_busy');
+            checkCleanup?.(runId);
             guard?.();
             this.deps.verifyOwner?.(runId, scope);
             scope.check(paths);
@@ -307,92 +319,30 @@ export class LocalAgentWorktreeMaintenance {
     };
   }
 
-  private async applyReconcileOutcome(
+  private applyReconcileOutcome(
     runId: string,
     expected: LocalAgentWorktreeInfo,
     expectedTurn: number | undefined,
     outcome: WorktreeReconcileOutcome,
-    options: { autoClean: boolean },
-  ): Promise<{ cleaned: boolean; run?: LocalAgentRunSnapshot }> {
+  ): LocalAgentRunSnapshot | undefined {
     const current = this.deps.tracker.get(runId, false);
     if (
       !current ||
       isLocalAgentRunLive(current.phase) ||
       current.worktree?.status !== 'active' ||
-      current.worktree.path !== expected.path ||
+      !isDeepStrictEqual(current.worktree, expected) ||
       (expectedTurn !== undefined && (current.turns ?? 1) !== expectedTurn)
     ) {
-      return { cleaned: false, ...(current ? { run: current } : {}) };
+      return current;
     }
-    if (
-      options.autoClean &&
-      (this.deps.pendingSteers.has(runId) ||
-        (current.phase === 'completed' && !current.queuePaused && current.queuedPrompts?.length))
-    ) {
-      return { cleaned: false, run: current };
-    }
-
     // A moved checkout can look missing or fully integrated. Neither
     // observation closes a task whose cleanup still has recovery evidence.
     if (current.worktree.agentMerge?.turn === (current.turns ?? 1) ||
-        this.deps.tracker.hasCheckoutRecovery(current.worktree)) return { cleaned: false, run: current };
+        this.deps.tracker.hasCheckoutRecovery(current.worktree)) return current;
     const now = Date.now();
     const { reconcileDetail: _previousDetail, ...worktree } = current.worktree;
     const reconciled = { ...worktree, ...(outcome.detail !== undefined && { reconcileDetail: outcome.detail }) };
-    const baseDir = this.deps.worktreeBaseDir ?? dirname(current.worktree.path);
-    const tryClean = async (): Promise<boolean> => {
-      try {
-        await removeIntegratedWorktree(
-          {
-            ...current.worktree!,
-            ...(outcome.sourceCommit ? { mergedSourceCommit: outcome.sourceCommit } : {}),
-            ...(outcome.targetCommit ? { mergeCommit: outcome.targetCommit } : {}),
-          },
-          baseDir,
-          () => {
-            const live = this.deps.tracker.get(runId, false);
-            if (
-              !live ||
-              this.deps.tracker.hasCheckoutRecovery(expected) ||
-              this.deps.tracker.hasWorktreeReader(runId, expected.path) || live.phase !== current.phase ||
-              live.worktree?.status !== (outcome.state === 'merged_external' ? 'merged' : 'active') ||
-              live.turns !== current.turns ||
-              live.worktree.directoryIdentity !== expected.directoryIdentity
-            ) {
-              throw new Error('run_changed');
-            }
-            this.deps.tracker.assertRunPersisted(runId);
-          },
-        );
-        return true;
-      } catch {
-        return false;
-      }
-    };
-
     if (outcome.state === 'empty') {
-      if (options.autoClean) {
-        const cleaned = await tryClean();
-        if (cleaned) {
-          const detail = 'Automatically cleaned empty worktree with no changes';
-          const updated = this.deps.tracker.updateWorktree(runId, {
-            ...current.worktree,
-            status: 'discarded',
-            discardedAt: now,
-            reconciledAt: now,
-            reconcileState: 'empty',
-            reconcileDetail: detail,
-          });
-          this.deps.tracker.upsertTranscript(runId, {
-            id: `worktree-empty-cleaned-${now}`,
-            kind: 'status',
-            at: now,
-            title: `Cleaned empty worktree branch ${current.worktree.branch}`,
-            tone: 'neutral',
-          });
-          return { cleaned: true, ...(updated ? { run: updated } : {}) };
-        }
-      }
       const staleFailedEmpty = current.phase === 'failed' &&
         typeof current.finishedAt === 'number' && Number.isFinite(current.finishedAt) &&
         (typeof current.worktree.reconciledAt !== 'number' || !Number.isFinite(current.worktree.reconciledAt) ||
@@ -403,9 +353,9 @@ export class LocalAgentWorktreeMaintenance {
           reconciledAt: staleFailedEmpty ? Math.max(now, current.finishedAt!) : now,
           reconcileState: 'empty',
         });
-        return { cleaned: false, ...(updated ? { run: updated } : {}) };
+        return updated;
       }
-      return { cleaned: false, run: current };
+      return current;
     }
 
     if (outcome.state === 'merged_external') {
@@ -427,7 +377,7 @@ export class LocalAgentWorktreeMaintenance {
         ...(outcome.detail ? { detail: outcome.detail } : {}),
         tone: 'success',
       });
-      return { cleaned: false, ...(updated ? { run: updated } : {}) };
+      return updated;
     }
 
     if (outcome.state === 'missing') {
@@ -440,7 +390,7 @@ export class LocalAgentWorktreeMaintenance {
           reconciledAt: now,
           reconcileState: 'missing',
         });
-        return { cleaned: false, ...(updated ? { run: updated } : {}) };
+        return updated;
       }
       if (outcome.branchExists === false || outcome.hasUnmergedCommits === false) {
         const updated = this.deps.tracker.updateWorktree(runId, {
@@ -450,7 +400,7 @@ export class LocalAgentWorktreeMaintenance {
           reconciledAt: now,
           reconcileState: 'missing',
         });
-        return { cleaned: false, ...(updated ? { run: updated } : {}) };
+        return updated;
       }
     }
 
@@ -460,27 +410,25 @@ export class LocalAgentWorktreeMaintenance {
         reconciledAt: now,
         reconcileState: outcome.state,
       });
-      return { cleaned: false, ...(updated ? { run: updated } : {}) };
+      return updated;
     }
-    return { cleaned: false, run: current };
+    return current;
   }
 
   reconcileSingleRun(
     runId: string,
-    options?: { autoClean?: boolean; emptyOnly?: boolean },
-    kind: WorktreeWriteKind = 'exclusive',
+    _options?: { autoClean?: boolean; emptyOnly?: boolean },
   ) {
     const timer = this.pendingReconcileTimers.get(runId);
     if (timer) {
       clearImmediate(timer);
       this.pendingReconcileTimers.delete(runId);
     }
-    return this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, options), kind);
+    return this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId));
   }
 
   private async reconcileSingleRunLocked(
     runId: string,
-    options?: { autoClean?: boolean; emptyOnly?: boolean; preserveResumableEmpty?: boolean },
   ): Promise<
     | { ok: true; outcome?: WorktreeReconcileOutcome; cleaned: boolean; run?: LocalAgentRunSnapshot }
     | { ok: false; status: number; error: string }
@@ -498,13 +446,8 @@ export class LocalAgentWorktreeMaintenance {
     this.reconcilingRuns.add(runId);
     try {
       const outcome = await reconcileLocalAgentWorktree(run.worktree);
-      const applied = await this.applyReconcileOutcome(runId, run.worktree, run.turns ?? 1, outcome, {
-        autoClean:
-          options?.autoClean === true &&
-          (!options.emptyOnly || outcome.state === 'empty') &&
-          !(options.preserveResumableEmpty && outcome.state === 'empty' && canResumeLocalAgentRun(run)),
-      });
-      return { ok: true, outcome, cleaned: applied.cleaned, ...(applied.run ? { run: applied.run } : {}) };
+      const applied = this.applyReconcileOutcome(runId, run.worktree, run.turns ?? 1, outcome);
+      return { ok: true, outcome, cleaned: false, ...(applied ? { run: applied } : {}) };
     } finally {
       this.reconcilingRuns.delete(runId);
     }
@@ -577,7 +520,8 @@ export class LocalAgentWorktreeMaintenance {
     return pending;
   }
 
-  private async scanAndReconcile(explicit: boolean, scope?: 'trees' | 'summary') {
+  private async scanAndReconcile(explicit: boolean, scope?: 'trees' | 'summary', cleanupCutoff?: number) {
+    const scheduled = cleanupCutoff !== undefined;
     const inventory = this.deps.tracker.worktreeInventory();
     const updates = new Map<string, LocalAgentWorktreeInfo['status']>();
     let reconciled = 0;
@@ -585,16 +529,18 @@ export class LocalAgentWorktreeMaintenance {
       baseDir: this.deps.worktreeBaseDir ?? '',
       ...inventory,
       summaryOnly: scope === 'summary',
+      ...(scheduled && { cleanupCutoff }),
       autoCleanDays: this.readAutoCleanDays(),
       inspectRun: async run => {
         const wt = run.worktree;
-        if (!explicit || inventory.cold.has(run.runId) || !wt || wt.status !== 'active') {
+        if (!explicit || (!scheduled && inventory.cold.has(run.runId)) || !wt || wt.status !== 'active') {
           return;
         }
         // Reconcile under the same repository lock used for resume and merge.
         // Recheck ownership after waiting, before using the result for this row.
         return this.withWorktreeWrite(run.runId, async () => {
-          const current = this.deps.tracker.get(run.runId, false);
+          const current = scheduled && inventory.cold.has(run.runId)
+            ? this.deps.tracker.openSession(run.runId) : this.deps.tracker.get(run.runId, false);
           if (
             current?.worktree?.path !== wt.path ||
             current.turns !== run.turns ||
@@ -602,20 +548,24 @@ export class LocalAgentWorktreeMaintenance {
           ) {
             return;
           }
-          const result = await this.reconcileSingleRunLocked(run.runId, { autoClean: false });
+          const result = await this.reconcileSingleRunLocked(run.runId);
           if (!result.ok) throw new Error(result.error);
           if (!result.outcome) return;
-          if (result.run?.worktree) updates.set(run.runId, result.run.worktree.status);
+          if (result.run?.worktree) {
+            updates.set(run.runId, result.run.worktree.status);
+            if (scheduled && result.run.turns === run.turns && result.run.finishedAt === run.finishedAt)
+              run.worktree = result.run.worktree;
+          }
           reconciled++;
           return result.outcome;
-        });
+        }, scheduled ? 'background' : 'exclusive');
       },
     });
     for (const item of snapshot.items) {
       const status = item.runId && updates.get(item.runId);
       if (status) item.worktreeStatus = status;
     }
-    return { snapshot: scope ? snapshot : await this.includeBranches(snapshot), reconciled };
+    return { snapshot: scope ? snapshot : await this.includeBranches(snapshot), reconciled, inventory };
   }
 
   async reviewStorageForCleanup(
@@ -686,52 +636,18 @@ export class LocalAgentWorktreeMaintenance {
 
   async reconcileWorktrees(
     options?: { runId?: string; autoClean?: boolean },
-    scheduled = false, now = Date.now(),
   ): Promise<
     | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
     | { ok: false; status: number; error: string }
   > {
-    const autoClean = options?.autoClean === true;
-    const kind = scheduled ? 'background' : 'exclusive';
-    if (!autoClean && !options?.runId && !scheduled) {
-      return { ok: true, cleaned: [], ...(await this.scanAndReconcile(true)) };
+    // Older clients send autoClean on refresh. Only the daily sweep owns TTL deletion.
+    if (!options?.runId) {
+      const { snapshot, reconciled } = await this.scanAndReconcile(true);
+      return { ok: true, cleaned: [], snapshot, reconciled };
     }
-    const cleaned: string[] = [];
-    let reconciled = 0;
-
-    if (options?.runId) {
-      const before = this.deps.tracker.get(options.runId, false);
-      const res = await this.reconcileSingleRun(options.runId, { autoClean }, kind);
-      if (!res.ok) return res;
-      if (res.outcome) reconciled = 1;
-      if (res.cleaned && before?.worktree) cleaned.push(basename(before.worktree.path));
-    } else {
-      for (const run of this.deps.tracker.list()) {
-        if (scheduled) this.deps.lifetime.signal.throwIfAborted();
-        if (!run.worktree || isLocalAgentRunLive(run.phase)) continue;
-        if (run.worktree.status !== 'active') continue;
-        const wtPath = run.worktree.path;
-        // Reinspect failures in the storage scan below so one interrupted
-        // native checkout cannot prevent other rows or TTL maintenance.
-        const res = await this.reconcileSingleRun(run.runId, {
-          autoClean: autoClean && !(scheduled && retainWorktree(run)),
-          emptyOnly: scheduled,
-        }, kind).catch(() => undefined);
-        if (res?.ok) {
-          if (res.outcome) reconciled++;
-          if (res.cleaned) cleaned.push(basename(wtPath));
-        }
-      }
-    }
-
-    const autoCleanDays = this.readAutoCleanDays();
-    const snapshot = await scanWorktreeStorage({
-      baseDir: this.deps.worktreeBaseDir ?? '',
-      ...this.deps.tracker.worktreeInventory(),
-      autoCleanDays,
-      ...(scheduled && { orphanCutoff: autoCleanDays > 0 ? now - autoCleanDays * MS_PER_DAY : -Infinity }),
-    });
-    return { ok: true, reconciled, cleaned, snapshot: scheduled ? snapshot : await this.includeBranches(snapshot) };
+    const result = await this.reconcileSingleRun(options.runId);
+    if (!result.ok) return result;
+    return { ok: true, reconciled: result.outcome ? 1 : 0, cleaned: [], snapshot: await this.inspectWorktrees() };
   }
 
   async cleanupWorktreesAction(options: WorktreeCleanupRequest, signal?: AbortSignal):
@@ -838,49 +754,109 @@ export class LocalAgentWorktreeMaintenance {
     }
   }
 
+  private checkExpiry(now: number, item: WorktreeOwnerSelection, run?: LocalAgentRunSnapshot) {
+    this.deps.lifetime.signal.throwIfAborted();
+    const days = this.readAutoCleanDays();
+    const start = run ? retentionStart(run) : lstatSync(item.path).mtimeMs;
+    if (!days || start === undefined || start > now - days * MS_PER_DAY ||
+        (item.runId && (this.deps.pendingSteers.has(item.runId) || this.deps.steeringRuns.has(item.runId))))
+      throw new Error('retention_changed');
+    return this.deps.tracker.assertCleanupOwner(item, run);
+  }
+
+  private async cleanExpired(base: string, now: number, item: WorktreeStorageItem, run?: LocalAgentRunSnapshot) {
+    const { tracker } = this.deps;
+    const common = item.repoRoot && await commonGitDirectory(item.repoRoot);
+    const keys = item.repoRoot ? [item.repoRoot, 'git:' + common] : [item.path];
+    await this.withWorktreeWrites(keys, async () => {
+      const check = () => this.checkExpiry(now, item, run);
+      const bound = check();
+      if (item.repoRoot && (!common || !gitWorktreesIdle(common))) throw new Error('repository_busy');
+      if (run?.worktree && tracker.hasCheckoutRecovery(run.worktree)) throw new Error('recovery_pending');
+      const receipt = run?.worktree?.agentMerge;
+      if (run && receipt && !isDeepStrictEqual(tracker.turnResult(run.runId, receipt.turn, true)?.agentMerge, receipt))
+        throw new Error('invalid_receipt');
+      if (run && receipt?.manual) {
+        // The publication service verifies the stored turn, source, target and
+        // owner again under its ref transaction, including after quarantine.
+        if (item.cold && !tracker.openSession(run.runId)) throw new Error('history_unavailable');
+        await cleanupStoredManual(this.manualHost(base, undefined, check), run, true);
+        return;
+      }
+      const scope = run?.sessionId && (bound || this.deps.ctx.get?.('sessionData'))
+        ? await this.manualHost(base).authorize({ runId: run.runId, sessionId: run.sessionId, turn: run.turns! })
+        : undefined;
+      await removeSafeStorageItem(item, base, run, () => {
+        check();
+        if (run?.worktree && tracker.hasCheckoutRecovery(run.worktree)) throw new Error('recovery_pending');
+        if (item.repoRoot && common) scope?.check([item.repoRoot, common]);
+      }, undefined, run?.worktree?.mergedVia === 'agent');
+      this.markCleanedRunInTracker(item, true);
+    }, 'background');
+  }
+
   async runScheduledWorktreeMaintenance(now = Date.now()): Promise<{ reconciled: number; cleaned: string[] }> {
-    if (this.deps.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
-    const result = await this.reconcileWorktrees({ autoClean: true }, true, now);
-    if (!result.ok || this.deps.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
-    const cleaned = [...result.cleaned];
-    const autoCleanDays = this.readAutoCleanDays();
-    if (this.deps.worktreeBaseDir && autoCleanDays > 0) {
-      const cutoffMs = now - autoCleanDays * MS_PER_DAY;
-      for (const item of result.snapshot.items) {
-        if (this.deps.lifetime.signal.aborted) break;
-        if (item.classification !== 'orphan_clean' || !item.safeToAutoClean) continue;
-        if (item.updatedAt > cutoffMs) continue;
+    const { worktreeBaseDir: base, lifetime, tracker } = this.deps;
+    const days = this.readAutoCleanDays();
+    const cleaned: string[] = [];
+    if (!base || !days || lifetime.signal.aborted || this.sweeping || !this.claimMaintenanceDay(now))
+      return { reconciled: 0, cleaned };
+    this.sweeping = true;
+    try {
+      const cutoff = now - days * MS_PER_DAY;
+      const { snapshot, inventory, reconciled } = await this.scanAndReconcile(true, 'trees', cutoff);
+      if (inventory.incomplete || lifetime.signal.aborted) return { reconciled, cleaned };
+      const runs = new Map(inventory.runs.map(run => [run.runId, run]));
+      for (const item of snapshot.items) {
+        if (lifetime.signal.aborted) break;
+        if (!item.safeToAutoClean || !item.cleanupToken ||
+            !['empty', 'orphan_clean'].includes(item.classification)) continue;
         try {
-          const baseDir = this.deps.worktreeBaseDir;
-          await this.withWorktreeWrites([item.repoRoot ?? item.path], () =>
-            removeSafeStorageItem(item, baseDir, undefined, () => {
-              const days = this.readAutoCleanDays();
-              const inventory = this.deps.tracker.worktreeInventory();
-              if (
-                !days ||
-                this.deps.lifetime.signal.aborted ||
-                statSync(item.path).mtimeMs > now - days * MS_PER_DAY ||
-                inventory.incomplete || inventory.retained.has(item.path) || inventory.runs.some(run => run.worktree?.path === item.path)
-              ) {
-                throw new Error('orphan_changed');
-              }
-            }),
-          );
+          await this.cleanExpired(base, now, item, item.runId ? runs.get(item.runId) : undefined);
           cleaned.push(item.id);
-        } catch { /* ignore individual orphan cleanup error during background sweep */ }
+        } catch { /* A changed or unverified checkout stays for later review. */ }
       }
-    }
-    if (this.deps.worktreeBaseDir && !this.deps.lifetime.signal.aborted) {
-      const inventory = this.deps.tracker.worktreeInventory();
-      if (inventory.incomplete) return { reconciled: result.reconciled, cleaned };
-      const reclaimed = reclaimOrphanWorktreeArtifacts(this.deps.worktreeBaseDir, inventory.runs, now);
-      if (reclaimed.markersRemoved > 0 || reclaimed.sealsRemoved > 0) {
-        this.deps.ctx.logger.info(
-          `[dsh-octopus] reclaimed ${reclaimed.markersRemoved} orphan worktree retention marker(s) and ${reclaimed.sealsRemoved} legacy seal(s)`,
-        );
+
+      // Verification candidates are sibling commits, not ancestors of the
+      // published squash. Only the original delivery proof can release them.
+      for (const batch of deliveryBatches(inventory.runs)) {
+        if (lifetime.signal.aborted) break;
+        const due = batch.delivery.checks.filter(c => {
+          const run = runs.get(c.runId);
+          return c.reported && c.status === 'retained' && run?.verification && (retentionStart(run) ?? Infinity) <= cutoff;
+        });
+        if (!due.length) continue;
+        try {
+          await this.withWorktreeWrite(batch.members[0]!.runId, async () => {
+            const check = (id: string) => {
+              const run = runs.get(id), tree = run?.worktree;
+              if (!tree?.directoryIdentity || !run?.turns || !run.sessionId || tracker.hasCheckoutRecovery(tree))
+                throw new Error('run_changed');
+              this.checkExpiry(now, {
+                path: tree.path, repoRoot: tree.repoRoot, branch: tree.branch, directoryIdentity: tree.directoryIdentity,
+                runId: id, runPhase: run.phase, runTurn: run.turns, sessionId: run.sessionId,
+                worktreeStatus: tree.status, classification: 'empty',
+              }, run);
+            };
+            const results = await cleanupVerifications(this.manualHost(base, undefined, check),
+              batch.sessionId, batch.batchId, batch.commit, () => true, new Set(due.map(c => c.runId)));
+            for (const c of due) if (results?.some(r => r.runId === c.runId && r.status === 'removed'))
+              cleaned.push(basename(runs.get(c.runId)!.worktree!.path));
+          }, 'background');
+        } catch { /* Leave unverifiable batches intact. */ }
       }
+      if (!lifetime.signal.aborted) {
+        const reclaimed = reclaimOrphanWorktreeArtifacts(base, inventory.runs, now);
+        if (reclaimed.markersRemoved > 0 || reclaimed.sealsRemoved > 0) {
+          this.deps.ctx.logger.info(
+            `[dsh-octopus] reclaimed ${reclaimed.markersRemoved} orphan worktree retention marker(s) and ${reclaimed.sealsRemoved} legacy seal(s)`,
+          );
+        }
+      }
+      return { reconciled, cleaned };
+    } finally {
+      this.sweeping = false;
     }
-    return { reconciled: result.reconciled, cleaned };
   }
 
   async reviewWorktrees(

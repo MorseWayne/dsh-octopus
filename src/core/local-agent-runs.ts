@@ -227,9 +227,13 @@ export interface WorktreeStorageItem {
   detail?: string;
 }
 
+export type WorktreeOwnerSelection = Pick<WorktreeStorageItem,
+  'path' | 'branch' | 'repoRoot' | 'directoryIdentity' | 'runId' | 'runPhase' | 'runTurn' | 'sessionId' |
+  'worktreeStatus' | 'classification'>;
+
 // Recheck the scan's ownership against the current tracker, including a
 // replacement at the same path after handoff or a previously orphaned checkout.
-export function currentStorageOwner(item: WorktreeStorageItem, runs: readonly LocalAgentRunSnapshot[]) {
+export function currentStorageOwner(item: WorktreeOwnerSelection, runs: readonly LocalAgentRunSnapshot[]) {
   if (!item.directoryIdentity || item.classification === 'live' || item.classification === 'missing') return false;
   if (runs.some(r => isLocalAgentRunLive(r.phase) && (r.cwd === item.path ||
       (!!item.runId && (r.inspectsRunId === item.runId || r.verification?.sources.includes(item.runId)))))) return false;

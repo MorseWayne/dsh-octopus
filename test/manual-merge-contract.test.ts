@@ -41,6 +41,8 @@ test('actual storage and tracker records pass the browser contract and recover a
   assert.equal(flow.get().phase, 'ask');
   assert.equal(f.git(f.repo, 'rev-parse', 'main'), f.base);
   assert.equal(f.git(f.repo, 'rev-parse', 'feature'), flow.get().result.commit);
+  assert.deepEqual(actions, ['targets', 'preflight', 'commit']);
+  assert.ok(existsSync(first.wt.path) && existsSync(second.wt.path));
   await flow.clean();
   assert.equal(flow.get().phase, 'cleaned');
   assert.deepEqual(actions, ['targets', 'preflight', 'commit', 'cleanup']);

@@ -206,7 +206,7 @@ test('a post-CAS interruption leaves both journals, one restart syncs the group 
   const f = fixture(t);
   const a = await f.start('one', 'one'), b = await f.start('two', 'two', 'other');
   f.finish(a.id); f.finish(b.id);
-  await f.request({ action: 'settings', autoCleanup: true });
+  writeFileSync(join(f.stateDir, 'manual-merge.json'), '{"autoCleanup":true}', { mode: 0o600 });
   const tracker = f.tools.tracker;
   const update = tracker.updateWorktrees.bind(tracker);
   t.mock.method(tracker, 'updateWorktrees', (changes: Parameters<typeof update>[0]) => {

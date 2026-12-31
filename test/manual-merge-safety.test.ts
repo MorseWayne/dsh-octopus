@@ -1,10 +1,11 @@
 import { ChildProcess, execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { closeSync, openSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Writable } from 'node:stream';
 import test, { type TestContext } from 'node:test';
 import { fixture } from './fixtures/agent-merge.ts';
+import { cleanupStoredManual } from '../src/adapter/dsh/manual-merge.ts';
 import { scanWorktreeStorage } from '../src/adapter/dsh/local-agent-worktree.ts';
 
 type Fixture = ReturnType<typeof fixture>;
@@ -170,7 +171,7 @@ test('a real late ref lock refuses prepare, clears only this plan and permits a 
   assert.ok((await f.publish(f.members)).ok);
 });
 
-for (const automatic of [false, true]) test('same-path worker edit does not prove publication of a different baseline hunk, auto=' + automatic, async t => {
+test('same-path worker edit does not prove publication of a different baseline hunk', async t => {
   const f = fixture(t);
   const file = join(f.repo, 'lines');
   const original = Array.from({ length: 14 }, (_, i) => 'Line ' + i + '\n').join('');
@@ -185,16 +186,57 @@ for (const automatic of [false, true]) test('same-path worker edit does not prov
   writeFileSync(join(wt.path, 'lines'), user.replace('Line 1\n', 'worker\n'));
   writeFileSync(file, original);
   f.finish(id);
-  await f.request({ action: 'settings', autoCleanup: automatic });
   const result = await f.publish([member]);
   assert.ok(result.ok, JSON.stringify(result));
   assert.match(readFileSync(file, 'utf8'), /worker/);
   assert.doesNotMatch(readFileSync(file, 'utf8'), /personal/);
-  const cleaned = automatic ? result : await f.request({ action: 'cleanup', members: [member], batchId: result.batchId, commit: result.commit });
+  const cleaned = await f.request({ action: 'cleanup', members: [member], batchId: result.batchId, commit: result.commit });
   assert.equal(cleaned.items[0].reason, 'unpublished_baseline');
   assert.match(readFileSync(join(wt.path, 'lines'), 'utf8'), /personal/);
   assert.deepEqual((await f.tools.cleanupWorktreesAction({ mode: 'safe' })).cleaned, []);
   assert.ok(existsSync(wt.path));
+});
+
+test('stored manual cleanup guards live readers, ignored files and stale selections, and keeps the branch by default', async t => {
+  const f = await task(t);
+  const result = await f.publish(f.members);
+  assert.ok(result.ok);
+  const host = f.tools['manualHost'](dirname(f.wt.path));
+  const current = () => host.tracker.get(f.id, false)!;
+  const clean = (run = current()) => host.lock([f.repo], () => cleanupStoredManual(host, run));
+  const reader = host.tracker.start({ category: 'deep', background: true, readOnly: true,
+    description: 'audit', inspectsRunId: f.id, cwd: f.wt.path, sessionId: f.owner.id });
+  await assert.rejects(clean(), /run_busy/);
+  f.finish(reader);
+  const before = current();
+  writeFileSync(join(f.wt.path, 'private'), 'keep');
+  await assert.rejects(clean(), /checkout_has_local_files/);
+  assert.equal(readFileSync(join(f.wt.path, 'private'), 'utf8'), 'keep');
+  unlinkSync(join(f.wt.path, 'private'));
+  await assert.rejects(clean(before), /selection_stale/);
+  await clean();
+  assert.equal(existsSync(f.wt.path), false);
+  assert.equal(f.git(f.repo, 'rev-parse', 'refs/heads/' + f.wt.branch), f.base);
+  assert.equal(current().worktree?.agentMerge?.cleanup, 'removed');
+  assert.equal(current().worktree?.mergeCommit, result.commit);
+});
+
+test('an interrupted cleanup journal blocks another removal even with an intact merge receipt', async t => {
+  const f = await task(t);
+  const result = await f.publish(f.members);
+  const base = dirname(f.wt.path);
+  const dir = join(base, '.manual-cleanup-interrupted');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'cleanup.json'), JSON.stringify({
+    original: f.wt.path, quarantined: join(dir, basename(f.wt.path)), branch: f.wt.branch,
+    identity: f.wt.directoryIdentity, commit: result.commit, batchId: result.batchId,
+  }));
+  const host = f.tools['manualHost'](base);
+  const run = host.tracker.get(f.id, false)!;
+  await assert.rejects(host.lock([f.repo], () => cleanupStoredManual(host, run)), /cleanup_quarantined/);
+  assert.equal((await f.clean(result)).items[0].reason, 'cleanup_quarantined');
+  assert.ok(existsSync(f.wt.path));
+  assert.equal(f.git(f.repo, 'rev-parse', 'refs/heads/' + f.wt.branch), f.base);
 });
 
 test('safe cleanup retains non-setup links and ignored output and persists the receipt for a dirty accepted snapshot', async t => {
@@ -554,9 +596,10 @@ test('shared setup symlink is excluded from publication and removal preserves th
   const { id, member, wt } = await f.start();
   f.finish(id);
   assert.ok(wt.setup?.linked.includes('node_modules'));
-  await f.request({ action: 'settings', autoCleanup: true });
   const result = await f.publish([member]);
-  assert.equal(result.items[0].status, 'removed', JSON.stringify(result));
+  assert.equal(result.items[0].status, 'retained');
+  const cleaned = await f.request({ action: 'cleanup', members: [member], batchId: result.batchId, commit: result.commit });
+  assert.equal(cleaned.items[0].status, 'removed', JSON.stringify(cleaned));
   assert.equal(existsSync(wt.path), false);
   assert.equal(readFileSync(join(shared, 'keep'), 'utf8'), 'shared');
   assert.equal(f.git(f.repo, 'ls-tree', 'HEAD', 'node_modules'), '');

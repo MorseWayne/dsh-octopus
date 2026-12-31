@@ -46,8 +46,8 @@ export interface WorktreeReconcileOutcome {
 }
 
 export interface WorktreeStorageScanOptions {
-  /** Restrict background collection to expired orphan candidates. */
-  orphanCutoff?: number;
+  /** Restrict expensive cleanup proofs and inventories to expired candidates. */
+  cleanupCutoff?: number;
   summaryOnly?: boolean;
   cold?: ReadonlySet<string>;
   retained?: ReadonlyMap<string, unknown>;

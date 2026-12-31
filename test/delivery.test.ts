@@ -126,7 +126,7 @@ test('a grouped publication cannot silently omit a failed task or a newly dispat
   assert.equal(f.tools.tracker.list().filter(deliveryOpen).length, 0);
 });
 
-for (const mode of ['clean','retain','ignored','edited','committed','incomplete','stale','disabled'] as const) {
+for (const mode of ['clean','retain','ignored','edited','committed','incomplete','stale','recovery'] as const) {
   test('published delivery verifies isolated checkout cleanup: ' + mode, async t => {
     const f = fixture(t);
     const a = await f.start('a','a.txt'), b = await f.start('b','b.txt');
@@ -137,7 +137,7 @@ for (const mode of ['clean','retain','ignored','edited','committed','incomplete'
     }
     const members = [a,b].map(r => r.member);
     const targetRef = 'refs/heads/main';
-    await f.request({action:'settings',autoCleanup:mode !== 'disabled'});
+    writeFileSync(join(f.stateDir, 'manual-merge.json'), '{"autoCleanup":true}', { mode: 0o600 });
     const ready = await f.request({action:'preflight', members, targetRef, strategy:'squash', deliveryGroup:title, commitMessage:'Publish tested candidate'});
     const worktreeBaseDir = join(f.stateDir,'worktrees');
     const base = await verificationBase(f.tools.manualHost(worktreeBaseDir),members,targetRef,ready.candidateTree,f.base);
@@ -153,12 +153,43 @@ for (const mode of ['clean','retain','ignored','edited','committed','incomplete'
     if (mode === 'edited') writeFileSync(join(w.path,'a.txt'),'changed');
     if (mode === 'retain') writeFileSync(join(w.path,'late.txt'),'important');
     if (mode === 'committed') f.git(w.path,'commit','--allow-empty','-qm','extra');
+    if (mode === 'recovery') {
+      // Simulate a legacy journal whose final receipt was interrupted after publication.
+      const update = tracker.updateWorktrees.bind(tracker);
+      t.mock.method(tracker, 'updateWorktrees', (changes: Parameters<typeof update>[0]) => {
+        if (changes[0]?.worktree.status === 'merged') throw new Error('receipt_persistence_failed');
+        update(changes);
+      });
+      const pending = await f.request({...ready.plan, action:'commit'});
+      assert.equal(pending.error, 'publication_unconfirmed');
+      update(members.map(({runId}) => {
+        const worktree = tracker.get(runId)!.worktree!;
+        const receipt = worktree.agentMerge!, manual = receipt.manual!;
+        return { runId, worktree: { ...worktree, agentMerge: { ...receipt, manual: { ...manual,
+          delivery: { ...manual.delivery!, autoCleanup: true } } } } };
+      }));
+      const restarted = f.build();
+      await restarted['recoverCheckouts']();
+      const batches = deliveryBatches(restarted.tracker.list(f.owner.id));
+      assert.equal(batches[0]?.commit, pending.plannedCommit);
+      assert.equal(batches[0]?.removed, 0);
+      assert.equal(batches[0]?.delivery.checks[0]?.status, 'retained');
+      assert.ok([a.wt, b.wt, w].every(tree => existsSync(tree.path)));
+      return;
+    }
     const result = await f.request({...ready.plan, action:'commit'});
     assert.ok(result.ok, JSON.stringify(result));
     assert.equal(f.git(f.repo,'rev-parse','HEAD^{tree}'),ready.candidateTree);
     assert.notEqual(f.git(f.repo,'rev-parse','HEAD'),base.commit);
-    assert.equal(existsSync(w.path),mode !== 'clean',JSON.stringify(result));
-    assert.equal(result.checks?.[0]?.status, mode === 'stale' ? undefined : mode === 'clean' ? 'removed' : 'retained');
+    assert.ok([a.wt, b.wt, w].every(tree => existsSync(tree.path)));
+    assert.deepEqual(result.items, members.map(member => ({ ...member, status: 'retained' })));
+    assert.equal(result.checks?.[0]?.status, mode === 'stale' ? undefined : 'retained');
+    const batch = deliveryBatches(tracker.list(f.owner.id))[0]!;
+    assert.equal(batch.removed, 0);
+    assert.equal('autoCleanup' in batch.delivery, false);
+    const cleanup = await f.request({action:'cleanup',batchId:result.batchId,commit:result.commit,members});
+    assert.equal(existsSync(w.path),mode !== 'clean',JSON.stringify(cleanup));
+    assert.equal(cleanup.checks?.[0]?.status, mode === 'stale' ? undefined : mode === 'clean' ? 'removed' : 'retained');
     assert.equal(tracker.turnResult(id,1)?.status,'completed');
     const restored = new LocalAgentRunTracker({storagePath:join(f.stateDir,'local-agent-runs.json')});
     assert.equal(restored.get(a.id)?.worktree?.agentMerge?.manual?.delivery?.fileCount,2);
@@ -181,11 +212,6 @@ for (const mode of ['clean','retain','ignored','edited','committed','incomplete'
         members:members.map(({runId,turn})=>({runId,turn})) },new AbortController().signal);
       assert.ok(diff.ok,JSON.stringify(diff));
       assert.match(diff.diff!,/a.txt/);
-    }
-    if (mode === 'disabled') {
-      const cleanup = await f.request({action:'cleanup',batchId:result.batchId,commit:result.commit,members});
-      assert.equal(cleanup.checks?.[0]?.status,'removed', JSON.stringify(cleanup));
-      assert.equal(existsSync(w.path),false);
     }
   });
 }

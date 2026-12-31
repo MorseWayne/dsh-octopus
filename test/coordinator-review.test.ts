@@ -44,9 +44,12 @@ test('inspection is independent of publication, session scoped and snapshot boun
   // Verify direct coordinator merge and discard actions on settled session worktrees
   const toMerge = await f.start('merge-run', 'merged-by-coord.txt');
   f.finish(toMerge.id);
+  writeFileSync(join(f.stateDir, 'manual-merge.json'), '{"autoCleanup":true}', { mode: 0o600 });
   const mergeRes = await f.review('merge', { runId: toMerge.id, turn: 1 }, { commitMessage: 'coord squash merge' });
   assert.equal(mergeRes.merged, true);
   assert.equal(typeof mergeRes.commit, 'string');
+  assert.deepEqual(mergeRes.items, [{ ...toMerge.member, status: 'retained' }]);
+  assert.equal(readFileSync(join(toMerge.wt.path, 'merged-by-coord.txt'), 'utf8'), 'fixture text\n');
   assert.equal(readFileSync(join(f.repo, 'merged-by-coord.txt'), 'utf8'), 'fixture text\n');
 
   const toDiscard = await f.start('discard-run', 'discarded-by-coord.txt');

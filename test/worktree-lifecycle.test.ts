@@ -91,6 +91,8 @@ function makeTools(stateDir: string, options?: { tracker?: LocalAgentRunTracker;
   );
 }
 
+const DAY = 86_400_000;
+
 const baseRunInput = {
   background: true,
   category: 'deep',
@@ -390,7 +392,7 @@ test('reconcile handles missing worktree directories cleanly across branch state
   assert.match(tracker.get(noRepoId)?.worktree?.reconcileDetail ?? '', /unavailable/);
 });
 
-test('zero-change runs auto-clean and cache pressure preserves owned worktrees until reconciliation', async t => {
+test('empty runs survive settlement, cache pressure and refresh until their retention expires', async t => {
   const { repo, stateDir, baseDir } = makeFixture(t);
   const tools = makeTools(stateDir);
   const { tracker } = tools;
@@ -404,10 +406,16 @@ test('zero-change runs auto-clean and cache pressure preserves owned worktrees u
   tracker.finish(failId, { phase: 'failed', error: 'boom' });
 
   await waitFor(() =>
-    tracker.get(okId)?.worktree?.status === 'discarded'
-    && tracker.get(failId)?.worktree?.status === 'discarded',
+    tracker.get(okId)?.worktree?.reconcileState === 'empty'
+    && tracker.get(failId)?.worktree?.reconcileState === 'empty',
   );
-  assert.equal(tracker.get(okId)?.worktree?.reconcileState, 'empty');
+  assert.ok(existsSync(emptyCompleted.path) && existsSync(emptyFailed.path));
+  const now = tracker.get(failId)!.finishedAt!;
+  assert.deepEqual((await tools.runScheduledWorktreeMaintenance(now + 6 * DAY)).cleaned, []);
+  assert.ok(existsSync(emptyCompleted.path) && existsSync(emptyFailed.path));
+  assert.deepEqual((await tools.runScheduledWorktreeMaintenance(now + 7 * DAY)).cleaned.sort(), ['empty-fail', 'empty-ok']);
+  assert.equal(tracker.get(okId)?.worktree?.status, 'discarded');
+  assert.equal(tracker.get(failId)?.worktree?.status, 'discarded');
   assert.equal(existsSync(emptyCompleted.path), false);
   assert.equal(branchExists(repo, emptyCompleted.branch), false);
   assert.equal(existsSync(emptyFailed.path), false);
@@ -435,9 +443,11 @@ test('zero-change runs auto-clean and cache pressure preserves owned worktrees u
     const id = tracker.start({ ...baseRunInput, description: `filler-${i}` });
     tracker.finish(id, { phase: 'completed' });
   }
-  const pending = () => tracker.listWorkingSet(baseRunInput.sessionId).map(run => run.runId).sort();
+  const pending = () => tracker.listWorkingSet(baseRunInput.sessionId).filter(r => r.worktree?.status === 'active').map(run => run.runId).sort();
   assert.deepEqual(pending(), [evictedEmptyId, evictedDirtyId].sort());
   await tools.reconcileSingleRun(evictedEmptyId, { autoClean: true });
+  assert.ok(existsSync(evictedEmpty.path));
+  assert.deepEqual((await tools.runScheduledWorktreeMaintenance(now + 8 * DAY)).cleaned, ['evict-empty']);
   assert.deepEqual(pending(), [evictedDirtyId]);
 
   await waitFor(() => !existsSync(evictedEmpty.path) && !branchExists(repo, evictedEmpty.branch));
@@ -455,6 +465,7 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
     try { await router?.stop(); } finally { await h.close(); }
   });
   const { repo, stateDir, baseDir } = makeFixture(t);
+  h.ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'workspace-write', workspaceRoot: repo }) });
   writeFileSync(join(repo, '.gitignore'), '.setup-ready\nshared/\n');
   git(repo, 'add', '.gitignore');
   git(repo, 'commit', '-qm', 'ignore setup outputs');
@@ -502,8 +513,7 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
     const turn = offset + 3;
     const before = tracker.get(id)!.worktree!;
     for (const file of ['shared', '.setup-ready']) rmSync(join(before.path, file), { force: true });
-    if (entry === 'ui') await tools.runScheduledWorktreeMaintenance();
-    else await tools.reconcileSingleRun(id, { autoClean: true });
+    await tools.runScheduledWorktreeMaintenance(Date.now() + (8 + offset) * DAY);
     const cleaned = tracker.get(id)!;
     assert.equal(cleaned.worktree?.status, 'discarded');
     assert.equal(cleaned.worktree.reconcileState, 'empty');
@@ -598,7 +608,7 @@ test('failed empty-worktree recreation preserves the settled record, queued prom
   const worktree = await createLocalAgentWorktree(repo, id, baseDir);
   tracker.updateMeta(id, { cwd: worktree.path, worktree });
   tracker.finish(id, { phase: 'completed', response: 'Which file?', threadId: 'thread' });
-  await tools.reconcileSingleRun(id, { autoClean: true });
+  await tools.runScheduledWorktreeMaintenance(Date.now() + 8 * DAY);
   mkdirSync(worktree.path);
   writeFileSync(join(worktree.path, 'keep'), 'unrelated content');
   tracker.enqueuePrompt(id, { prompt: 'first' });
@@ -889,7 +899,7 @@ test('local_agent_worktree allows only session-local read-only review', async t 
   assert.equal(existsSync(pending.path), true);
 });
 
-test('maintenance retains the checkout for an incomplete writable turn until explicit cleanup', async t => {
+test('empty report-required turns use the same TTL and legacy autoClean cannot bypass it', async t => {
   const { repo, stateDir, baseDir } = makeFixture(t);
   const wt = await createLocalAgentWorktree(repo, 'missing-report', baseDir);
   const tools = makeTools(stateDir);
@@ -900,6 +910,8 @@ test('maintenance retains the checkout for an incomplete writable turn until exp
   assert.equal(tools.tracker.get(id)?.worktree?.status, 'active');
   assert.ok(existsSync(wt.path));
   assert.ok((await tools.reconcileSingleRun(id, { autoClean: true })).ok);
+  assert.ok(existsSync(wt.path));
+  assert.deepEqual((await tools.runScheduledWorktreeMaintenance(Date.now() + 8 * DAY)).cleaned, ['missing-report']);
   assert.equal(existsSync(wt.path), false);
 });
 

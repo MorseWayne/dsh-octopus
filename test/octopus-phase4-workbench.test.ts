@@ -444,7 +444,7 @@ test(
             installLocalAgentRunRoutes(scope, tracker, {
               start: async () => ({ ok: false, status: 409, error: 'fixture' }),
               preview: async () => ({ ok: false, refused: true, error: 'fixture' }),
-              manualMerge: async () => { manualCalls++; return { ok: true, action: 'settings', autoCleanup: false }; },
+              manualMerge: async () => { manualCalls++; return { ok: true, action: 'targets', targets: [] }; },
               handoff: async () => ({ ok: false, status: 409, error: 'fixture' }),
               worktrees: async () => ({ ok: true, snapshot: {
                 baseDir: dir, totalCount: 0, totalBytes: 0, safeCleanCount: 0, safeCleanBytes: 0,
@@ -467,7 +467,7 @@ test(
           ['/api/octopus/runs', 200],
           ['/api/octopus/worktrees', 200],
           ['/api/octopus/runs/start', 409, '{"prompt":"fixture"}'],
-          ['/api/octopus/worktrees/manual-merge', 200, '{"action":"settings"}'],
+          ['/api/octopus/worktrees/manual-merge', 200, '{"action":"targets","members":[{"runId":"r","sessionId":"s","turn":1}]}'],
           ['/api/octopus/runs/handoff', 409, '{"runId":"x","targetAgent":"agy"}'],
           ['/api/octopus/routing/preview', 200, '{}'],
         ];

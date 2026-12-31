@@ -119,6 +119,10 @@ test('workbench reuses an in-flight scan and the latest display, but refreshes a
   const requests: string[] = [];
   const fetch = t.mock.method(root, 'fetch', async (url: string, init: RequestInit) => {
     requests.push(init.method ?? '');
+    if (init.method === 'POST') {
+      assert.ok(url.endsWith('/worktrees/reconcile'));
+      assert.deepEqual(JSON.parse(String(init.body)), { autoClean: false });
+    }
     return Response.json(init.method === 'POST'
       ? { ok: true, reconciled: 1, cleaned: [], snapshot: { ...snapshot, scannedAt: 2 } } : snapshot);
   });

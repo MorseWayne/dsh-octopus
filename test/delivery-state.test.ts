@@ -15,7 +15,7 @@ test('shared conflict evidence survives failed refresh, ignores late replies and
   const conflict: Preview = { refs:[targetRef], ref:targetRef,
     plan:{ok:false,error:'conflict',paths:['config.js'],affectedRuns:['a','b']} };
   const pass: Preview = { refs:[targetRef], ref:targetRef, plan:{ok:true,action:'preflight',paths:['config.js'],
-    autoCleanup:false, plan:{ members:[],targetRef,targetCommit:'b'.repeat(40),strategy:'squash' }} };
+    plan:{ members:[],targetRef,targetCommit:'b'.repeat(40),strategy:'squash' }} };
   let calls = 0;
   for (const s of [store,other]) s.read('first',versions,async () => { calls++; return conflict; },0);
   await t.waitFor(()=>assert.equal(store.get().key, 'first'));

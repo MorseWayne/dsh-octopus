@@ -313,17 +313,38 @@ async function verifyLegacyDelta(repo: string, plan: CheckoutSync, expected: Che
   } catch { return reject(); }
 }
 
-// Recovery must never trust journal paths or blob IDs in isolation.
-export async function verifyPublishedPlan(repo: string, plan: CheckoutSync, legacy = false) {
+// A later tip must retain both the publication and every tree entry it changed.
+// Compare literal NUL-separated bytes, including deletions, renames and mode changes.
+export async function assertPublishedTarget(repo: string, commit: string, tip: string) {
+  if (!isMergeOid(commit) || !isMergeOid(tip)) throw new Error('target_changed');
+  if (tip === commit) return;
+  try {
+    await git(repo, ['merge-base', '--is-ancestor', commit, tip]);
+    const paths = async (from: string, to: string) =>
+      (await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none',
+        '--name-only', '-z', from, to])).toString('latin1').split('\0');
+    const touched = await paths(commit + '^', commit);
+    const changed = new Set(await paths(commit, tip));
+    if (touched.some(path => path && changed.has(path))) throw new Error();
+  } catch { throw new Error('target_changed'); }
+}
+
+// Recovery must never trust journal paths or blob IDs in isolation. Only
+// retention cleanup can opt into a descendant of the original publication.
+export async function verifyPublishedPlan(repo: string, plan: CheckoutSync, legacy = false, allowDescendant = false) {
   const { head, commit, checkout, files, targetBranch = 'main' } = plan;
-  if (!isMergeOid(head) || !isMergeOid(commit) || await targetHead(repo, targetBranch) !== commit ||
+  const tip = await targetHead(repo, targetBranch);
+  if (!isMergeOid(head) || !isMergeOid(commit) || (!allowDescendant && tip !== commit) ||
       (await git(repo, ['rev-parse', commit + '^'])).toString().trim() !== head)
     throw new Error('target_changed');
+  if (allowDescendant) await assertPublishedTarget(repo, commit, tip);
   const expected = await expectedFiles(repo, head, commit);
   if (!expected.length || !Array.isArray(files)) throw new Error('invalid_journal');
-  if (isDeepStrictEqual(files, checkout ? expected : [])) return;
-  if (!legacy || !files.some(f => f?.result === 'merged' || f?.result === 'contained')) throw new Error('invalid_journal');
-  await verifyLegacyDelta(repo, plan, expected);
+  if (!isDeepStrictEqual(files, checkout ? expected : [])) {
+    if (!legacy || !files.some(f => f?.result === 'merged' || f?.result === 'contained')) throw new Error('invalid_journal');
+    await verifyLegacyDelta(repo, plan, expected);
+  }
+  return tip;
 }
 
 async function checkCheckout(repo: string, checkout: string, ref: string, head: string) {

@@ -409,6 +409,9 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   check(get('.oct-sim-notice', main).textContent?.includes(t('simulatorSavedOnlyNotice')), 'Simulator scope missing');
   button(t('octopusBasics'), main).click();
   await defaultPresetFlow(fixture, inline, main);
+  const worktrees = get('section[aria-labelledby$="-wt-automation"]', main);
+  equal(worktrees.querySelectorAll('[role=switch]').length, 1, 'Only the new-worktree copy preference remains');
+  check(worktrees.textContent?.includes(t('worktreeSyncUncommitted')), 'Copy preference is still available');
   const exposure = (view: HTMLElement, mode: string) => get<HTMLInputElement>(`.dtr-exposure input[value="${mode}"]`, view);
   check(exposure(main, 'adaptive').checked, 'Adaptive tool display is the default');
   get('.dtr-exposure summary', main).click();
@@ -436,6 +439,11 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   await until(() => preview() === initial, 'restore adaptive preview');
   button(t('octopusAgents'), main).click();
   await until(() => main.querySelector('[data-agent-tab=shared]'), 'shared tools tab');
+  const retention = [...main.querySelectorAll('label')].filter(label => label.textContent?.includes(t('wtDays')));
+  equal(retention.length, 1, 'One worktree retention setting');
+  const days = get<HTMLInputElement>('input[type=number]', retention[0]!);
+  equal([days.min, days.max, days.value], ['0', '365', '7'], 'Worktree retention range and default');
+  check(retention[0]!.textContent?.includes(t('wtDaysHint')), 'Worktree retention hint');
   get('[data-agent-tab=shared]', main).click();
   await until(() => main.querySelector('.dtr-host-header [role=switch]'), 'shared tools tab panel');
   get('.dtr-host-header [role=switch]', main).click();
@@ -671,11 +679,6 @@ export async function run(scenario: string) {
   let probes = 0;
   Object.assign(window, {
     fetch: async (url: URL | string, init?: RequestInit) => {
-      if (String(url).endsWith('/api/octopus/worktrees/manual-merge')) {
-        const body = JSON.parse(String(init?.body));
-        equal(body.action, 'settings', 'Only cleanup preferences may be requested in settings');
-        return Response.json({ ok: true, action: 'settings', autoCleanup: body.autoCleanup ?? false });
-      }
       const accountResponse = accounts?.handle(String(url), init);
       if (accountResponse) return accountResponse;
       if (String(url).endsWith('/plugins/agy-acp/status') && !init?.method) {

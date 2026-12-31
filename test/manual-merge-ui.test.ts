@@ -16,7 +16,7 @@ const a = run('one'), b = run('two', 'other');
 const selection = [a, b].map(r => manualMember(r)!);
 const asPlain = (value: unknown) => JSON.parse(JSON.stringify(value));
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
-const plan = (request: any) => ({ ok: true, action: 'preflight', autoCleanup: false, paths: ['src/a.ts', 'a, b'],
+const plan = (request: any) => ({ ok: true, action: 'preflight', paths: ['src/a.ts', 'a, b'],
   plan: { targetRef: request.targetRef, targetCommit: 'a'.repeat(40), strategy: 'squash', commitMessage: request.commitMessage,
     members: request.members.map((m: ManualMember) => ({ ...m, snapshot: 'b'.repeat(64) })) } });
 const success = (action: string, members: ManualMember[], removed: string[] = []) => ({
@@ -29,25 +29,20 @@ async function harness(ctx: TestContext, runs = [a, b], store = new Map<string,s
   let mounted: any;
   const root = { render(element: any) { mounted = element; }, unmount() { mounted = undefined; } };
   const api = {
-    pref: false,
     current: runs,
     respond(body: any): any {
       const { action, members } = body;
-      if (action === 'settings') {
-        if (body.autoCleanup !== undefined) api.pref = body.autoCleanup;
-        return { ok: true, action, autoCleanup: api.pref };
-      }
       if (action === 'targets') return { ok: true, action, targets: members.map((m: ManualMember) => ({
         ...m, repoId: m.runId === 'third' ? 'other' : 'repo', refs: [main, next], preferred: main })) };
-      if (action === 'preflight') return { ...plan(body), autoCleanup: api.pref };
-      if (action === 'commit') return success(action, members, api.pref ? ['one'] : []);
+      if (action === 'preflight') return plan(body);
+      if (action === 'commit') return success(action, members);
       return success(action, members, ['one', 'two']);
     },
   };
   const h = await loadStatefulUiBundle(`
     export { WorktreeStoragePanel } from './src/ui/WorktreeStoragePanel.tsx';
-    export { ManualMergeButton, ManualCleanupSetting, MergeDialog, openManualMerge, closeManualMerge } from './src/ui/ManualMerge.tsx';
-    export { ManualFlow, cleanupPreference, sendManual } from './src/ui/manual-merge-client.ts';
+    export { ManualMergeButton, MergeDialog, openManualMerge, closeManualMerge } from './src/ui/ManualMerge.tsx';
+    export { ManualFlow, sendManual } from './src/ui/manual-merge-client.ts';
     export { WorktreeHistory } from './src/ui/WorktreeMergeNotice.tsx';
   `, {
     window: { sessionStorage: { getItem: (k: string) => store.get(k), setItem: (k: string, v: string) => store.set(k, v),
@@ -79,7 +74,7 @@ async function harness(ctx: TestContext, runs = [a, b], store = new Map<string,s
     count: (action: string) => posts.filter(p => p.action === action).length };
 }
 
-test('only the clicked task is preflighted, submitted once and offered one cleanup prompt across all surfaces', async ctx => {
+test('only the clicked task is preflighted, submitted once and kept by default across all surfaces', async ctx => {
   const h = await harness(ctx);
   const open = () => h.render(h.exports.ManualMergeButton, { run: b, t, className: 'test' }).controls[0]!.props.onClick();
   open(); open();
@@ -102,8 +97,10 @@ test('only the clicked task is preflighted, submitted once and offered one clean
   assert.equal(h.count('commit'), 1);
   assert.equal(body.commitMessage, 'my commit');
   assert.deepEqual(body.members, [{ ...selection[1], snapshot: 'b'.repeat(64) }]);
-  assert.equal((h.renderDialog().html.match(/是否清理本次已合入的工作树？/g) ?? []).length, 1);
-  h.button('保留').props.onClick();
+  assert.match(h.renderDialog().html, /工作树已保留.*保留期.*忽略文件.*本地分支/);
+  assert.equal(h.button('暂不清理').props.className, 'primary');
+  assert.equal(h.count('settings'), 0);
+  h.button('暂不清理').props.onClick();
   assert.equal(h.current(), undefined);
   assert.equal(h.count('cleanup'), 0);
 });
@@ -118,7 +115,7 @@ test('rejected preflight lists literal conflicts and cannot submit or show succe
   assert.match(h.renderDialog().html, /本地修改.*a, b.*src\/冲突.ts/s);
   await h.current().commit();
   assert.equal(h.count('commit'), 0);
-  assert.doesNotMatch(h.renderDialog().html, /已合入到|是否清理/);
+  assert.doesNotMatch(h.renderDialog().html, /已合入到|立即清理/);
   h.api.respond = respond;
   h.button('重新预检').props.onClick();
   await h.untilReady();
@@ -150,15 +147,18 @@ test('changing branch or turn invalidates the plan and an older response cannot 
   assert.equal(h.count('commit'), 0);
 });
 
-test('automatic cleanup keeps failed tasks and retries only those receipts, never the merge', async ctx => {
+test('explicit cleanup retries only retained receipts, never the merge', async ctx => {
   const h = await harness(ctx);
-  h.api.pref = true;
   const flow = new h.exports.ManualFlow([a, b]);
   await flow.load();
   await flow.commit();
+  assert.equal(flow.get().phase, 'ask');
+  assert.equal(h.count('cleanup'), 0);
+  const respond = h.api.respond;
+  h.api.respond = body => success(body.action, body.members, ['one']);
+  await flow.clean();
   assert.equal(flow.get().phase, 'retained');
   assert.deepEqual(asPlain(flow.get().remaining.map((m: ManualMember) => m.runId)), ['two']);
-  const respond = h.api.respond;
   h.api.respond = () => { throw new Error('offline'); };
   await flow.clean();
   assert.equal(flow.get().phase, 'retained');
@@ -166,8 +166,8 @@ test('automatic cleanup keeps failed tasks and retries only those receipts, neve
   await Promise.all([flow.clean(), flow.clean()]);
   assert.equal(flow.get().phase, 'cleaned');
   assert.equal(h.count('commit'), 1);
-  assert.equal(h.count('cleanup'), 2);
-  for (const body of h.posts.filter(p => p.action === 'cleanup'))
+  assert.equal(h.count('cleanup'), 3);
+  for (const body of h.posts.filter(p => p.action === 'cleanup').slice(1))
     assert.deepEqual(body, { action: 'cleanup', batchId, commit, members: [selection[1]] });
 });
 
@@ -190,26 +190,6 @@ test('lost response requires a matching published receipt on refresh', async ctx
   assert.equal(flow.get().phase, 'ask');
   await flow.refresh();
   assert.equal(h.count('commit'), 1);
-});
-
-test('settings and the prompt share a single opt-in write, independent of routing drafts', async ctx => {
-  const h = await harness(ctx);
-  const setting = (compact: boolean) => h.render(h.exports.ManualCleanupSetting, { compact, t });
-  setting(false);
-  await ctx.waitFor(() => assert.equal(h.exports.cleanupPreference.get().value, false));
-  const gate = Promise.withResolvers<void>();
-  const respond = h.api.respond;
-  h.api.respond = async body => { await gate.promise; return respond(body); };
-  const change = setting(true).controls.find(c => c.props.type === 'checkbox')!.props.onChange;
-  change(); change();
-  assert.equal(setting(false).controls.find(c => c.props.role === 'switch')!.props.disabled, true);
-  gate.resolve();
-  await ctx.waitFor(() => assert.equal(h.exports.cleanupPreference.get().value, true));
-  assert.equal(setting(false).controls.find(c => c.props.role === 'switch')!.props['aria-checked'], true);
-  assert.deepEqual(h.posts, [{ action: 'settings' }, { action: 'settings', autoCleanup: true }]);
-  h.api.respond = () => ({ ok: false, error: 'forbidden' });
-  await h.exports.cleanupPreference.update(false);
-  assert.match(setting(false).html, /无法确认清理设置/);
 });
 
 test('storage modes never share deletion selection or mix repositories and stale turns', async ctx => {
@@ -299,36 +279,34 @@ test('an offline event or inconsistent success body can never be used as merge p
   assert.equal(h.count('cleanup'), 0);
 });
 
-test('a user can enable automatic cleanup and clean this merge without resubmitting', async ctx => {
+test('cleanup requires an explicit click and applies only to this merge', async ctx => {
   const h = await harness(ctx);
   h.exports.openManualMerge([a], t);
   h.renderDialog();
   await h.untilReady();
   h.button('合入到 main').props.onClick();
   await ctx.waitFor(() => assert.equal(h.current().get().phase, 'ask'));
-  h.renderDialog();
-  await ctx.waitFor(() => assert.equal(h.exports.cleanupPreference.get().value, false));
-  h.renderDialog().controls.find(c => c.props.type === 'checkbox')!.props.onChange();
-  await ctx.waitFor(() => assert.equal(h.api.pref, true));
-  h.button('清理工作树').props.onClick();
+  assert.equal(h.renderDialog().controls.some(c => c.props.type === 'checkbox'), false);
+  assert.deepEqual(h.posts.map(p => p.action), ['targets', 'preflight', 'commit']);
+  h.button('立即清理').props.onClick();
   await ctx.waitFor(() => assert.equal(h.current().get().phase, 'cleaned'));
-  assert.doesNotMatch(h.renderDialog().html, /是否清理/);
+  assert.doesNotMatch(h.renderDialog().html, /立即清理/);
   assert.deepEqual(h.posts.at(-1), { action: 'cleanup', batchId, commit, members: [selection[0]] });
   assert.equal(h.count('commit'), 1);
   h.button('完成').props.onClick();
   const future = new h.exports.ManualFlow([a]);
   await future.load();
   await future.commit();
-  assert.equal(future.get().phase, 'cleaned');
-  assert.equal(h.count('cleanup'), 1, 'the server already cleaned the second batch');
+  assert.equal(future.get().phase, 'ask');
+  assert.equal(h.count('cleanup'), 1);
+  assert.equal(h.count('settings'), 0);
 });
 
 test('partial deletion keeps the merge result visible and retries only intact failures', async ctx => {
   const h = await harness(ctx);
   const reply = h.api.respond;
-  h.api.pref = true;
   h.api.respond = body => {
-    if (body.action === 'commit') return { ...success('commit', selection), items: [
+    if (body.action === 'cleanup' && body.members.length === 2) return { ...success('cleanup', selection), items: [
       { ...selection[0], status: 'partial', reason: 'cleanup_branch_pending' },
       { ...selection[1], status: 'retained', reason: 'branch_checked_out_elsewhere' },
     ] };
@@ -338,6 +316,7 @@ test('partial deletion keeps the merge result visible and retries only intact fa
   h.renderDialog();
   await h.untilReady();
   await h.current().commit();
+  await h.current().clean();
   assert.match(h.renderDialog().html, /工作树目录已移除/);
   assert.match(h.renderDialog().html, /其他工作区正在使用/);
   h.button('重试清理（1）').props.onClick();
@@ -377,7 +356,7 @@ test('an uncertain submission survives close, another task entry and reload, wit
   await flow.commit();
   assert.equal(flow.get().phase, 'unknown');
   assert.equal(store.size, 1);
-  assert.doesNotMatch([...store.values()][0]!, /private message|managed/);
+  assert.doesNotMatch([...store.values()][0]!, /private message|managed|autoCleanup/);
   h.exports.closeManualMerge();
   const again = h.render(h.exports.ManualMergeButton, { run: b, t }).controls[0]!;
   assert.equal(again.text, t('mmVerify'));
@@ -387,6 +366,9 @@ test('an uncertain submission survives close, another task entry and reload, wit
   await h.current().commit();
   assert.equal(h.count('commit'), 1);
   h.exports.closeManualMerge();
+  // A previous UI version saved this preference alongside the publication pins.
+  const [key, value] = [...store.entries()][0]!;
+  store.set(key, JSON.stringify([{ ...JSON.parse(value)[0], autoCleanup: true }]));
   const reloaded = await harness(ctx, [a, b], store);
   const check = new reloaded.exports.ManualFlow([a]);
   assert.equal(check.get().phase, 'unknown');
@@ -421,6 +403,7 @@ test('an uncertain submission survives close, another task entry and reload, wit
   reloaded.api.current = asPlain(merged);
   await check.refresh();
   assert.equal(check.get().phase, 'ask');
+  assert.deepEqual(reloaded.posts, []);
   await check.clean();
   assert.deepEqual(reloaded.posts, [{ action: 'cleanup', members: selection, batchId, commit }]);
   assert.equal(store.size, 0);

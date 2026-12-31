@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client';
 import type { LocalAgentRunSnapshot as Run } from '../core/local-agent-runs.ts';
 import { observeLocalAgentRunsList } from './local-agent-runs-client.ts';
 import { pendingFor, pendingMerges, subscribePending } from './pending-merge.ts';
-import { cleanupPreference, ManualFlow, mergeError, type DeliveryReview } from './manual-merge-client.ts';
+import { ManualFlow, mergeError, type DeliveryReview } from './manual-merge-client.ts';
 import { getActiveWorktreeAction, manualMember, releaseWorktreeAction, revision, subscribeWorktreeAction, tryAcquireWorktreeAction } from './worktree-state.ts';
 import type { Translate } from './settings-copy.ts';
 
@@ -397,35 +397,6 @@ const manualStyles = `
   font-size: 11.5px;
   color: var(--mm-ink);
 }
-.oct-merge-auto-note {
-  display: block;
-  font-size: 12px;
-  color: var(--mm-muted);
-}
-.oct-merge-opt-wrap {
-  padding: 2px 12px;
-  border-radius: 10px;
-  background: var(--mm-surface);
-  border: 1px solid var(--mm-border);
-}
-.oct-merge .oct-merge-opt {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 40px;
-  font-size: 12.5px;
-  font-weight: 450;
-  color: var(--mm-ink);
-  cursor: pointer;
-}
-.oct-merge input[type=checkbox] {
-  accent-color: var(--mm-accent);
-  flex: none;
-  width: 16px;
-  height: 16px;
-  margin: 0;
-  cursor: pointer;
-}
 .oct-merge .oct-merge-alert {
   display: flex;
   flex-direction: column;
@@ -542,7 +513,6 @@ const manualStyles = `
   .oct-merge .oct-merge-close,
   .oct-merge button.oct-sel-trigger,
   .oct-merge .oct-merge-input,
-  .oct-merge .oct-merge-opt,
   .oct-merge summary {
     min-height: 44px;
   }
@@ -627,48 +597,13 @@ function ChevronRightIcon() {
   );
 }
 
-export function ManualCleanupSetting({ t, disabled, compact }: { t: Translate; disabled?: boolean; compact?: boolean }) {
-  const id = React.useId();
-  const state = React.useSyncExternalStore(cleanupPreference.subscribe, cleanupPreference.get, cleanupPreference.get);
-  React.useEffect(() => {
-    const refresh = () => void cleanupPreference.update();
-    refresh();
-    if (typeof window === 'undefined') return;
-    window.addEventListener('focus', refresh);
-    return () => window.removeEventListener('focus', refresh);
-  }, []);
-  const locked = disabled || !!state.pending || state.value === undefined;
-  const change = () => void cleanupPreference.update(!state.value);
-  const retry = useRetryNotice(
-    state.error ? t('mmSettingsError') : undefined,
-    state.pending === 'read',
-    () => void cleanupPreference.update(),
-  );
-  return <>
-    {compact ? <div className="oct-merge-opt-wrap">
-      <label className="oct-merge-opt">
-        <input type="checkbox" checked={state.value === true} disabled={locked} onChange={change}/>
-        <span>{t('mmAuto')}</span>
-      </label>
-    </div> : <div className="dtr-toggle-row">
-      <div className="dtr-toggle-copy"><strong id={id}>{t('mmAuto')}</strong><span className="dtr-muted" id={id + '-desc'}>{t('mmSetting')}</span></div>
-      <button type="button" className="dtr-switch dtr-switch-sm" role="switch" aria-checked={state.value === true}
-        aria-labelledby={id} aria-describedby={id + '-desc'} disabled={locked} onClick={change}/>
-    </div>}
-    {state.pending && <small role="status">{t(state.pending === 'write' ? 'mmSaving' : 'localAgentsRefreshing')}</small>}
-    {retry.message && <FailureNotice className="oct-merge-alert" message={retry.message}
-      retryLabel={t('mmReload')} retryBusy={retry.retryBusy} retryFailed={retry.retryFailed} onRetry={retry.onRetry}/>}
-  </>;
-}
-
 export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate; close: () => void }) {
   const dialog = React.useRef<HTMLDialogElement>(null);
   const mainRef = React.useRef<HTMLElement>(null);
   const title = React.useRef<HTMLHeadingElement>(null);
   const s = React.useSyncExternalStore(flow.subscribe, flow.get, flow.get);
   const { phase, failure, result, remaining, ready } = s;
-  const setting = React.useSyncExternalStore(cleanupPreference.subscribe, cleanupPreference.get, cleanupPreference.get);
-  const busy = phase === 'committing' || phase === 'cleaning' || phase === 'refreshing' || (phase === 'ask' && setting.pending === 'write');
+  const busy = phase === 'committing' || phase === 'cleaning' || phase === 'refreshing';
   const unknown = phase === 'unknown' || phase === 'refreshing';
   const stale = failure?.error === 'selection_stale';
   const failureMessage = (phase === 'error' || unknown) && failure ? mergeError(failure.error, t) : undefined;
@@ -781,10 +716,8 @@ export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate
             </pre>
           </details>}
           {ready.diffOmitted && <p role="status">{t('wtDiffOmitted')}</p>}
-          {ready.autoCleanup && <small className="oct-merge-auto-note">{t('mmAuto')}</small>}
         </>}
       </div>
-      {phase === 'ask' && <ManualCleanupSetting t={t} compact/>}
       {phase === 'retained' && <div className="oct-merge-alert" role="alert">
         <div className="oct-merge-alert-head"><span className="oct-merge-alert-icon"><AlertIcon /></span><p>{t(failure ? 'mmCleanUnknown' : 'mmFailedClean')}</p></div>
         <ul>{[...(s.partial ?? []), ...(remaining ?? [])].map(item => <li key={item.runId}>
@@ -803,15 +736,17 @@ export function MergeDialog({ flow, t, close }: { flow: ManualFlow; t: Translate
       </div>}
     </main>
     <footer>
-      <button type="button" disabled={busy} onClick={close}>{t(phase === 'ask' ? 'mmKeep' : result || unknown ? 'mmDone' : 'localAgentsWorktreeCancel')}</button>
+      {phase === 'ask' && <button type="button" onClick={() => void flow.clean()}>{t('mmClean')}</button>}
+      <button type="button" className={phase === 'ask' ? 'primary' : undefined} disabled={busy} onClick={close}>
+        {t(phase === 'ask' ? 'mmKeep' : result || unknown ? 'mmDone' : 'localAgentsWorktreeCancel')}</button>
       {phase === 'unknown' && <button type="button" className="primary" onClick={() => void flow.refresh()}>{t('mmReload')}</button>}
       {phase === 'unknown' && s.canRecheck && <button type="button" onClick={() => void flow.recheck()}>{t('mmRecheck')}</button>}
       {phase === 'error' && !stale && <button type="button" aria-busy={retryFailure.retryBusy} disabled={retryFailure.retryBusy}
         onClick={retryFailure.onRetry}>{t('mmRecheck')}</button>}
       {!unknown && !result && phase !== 'error' && <button className="primary" type="button" disabled={!ready}
         onClick={() => void flow.commit(ready)}>{branch && branch.length <= 36 ? t('mmConfirm', { branch }) : t('wtMerge')}</button>}
-      {(phase === 'ask' || (phase === 'retained' && !!remaining?.length)) && <button className="primary" type="button" disabled={busy} onClick={() => void flow.clean()}>
-        {phase === 'ask' ? t('mmClean') : t('mmRetryClean', { count: remaining?.length ?? 0 })}</button>}
+      {phase === 'retained' && !!remaining?.length && <button className="primary" type="button" onClick={() => void flow.clean()}>
+        {t('mmRetryClean', { count: remaining.length })}</button>}
     </footer>
   </dialog>;
 }

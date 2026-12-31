@@ -12,7 +12,6 @@ export type ManualPlan = {
   commitMessage?: string | undefined;
 };
 export type ManualMergeRequest =
-  | { action: 'settings'; autoCleanup?: boolean | undefined }
   | { action: 'targets'; members: ManualMember[] }
   | { action: 'preflight'; includeDiff?: boolean | undefined; deliveryGroup?: string | undefined; members: ManualMember[]; targetRef: string; strategy: 'squash'; commitMessage?: string | undefined }
   | ({ action: 'commit' } & ManualPlan)
@@ -26,15 +25,14 @@ export type VerificationCleanup = {
 };
 export type PublishedDelivery = {
   group: string; tree: string; fileCount: number; additions?: number; deletions?: number;
-  autoCleanup: boolean; checks: VerificationCleanup[];
+  checks: VerificationCleanup[];
 };
 export type ManualCleanupItem = ManualMember & { status: 'removed' | 'retained' | 'partial'; reason?: string };
 export type ManualMergeResult =
   | { ok: false; error: string; affectedRuns?: string[]; paths?: string[]; batchId?: string; plannedCommit?: string }
   | { ok: true; action: 'restore_backups'; commit: string }
-  | { ok: true; action: 'settings'; autoCleanup: boolean }
   | { ok: true; action: 'targets'; targets: (ManualMember & { repoId: string; refs: string[]; preferred?: string })[] }
-  | { ok: true; action: 'preflight'; plan: ManualPlan; paths: string[]; autoCleanup: boolean; candidateTree?: string; diff?: string; diffOmitted?: boolean }
+  | { ok: true; action: 'preflight'; plan: ManualPlan; paths: string[]; candidateTree?: string; diff?: string; diffOmitted?: boolean }
   | { ok: true; action: 'commit' | 'cleanup'; batchId: string; commit: string; items: ManualCleanupItem[]; checks?: VerificationCleanup[] };
 
 /** Host-only evidence persisted in the turn journal before the single ref update. */

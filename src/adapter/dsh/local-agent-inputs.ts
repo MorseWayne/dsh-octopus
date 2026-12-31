@@ -44,10 +44,6 @@ export const READ_ONLY_BOUNDARY =
 export const WORKTREE_BOUNDARY =
   'Execution policy: ISOLATED GIT WORKTREE. You are working inside a dedicated Git worktree branch; you may safely edit files and run checks here. Do not push to remotes or modify files outside this worktree directory.';
 
-export function retainWorktree(run: LocalAgentRunSnapshot): boolean {
-  return !!run.receipt && (run.requireTaskReport === true || run.phase === 'killed' || run.receipt.source === 'host_policy' || (!!run.agent && run.phase === 'failed'));
-}
-
 export function resumeBlocker(run: LocalAgentRunSnapshot): string | undefined {
   if (run.worktree?.status === 'active' && isWorktreeClosedForResume(run.worktree))
     return 'Worktree checkout sync is incomplete. Recover it before resuming this task.';

@@ -12,6 +12,7 @@ import { checkoutRecoveryCheck } from './worktree/force-remove.ts';
 import { inspectOrDiscardSession } from './worktree/session-delete.ts';
 import { sessionSummary, type ForceDeleteAction, type ForceDeleteItem, type SessionBatchResult, type SessionBatchSkipReason, type SessionSummary } from '../../core/agent-sessions.ts';
 import { assessLocalDelivery, type LocalPendingQuestion, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -19,7 +20,7 @@ import type { DelegatedContextSummary } from '../../core/delegation-context.ts';
 import type { RoleMemoryMode } from '../../core/role-profiles.ts';
 import { extractMemoryCandidates, normalizeMemoryCandidates } from '../../core/memory-candidates.ts';
 import {
-  canClearSettledRun, compareLocalAgentRuns, visibleInSession, finalWorktreeReceipt,
+  canClearSettledRun, compareLocalAgentRuns, visibleInSession, finalWorktreeReceipt, currentStorageOwner, type WorktreeOwnerSelection,
   canResumeLocalAgentRun,
   isWorktreeClosedForResume, pendingPublication, hasPublicationJournal, hasCheckoutBackups,
   isEmptyCleanedWorktree,
@@ -1978,6 +1979,50 @@ export class LocalAgentRunTracker {
     return new Set(Array.from(this.store?.retained.values() ?? [], item => item.repoRoot));
   }
 
+  // Validate the selected shard and current in-memory indexes at the write boundary.
+  // Never reread every cold transcript for each checkout in the daily sweep.
+  assertCleanupOwner(item: WorktreeOwnerSelection, expected?: LocalAgentRunSnapshot) {
+    const id = item.runId;
+    if (this.loadFailed || this.store?.incomplete || this.store?.retained.has(item.path) ||
+        (id && (this.sessionLocks.has(id) || this.deliveryBlocker(id)))) throw new Error('history_unavailable');
+    const runs = Array.from(this.records.values(), r => r.snapshot);
+    const shared = (path?: string, branch?: string, repo?: string) =>
+      path === item.path || (!!item.branch && branch === item.branch && repo === item.repoRoot);
+    for (const row of this.store?.saved.values() ?? []) {
+      if (row.runId !== id && row.worktreeStatus !== 'handed_off' && shared(row.worktreePath, row.branch, row.project))
+        throw new Error('shared');
+    }
+    for (const resource of this.store?.retained.values() ?? []) {
+      if (shared(resource.path, resource.branch, resource.repoRoot)) throw new Error('shared');
+    }
+    for (const run of runs) {
+      if (run.runId === id) continue;
+      const tree = run.worktree;
+      if ((tree && tree.status !== 'handed_off' && (shared(tree.path, tree.branch, tree.repoRoot) ||
+          tree.directoryIdentity === item.directoryIdentity)) ||
+          (isLocalAgentRunLive(run.phase) && run.cwd?.startsWith(item.path + sep))) throw new Error('shared');
+    }
+    const hot = id ? this.records.get(id) : undefined;
+    const record = hot ?? (id ? this.store?.readSession(id) : undefined);
+    if (record && !hot) {
+      const row = this.store?.saved.get(record.snapshot.runId);
+      if (!row || row.owner !== item.sessionId || row.turns !== item.runTurn || row.phase !== item.runPhase ||
+          row.worktreePath !== item.path || row.branch !== item.branch || row.project !== item.repoRoot ||
+          row.worktreeStatus !== item.worktreeStatus || row.archived || row.pending || row.recovery)
+        throw new Error('history_unavailable');
+      runs.push(record.snapshot);
+    }
+    if (!currentStorageOwner(item, runs)) throw new Error('selection_stale');
+    if (!id) {
+      if (this.recoveryCheck(item)) throw new Error('recovery_pending');
+      return;
+    }
+    if (!record || !expected || record.ownerDeleted || expected.finishedAt !== record.snapshot.finishedAt ||
+        !isDeepStrictEqual(expected.worktree, record.snapshot.worktree)) throw new Error('run_changed');
+    this.assertRunPersisted(id);
+    return !!record.binding;
+  }
+
   markColdDirectoryRemoved(id: string, path: string) {
     const stored = this.store?.readSession(id);
     if (!stored || stored.snapshot.worktree?.path !== path || this.sessionLocks.has(id)) throw new Error('selection_stale');
@@ -2349,8 +2394,8 @@ export class LocalAgentRunTracker {
     // outstanding work reachable on restore, even without a native thread.
     const tree = run.worktree;
     if (tree && (pendingPublication(tree) || hasCheckoutBackups(tree))) return true;
-    // Unbound read-only checkouts without review state still use the
-    // existing eviction hook to reconcile their temporary storage.
+    // Unbound temporary records can leave the cache. Persist managed
+    // checkout ownership so eviction never resets the retention clock.
     if (!run.sessionId && run.readOnly && tree?.status === 'active' && !tree.agentMerge &&
         !tree.reconcileState && !this.keepSession(run))
       return isLocalAgentRunLive(run.phase) || !!run.queuedPrompts?.length || !!run.pendingQuestion;
@@ -2369,7 +2414,9 @@ export class LocalAgentRunTracker {
       const oldest = settled.shift()!;
       const id = oldest.snapshot.runId;
       if (oldest.snapshot.worktree && this.hasCheckoutRecovery(oldest.snapshot.worktree)) continue;
-      if (this.store && this.keepSession(oldest.snapshot)) {
+      const tree = oldest.snapshot.worktree;
+      const owned = tree?.directoryIdentity && !tree.directoryRemovedAt && (tree.status === 'active' || tree.status === 'merged');
+      if (this.store && (owned || this.keepSession(oldest.snapshot))) {
         // A failed flush may still have expired turns awaiting publication.
         if (this.loadFailed || (this.indexWarning && this.dirty.has(id)) || oldest.history.hasPendingWrites()) continue;
         keepBatch.set(id, oldest);

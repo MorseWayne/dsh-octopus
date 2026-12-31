@@ -8,7 +8,6 @@ export interface PendingMerge {
   targetRef: string;
   targetCommit: string;
   repoId: string;
-  autoCleanup: boolean;
   batchId?: string;
   plannedCommit?: string;
   invalidReceipt?: boolean;
@@ -23,7 +22,7 @@ export const validPin = (value: unknown) => typeof value === 'string' && /^[a-f0
 
 function valid(p: PendingMerge) {
   return !!p && validRef(p.targetRef) && isMergeOid(p.targetCommit) && typeof p.repoId === 'string' && !!p.repoId &&
-    typeof p.autoCleanup === 'boolean' && (p.invalidReceipt === undefined || p.invalidReceipt === true) &&
+    (p.invalidReceipt === undefined || p.invalidReceipt === true) &&
     (p.superseded === undefined || p.superseded === true) && Array.isArray(p.members) && p.members.length > 0 && p.members.length <= MAX_MANUAL_MEMBERS &&
     p.members.every(m => m && [m.sessionId, m.runId, m.directoryIdentity, m.branch, m.baseCommit].every(s => typeof s === 'string' && s) &&
       m.turn > 0 && Number.isSafeInteger(m.turn) && validPin(m.snapshot)) &&

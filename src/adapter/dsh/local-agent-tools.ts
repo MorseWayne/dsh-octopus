@@ -123,7 +123,6 @@ import {
   resolveWorkingDirectory,
   resumeBlocker,
   resumeBoundary,
-  retainWorktree,
   sameRunBinding,
   turnApproval,
   WORKTREE_BOUNDARY,
@@ -253,11 +252,6 @@ export class LocalAgentTools {
       onRunSettled: snapshot => {
         if (snapshot.worktree?.status !== 'active') return;
         if (!snapshot.worktree.agentMerge) this.scheduleRunWorktreeReconcile(snapshot.runId);
-      },
-      onRunEvicted: snapshot => {
-        if (snapshot.worktree?.status === 'active' && !snapshot.worktree.agentMerge && !retainWorktree(snapshot)) {
-          void this.reconcileEvictedWorktree(snapshot.worktree);
-        }
       },
     });
     this.tracker.bindSessions(this.sessionWork, this.worktreeBaseDir);
@@ -1412,6 +1406,7 @@ export class LocalAgentTools {
         if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
         this.recordTurnContext(runId, prepared.turn, resolvedResumeContext);
         const executionOptions = executionImages ? { ...options, images: executionImages } : options;
+        if (recreated) this.maintenance.scheduleMaintenance();
         recreated = undefined; // The tracker now owns the new checkout.
         const done = this.launchManagedTurn(owner, runId, prepared.turn, notify,
           signal => this.executeResumedTurn(prepared.snapshot, prompts, prepared.turn, signal,
@@ -1976,6 +1971,7 @@ export class LocalAgentTools {
           });
           effectiveCwd = worktreeInfo.path;
           this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo, readOnly: false });
+          this.maintenance.scheduleMaintenance();
           const setupParts: string[] = [];
           const synced = worktreeInfo.syncedDirtyFiles ?? 0;
           if (worktreeInfo.omittedDirtyFiles) setupParts.push(`started from HEAD, omitted ${worktreeInfo.omittedDirtyFiles} uncommitted files`);
@@ -2227,10 +2223,6 @@ export class LocalAgentTools {
     this.maintenance.scheduleRunWorktreeReconcile(runId);
   }
 
-  private reconcileEvictedWorktree(worktree: LocalAgentWorktreeInfo): Promise<void> {
-    return this.maintenance.reconcileEvictedWorktree(worktree);
-  }
-
   reconcileSingleRun(runId: string, options?: { autoClean?: boolean; emptyOnly?: boolean }) {
     return this.maintenance.reconcileSingleRun(runId, options);
   }
@@ -2243,8 +2235,8 @@ export class LocalAgentTools {
     return this.maintenance.reviewStorageForCleanup(signal, language);
   }
 
-  reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }, scheduled = false) {
-    return this.maintenance.reconcileWorktrees(options, scheduled);
+  reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }) {
+    return this.maintenance.reconcileWorktrees(options);
   }
 
   cleanupWorktreesAction(options: WorktreeCleanupRequest): Promise<WorktreeCleanupResult & { status?: number }> {
