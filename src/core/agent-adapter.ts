@@ -1,6 +1,7 @@
 import { shellWorkspaceOperations, unsupportedTurnInputs, type TurnInputCapabilities, type TurnInputRequirements,
   type WorkspaceOperations, type WorkspaceRequirement, type WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalAgentStatus, LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
+import { LocalTurnFailure } from './local-turn-failure.ts';
 
 export const DELEGATED_APPROVAL_POLICIES = ['auto', 'review', 'file-only'] as const;
 export type DelegatedApprovalPolicy = typeof DELEGATED_APPROVAL_POLICIES[number];
@@ -16,7 +17,7 @@ export function isDelegatedApprovalPolicy(value: unknown): value is DelegatedApp
 }
 export type LocalAgentContinuationMode = 'new_thread' | 'forked_thread' | 'resumed_thread' | 'restarted_with_history';
 
-/** Only a certified pre-prompt rejection can permit another account to run the turn. */
+/** Account selection failed before submitting the prompt. */
 export class AccountModelUnsupportedError extends Error {
   readonly accountId: string;
   readonly model: string;
@@ -30,6 +31,22 @@ export class AccountModelUnsupportedError extends Error {
     this.model = model;
     this.beforePrompt = beforePrompt;
     if (code) this.code = code;
+  }
+}
+
+/** A submitted AGY prompt whose native trajectory proves rejection before execution. */
+export class AgyProjectLimitError extends LocalTurnFailure {
+  override readonly code = 'QUOTA_EXHAUSTED';
+  readonly accountId: string;
+  readonly model: string;
+  /** Bound by the embedded adapter. Project identities stay inside the adapter. */
+  retryAccounts?: () => ReadonlySet<string>;
+
+  constructor(accountId: string, model: string, message: string) {
+    super('upstream', message);
+    this.name = 'AgyProjectLimitError';
+    this.accountId = accountId;
+    this.model = model;
   }
 }
 

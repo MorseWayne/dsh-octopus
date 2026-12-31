@@ -58,7 +58,7 @@ export interface DelegatedTurnOptions extends DelegatedPermissions {
   observeToolRequest?: (call: RequestPermissionParams['toolCall']) => void
   onPolicyDenial?: (detail: { sequence: number; tool: string; reason: string }) => void
   timeoutMs?: number
-  validate?(): void
+  validate?(outcome?: 'native_project_limit'): void
   effort?: string
   resumeThreadId?: string
   requireOriginalThread?: boolean

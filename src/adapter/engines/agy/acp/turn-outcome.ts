@@ -15,6 +15,18 @@ import { antigravityAppDataDirs } from './transcript-usage.ts'
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in Antigravity's native trajectory SQLite log.
 const ERROR_STEP_TYPE = 17
+const USER_INPUT_STEP_TYPE = 14
+const PROJECT_LIMIT_MESSAGE = 'Your project has reached its spending limit. Contact your administrator to increase the limit.'
+const PROJECT_LIMIT_STATUS = 'RESOURCE_EXHAUSTED (code 429): ' + PROJECT_LIMIT_MESSAGE
+const EXECUTOR_PREFIX = /^(?:⚠ )?(?:agent executor error: )?(?:generating and executing: )?/
+
+/** Only defer this single diagnostic for native verification. Text never authorizes a retry. */
+export function isProjectLimitNotice(text: string): boolean {
+  if (text.length > 1024) return false
+  const notice = text.trim().replace(EXECUTOR_PREFIX, '')
+  return notice === PROJECT_LIMIT_MESSAGE || notice === PROJECT_LIMIT_STATUS || notice === 'QUOTA_EXHAUSTED: ' + PROJECT_LIMIT_MESSAGE
+}
+
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model replied at least once within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15
 const MAX_ERROR_PAYLOAD_BYTES = 16_384
@@ -43,6 +55,14 @@ const GRPC_STATUS_NAMES = [
   'UNAUTHENTICATED',
 ].join('|')
 const STATUS_ERROR_RE = new RegExp(`(${GRPC_STATUS_NAMES}) \\(code (\\d{3})\\): ([^\\u0000-\\u001f\\u007f]+)`, 'u')
+function nativeProjectLimit(text: string) {
+  const status = STATUS_ERROR_RE.exec(text)
+  if (status?.[0].trim() !== PROJECT_LIMIT_STATUS) return false
+  // Accept a standalone status field (including its protobuf length byte)
+  // or an executor diagnostic. An embedded quotation is ambiguous.
+  const prefix = text.slice(0, status.index).split(/[\u0000-\u001f\u007f]/u).at(-1)!
+  return prefix.length <= 1 || prefix.replace(EXECUTOR_PREFIX, '') === ''
+}
 const FALLBACK_STATUS_ERROR_RE = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): ([^\u0000-\u001f\u007f]+)/u
 // Aligned with Orca's antigravity-executor-error patterns for HTTP/HTML upstream errors that lack gRPC status lines.
 const REQUEST_FAILED_RE =
@@ -98,12 +118,16 @@ export interface TurnOutcomeFailure {
   readonly sessionBroken: boolean
   readonly resetAt?: number | undefined
   readonly transientNotFound?: boolean
+  /** Set only by the native watcher, never by the inline fallback classifier. */
+  readonly nativeProjectLimit?: 'initial' | 'other'
 }
 
 interface ObservedLastStep {
   readonly type: number
   readonly payload: Uint8Array | null
   readonly reachedModel: boolean
+  readonly initialRejection?: boolean
+  readonly completePayload?: boolean
 }
 
 export interface ManagedPathResult {
@@ -243,6 +267,9 @@ export function evaluateTurnOutcome(
 
   const text = errorText ?? ''
   const apiError = API_ERROR_RE.exec(text) ?? matchStatusError(text) ?? matchRequestFailedError(text)
+  // The provider path forwards diagnostic codes to the account pool. A peer
+  // status string must never mint the internal project cooldown signal.
+  const status = apiError?.[3] === 'PROJECT_SPENDING_LIMIT' ? undefined : apiError?.[3]
   const resetAt = extractResetAtMs(text, nowMs)
 
   const verificationKind = classifyAccountVerificationError(text)
@@ -291,7 +318,7 @@ export function evaluateTurnOutcome(
   if (QUOTA_EXHAUSTED_RE.test(text)) {
     return {
       kind: 'quota',
-      code: apiError?.[3] ?? 'QUOTA_EXHAUSTED',
+      code: status ?? 'QUOTA_EXHAUSTED',
       message:
         sanitizeDiagnosticText(apiError?.[2] ?? '', 200) ||
         'Antigravity 配额已耗尽（QUOTA_EXHAUSTED），请稍后重试或切换账号。',
@@ -313,7 +340,7 @@ export function evaluateTurnOutcome(
 
   const httpStatus = apiError[1]!
   const rawMessage = sanitizeDiagnosticText(apiError[2] ?? '', 220) || 'Antigravity upstream API error'
-  const statusName = apiError[3] ?? 'PROVIDER_ERROR'
+  const statusName = status ?? 'PROVIDER_ERROR'
   const rateLimited = httpStatus === '429' || statusName === 'RESOURCE_EXHAUSTED'
   const transientNotFound = httpStatus === '404' && step?.reachedModel === true
 
@@ -371,7 +398,9 @@ function readDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T | undefined {
     db.exec('PRAGMA busy_timeout = 100')
     const hasSteps =
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'").get() !== undefined
-    return hasSteps ? fn(db) : undefined
+    if (!hasSteps) return undefined
+    db.exec('BEGIN')
+    return fn(db)
   } catch {
     return undefined
   } finally {
@@ -385,24 +414,36 @@ function readDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T | undefined {
 
 function readLastStepIndex(db: DatabaseSync): number {
   const row = db.prepare('SELECT max(idx) AS idx FROM steps').get() as { idx?: unknown } | undefined
-  return typeof row?.idx === 'number' ? row.idx : -1
+  if (row?.idx === null && !db.prepare('SELECT 1 FROM steps LIMIT 1').get()) return -1
+  if (typeof row?.idx !== 'number' || !Number.isSafeInteger(row.idx) || row.idx < 0) throw new Error('Invalid trajectory index')
+  return row.idx
 }
 
 function readLastStepAfter(db: DatabaseSync, startIndex: number): ObservedLastStep | undefined {
   const row = db
     .prepare(
-      'SELECT step_type AS type, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1',
+      'SELECT idx, step_type AS type, length(step_payload) AS size, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1',
     )
-    .get(MAX_ERROR_PAYLOAD_BYTES, startIndex) as { type?: unknown; payload?: unknown } | undefined
+    .get(MAX_ERROR_PAYLOAD_BYTES, startIndex)
   if (typeof row?.type !== 'number') return undefined
   const reachedModel =
     db
       .prepare('SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1')
       .get(startIndex, PLANNER_RESPONSE_STEP_TYPE) !== undefined
+  // Require the entire new trajectory in the same SQLite snapshot. Unknown steps,
+  // holes, duplicates and a pre-existing session all disqualify automatic replay.
+  let initialRejection = false
+  if (startIndex === -1 && row.idx === 1 && row.type === ERROR_STEP_TYPE) {
+    const rows = db.prepare('SELECT idx, step_type FROM steps ORDER BY idx LIMIT 3').all()
+    initialRejection = rows.length === 2 && rows[0]?.idx === 0 && rows[0].step_type === USER_INPUT_STEP_TYPE &&
+      rows[1]?.idx === 1 && rows[1].step_type === ERROR_STEP_TYPE
+  }
   return {
     type: row.type,
     payload: row.payload instanceof Uint8Array ? row.payload : null,
     reachedModel,
+    initialRejection,
+    completePayload: row.payload instanceof Uint8Array && row.payload.byteLength === row.size,
   }
 }
 
@@ -518,6 +559,12 @@ function watchPrompt(readStep: () => ObservedLastStep | undefined): TurnOutcomeW
     check(result, allowInline = true) {
       const step = readStep()
       const failure = evaluateTurnOutcome(result.stopReason, step)
+      if (failure?.kind === 'quota' && step?.completePayload && step.payload) {
+        const text = new TextDecoder().decode(step.payload)
+        if (nativeProjectLimit(text)) {
+          return { ...failure, message: PROJECT_LIMIT_MESSAGE, nativeProjectLimit: step.initialRejection ? 'initial' : 'other' }
+        }
+      }
       if (failure || step?.reachedModel || !allowInline || !candidate) return failure
       // For a fresh, independently framed step, usage from earlier keyed replies
       // cannot be attributed to this chunk. A standalone response still needs zero output.

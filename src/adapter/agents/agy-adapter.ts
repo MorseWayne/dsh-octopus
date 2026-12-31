@@ -5,8 +5,9 @@ import { classifyModelFamily, isAgyAccountAuthenticated, resolveModelAccountRout
 import type { AccountHealthSnapshot } from '../../core/agy-types.ts';
 import type { AgentAccountStatus, AgentQuotaHealth } from '../../core/agent-adapter.ts';
 import type { LocalAgentQuotaWindow } from '../../core/local-agents.ts';
-import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
-import type { AgentAdapter } from './types.ts';
+import { AgyProjectLimitError, BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
+import { validateGcpProjectId } from '../../core/agy-account-validation.ts';
+import type { AgentAdapter, LocalAgentExecutionRequest } from './types.ts';
 import { normalizeDelegatedApproval } from '../acp/delegated-policy.ts';
 import { agyTranscript, isAgyTerminalCall } from '../dsh/agy-transcript.ts';
 
@@ -36,6 +37,32 @@ function accountStatus(account: AccountHealthSnapshot, now: number): AgentAccoun
   return { accountId: account.id, label: account.label, preferred: account.isPreferred === true,
     signedIn: account.enabled && isAgyAccountAuthenticated(account) && !account.tosBlocked && !account.verificationRequired,
     modelGroupQuotas, quotaState, ...(quotaState !== 'unknown' ? { quota: { windows, status: quotaState, probedAt: account.quota?.sampledAt ?? now } } : {}) };
+}
+
+// Resolve identities at selection and again before the replacement prompt.
+// Only account IDs cross the adapter boundary, never the GCP project.
+function projectRetryAccounts(engine: AgyAcpEngine, request: LocalAgentExecutionRequest, source: string, project: string) {
+  const eligible = new Set<string>();
+  if (!engine.active || !engine.getConfig().enabled || request.signal.aborted) return eligible;
+  const live = engine.pool.getAccountHealthSnapshots();
+  const original = live.find(a => a.id === source);
+  const model = request.cliModel;
+  const now = Date.now();
+  if (!original || original.gcpProjectId !== project || !accountStatus(original, now).signedIn ||
+      resolveModelAccountRoute(engine.accounts.getModelRouting?.(), model)?.rule.fallback === 'strict') return eligible;
+  for (const account of live) {
+    const target = validateGcpProjectId(account.gcpProjectId);
+    if (!target.ok || target.value === project || !engine.accounts.isAccountEligible(account.id, model)) continue;
+    const health = accountStatus(account, now);
+    if (!health.signedIn || health.modelGroupQuotas?.[classifyModelFamily(model)] === 'exhausted') continue;
+    const catalog = engine.pool.getAccountCatalogSnapshot(account.id);
+    const efforts = catalog?.modelEfforts?.[model];
+    if (catalog?.unsupportedModels?.includes(model) || (catalog?.complete && !catalog.models.includes(model)) ||
+        (request.cliEffort && efforts && !efforts.includes(request.cliEffort)) ||
+        ((request.requiresImage || request.images?.length) && catalog?.image !== true)) continue;
+    eligible.add(account.id);
+  }
+  return eligible;
 }
 
 export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
@@ -136,24 +163,25 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       if (!engine.getConfig().enabled) throw new Error('Embedded AGY is unavailable');
       const profiles = engine.pool.getAccountHealthSnapshots();
       const id = request.accountId ?? (profiles.length === 1 ? profiles[0]?.id : undefined);
-      const checkInitial = () => {
-        const profile = engine.pool.getAccountHealthSnapshots().find(a => a.id === id);
-        const account = profile && accountStatus(profile, Date.now());
-        if (!id || !account?.signedIn || account.modelGroupQuotas?.[classifyModelFamily(request.cliModel)] === 'exhausted' ||
+      const profile = profiles.find(a => a.id === id);
+      const initialProject = profile?.gcpProjectId;
+      const account = profile && accountStatus(profile, Date.now());
+      if (!id || !account?.signedIn || account.modelGroupQuotas?.[classifyModelFamily(request.cliModel)] === 'exhausted' ||
           !engine.accounts.isAccountEligible(id, request.cliModel)) throw new Error('Selected AGY account unavailable for this model');
+      const initiallyStrict = resolveModelAccountRoute(engine.accounts.getModelRouting?.(), request.cliModel)?.rule.fallback === 'strict';
+      const checkReplacement = () => {
+        if (request.agyRetryEligible && !request.agyRetryEligible(id))
+          throw new Error('AGY replacement account is no longer eligible');
       };
-      const checkLive = () => {
-        if (!id || !engine.accounts.isAccountEligible(id, request.cliModel)) {
-          throw new Error('Selected AGY account unavailable for this model');
-        }
-      };
-      checkInitial();
-      if (!id) throw new Error('Missing delegated account');
+      checkReplacement();
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]);
       const events = agyTranscript(request);
       const approval = normalizeDelegatedApproval(request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto'));
       const opts: DelegatedTurnOptions = {
-        ...(request.onAgyPhase ? { onPhase: request.onAgyPhase } : {}),
+        onPhase(phase) {
+          if (phase === 'execution') checkReplacement();
+          request.onAgyPhase?.(phase);
+        },
         ...(request.images?.length ? { images: request.images } : {}),
         onSessionReady: (threadId, version) => request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId,
           ...(typeof version === 'string' ? { agyCliVersion: version } : {}) }),
@@ -164,8 +192,15 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
           events.noteDenial(sequence, tool, reason);
         },
         timeoutMs: request.timeoutMs,
-        validate() {
-          checkLive();
+        validate(outcome) {
+          if (outcome === 'native_project_limit') {
+            const current = engine.pool.getAccountHealthSnapshots().find(a => a.id === id);
+            if (!engine.active || !current || !accountStatus(current, Date.now()).signedIn ||
+                current.gcpProjectId !== initialProject)
+              throw new Error('AGY delegation account changed');
+          } else if (!engine.accounts.isAccountEligible(id, request.cliModel)) {
+            throw new Error('Selected AGY account unavailable for this model');
+          }
           const live = request.agyLiveTerminalPolicy?.();
           if (live && (!live.active || (request.allowWrite && !live.allowWrite))) throw new Error('AGY delegation authority expired');
         },
@@ -193,9 +228,17 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       if (!engine.canConfine() || (request.requiresStrictReadOnly && request.allowWrite))
         throw new Error('AGY requires a live confined child session');
       const childRequest = { parent, accountId: id, model: request.cliModel, cwd: request.cwd, prompt, signal };
-      const receipt = request.allowWrite
-        ? await delegation.runWorktree({ ...childRequest, inWorktree: request.inWorktree === true }, opts)
-        : await delegation.runReadOnly(childRequest, opts);
+      const receipt = await (request.allowWrite
+        ? delegation.runWorktree({ ...childRequest, inWorktree: request.inWorktree === true }, opts)
+        : delegation.runReadOnly(childRequest, opts)).catch(error => {
+        if (error instanceof AgyProjectLimitError && !initiallyStrict && error.accountId === id &&
+            error.model === request.cliModel && !request.resumeThreadId && (request.turnIndex ?? 1) === 1) {
+          signal.throwIfAborted();
+          const project = validateGcpProjectId(initialProject);
+          if (project.ok) error.retryAccounts = () => projectRetryAccounts(engine, request, id, project.value);
+        }
+        throw error;
+      });
       events.finishText();
       return { response: receipt.text, ...(receipt.policyDenials ? { policyDenials: receipt.policyDenials } : {}),
         ...(receipt.pendingQuestion ? { pendingQuestion: receipt.pendingQuestion } : {}),

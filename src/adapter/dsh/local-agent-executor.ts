@@ -17,6 +17,7 @@ export type LiveTerminalPolicy = () => { allowWrite: boolean; reviewEnabled: boo
 export type { LocalAgentStreamEvent } from '../../core/local-agent-runs.ts';
 
 export interface LocalAgentBridgeBinding {
+  hasToolRequest?(): boolean;
   readonly hostToolNames?: readonly string[];
   startUsage?(): void;
   readonly skillGrant?: AbortSignal;
@@ -54,6 +55,8 @@ export interface LocalAgentExecutionRequest {
   runId?: string;
   ownerSessionId?: string;
   onAgyPhase?: (phase: AgyTimingPhase) => void;
+  /** Live project and eligibility check carried only on the replacement attempt. */
+  agyRetryEligible?: (accountId: string) => boolean;
   requireTaskReport?: boolean;
   /** Host-selected, per-turn read-only analysis under the coordinator preset. */
   coordinatorAnalysis?: true;

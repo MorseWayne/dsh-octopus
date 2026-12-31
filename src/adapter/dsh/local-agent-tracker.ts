@@ -930,6 +930,20 @@ export class LocalAgentRunTracker {
     if (input.status === 'prepared') this.checkpointSending(rec, input);
   }
 
+  /** Only after a certified native rejection. Keep the original delivery and
+   * context, and checkpoint sending again if a replacement is actually used. */
+  rejectInitialAgyPrompt(runId: string, accountId: string): boolean {
+    const rec = this.records.get(runId);
+    if (!rec || rec.cancelling || !this.isLiveTurn(runId, 1) || rec.snapshot.agent !== 'agy' ||
+        rec.snapshot.accountId !== accountId || rec.snapshot.threadId || rec.snapshot.handoffFromRunId ||
+        rec.delivery.blocked || rec.delivery.inputs.length !== 1) return false;
+    const input = turnInput(rec, 1);
+    if (input?.kind !== 'original' || input.status !== 'sending') return false;
+    input.status = 'prepared';
+    this.schedulePersist(runId);
+    return true;
+  }
+
   confirmTurnPrompt(runId: string, turn: number, threadId?: string): void {
     const rec = this.records.get(runId);
     if (!rec || rec.cancelling || !this.isLiveTurn(runId, turn)) return;

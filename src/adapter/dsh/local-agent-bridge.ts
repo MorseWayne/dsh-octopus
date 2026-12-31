@@ -788,6 +788,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   shared.beforeLaunch();
   const skills = skillInfo.lines;
   let recordedQuestion: LocalPendingQuestion | undefined;
+  let toolRequested = false;
   const hostToolNames = [...eager.keys(), ...lazy.keys()].sort();
   const initiallyGranted = new Set([...hostToolNames, ...(askActive ? ['ask_coordinator'] : [])]);
   const currentList = () => [
@@ -935,6 +936,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
         result = { tools: currentList() };
         break;
       case 'tools/call': {
+        toolRequested = true;
         shared.refresh();
         const args = params.arguments === undefined ? {} : params.arguments;
         if ((lazy.size || eager.size) && params.name === 'dsh_discover_tools' && isObject(args)) {
@@ -994,6 +996,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
     revoke,
     ...(usage && { startUsage: usage.start }),
     pendingQuestion: () => recordedQuestion,
+    hasToolRequest: () => toolRequested,
     serverName,
     url,
     toolNames: currentList().map(tool => tool.name),

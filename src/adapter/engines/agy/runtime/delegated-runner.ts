@@ -3,6 +3,7 @@ import { addAbortListener } from 'node:events'
 import { realpathSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
+import { AgyProjectLimitError } from '../../../../core/agent-adapter.ts'
 import { redactCredentials, sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { AccountFailureOptions, AccountProvider, AccountQuotaSample, PluginConfig } from '../../../../core/agy-types.ts'
 import { hasPostDenialAnswer, LocalTurnFailure, permissionWasDenied, type LocalPendingQuestion } from '../../../../core/local-turn-receipt.ts'
@@ -18,8 +19,9 @@ import {
   type RequestPermissionParams,
   type RequestPermissionResult,
   type SessionNewResult,
+  type SessionUpdatePayload,
 } from '../../../acp/protocol.ts'
-import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
+import { createTurnOutcomeWatcher, isProjectLimitNotice } from '../acp/turn-outcome.ts'
 import { classifyAccountError } from './account-pool.ts'
 import { mapQuotaGroupsToFamilies, requireFileCredentialMode } from './account-quota.ts'
 import { selectOption, values } from './model-catalog.ts'
@@ -94,17 +96,28 @@ export async function runAgyDelegatedPrompt(
     host.getAccountGenerationSignal(accountId),
     AbortSignal.timeout(timeoutMs),
   ])
-  const validate = () => {
+  // Profile refresh may keep the same account/lease object while replacing its
+  // project. Capture a scalar before the slot wait and compare at attribution.
+  const project = host.accountProvider.getProfile?.(accountId)?.gcpProjectId
+  const checkProject = () => {
+    if (host.accountProvider.getProfile?.(accountId)?.gcpProjectId !== project)
+      throw new Error('AGY account project changed during delegation')
+  }
+  const validate = (outcome?: 'native_project_limit') => {
     signal.throwIfAborted()
-    options.validate?.()
+    checkProject()
+    options.validate?.(outcome)
     const policy = authority()
+    if (!host.getConfig().enabled || policy.mode === 'danger-full-access' || policy.approval !== 'never' ||
+        (policy.mode === 'workspace-write' && policy.additionalWritableRoots?.length)) throw new Error('Confined delegation unavailable')
+    // A concurrent request may already have cooled this project. This path only
+    // consumes a terminal rejection. Launch, permissions and success always check eligibility.
+    if (outcome === 'native_project_limit') return policy
     const sample = host.getQuotaSample(accountId)
     const buckets = sample && mapQuotaGroupsToFamilies(sample.groups)[classifyModelFamily(model)]
     const exhausted = [buckets?.fiveHour, buckets?.sevenDay].some(b =>
       b && b.remainingFraction === 0 && (b.resetAt === undefined || b.resetAt > Date.now()))
-    if (exhausted || !host.getConfig().enabled || policy.mode === 'danger-full-access' || policy.approval !== 'never' ||
-        (policy.mode === 'workspace-write' && policy.additionalWritableRoots?.length) ||
-        !host.accountProvider.isAccountEligible?.(accountId, model)) throw new Error('Confined delegation unavailable')
+    if (exhausted || !host.accountProvider.isAccountEligible?.(accountId, model)) throw new Error('Confined delegation unavailable')
     return policy
   }
   const policy = validate()
@@ -127,6 +140,13 @@ export async function runAgyDelegatedPrompt(
   let client: AcpClient | undefined
   let closed: Promise<void> | undefined
   let completedOk = false
+  let executionPossible = false
+  let projectFailure: LocalTurnFailure | undefined
+  let deferredNotice: SessionUpdatePayload | undefined
+  const flushNotice = () => {
+    if (deferredNotice) options.onUpdate?.(deferredNotice)
+    deferredNotice = undefined
+  }
   const stop = addAbortListener(signal, () => client?.dispose())
   try {
     validate()
@@ -167,6 +187,7 @@ export async function runAgyDelegatedPrompt(
       }
     }
     const observePermission = async (req: RequestPermissionParams) => {
+      executionPossible = true
       const evaluated = evaluatePermission(req)
       const decision = evaluated.result
       if (stage === 'prompt execution' && req.sessionId === sessionId && !signal.aborted && evaluated.interaction) {
@@ -272,8 +293,8 @@ export async function runAgyDelegatedPrompt(
         (actualEffort && findCurrentOption(selected.configOptions, 'thought_level') !== actualEffort)))) {
       throw new Error('ACP did not confirm the delegated selection')
     }
-    const actualCwd = () => {
-      const current = validate().workspaceRoot
+    const actualCwd = (outcome?: 'native_project_limit') => {
+      const current = validate(outcome).workspaceRoot
       if (process.platform === 'linux' && readOnly && realpathSync.native(`/proc/${client!.pid}/cwd`) !== current)
         throw new Error('ACP process directory changed')
       return current
@@ -298,6 +319,17 @@ export async function runAgyDelegatedPrompt(
         if (stage === 'prompt execution' && (update.sessionUpdate === 'agent_message_chunk' ||
             update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'tool_call' ||
             update.sessionUpdate === 'tool_call_update')) options.onPhase?.('activity')
+        // Publishing this one warning would prematurely accept and bind the rejected
+        // thread in the tracker. Flush it as ordinary text unless SQLite confirms it.
+        if (!executionPossible && !deferredNotice && !projectFailure && update.sessionUpdate === 'agent_message_chunk' &&
+            isProjectLimitNotice(text)) {
+          deferredNotice = update
+          return
+        }
+        if (!['session_info_update', 'available_commands_update', 'config_option_update', 'current_mode_update'].includes(update.sessionUpdate)) {
+          executionPossible = true
+          flushNotice()
+        }
         const budget = update.sessionUpdate === 'usage_update'
           ? estimatedAgyBudget(actualModel, update.size, launched.compactOverride) : undefined
         if (budget && options.onUsage && update.sessionUpdate === 'usage_update' && typeof update.used === 'number') {
@@ -309,14 +341,26 @@ export async function runAgyDelegatedPrompt(
     const promptStartedAt = Date.now()
     options.onPhase?.('execution')
     const result = await client.sessionPrompt({ sessionId, prompt: acpPromptInput(restartPrompt ?? prompt, options.images) }, timeoutMs)
-    const cwd = actualCwd()
     const failure = watcher.check(result)
+    const cwd = actualCwd(failure?.nativeProjectLimit ? 'native_project_limit' : undefined)
+    const rejectedBeforeExecution = failure?.nativeProjectLimit === 'initial' && !executionPossible &&
+      !options.resumeThreadId && !options.requireOriginalThread && !pendingQuestion && !policyDenials &&
+      ['end_turn', 'stop', 'refusal'].includes(result.stopReason) &&
+      (result.usage === undefined || (result.usage !== null && typeof result.usage === 'object' &&
+        !Array.isArray(result.usage) && Object.values(result.usage).every(value => value === 0)))
+    if (!rejectedBeforeExecution) flushNotice()
     host.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })
     let usage = normalizeUsage(result.usage)
-    if (usage) options.onUsage?.(usage)
+    if (usage && !rejectedBeforeExecution) options.onUsage?.(usage)
     if ((result.stopReason === 'cancelled' || result.stopReason === 'aborted') && !pendingQuestion)
       throw new LocalTurnFailure('peer_cancel', 'Embedded AGY prompt cancelled', policyDenials)
-    if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.kind === 'quota' ? `QUOTA_EXHAUSTED: ${failure.message}` : `${failure.code}: ${failure.message}`, policyDenials), { resetAt: failure.resetAt })
+    if (failure) {
+      const message = failure.kind === 'quota' ? `QUOTA_EXHAUSTED: ${failure.message}` : `${failure.code}: ${failure.message}`
+      const error = rejectedBeforeExecution ? new AgyProjectLimitError(accountId, model, message)
+        : new LocalTurnFailure('upstream', message, policyDenials)
+      if (failure.nativeProjectLimit) projectFailure = error
+      throw Object.assign(error, { resetAt: failure.resetAt })
+    }
     if (!['end_turn', 'stop'].includes(result.stopReason) && !pendingQuestion)
       throw new LocalTurnFailure('upstream', 'Incomplete delegated turn', policyDenials)
     let answer = text.slice(denialOffset)
@@ -387,9 +431,11 @@ export async function runAgyDelegatedPrompt(
     }
   } catch (err) {
     if (!signal.aborted && lease.accountId === accountId) {
+      checkProject()
       if (classifyAccountError(err) !== 'other') {
         const resetAt = err instanceof LocalTurnFailure && 'resetAt' in err && typeof err.resetAt === 'number' ? err.resetAt : undefined
-        host.reportAccountFailure(accountId, model, err, { resetAt })
+        host.reportAccountFailure(accountId, model, err, { resetAt,
+          ...(projectFailure && err === projectFailure && { code: 'PROJECT_SPENDING_LIMIT' }) })
       } else if (err instanceof LocalTurnFailure && err.source === 'upstream') {
         host.recordAccountFailureUsage?.(accountId, model, err)
       }
@@ -408,5 +454,7 @@ export async function runAgyDelegatedPrompt(
     client?.dispose()
     try { await closed } finally { await lease.release() }
     if (!completedOk && signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
+    if (projectFailure instanceof AgyProjectLimitError && executionPossible)
+      throw new LocalTurnFailure('upstream', projectFailure.message, policyDenials)
   }
 }

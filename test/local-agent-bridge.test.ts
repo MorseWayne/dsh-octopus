@@ -79,6 +79,7 @@ test('eager and lazy tools respect disclosure, schema budgets and toolSummary de
   const huge = { ...tool('read_image'), description: '大'.repeat(14000) };
   const h = await fixture(t, { listTools: () => [tool('web_fetch'), tool('lookup', { toolSummary: { type: 'string' } }), huge] });
   assert.deepEqual((await h.list()).map(t => t.name), ['web_fetch', 'lookup', 'dsh_discover_tools', 'dsh_call_tool']);
+  assert.equal(h.bridge.hasToolRequest(), false);
   const prompt = h.bridge.buildCapabilityPromptSupplement();
   assert.match(prompt, /Use dsh_discover_tools and dsh_call_tool for 1 additional tool.*read_image/);
   assert.doesNotMatch(prompt, /toolSummary|Description of|大|more\)/);
@@ -87,6 +88,7 @@ test('eager and lazy tools respect disclosure, schema budgets and toolSummary de
   assert.match(guide, /web_fetch to read a known URL/);
   assert.doesNotMatch(guide, /mnemon_document_search/);
   assert.deepEqual(await h.call('lookup', { toolSummary: 'direct input' }), ok('lookup'));
+  assert.equal(h.bridge.hasToolRequest(), true);
   assert.deepEqual(await h.call('web_fetch', { url: 'test', toolSummary: 'synthetic' }), ok('web_fetch'));
   assert.deepEqual(JSON.parse((await h.call('dsh_discover_tools', { names: ['read_image'] })).content[0].text), [huge]);
   assert.deepEqual(await h.call('dsh_call_tool', { name: 'lookup', arguments: { toolSummary: 'real input' } }), ok('lookup'));

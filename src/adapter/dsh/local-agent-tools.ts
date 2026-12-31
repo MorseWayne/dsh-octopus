@@ -67,7 +67,7 @@ import {
 import {
   createAgyAttemptTimer, type AgyAttemptTiming,
   executorInputRefusal, executorRefusal, manifestRefusal, missingManifestCapability,
-  AccountModelUnsupportedError, chooseAccount, confirmedUnavailable,
+  AccountModelUnsupportedError, AgyProjectLimitError, chooseAccount, confirmedUnavailable,
   localAgentEnabled, participatesInRoute,
   type LocalAgentSelectionResult,
   routeSummary,
@@ -533,22 +533,39 @@ export class LocalAgentTools {
     const { chosen, excluded } = selection.explanation;
     const triedAccounts = new Set<string>();
     const attempts: AgyAttemptTiming[] = [];
+    let projectRetry: AgyProjectLimitError['retryAccounts'];
     for (;;) {
       request.signal.throwIfAborted();
       policy.check();
       let submitted = false;
       try {
-        return await this.runTurn(runId, worktree, { ...request, ...route }, false, attempts, () => { submitted = true; });
+        const retry = projectRetry;
+        return await this.runTurn(runId, worktree, { ...request, ...route,
+          ...(retry && { agyRetryEligible: id => retry().has(id) && !request.capabilityBridge?.hasToolRequest?.() }),
+        }, false, attempts, () => { submitted = true; });
       } catch (err) {
-        if (!(err instanceof AccountModelUnsupportedError) || err.beforePrompt !== true || submitted ||
-            request.signal.aborted || request.resumeThreadId || request.turnIndex !== 1 || selection.accountPinned ||
+        const projectLimit = err instanceof AgyProjectLimitError;
+        if ((!projectLimit && (!(err instanceof AccountModelUnsupportedError) || err.beforePrompt !== true || submitted)) ||
+            request.signal.aborted || request.resumeThreadId || request.turnIndex !== 1 ||
             !route.accountId || err.accountId !== route.accountId || err.model !== request.cliModel) throw err;
+        if (projectLimit) {
+          const evidence = this.tracker.get(runId, false)?.evidence;
+          if (request.agent !== 'agy' || !submitted || request.requireOriginalThread ||
+              (worktree && (evidence?.changedFiles?.length !== 0 || evidence.changedFilesTruncated)) ||
+              (request.capabilityBridge && request.capabilityBridge.hasToolRequest?.() !== false) ||
+              request.capabilityBridge?.pendingQuestion?.() || !this.tracker.rejectInitialAgyPrompt(runId, err.accountId)) throw err;
+        }
+        if (selection.accountPinned || projectRetry) throw err;
+        if (projectLimit) {
+          if (!err.retryAccounts) throw err;
+          projectRetry = err.retryAccounts;
+        }
         triedAccounts.add(err.accountId);
         if (!err.code) this.discovery.invalidate();
         const model = status.models.find(m => m.id === chosen.model);
-        const accounts = status.accounts?.filter(a => !triedAccounts.has(a.accountId));
+        const eligible = projectRetry?.();
+        const accounts = status.accounts?.filter(a => !triedAccounts.has(a.accountId) && (!eligible || eligible.has(a.accountId)));
         if (!model || !accounts?.length) throw err;
-        // A certified pre-prompt rejection may only change an unpinned account.
         // Revalidate the original policy and keep image requirements even without attachments.
         policy.check();
         const attached = !!request.images?.length;
@@ -557,7 +574,7 @@ export class LocalAgentTools {
         if (!next?.accountId) throw err;
         const reason = err.code === 'SIGNED_OUT' ? 'account-mismatch'
           : err.code === 'QUOTA_EXHAUSTED' ? 'account-exhausted' : 'account-unsupported';
-        const detail = err.code === 'SIGNED_OUT' ? 'Account signed out'
+        const detail = projectLimit ? 'Project spending limit reached' : err.code === 'SIGNED_OUT' ? 'Account signed out'
           : err.code === 'QUOTA_EXHAUSTED' ? 'Quota exhausted' : 'Model selection failed';
         excluded.unshift({ agent: chosen.agent, model: chosen.model, accountId: err.accountId, reason, detail });
         Object.assign(chosen, next);
@@ -599,6 +616,7 @@ export class LocalAgentTools {
     request.signal.throwIfAborted();
     request.capabilityBridge?.startUsage?.();
     const evidence: LocalAgentRunEvidence = {
+      ...(attempts.length && { agyAttemptTimings: [...attempts] }),
       ...(request.capabilityBridge?.hostToolNames && { sharedHostTools: [...request.capabilityBridge.hostToolNames] }),
       approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
       ...(request.accountId ? { accountId: request.accountId } : {}),
@@ -633,6 +651,7 @@ export class LocalAgentTools {
     let candidate: string | undefined;
     let sending = false;
     let confirmed = false;
+    let observedExecution = false;
     const onPromptSending = () => {
       if (!isCurrent()) throw new PreparationRefused('Stale turn');
       onSubmission?.();
@@ -673,12 +692,14 @@ export class LocalAgentTools {
         onAgyPhase: phase => {
           // Timing belongs to this attempt, including teardown after cancellation.
           timer?.mark(phase);
+          if (phase === 'recovery' || (phase === 'execution' && sending)) observedExecution = true;
           if (phase === 'execution') onPromptSending();
           else if (isCurrent() && (phase === 'activity' || phase === 'recovery')) onSubmission?.();
         },
         onLiveControl: handle => {
           if (!isCurrent()) return;
           if (!handle) return clearControl();
+          observedExecution = true;
           onSubmission?.();
           control = handle;
           this.liveControls.set(runId, handle);
@@ -690,6 +711,7 @@ export class LocalAgentTools {
           if (!confirmed && event.threadId) candidate = event.threadId;
           const activity = event.kind === 'message' || event.kind === 'thinking' ||
             event.kind === 'tool' || event.agyTerminalRequested;
+          if (activity || event.usage || event.changedFiles || event.promptAccepted) observedExecution = true;
           // Keep the conservative retry barrier even when activity could be replay.
           if (event.usage || activity) onSubmission?.();
           if (!confirmed && (event.promptAccepted || (sending && activity && !event.usageOnly && event.transcript?.kind !== 'user')))
@@ -734,6 +756,8 @@ export class LocalAgentTools {
       if ((err instanceof AccountModelUnsupportedError || err instanceof LocalTurnFailure) &&
           (err.code === 'SIGNED_OUT' || err.code === 'QUOTA_EXHAUSTED'))
         this.discovery.invalidateAgent(request.agent);
+      if (err instanceof AgyProjectLimitError && (!sending || confirmed || observedExecution || !isCurrent()))
+        throw new LocalTurnFailure('upstream', err.message);
       throw err;
     } finally {
       collecting = false;

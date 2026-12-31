@@ -1,6 +1,7 @@
+import { neon, notice, projectLimitFixture, spendingLimit } from './agy-project-limit-fixture.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -1531,4 +1532,61 @@ test('handoff retains the receiving turn question and routes only unanswered bac
   assert.match(JSON.stringify(notices[0]), new RegExp(next.runId));
   await delegate({ resume_run_id: next.runId, prompt: 'yes', run_in_background: false });
   assert.equal(notices.length, 1, 'foreground caller already received the question');
+});
+
+function spendingLimitDispatch(t: TestContext) {
+  const { tools, delegate, tracker, dir, cwd } = fixture(t, 'standard', true);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git('init', '-qb', 'main');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@local', 'commit', '--allow-empty', '-qm', 'base');
+  const agy = projectLimitFixture(dir);
+  tools.adapterRegistry.unregister('agy');
+  tools.adapterRegistry.register(agy.adapter);
+  const dispatch = (args = {}) => delegate({ agent: 'agy', category: 'deep', cwd, worktree: true, model: neon, effort: 'high', ...args });
+  return { ...agy, tracker, dispatch, dir };
+}
+
+test('AGY native project refusal retries the same worktree once and binds only the replacement thread', async t => {
+  const { calls, releases, tracker, dispatch, dir } = spendingLimitDispatch(t);
+  const { runId } = await dispatch();
+  assert.deepEqual(calls.map(c => c.accountId), ['a', 'd']);
+  assert.equal(calls[0]!.cwd, calls[1]!.cwd);
+  assert.equal(calls[0]!.prompt, calls[1]!.prompt);
+  assert.deepEqual(releases, ['a-1', 'd-2']);
+  tracker.flushToDisk();
+  const result = tracker.get(runId)!;
+  assert.equal(result.accountId, 'd');
+  assert.equal(result.threadId, 'd-2');
+  assert.equal(result.evidence?.threadId, 'd-2');
+  assert.equal(result.evidence?.agyAttemptTimings?.length, 2);
+  assert.ok(result.evidence?.agyAttemptTimings?.every(timing => timing.readyToFirstActivityMs !== undefined));
+  assert.equal(result.routeDecision?.excluded[0]?.reason, 'account-exhausted');
+  assert.equal(result.routeDecision?.chosen.effort, 'high');
+  assert.equal(result.response, 'completed by d');
+  assert.doesNotMatch(JSON.stringify(result), /alpha-project|beta-project|a-1|Your project has reached/);
+  assert.equal(readStoredRunSnapshot(join(dir, 'runs.json'), runId)?.threadId, 'd-2');
+  assert.equal(tracker.deliveryState(runId)?.inputs[0]?.status, 'accepted');
+});
+
+test('AGY native project refusal honors a pin, missing project and the single replacement limit', async t => {
+  for (const variant of ['pin', 'strict', 'missing', 'twice', 'changed-files', 'text']) {
+    const { calls, state, accounts, tracker, dispatch } = spendingLimitDispatch(t);
+    if (variant === 'strict') state.strict = true;
+    if (variant === 'missing') accounts[0]!.gcpProjectId = undefined;
+    state.prompt = async turn => {
+      if (variant === 'changed-files') writeFileSync(join(turn.cwd, 'changed'), 'changed');
+      if (variant === 'text') turn.say('work started');
+      turn.reject();
+      turn.say(notice);
+      return { stopReason: 'end_turn' };
+    };
+    await assert.rejects(dispatch(variant === 'pin' ? { account_id: 'a' } : {}), new RegExp(spendingLimit));
+    assert.deepEqual(calls.map(c => c.accountId), variant === 'twice' ? ['a', 'd'] : ['a'], variant);
+    if (variant === 'twice') {
+      const run = tracker.list()[0]!;
+      assert.equal(run.threadId, undefined);
+      assert.equal(run.evidence?.agyAttemptTimings?.length, 2);
+      assert.equal(tracker.deliveryState(run.runId)?.inputs[0]?.status, 'not_sent');
+    }
+  }
 });

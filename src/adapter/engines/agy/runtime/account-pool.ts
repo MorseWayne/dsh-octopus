@@ -2,8 +2,8 @@ import { EventEmitter } from 'node:events'
 import path from 'node:path'
 import { lstatSync, realpathSync } from 'node:fs'
 import os from 'node:os'
-import { AUTO_ACCOUNT_ID, classifyModelFamily, compactModelAccountRouting, equalModelAccountRouting, resolveModelAccountRoute } from '../../../../core/agy-account-routing.ts'
-import { maskProxyUrlForDisplay } from '../../../../core/agy-account-validation.ts'
+import { AUTO_ACCOUNT_ID, MODEL_FAMILY_ORDER, classifyModelFamily, compactModelAccountRouting, equalModelAccountRouting, resolveModelAccountRoute } from '../../../../core/agy-account-routing.ts'
+import { maskProxyUrlForDisplay, validateGcpProjectId } from '../../../../core/agy-account-validation.ts'
 import {
   classifyAccountVerificationError,
   formatAccountVerificationReason,
@@ -149,10 +149,18 @@ const BLOCK_REASON = {
   missing: '账号不存在', disabled: '账号已停用', excluded: '本次请求已排除此账号', tos: 'TOS 风控隔离',
   verification: '账号需完成 Google 身份验证或资格确认（已暂停自动轮换）',
   geo: '账号网络出口处于地域熔断期', cooldown: '模型大类处于冷却期', quota: '模型大类配额耗尽',
+  project: '项目已达到消费上限，处于冷却期',
 } as const
 interface AccountBlock {
   kind: keyof typeof BLOCK_REASON
   until?: number
+}
+
+const PROJECT_COOLDOWN_MS = 60 * 60_000
+interface ProjectCooldown {
+  until: number
+  explicit: boolean
+  timer: ReturnType<typeof setTimeout>
 }
 
 interface InternalAccountState {
@@ -366,6 +374,7 @@ function quotaUnavailable(profile: AccountProfileConfig, profiles: AccountProfil
  */
 export class MultiAccountPool extends EventEmitter implements AccountProvider {
   private readonly accounts = new Map<string, InternalAccountState>()
+  private readonly projectCooldowns = new Map<string, ProjectCooldown>()
   private profiles: AccountProfileConfig[] = []
   private readonly quotaRestrictions = new Map<string, string | undefined>()
   private readonly sessionSticky = new Map<string, string>()
@@ -741,23 +750,37 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
   reportFailure(accountId: string, model: string, error: unknown, options?: AccountFailureOptions): void {
     const acc = this.accounts.get(accountId)
     if (!acc) return
-    const family = classifyModelFamily(model)
-    const state = this.getOrCreateFamily(acc, family)
     const message = error instanceof Error ? error.message : String(error)
     const safeMessage = sanitizeDiagnosticText(message, 240)
     acc.lastError = safeMessage || 'Request failed'
-    state.consecutiveFailures += 1
 
     const category = classifyAccountError(error)
+    const now = this.now()
+    const explicitReset = typeof options?.resetAt === 'number' && Number.isFinite(options.resetAt) && options.resetAt > now
+      ? Math.min(options.resetAt, now + 24 * 60 * 60_000)
+      : undefined
+    // Only the verified upstream signal can broaden a quota failure beyond this family.
+    if (category === 'quota' && options?.code === 'PROJECT_SPENDING_LIMIT') {
+      const project = validateGcpProjectId(acc.profile.gcpProjectId)
+      if (project.ok) {
+        this.applyProjectCooldown(project.value, now, explicitReset)
+        this.emit('change')
+        return
+      }
+    }
+
+    const family = classifyModelFamily(model)
+    const state = this.getOrCreateFamily(acc, family)
+    state.consecutiveFailures += 1
     if (category === 'tos') {
-      acc.tosBlockedAt = this.now()
+      acc.tosBlockedAt = now
       acc.tosBlockedReason = safeMessage || 'TOS_VIOLATION'
       this.opts.log?.(
         `account "${accountId}" quarantined due to TOS/account-restriction violation (failover halted): ${acc.tosBlockedReason}`,
       )
     } else if (category === 'verification') {
       const kind = classifyAccountVerificationError(error) ?? 'verify_account'
-      acc.verificationBlockedAt = this.now()
+      acc.verificationBlockedAt = now
       acc.verificationKind = kind
       acc.verificationReason = formatAccountVerificationReason(kind)
       acc.lastError = acc.verificationReason
@@ -765,14 +788,6 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
         `account "${accountId}" paused from automatic rotation (Google account verification/eligibility required: ${kind})`,
       )
     } else if (category === 'quota') {
-      const now = this.now()
-      const maxExplicitCooldownMs = 24 * 60 * 60_000
-      const explicitReset =
-        typeof options?.resetAt === 'number' &&
-        Number.isFinite(options.resetAt) &&
-        options.resetAt > now
-          ? Math.min(options.resetAt, now + maxExplicitCooldownMs)
-          : undefined
       const backoff = Math.min(
         this.maxCooldownMs,
         this.baseCooldownMs * 2 ** Math.min(state.consecutiveFailures - 1, 6),
@@ -783,7 +798,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
         `account "${accountId}" entered ${waitSec}s cooldown for family "${family}"${explicitReset ? ' (upstream resetAt)' : ''}: ${safeMessage}`,
       )
     } else if (category === 'geo') {
-      acc.geoBlockedUntil = Math.max(acc.geoBlockedUntil ?? 0, this.now() + 60_000)
+      acc.geoBlockedUntil = Math.max(acc.geoBlockedUntil ?? 0, now + 60_000)
     } else if (isAuthFailureError(error)) {
       acc.observedAuthVerification = 'unverified'
       this.opts.onAuthObserved?.(accountId, 'failed')
@@ -791,7 +806,43 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     this.emit('change')
   }
 
+  private applyProjectCooldown(project: string, now: number, resetAt: number | undefined): void {
+    const current = this.projectCooldowns.get(project)
+    // Concurrent reports share one window. An upstream reset supersedes the estimate.
+    if (current && current.until > now && (resetAt === undefined || (current.explicit && resetAt <= current.until))) return
+    if (current) clearTimeout(current.timer)
+    const until = resetAt ?? now + PROJECT_COOLDOWN_MS
+    // Wake cached discovery on recovery even when no new turn touches the pool.
+    const expire = () => {
+      const active = this.projectCooldowns.get(project)
+      if (!active || active.until !== until) return
+      const remaining = until - this.now()
+      if (remaining > 0) {
+        active.timer = setTimeout(expire, remaining).unref()
+        return
+      }
+      this.projectCooldowns.delete(project)
+      this.emit('change')
+    }
+    const timer = setTimeout(expire, until - now).unref()
+    this.projectCooldowns.set(project, { until, explicit: resetAt !== undefined, timer })
+    this.opts.log?.(`AGY project spending limit reached, cooling all families for ${Math.ceil((until - now) / 1000)}s`)
+  }
+
+  private projectCooldownUntil(acc: InternalAccountState, now: number): number | undefined {
+    const project = acc.profile.gcpProjectId
+    if (!project) return undefined
+    const until = this.projectCooldowns.get(project)?.until
+    return until !== undefined && until > now ? until : undefined
+  }
+
   clearCooldown(accountId?: string): void {
+    const project = accountId && this.accounts.get(accountId)?.profile.gcpProjectId
+    for (const [id, cooldown] of this.projectCooldowns) {
+      if (accountId && id !== project) continue
+      clearTimeout(cooldown.timer)
+      this.projectCooldowns.delete(id)
+    }
     for (const acc of this.accounts.values()) {
       if (accountId && acc.profile.id !== accountId) continue
       acc.lastError = null
@@ -815,16 +866,20 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
 
   getHealthSnapshots(): AccountHealthSnapshot[] {
     const list: AccountHealthSnapshot[] = []
+    const now = this.now()
     const enabled = this.profiles.filter(p => p.enabled !== false)
     const effectiveActiveId = this.preferredAccountId ?? (enabled.length === 1 ? enabled[0]!.id : null)
     for (const acc of this.accounts.values()) {
       const families: Partial<Record<ModelFamily, FamilyQuotaState>> = {}
-      for (const [fam, st] of acc.families) {
+      const projectUntil = this.projectCooldownUntil(acc, now)
+      for (const fam of projectUntil === undefined ? acc.families.keys() : MODEL_FAMILY_ORDER) {
+        const st = acc.families.get(fam)
+        const cooldownUntil = projectUntil === undefined ? st?.cooldownUntil : Math.max(st?.cooldownUntil ?? 0, projectUntil)
         families[fam] = {
-          ...(st.fiveHour ? { fiveHour: { ...st.fiveHour } } : {}),
-          ...(st.sevenDay ? { sevenDay: { ...st.sevenDay } } : {}),
-          ...(st.cooldownUntil !== undefined ? { cooldownUntil: st.cooldownUntil } : {}),
-          consecutiveFailures: st.consecutiveFailures,
+          ...(st?.fiveHour ? { fiveHour: { ...st.fiveHour } } : {}),
+          ...(st?.sevenDay ? { sevenDay: { ...st.sevenDay } } : {}),
+          ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+          consecutiveFailures: st?.consecutiveFailures ?? 0,
         }
       }
       const source = acc.profile.source ?? 'host'
@@ -884,6 +939,8 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
   }
 
   dispose(): void {
+    for (const cooldown of this.projectCooldowns.values()) clearTimeout(cooldown.timer)
+    this.projectCooldowns.clear()
     this.sessionSticky.clear()
     this.removeAllListeners()
   }
@@ -933,6 +990,11 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
       }
     }
 
+    const projectUntil = this.projectCooldownUntil(acc, now)
+    if (projectUntil !== undefined) {
+      kind = 'project'
+      blocks.push(projectUntil)
+    }
     return blocks.length > 0 ? { kind, until: Math.max(...blocks) } : null
   }
 
