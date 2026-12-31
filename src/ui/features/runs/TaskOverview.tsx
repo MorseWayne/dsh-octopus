@@ -6,6 +6,7 @@ import { sharedLocalAgentUnread, useLocalAgentUnread } from '../../local-agent-u
 import { executionLabel, taskState } from '../../octopus-labels.ts';
 import { hasWorkbench, openWorkbench } from '../../octopus-navigation.ts';
 import type { Translate } from '../../settings-copy.ts';
+import { canDismissFailedRun } from '../../store/collaboration.ts';
 import { TaskEvidence } from './TaskEvidence.tsx';
 import { preview, sameTask } from './task-evidence.ts';
 import { useVisibleTime } from './visible-time.ts';
@@ -97,8 +98,15 @@ function Stop({ run, t, disabled, refresh }: Actions & { run: Run }) {
   </>;
 }
 
-export function TaskOverview({ runs, t, selected, choose, ...actions }: Actions & {
+function DismissIcon() {
+  return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+    <path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>
+  </svg>;
+}
+
+export function TaskOverview({ runs, t, selected, choose, dismissFailed, ...actions }: Actions & {
   runs: readonly Run[]; selected: string | undefined; choose: (run: Run) => void;
+  dismissFailed?: ((runs: readonly Run[]) => void) | undefined;
 }) {
   const [limit, setLimit] = React.useState(8);
   const { unreadIds } = useLocalAgentUnread();
@@ -119,6 +127,16 @@ export function TaskOverview({ runs, t, selected, choose, ...actions }: Actions 
           <Status run={run} t={t}/><Duration run={run}/>
         </button>
         {isLocalAgentRunLive(run.phase) && run.canCancel && <Stop run={run} t={t} {...actions}/>}
+        {dismissFailed && !actions.disabled && canDismissFailedRun(run) && <button
+          type="button"
+          className="oct-remove"
+          data-oct-dismiss-failed={run.runId}
+          aria-label={t('taskDismissFailed') + ' · ' + label}
+          title={t('taskDismissFailed')}
+          onClick={() => dismissFailed([run])}
+        >
+          <DismissIcon/>
+        </button>}
       </div>;
     })}
     {runs.length > limit && <button type="button" onClick={() => setLimit(limit + 8)}>{t('taskMore')}</button>}

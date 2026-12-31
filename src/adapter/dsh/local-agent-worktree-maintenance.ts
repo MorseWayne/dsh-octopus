@@ -389,10 +389,14 @@ export class LocalAgentWorktreeMaintenance {
           return { cleaned: true, ...(updated ? { run: updated } : {}) };
         }
       }
-      if (current.worktree.reconcileState !== 'empty' || current.worktree.reconcileDetail !== outcome.detail) {
+      const staleFailedEmpty = current.phase === 'failed' &&
+        typeof current.finishedAt === 'number' && Number.isFinite(current.finishedAt) &&
+        (typeof current.worktree.reconciledAt !== 'number' || !Number.isFinite(current.worktree.reconciledAt) ||
+          current.worktree.reconciledAt < current.finishedAt);
+      if (current.worktree.reconcileState !== 'empty' || current.worktree.reconcileDetail !== outcome.detail || staleFailedEmpty) {
         const updated = this.deps.tracker.updateWorktree(runId, {
           ...reconciled,
-          reconciledAt: now,
+          reconciledAt: staleFailedEmpty ? Math.max(now, current.finishedAt!) : now,
           reconcileState: 'empty',
         });
         return { cleaned: false, ...(updated ? { run: updated } : {}) };

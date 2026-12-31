@@ -3,33 +3,59 @@ import { pendingPublication, type LocalAgentRunSnapshot as Run } from '../../../
 import { deliveryOpen } from '../../../core/delivery.ts';
 import { SessionWorktrees } from '../../LocalAgentWorktreeDock.tsx';
 import { useLocalAgentRuns } from '../../local-agent-runs-client.ts';
+import { pendingFor, pendingMerges, subscribePending } from '../../pending-merge.ts';
 import { hasPendingWorktree } from '../../worktree-state.ts';
 import type { Translate } from '../../settings-copy.ts';
-import { collaborationTasks, type Collaboration, type Surface } from '../../store/collaboration.ts';
+import { canDismissFailedRun, type Collaboration, type Surface } from '../../store/collaboration.ts';
 import { TaskDetail, TaskOverview, TaskSummary, openTask } from './TaskOverview.tsx';
 import { COLLABORATION_CSS } from './collaboration-styles.ts';
 
 type Props = { store: Collaboration; t: Translate };
+const isReviewableWork = (run: Run) =>
+  hasPendingWorktree(run) || deliveryOpen(run) || !!(run.worktree && pendingPublication(run.worktree));
+
 function useTasks(store: Collaboration) {
   const view = React.useSyncExternalStore(store.subscribe, store.get, store.get);
   const { runs: all, loading, error, refresh } = useLocalAgentRuns(store.sessionId);
   const prompt = React.useSyncExternalStore(store.prompt.subscribe, store.prompt.getSnapshot, store.prompt.getSnapshot);
+  React.useSyncExternalStore(subscribePending, pendingMerges, pendingMerges);
   const { runs, recap, latest } = React.useMemo(
-    () => collaborationTasks(all, store.sessionId, prompt?.lastPromptAt, view.hiddenThrough),
-    [all, store, prompt?.lastPromptAt, view.hiddenThrough]);
+    () => store.tasks(all, prompt?.lastPromptAt),
+    [all, store, prompt?.lastPromptAt, view]);
   const selected = runs.find(run => run.runId === view.selected);
-  const reviewable = all.some(run => !run.sessionArchived && (hasPendingWorktree(run) || deliveryOpen(run)
-    || (run.worktree && pendingPublication(run.worktree))));
+  const dismissibleFailed = React.useMemo(() => runs.filter(canDismissFailedRun), [runs]);
+  const dismissFailed = React.useCallback((items: readonly Run[]) => store.dismissFailed(items), [store]);
+  const reviewable = all.some(run => !run.sessionArchived && isReviewableWork(run));
+  const fallbackReviewable = all.some(run => !run.sessionArchived && (pendingFor(run)
+    || (!canDismissFailedRun(run) && isReviewableWork(run))));
   const choose = (run: Run) => {
     if (store.current() && !store.show(run.runId)) openTask(run);
   };
-  return { view, runs, selected, choose, recap, latest, loading, reviewable, disabled: !!error, refresh };
+  return {
+    view, all, runs, selected, choose, dismissibleFailed, dismissFailed,
+    recap, latest, loading, reviewable, fallbackReviewable, disabled: !!error, refresh,
+  };
 }
 
 function MoveIcon() {
   return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
     <rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M10 3v10"/>
   </svg>;
+}
+
+function DismissFailedButton({ runs, disabled, dismissFailed, t }: {
+  runs: readonly Run[]; disabled: boolean; dismissFailed: (runs: readonly Run[]) => void; t: Translate;
+}) {
+  if (disabled || runs.length <= 1) return null;
+  return <button
+    type="button"
+    className="oct-clear-failed"
+    data-oct-dismiss-failed-all=""
+    title={t('taskDismissFailedAllTitle', { count: runs.length })}
+    onClick={() => dismissFailed(runs)}
+  >
+    {t('taskDismissFailedAll', { count: runs.length })}
+  </button>;
 }
 
 export type SessionStatusHook = (select: (snapshot: ReadonlyMap<string, {
@@ -41,7 +67,10 @@ export function CollaborationDock({ store, t, useSessionStatus }: Props & { useS
     const pending = snapshot.get(store.sessionId)?.pendingInteraction;
     return pending?.sessionId === store.sessionId && (pending.kind === 'question' || pending.kind === 'plan-review');
   });
-  const { view, runs, selected, choose, disabled, refresh, loading, reviewable, recap, latest } = useTasks(store);
+  const {
+    view, all, runs, selected, choose, dismissibleFailed, dismissFailed,
+    disabled, refresh, loading, reviewable, fallbackReviewable, recap, latest,
+  } = useTasks(store);
   const { expanded, visible } = view;
   const [unavailable, setUnavailable] = React.useState(false);
   const review = view.review && reviewable;
@@ -60,7 +89,7 @@ export function CollaborationDock({ store, t, useSessionStatus }: Props & { useS
     else if (view.review && !reviewable) store.review();
   }, [loading, disabled, store, runs, view, selected, reviewable]);
   if (occupied || !store.current()) return null;
-  if (!runs.length) return <SessionWorktrees sessionId={store.sessionId} t={t}/>;
+  if (!runs.length) return fallbackReviewable ? <SessionWorktrees sessionId={store.sessionId} t={t}/> : null;
   if (visible && !view.selected) return null;
   return <div className="oct-ds-root oct-collab oct-dock" data-oct-dock="" data-recap={recap || undefined}>
     <style>{COLLABORATION_CSS}</style>
@@ -72,6 +101,7 @@ export function CollaborationDock({ store, t, useSessionStatus }: Props & { useS
         </svg>
       </button>
       {disabled && <button type="button" role="status" onClick={refresh}>{t('taskOffline')}</button>}
+      {expanded && !review && <DismissFailedButton runs={dismissibleFailed} disabled={disabled} dismissFailed={dismissFailed} t={t}/>}
       {expanded && reviewable && <button type="button" className="oct-review" aria-pressed={review} onClick={store.review}>
         {t(review ? 'taskBack' : 'taskReviewEntry')}
       </button>}
@@ -84,15 +114,15 @@ export function CollaborationDock({ store, t, useSessionStatus }: Props & { useS
     {expanded && unavailable && !visible && <span role="status">{t('taskSideUnavailable')}</span>}
     {expanded && (review ? <div className="oct-review-tray">
       <SessionWorktrees sidebar sessionId={store.sessionId} t={t} onView={id => {
-        const run = runs.find(item => item.runId === id);
+        const run = all.find(item => item.runId === id && !item.sessionArchived);
         if (run) openTask(run, true);
       }}/>
-    </div> : <TaskOverview {...{ runs, choose, disabled, refresh, t }} selected={visible ? view.selected : undefined}/>)}
+    </div> : <TaskOverview {...{ runs, choose, dismissFailed, disabled, refresh, t }} selected={visible ? view.selected : undefined}/>)}
   </div>;
 }
 
 export function CollaborationSide({ store, surface, closeTab, t }: Props & { surface: Surface; closeTab?: () => void }) {
-  const { view, runs, selected, choose, disabled, refresh, reviewable } = useTasks(store);
+  const { view, runs, selected, choose, dismissibleFailed, dismissFailed, disabled, refresh, reviewable } = useTasks(store);
   const ref = React.useRef<HTMLDivElement>(null);
   const token = React.useMemo(() => ({}), [store, surface]);
   const requested = view.target === surface && runs.length > 0 && store.current();
@@ -119,9 +149,10 @@ export function CollaborationSide({ store, surface, closeTab, t }: Props & { sur
         : !view.selected && <>
           <div className="oct-line">
             <button type="button" onClick={close}><MoveIcon/>{t('taskBottom')}</button>
+            <DismissFailedButton runs={dismissibleFailed} disabled={disabled} dismissFailed={dismissFailed} t={t}/>
             {reviewable && <button type="button" onClick={() => { close(); store.review(); }}>{t('taskReviewEntry')}</button>}
           </div>
-          <TaskOverview {...{ runs, choose, disabled, refresh, t }} selected={undefined}/>
+          <TaskOverview {...{ runs, choose, dismissFailed, disabled, refresh, t }} selected={undefined}/>
         </>}
     </>}
   </div>;

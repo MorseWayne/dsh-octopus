@@ -20,6 +20,7 @@ import { sharedLocalAgentUnread, useLocalAgentUnread } from './local-agent-unrea
 import { SessionWorktrees } from './LocalAgentWorktreeDock.tsx';
 import type { Translate } from './settings-copy.ts';
 import { taskState } from './octopus-labels.ts';
+import { observeSessionWorkingSet, type Collaboration, type RunsListSource } from './store/collaboration.ts';
 
 const PANEL_STYLES = `
 .dtr-la-list {
@@ -187,27 +188,41 @@ function activityItem(run: LocalAgentRunSnapshot, unread: boolean, t: Translate)
   } as const;
 }
 
-export function observeLocalAgentActivity(sessionId: string, t: Translate) {
-  const list = observeLocalAgentRunsList(sessionId);
+export interface ObserveLocalAgentActivityOptions {
+  store?: Collaboration | (() => Collaboration | undefined);
+  subscribeBinding?: (listener: () => void) => () => void;
+  list?: RunsListSource;
+}
+
+export function observeLocalAgentActivity(
+  sessionId: string,
+  t: Translate,
+  options?: ObserveLocalAgentActivityOptions,
+) {
+  const source = observeSessionWorkingSet(
+    sessionId,
+    options?.list ?? observeLocalAgentRunsList(sessionId),
+    options?.store,
+    options?.subscribeBinding,
+  );
   let runs: readonly LocalAgentRunSnapshot[] | undefined;
   let unread: ReadonlySet<string> | undefined;
   let items: ReturnType<typeof activityItem>[] = [];
   return {
     getSnapshot() {
-      const next = list.getSnapshot().runs;
+      const next = source.getSnapshot();
       const { unreadIds } = sharedLocalAgentUnread.getSnapshot();
       if (runs !== next || unread !== unreadIds) {
         runs = next;
         unread = unreadIds;
-        items = next.filter(run => run.sessionId === sessionId && isLocalAgentRunInWorkingSet(run))
-          .map(run => activityItem(run, unreadIds.has(run.runId), t));
+        items = next.map(run => activityItem(run, unreadIds.has(run.runId), t));
       }
       return items;
     },
     subscribe(listener: () => void) {
-      const stopList = list.subscribe(listener);
+      const stopSource = source.subscribe(listener);
       const stopUnread = sharedLocalAgentUnread.subscribe(listener);
-      return () => { stopList(); stopUnread(); };
+      return () => { stopSource(); stopUnread(); };
     },
   };
 }

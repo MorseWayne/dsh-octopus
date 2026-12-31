@@ -372,6 +372,12 @@ export function apply(ctx: Context): void {
     openContent(kind: string, params: Params, options: { key: string; destination: 'sidebar' }): void;
   };
   let right: Right | undefined;
+  const bindingListeners = new Set<() => void>();
+  const notifyBindings = () => { for (const listener of bindingListeners) listener(); };
+  const subscribeBindings = (listener: () => void) => {
+    bindingListeners.add(listener);
+    return () => { bindingListeners.delete(listener); };
+  };
   const stores = collaborationStores(id => sessions?.binding?.(id), (sessionId, instance) => {
     if (!right || right.mounted.getSnapshot() !== sessionId) return false;
     try {
@@ -384,7 +390,8 @@ export function apply(ctx: Context): void {
   optional.inject(['sessions'], child => {
     const service = (child as unknown as { sessions?: Sessions }).sessions;
     sessions = service;
-    child.effect(() => () => { if (sessions === service) sessions = undefined; }, 'octopus: conversation bindings');
+    notifyBindings();
+    child.effect(() => () => { if (sessions === service) { sessions = undefined; notifyBindings(); } }, 'octopus: conversation bindings');
     if (service?.binding) child.effect(() => client.slots.inject('conversation.session.panel.section', () => client.slots.register({
       name: 'conversation.session.panel.section', id: 'local-agents', order: 1, locale: NS,
       label: () => t('taskBar'), inject: injectCollaboration,
@@ -487,7 +494,10 @@ export function apply(ctx: Context): void {
       id: 'local-agents',
       title: () => t('localAgentsPanelSectionTitle'),
       order: 220,
-      observe: sessionId => observeLocalAgentActivity(sessionId, t),
+      observe: sessionId => observeLocalAgentActivity(sessionId, t, {
+        store: () => stores(sessionId),
+        subscribeBinding: subscribeBindings,
+      }),
     }), 'octopus: local agents activity source');
   });
 

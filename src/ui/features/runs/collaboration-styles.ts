@@ -33,7 +33,7 @@ export const COLLABORATION_CSS = `
 .oct-collab .oct-toggle > svg { position: absolute; right: 1em; }
 .oct-collab .oct-toggle[aria-expanded=true] { padding-right: 0; }
 .oct-collab .oct-toggle[aria-expanded=true] > svg { transform: rotate(180deg); }
-.oct-collab .oct-bar :is(.oct-review,.oct-move) { font-size: .92em; margin-right: .4em; }
+.oct-collab .oct-bar :is(.oct-review,.oct-move,.oct-clear-failed) { font-size: .92em; margin-right: .4em; white-space: nowrap; flex: none; }
 .oct-collab .oct-bar button:last-child:not(.oct-toggle) { margin-right: 2em; }
 .oct-collab .oct-stack { flex: none; gap: .45em; }
 .oct-collab .oct-stack-item { display: inline-flex; align-items: center; gap: .12em; font-size: .94em; }
@@ -49,14 +49,18 @@ export const COLLABORATION_CSS = `
 .oct-collab[data-recap] .oct-toggle { padding-right: 0; }
 @container (max-width: 490px) {
   .oct-collab[data-recap] .oct-stack { display: none; }
+  .oct-collab .oct-bar :is(.oct-review,.oct-move,.oct-clear-failed) { margin-right: .15em; }
 }
 @container (max-width: 330px) {
   .oct-collab[data-recap] .oct-toggle:has(.oct-recap) strong { display: none; }
 }
 .oct-collab :is(.oct-list,.oct-review-tray) { border-top: 1px solid var(--oct-border); max-height: min(42dvh,360px); overflow: auto; padding: .5em; }
 .oct-collab .oct-task { border: 1px solid transparent; border-radius: var(--oct-radius-md); flex-wrap: wrap; padding-right: .45em; }
+.oct-collab .oct-task .oct-remove { flex: none; width: 2.1em; height: 2.1em; padding: 0; color: var(--oct-text-muted); }
+.oct-collab .oct-task .oct-remove:not(:disabled):hover { color: var(--oct-text); background: color-mix(in srgb, var(--oct-text) 10%, transparent); }
 @container (min-width: 621px) {
-  .oct-collab .oct-task:not(:has(.oct-stop)) { padding-right: 3.4em; }
+  .oct-collab .oct-task:not(:has(.oct-stop,.oct-remove)) { padding-right: 3.4em; }
+  .oct-collab .oct-task .oct-remove { margin-left: .85em; }
 }
 .oct-collab .oct-task:hover { background: var(--oct-surface-hover); }
 .oct-collab .oct-task[data-selected=true] { background: var(--oct-accent-soft); border-color: color-mix(in srgb,var(--oct-accent) 38%,transparent); }
@@ -108,6 +112,8 @@ export const COLLABORATION_CSS = `
 }
 @container (max-width: 390px) {
   .oct-collab .oct-stack, .oct-collab .oct-subject small { display: none; }
+  .oct-collab .oct-bar { padding-inline: .55em; gap: .1em; }
+  .oct-collab .oct-bar :is(.oct-review,.oct-clear-failed) { padding-inline: .3em; font-size: .88em; }
   .oct-collab .oct-choose .oct-agent-icon { font-size: .84em; }
   .oct-collab button.oct-choose { padding-inline: .4em; }
   .oct-collab .oct-choose .oct-subject { grid-area: 2/2; }

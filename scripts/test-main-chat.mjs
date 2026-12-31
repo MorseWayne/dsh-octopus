@@ -315,11 +315,12 @@ async function mockRuns(page) {
         const run = window.fixtureTasks.find(r => r.runId === url.searchParams.get('runId'));
         window.evidenceReads.push(run?.runId);
         if (window.rejectRun === run?.runId) return Promise.resolve(Response.json({}, { status: 403 }));
+        if (!run) return Promise.resolve(Response.json({ error: 'not_found' }, { status: 404 }));
         const detail = { events: [], transcript: [], ...run };
-        if (run?.agent === 'opencode') detail.transcript = [{ id: 'test', kind: 'tool', status: 'running',
+        if (run.agent === 'opencode') detail.transcript = [{ id: 'test', kind: 'tool', status: 'running',
           toolName: 'shell', startedAt: run.startedAt, updatedAt: run.updatedAt,
           command: 'pnpm test tests/auth/retry.test.ts', output: 'RUN  tests/auth/retry.test.ts\n✓ 超时后复用请求 ID\n✓ 保留原错误码\n… 模拟弱网重连' }];
-        if (run?.agent === 'agy') detail.taskReport = { runId: run.runId, turn: run.turns, outcome: 'completed',
+        if (run.agent === 'agy' && run.phase === 'completed') detail.taskReport = { runId: run.runId, turn: run.turns, outcome: 'completed',
           summary: '重试时重新生成请求 ID，导致服务端的幂等检查失效。',
           evidence: ['src/auth/retry.ts:84 · 每次重试都会调用 createRequestId()', 'src/auth/login.ts:42 · 手动重登也经过该入口'], gaps: [] };
         if (window.bench) {
@@ -332,9 +333,13 @@ async function mockRuns(page) {
       if (url.pathname.endsWith('/api/octopus/runs/diff')) {
         const run = window.fixtureTasks.find(r => r.runId === url.searchParams.get('runId'));
         window.evidenceReads.push(url.searchParams.get('mode'));
-        const diff = { runId: run.runId, worktree: run.worktree, mode: 'summary', diff: '', truncated: false, hasChanges: true,
-          files: [{ path: 'src/auth/retry.ts', additions: 4, deletions: 3, status: 'modified' },
-            { path: 'tests/auth/retry.test.ts', additions: 12, deletions: 2, status: 'modified' }] };
+        if (!run?.worktree) return Promise.resolve(Response.json({ error: 'not_found' }, { status: 404 }));
+        const files = Array.isArray(run.evidence?.changedFiles)
+          ? run.evidence.changedFiles.map(path => ({ path, additions: 4, deletions: 3, status: 'modified' }))
+          : [{ path: 'src/auth/retry.ts', additions: 4, deletions: 3, status: 'modified' },
+            { path: 'tests/auth/retry.test.ts', additions: 12, deletions: 2, status: 'modified' }];
+        const diff = { runId: run.runId, worktree: run.worktree, mode: 'summary', diff: '', truncated: false,
+          hasChanges: files.length > 0, files };
         if (window.holdDiff) return new Promise(resolve => {
           window.releaseDiff = () => resolve(Response.json({ ...diff, files: [{ ...diff.files[0], path: 'late.ts' }] }));
           args[0].signal.addEventListener('abort', () => { window.diffAborted = true; });
@@ -568,8 +573,144 @@ async function collaboration(page) {
   await answer.press('Enter');
   await page.waitForFunction(() => window.lastAction.expectedTurn === 3);
   assert.equal(await answer.inputValue(), '不改变现有错误码');
+  await failedDismissal(page, { dock, list, toggle, shot });
   await page.evaluate(() => window.publishTasks([]));
   await dock.waitFor({ state: 'detached' });
+}
+
+async function failedDismissal(page, { dock, list, toggle, shot }) {
+  const closeRightSidebar = async () => {
+    const toggleRight = page.locator('[data-sidebar-right-open] [data-sidebar-right-toggle]:visible').first();
+    if (await toggleRight.count()) {
+      await toggleRight.click();
+      await page.waitForFunction(() =>
+        !document.querySelector('[data-sidebar-right-open]')
+        && [...document.querySelectorAll('.dtr-sv')].every(el => getComputedStyle(el).visibility === 'hidden'));
+    }
+  };
+  await closeRightSidebar();
+
+  const mkWorktree = (suffix, branch) => ({
+    status: 'active', path: cwd + '/wt-' + suffix, baseCommit: 'a'.repeat(40),
+    branch, baseBranch: 'main', directoryIdentity: '1/' + suffix, repoRoot: cwd,
+  });
+  const now = Date.now();
+  const codexReview = {
+    sessionId, runId: 'lar-aaaaaaaaaaaa', agent: 'codex', agentLabel: 'Codex',
+    description: '修复重试幂等键', phase: 'completed', turns: 1, readOnly: false,
+    category: 'deep', canResume: true, background: true, model: 'GPT-5.4',
+    startedAt: now - 45000, updatedAt: now - 3000, finishedAt: now - 3000, durationMs: 42000,
+    receipt: { source: 'worker', delivery: 'report', acceptance: 'pending_review' },
+    evidence: { writeBoundary: 'worktree', changedFiles: ['src/auth/retry.ts'] },
+    worktree: mkWorktree('rev', 'octopus/retry-key'),
+  };
+  const makeFailed = (runId, description, suffix, changedFiles, extra = {}) => ({
+    sessionId, runId, agent: 'agy', agentLabel: 'Antigravity', description,
+    phase: 'failed', turns: 1, readOnly: false, category: 'deep', canResume: true,
+    background: true, model: 'Neon High', startedAt: now - 40000, updatedAt: now - 2000,
+    finishedAt: now - 2000, durationMs: 38000,
+    evidence: { writeBoundary: 'worktree', changedFiles },
+    worktree: mkWorktree(suffix, 'octopus/' + suffix),
+    ...extra,
+  });
+  const fail1 = makeFailed('lar-bbbbbbbbbbbb', '修复超时重连状态机', 'f1', ['src/net/state.ts']);
+  const fail2 = makeFailed('lar-cccccccccccc', '补充弱网取消单测', 'f2', []);
+
+  await page.evaluate(runs => window.publishTasks(runs), [codexReview, fail1, fail2]);
+  await dock.waitFor();
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await list.waitFor();
+  await list.locator('[data-oct-task="lar-aaaaaaaaaaaa"]').filter({ hasText: '待验收' }).waitFor();
+  assert.equal(await list.locator('[data-oct-task]').count(), 3);
+  assert.equal(await list.locator('.oct-task:has([data-oct-task="lar-aaaaaaaaaaaa"]) [data-oct-dismiss-failed]').count(), 0);
+  const fail1Dismiss = list.getByRole('button', { name: /从面板移除失败项.*修复超时重连状态机/ });
+  const fail2Dismiss = list.getByRole('button', { name: /从面板移除失败项.*补充弱网取消单测/ });
+  await fail1Dismiss.waitFor();
+  await fail2Dismiss.waitFor();
+  assert.match((await fail1Dismiss.getAttribute('title')) ?? '', /保留改动和历史/);
+  const batchBtn = dock.getByRole('button', { name: '移除失败项（2）' });
+  await batchBtn.waitFor();
+  assert.equal(await dock.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  await shot('failed-mixed');
+
+  // Single-row removal drops 3 -> 2 and hides the multi-item header button.
+  await fail1Dismiss.click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-oct-list] [data-oct-task]').length === 2);
+  assert.equal(await list.locator('[data-oct-task="lar-bbbbbbbbbbbb"]').count(), 0);
+  assert.equal(await list.locator('[data-oct-task="lar-aaaaaaaaaaaa"]').count(), 1);
+  assert.equal(await list.locator('[data-oct-task="lar-cccccccccccc"]').count(), 1);
+  assert.equal(await dock.locator('[data-oct-dismiss-failed-all]').count(), 0);
+
+  // Resuming / new turn brings the previously dismissed failed run back.
+  const fail1Rerun = { ...fail1, turns: 2, updatedAt: now + 1000, finishedAt: now + 1000 };
+  await page.evaluate(runs => window.publishTasks(runs), [codexReview, fail1Rerun, fail2]);
+  await batchBtn.waitFor();
+  assert.equal(await list.locator('[data-oct-task]').count(), 3);
+
+  // One click on 移除失败项（2） drops 3 -> 1 and preserves Codex 待验收.
+  await batchBtn.click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-oct-list] [data-oct-task]').length === 1);
+  await list.locator('[data-oct-task="lar-aaaaaaaaaaaa"]').filter({ hasText: '待验收' }).waitFor();
+  assert.equal(await dock.locator('[data-oct-dismiss-failed-all]').count(), 0);
+  await shot('failed-after-clear');
+
+  // Worktrees & deliveries tray still lists hidden failed worktrees and onView opens them from all.
+  await dock.locator('.oct-review').click();
+  const tray = dock.locator('.oct-review-tray');
+  await tray.waitFor();
+  const hiddenRowBtn = tray.getByRole('button', { name: '修复超时重连状态机' });
+  await hiddenRowBtn.waitFor();
+  await tray.getByRole('button', { name: '补充弱网取消单测' }).waitFor();
+  await hiddenRowBtn.click();
+  const openedSession = page.locator('.dtr-sv:visible').filter({ hasText: '修复超时重连状态机' });
+  await openedSession.waitFor();
+  await openedSession.locator('.dtr-sv-diff-file-head').filter({ hasText: 'src/net/state.ts' }).waitFor();
+  await closeRightSidebar();
+  await dock.locator('.oct-review').click();
+  await list.waitFor();
+
+  // Running and pending-question tasks never get row × and survive batch removal; narrow layout stays overflow-free.
+  const running = {
+    sessionId, runId: 'lar-dddddddddddd', agent: 'opencode', agentLabel: 'OpenCode',
+    description: '执行回归套件', phase: 'running', turns: 1, readOnly: true,
+    category: 'deep', canCancel: true, background: true, model: 'DeepSeek',
+    startedAt: now - 30000, updatedAt: now,
+  };
+  const waiting = {
+    sessionId, runId: 'lar-eeeeeeeeeeee', agent: 'codex', agentLabel: 'Codex',
+    description: '等待主控确认接口', phase: 'completed', turns: 1, readOnly: true,
+    category: 'deep', canResume: true, background: true, model: 'GPT-5.4',
+    startedAt: now - 40000, updatedAt: now - 3000, finishedAt: now - 3000, durationMs: 37000,
+    receipt: { source: 'worker', delivery: 'answer', acceptance: 'not_requested' },
+    pendingQuestion: { question: '是否保留旧字段？', source: 'ask_coordinator', askedAt: now - 3000 },
+  };
+  const fail3 = makeFailed('lar-ffffffffffff', '清理过期缓存失败', 'f3', ['src/cache.ts']);
+  const fail4 = makeFailed('lar-999999999999', '生成快照失败', 'f4', []);
+  await page.evaluate(runs => window.publishTasks(runs), [running, waiting, fail3, fail4]);
+  await batchBtn.waitFor();
+  await list.locator('[data-oct-task="lar-eeeeeeeeeeee"]').filter({ hasText: '等总控回复' }).waitFor();
+  assert.equal(await list.locator('[data-oct-task]').count(), 4);
+  assert.equal(await list.locator('[data-oct-dismiss-failed]').count(), 2);
+  await page.setViewportSize({ width: 420, height: 768 });
+  await page.waitForTimeout(100);
+  assert.equal(await dock.isVisible(), true);
+  assert.equal(await dock.evaluate(el => el.clientWidth > 200 && el.scrollWidth <= el.clientWidth + 1), true);
+  assert.equal(await list.evaluate(el => el.clientWidth > 200 && el.scrollWidth <= el.clientWidth + 1), true);
+  await shot('failed-narrow');
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await batchBtn.click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-oct-list] [data-oct-task]').length === 2);
+  assert.equal(await list.locator('[data-oct-task="lar-dddddddddddd"]').count(), 1);
+  assert.equal(await list.locator('[data-oct-task="lar-eeeeeeeeeeee"]').count(), 1);
+
+  // Clearing the only failed isolated-branch items hides the dock cleanly without falling back to SessionWorktrees.
+  const fail5 = makeFailed('lar-888888888888', '仅失败工作树 A', 'f5', ['src/a.ts']);
+  const fail6 = makeFailed('lar-777777777777', '仅失败工作树 B', 'f6', []);
+  await page.evaluate(runs => window.publishTasks(runs), [fail5, fail6]);
+  await batchBtn.waitFor();
+  await batchBtn.click();
+  await dock.waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.wt-dock-shell').count(), 0);
 }
 
 async function nativeQuestion(page) {

@@ -1190,3 +1190,48 @@ test('selection is verified again under the removal lock and hidden tracked edit
   assert.equal(readFileSync(file, 'utf8'), 'later');
   assert.ok(branchExists(repo, wt.branch));
 });
+
+test('resumed failed run with an unchanged empty worktree refreshes reconciledAt once without repeated writes', async t => {
+  const { repo, stateDir, baseDir } = makeFixture(t);
+  const wt = await createLocalAgentWorktree(repo, 'failed-empty-resume', baseDir);
+  const tools = makeTools(stateDir);
+  const { tracker } = tools;
+  const id = tracker.start({ ...baseRunInput, agent: 'codex', model: 'fixture', cwd: wt.path, worktree: wt });
+
+  tracker.finish(id, { phase: 'failed', error: 'turn 1 failed' });
+  const turn1FinishedAt = tracker.get(id)!.finishedAt!;
+  await waitFor(() => tracker.get(id)?.worktree?.reconcileState === 'empty');
+  const turn1ReconciledAt = tracker.get(id)!.worktree!.reconciledAt!;
+  assert.equal(tracker.get(id)?.worktree?.status, 'active');
+  assert.ok(turn1ReconciledAt >= turn1FinishedAt);
+
+  // Resume the same empty worktree and fail again on turn 2 with a strictly newer finishedAt.
+  assert.ok(tracker.prepareResume(id, 'retry turn 2'));
+  await new Promise(resolve => setTimeout(resolve, 5));
+  tracker.finish(id, { phase: 'failed', error: 'turn 2 failed' });
+  const turn2FinishedAt = tracker.get(id)!.finishedAt!;
+  assert.ok(turn2FinishedAt > turn1ReconciledAt);
+  assert.equal(tracker.get(id)!.worktree!.reconciledAt, turn1ReconciledAt);
+
+  await waitFor(() => (tracker.get(id)?.worktree?.reconciledAt ?? 0) >= turn2FinishedAt);
+  const turn2ReconciledAt = tracker.get(id)!.worktree!.reconciledAt!;
+  assert.equal(tracker.get(id)?.worktree?.status, 'active');
+  assert.equal(tracker.get(id)?.worktree?.reconcileState, 'empty');
+  assert.ok(turn2ReconciledAt >= turn2FinishedAt);
+
+  // Subsequent reconciles must not rewrite when reconciledAt already covers the failed turn.
+  const writes = t.mock.method(tracker, 'updateWorktree');
+  await tools.reconcileSingleRun(id, { autoClean: false });
+  await tools.runScheduledWorktreeMaintenance();
+  assert.equal(writes.mock.callCount(), 0);
+  assert.equal(tracker.get(id)?.worktree?.reconciledAt, turn2ReconciledAt);
+
+  // A missing reconciledAt on a settled failed empty tree is backfilled once, then skipped.
+  writes.mock.restore();
+  tracker.updateWorktree(id, { ...tracker.get(id)!.worktree!, reconciledAt: undefined });
+  const backfillWrites = t.mock.method(tracker, 'updateWorktree');
+  await tools.reconcileSingleRun(id, { autoClean: false });
+  await tools.reconcileSingleRun(id, { autoClean: false });
+  assert.equal(backfillWrites.mock.callCount(), 1);
+  assert.ok((tracker.get(id)?.worktree?.reconciledAt ?? 0) >= turn2FinishedAt);
+});

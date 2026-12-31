@@ -92,6 +92,8 @@ DSH 0.4.1-alpha.1 提供主会话、工具执行、权限和设置。Octopus 仅
 
 主会话单独保留本轮结果。协作栏和侧栏从当前绑定订阅宿主的 `sessionListMetadata.lastPromptAt`，在未决任务之后列出最近一条用户消息以来完成且仍可访问的普通任务。续跑沿用原始开始时间，因此以完成时间为准。后台回传、自动唤醒和总控确认都不更新这条用户消息的时间。宿主投影不可用时只显示未决任务。关闭摘要仅在当前绑定中记录隐藏到哪个完成时间，不保存任务副本，不改变未读、任务工作集、活动岛或服务端状态。
 
+失败任务仅在前端视图层按会话与轮次隐藏，不删除任务、不归档会话、不消费 `resultPendingTurn`，也不改写服务端权威状态。手动移除（`canDismissFailedRun` / `store.dismissFailed`）允许移除已结束的失败记录（含带改动的隔离分支失败），但拒绝影响运行中、排队、待验收、待发布、待答、已退回或已交接项；隐藏记录以唯一键集合 `[sessionId, runId, turn, finishedAt]` 合并写入 `localStorage`（持久化上限 120 条，避免多窗口互相覆盖且单次大批量操作不立即复现），不受 `reset()` 或摘要关闭影响，刷新后不重现，重跑进入新轮次后重新出现。自动收起复用宿主 `sessionListMetadata.lastPromptAt`，仅在主会话发出下一条用户消息后（`finishedAt < lastPromptAt`）隐藏已核对无改动（保留可续跑的 `active` 工作树须已核对为 `empty` 且具备本轮 `reconciledAt >= finishedAt`，或空清理工作树，且无记录/截断改动、无恢复备份/部分清理/待验收回执）且无待办（无未确认 `resultPendingTurn`、未处于打开的 `deliveryGroup`、无排队/提问/待发布）的失败项；缺失核验时间、有改动或状态不确定的失败始终保留。上述隐藏仅作用于协作面板与侧栏活动源（`observeSessionWorkingSet` / `observeLocalAgentActivity`），工作台与工作树交付托盘始终保留原任务及续跑/清理入口。
+
 [状态判定](../src/ui/octopus-labels.ts)区分内部提问、失败和待验收。交接、续跑按本轮保存提问，有前台工具接收时由工具直接返回。普通工作台续跑仅为有效总控的结构化问题补通知，沿用宿主唤醒策略。未答问题不允许把队列当作答复，也不能发起新合入。已有发布事务仍可核实和恢复。详情续跑和插话携带轮次，拒绝后保留草稿。详见[实施方案](plans/2026-12-28-octopus-main-chat-collaboration.zh.md)。
 
 ### 任务证据和主会话消息
