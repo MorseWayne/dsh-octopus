@@ -3,13 +3,13 @@ import type { SessionSummary } from '../core/agent-sessions.ts';
 import type { SessionRow } from './agent-sessions-model.ts';
 import type { Translate } from './settings-copy.ts';
 import { WorkbenchIcon } from './WorkbenchControls.tsx';
+import { sessionRequest } from './local-agent-runs-client.ts';
 import {
   chunkForceTargets,
   entryHasUncertainFacts,
   forceReasonLabel,
   forceReceiptSummary,
   normalizeForcePreview,
-  requestForceDelete,
   rowSnapshotKey,
   type ForceDeleteConfirmTarget,
   type ForceDeleteItem,
@@ -113,7 +113,7 @@ export function ForceDeleteView({
       const collected: ForceDeleteItem[] = [];
       let latestSessions: SessionSummary[] | undefined;
       for (const chunk of chunks) {
-        const response = await requestForceDelete({
+        const response = await sessionRequest({
           action: 'previewForceDelete',
           mode: nextMode,
           targets: chunk,
@@ -213,7 +213,7 @@ export function ForceDeleteView({
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i]!;
         try {
-          const response = await requestForceDelete({
+          const response = await sessionRequest({
             action: 'confirmForceDelete',
             mode: confirmMode,
             targets: chunk,

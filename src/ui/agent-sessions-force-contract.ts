@@ -1,57 +1,16 @@
-/**
- * Force-delete contract mirror, client wrapper, validation, and pure formatting helpers.
- *
- * Integration note for parent session:
- * When merging with backend's updated `src/core/agent-sessions.ts` (which exports
- * `ForceDeleteItem` and adds `previewForceDelete` / `confirmForceDelete` to `SessionAction`
- * and `forceItems?: ForceDeleteItem[]` to `SessionResult`):
- *   1. Replace the local `ForceDeleteItem` / `ForceDeleteAction` / `ForceDeleteSessionResult`
- *      type definitions below with direct imports from `../core/agent-sessions.ts`.
- *   2. Remove the single `as unknown as SessionAction` / `as Promise<ForceDeleteSessionResult>`
- *      cast inside `requestForceDelete`.
- */
-import { isSessionSafelyDeletable, type SessionAction, type SessionResult, type SessionSummary } from '../core/agent-sessions.ts';
-import { sessionRequest } from './local-agent-runs-client.ts';
+import { isSessionSafelyDeletable, type ForceDeleteAction, type ForceDeleteItem,
+  type SessionAction, type SessionSummary } from '../core/agent-sessions.ts';
 import type { Translate } from './settings-copy.ts';
 
-export type ForceDeleteMode = 'keep' | 'discard';
-
-export type ForceDeleteItem = {
-  runId: string;
-  turn: number;
-  token?: string;
-  reason?: string;
-  path?: string;
-  branch?: string;
-  changedFiles?: number;
-  unmergedCommits?: number;
-  recordDeleted?: boolean;
-  worktreeDeleted?: boolean;
-  branchDeleted?: boolean;
-};
-
-export type ForceDeleteTarget = { runId: string; turn: number };
-export type ForceDeleteConfirmTarget = { runId: string; turn: number; token: string };
-
-export type ForceDeleteAction =
-  | { action: 'previewForceDelete'; mode: ForceDeleteMode; targets: ForceDeleteTarget[]; runId?: never }
-  | { action: 'confirmForceDelete'; mode: ForceDeleteMode; targets: ForceDeleteConfirmTarget[]; runId?: never };
-
-export type ForceDeleteSessionResult = SessionResult & { forceItems?: ForceDeleteItem[] };
-
-export type RegularSessionAction = Exclude<SessionAction, { action: 'previewForceDelete' | 'confirmForceDelete' }>;
+export type { ForceDeleteItem };
+export type ForceDeleteMode = ForceDeleteAction['mode'];
+export type ForceDeleteTarget = Extract<ForceDeleteAction, { action: 'previewForceDelete' }>['targets'][number];
+export type ForceDeleteConfirmTarget = Extract<ForceDeleteAction, { action: 'confirmForceDelete' }>['targets'][number];
+export type RegularSessionAction = Exclude<SessionAction, ForceDeleteAction>;
 export type RegularBatchAction = Extract<RegularSessionAction, { action: 'batchForget' | 'batchArchive' | 'batchRestore' }>;
 
 export function isRegularBatchAction(action: RegularSessionAction): action is RegularBatchAction {
   return action.action === 'batchForget' || action.action === 'batchArchive' || action.action === 'batchRestore';
-}
-
-// Single centralized cast to bridge pre-merge SessionAction/SessionResult with the agreed contract.
-export async function requestForceDelete(
-  action: ForceDeleteAction,
-  signal?: AbortSignal,
-): Promise<ForceDeleteSessionResult> {
-  return sessionRequest(action as unknown as SessionAction, signal) as Promise<ForceDeleteSessionResult>;
 }
 
 export const FORCE_MAX_TARGETS = 250;
@@ -98,7 +57,7 @@ export function chunkForceTargets<T>(
 }
 
 function validCount(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function nonEmptyString(value: unknown): value is string {

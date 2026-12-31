@@ -1042,13 +1042,14 @@ export const workbenchStyles = `
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
   margin: 10px 0; padding: 10px 12px; border-radius: 9px; font-size: 12.5px; line-height: 1.45;
 }
-.oct-force-warning {
+.oct-modal .oct-force-warning[role="alert"] {
+  flex-wrap: nowrap;
   border: 1px solid color-mix(in srgb, var(--oct-danger) 48%, var(--oct-line-strong));
   background: color-mix(in srgb, var(--oct-danger) 9%, var(--oct-rail-bg));
   color: var(--dsw-alias-label-primary, CanvasText);
 }
 .oct-force-warning svg { flex: none; color: var(--oct-danger); }
-.oct-force-stale {
+.oct-modal .oct-force-stale[role="alert"] {
   justify-content: space-between;
   border: 1px solid color-mix(in srgb, var(--oct-warn) 48%, var(--oct-line-strong));
   background: color-mix(in srgb, var(--oct-warn) 9%, var(--oct-rail-bg));
@@ -1070,6 +1071,7 @@ export const workbenchStyles = `
   font-size: 12px; font-variant-numeric: tabular-nums;
 }
 .oct-force-meta > span { color: var(--oct-muted); overflow-wrap: anywhere; }
+.oct-force-meta > span:not(.oct-force-stat) { flex-basis: 100%; }
 .oct-force-stat {
   display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
   border: 1px solid var(--oct-line); background: var(--oct-rail-bg); color: var(--oct-muted);
@@ -1077,7 +1079,7 @@ export const workbenchStyles = `
 .oct-force-stat[data-risk="true"] {
   border-color: color-mix(in srgb, var(--oct-danger) 42%, var(--oct-line));
   background: color-mix(in srgb, var(--oct-danger) 10%, var(--oct-rail-bg));
-  color: var(--oct-danger); font-weight: 560;
+  color: color-mix(in srgb, var(--oct-danger) 55%, var(--dsw-alias-label-primary, CanvasText)); font-weight: 560;
 }
 .oct-force-skips { margin-top: 12px; }
 .oct-force-skips h3 { margin: 0 0 6px; font-size: 12.5px; font-weight: 600; color: var(--oct-muted); }
@@ -1089,24 +1091,24 @@ export const workbenchStyles = `
 .oct-force-facts > span[data-state="deleted"] {
   border-color: color-mix(in srgb, var(--oct-success) 42%, var(--oct-line));
   background: color-mix(in srgb, var(--oct-success) 10%, var(--oct-rail-bg));
-  color: var(--oct-success); font-weight: 550;
+  color: color-mix(in srgb, var(--oct-success) 40%, var(--dsw-alias-label-primary, CanvasText)); font-weight: 550;
 }
 .oct-force-facts > span[data-state="failed"] {
   border-color: color-mix(in srgb, var(--oct-danger) 42%, var(--oct-line));
   background: color-mix(in srgb, var(--oct-danger) 10%, var(--oct-rail-bg));
-  color: var(--oct-danger); font-weight: 550;
+  color: color-mix(in srgb, var(--oct-danger) 55%, var(--dsw-alias-label-primary, CanvasText)); font-weight: 550;
 }
 .oct-force-facts > span[data-state="unknown"] {
   border-color: color-mix(in srgb, var(--oct-warn) 48%, var(--oct-line));
   background: color-mix(in srgb, var(--oct-warn) 12%, var(--oct-rail-bg));
-  color: var(--oct-warn); font-weight: 560;
+  color: color-mix(in srgb, var(--oct-warn) 45%, var(--dsw-alias-label-primary, CanvasText)); font-weight: 560;
 }
 .oct-force-facts > span[data-state="unsent"] {
   border-color: var(--oct-line-strong);
   background: var(--oct-bg);
   color: var(--oct-muted); font-weight: 520;
 }
-.oct-force-reason { color: var(--oct-danger) !important; font-size: 12.5px; }
+.oct-modal .oct-force-results .oct-force-reason { color: color-mix(in srgb, var(--oct-danger) 55%, var(--dsw-alias-label-primary, CanvasText)); font-size: 12.5px; }
 @container (max-width: 960px) {
   .oct-sm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .oct-sm-tools { margin-inline-start: 0; }
