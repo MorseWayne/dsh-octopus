@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [3.14.0] - 2026-12-31
+
+### Upgrade guidance
+
+**Octopus 3.14.0 requires DSH `0.4.1-alpha.1`.** Use Node.js `^24.22.3 || >=26.13.1` on Linux or WSL2.
+
+Managed worktrees now follow a unified retention window (`routing.localAgents.worktreeAutoCleanDays`, default **7 days**, `0` to disable automatic cleanup). The legacy post-merge automatic cleanup preference no longer takes effect.
+
+### Added
+
+- **Scenario role profiles and Mnemon memory review**: Added role definitions and scenario bindings across dispatch, resume and handoff, preserved background read-only Mnemon access through host turn holds until completion or revocation, and routed worker `memoryCandidates` to the coordinator for user-confirmed writes with UI visibility in routing and task details.
+- **Two-stage force deletion for child sessions**: Added explicit two-stage deletion for eligible finished child sessions using the shared session deletion contract, with the option to keep or explicitly discard verified worktrees and branches alongside clearer confirmation and result reporting.
+
+### Changed
+
+- **Unified worktree retention and daily event-triggered cleanup**: Replaced periodic worktree sweeps and the legacy post-merge auto-cleanup toggle with a unified retention period (`worktreeAutoCleanDays`, default 7 days) checked at most once per day on startup or worktree creation, anchored to task completion for unchanged checkouts, merge completion for merged checkouts and directory modification time for unlinked empty checkouts.
+- **Worktree removal safety rechecks**: Connected retention checks to verified merge descendants and expired delivery members, and rechecked retention grants, Git activity, concurrent edits and open file handles in visible Linux processes before removing checkouts.
+- **AGY project spending-limit retry and cooldown**: Added a single automatic retry for verified initial AGY project spending rejections matched on native diagnostic fields, cooled down affected GCP projects (including during credential waits) and rotated reverse-MCP bridge authorization on retry.
+- **Main-chat failed task cleanup**: Allowed dismissing failed collaboration tasks from the main-chat dock and automatically retired verified empty failures on the next user prompt.
+
+### Fixed
+
+- **Squash merge commit identity**: Read the target repository's effective Git `user.name` and `user.email` for squash merge candidates, verified both Author and Committer before publishing and rejected publication with clear UI feedback when Git identity is missing.
+
 ## [3.13.0] - 2026-12-30
 
 ### Upgrade guidance
