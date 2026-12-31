@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -73,6 +74,42 @@ test('loopback requires its bearer and validates MCP envelopes and size', async 
   assert.equal((await (await h.post('{')).json()).error.code, -32700);
   assert.equal((await (await h.post('{}')).json()).error.code, -32600);
   assert.equal((await h.post('x'.repeat(2 * 1024 * 1024 + 1))).status, 413);
+});
+
+test('retry rotation rejects authenticated requests whose bodies arrive on the next attempt', async t => {
+  const h = await fixture(t, { enableAskCoordinator: true });
+  const headers = Object.fromEntries(h.http.headers.map(({ name, value }) => [name, value]));
+  const body = (name: string) => JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name, arguments: { question: 'old attempt' } } });
+  const pending = await Promise.all(['lookup', 'ask_coordinator'].map(async name => {
+    const req = request(h.http.url, { method: 'POST', headers: { ...headers, Expect: '100-continue' } });
+    const response = once(req, 'response');
+    req.flushHeaders();
+    // The loopback server enters readBody synchronously before this client can observe 100 Continue.
+    await once(req, 'continue');
+    return { req, response, name };
+  }));
+  assert.equal(h.bridge.rotateForRetry(), true);
+  for (const { req, response, name } of pending) {
+    req.end(body(name));
+    const [res] = await response;
+    res.resume();
+    assert.equal(res.statusCode, 401);
+  }
+  assert.equal((await h.post(body('lookup'))).status, 401);
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.bridge.pendingQuestion(), undefined);
+  assert.equal(h.bridge.hasToolRequest(), false);
+  const next = h.bridge.toAcpMcpServer({ preferHttp: true });
+  const stdio = h.bridge.toAcpMcpServer();
+  assert.ok('url' in next && 'env' in stdio);
+  assert.equal(next.url, h.http.url);
+  const auth = Object.fromEntries(next.headers.map(({ name, value }) => [name, value]));
+  assert.notEqual(auth.Authorization, headers.Authorization);
+  assert.equal(auth.Authorization, 'Bearer ' + stdio.env.find(e => e.name === 'DSH_OCTOPUS_MCP_TOKEN')?.value);
+  assert.equal((await h.post(body('lookup'), auth)).status, 200);
+  assert.deepEqual(h.calls.map(call => call.name), ['lookup']);
+  assert.equal(h.bridge.rotateForRetry(), false);
 });
 
 test('eager and lazy tools respect disclosure, schema budgets and toolSummary declarations', async t => {

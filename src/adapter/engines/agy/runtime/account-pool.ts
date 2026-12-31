@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import path from 'node:path'
 import { lstatSync, realpathSync } from 'node:fs'
 import os from 'node:os'
+import { AgyProjectLimitError } from '../../../../core/agent-adapter.ts'
 import { AUTO_ACCOUNT_ID, MODEL_FAMILY_ORDER, classifyModelFamily, compactModelAccountRouting, equalModelAccountRouting, resolveModelAccountRoute } from '../../../../core/agy-account-routing.ts'
 import { maskProxyUrlForDisplay, validateGcpProjectId } from '../../../../core/agy-account-validation.ts'
 import {
@@ -530,10 +531,18 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
   async leaseAccount(accountId: string, model: string, signal: AbortSignal) {
     const account = this.accounts.get(accountId)
     if (!account || !this.isAccountEligible(accountId, model)) throw new Error('Selected AGY account unavailable')
+    const profile = account.profile
+    const strict = this.isStrictModelRoute(model)
     const lease = await this.acquireQuotaLease(accountId, signal)
-    if (signal.aborted || this.accounts.get(accountId) !== account || !this.isAccountEligible(accountId, model)) {
+    if (signal.aborted || this.accounts.get(accountId) !== account || account.profile.gcpProjectId !== profile.gcpProjectId ||
+        !this.isAccountEligible(accountId, model)) {
+      // Never promote a concurrent profile change, hard pin or independent block to a project refusal.
+      const projectOnly = () => this.accounts.get(accountId) === account && account.profile === profile &&
+        !this.isStrictModelRoute(model) && this.accountBlock(account, classifyModelFamily(model), this.now())?.kind === 'project'
+      const cooled = !strict && projectOnly()
       await lease.release()
       signal.throwIfAborted()
+      if (cooled && projectOnly()) throw new AgyProjectLimitError(accountId, model, BLOCK_REASON.project, projectOnly)
       throw new Error('Selected AGY account changed while waiting for credentials')
     }
     account.lastUsedAt = this.now()
@@ -992,7 +1001,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
 
     const projectUntil = this.projectCooldownUntil(acc, now)
     if (projectUntil !== undefined) {
-      kind = 'project'
+      if (!blocks.length) kind = 'project'
       blocks.push(projectUntil)
     }
     return blocks.length > 0 ? { kind, until: Math.max(...blocks) } : null

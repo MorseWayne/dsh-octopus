@@ -34,17 +34,21 @@ export class AccountModelUnsupportedError extends Error {
   }
 }
 
-/** A submitted AGY prompt whose native trajectory proves rejection before execution. */
+/** A verified project block during credential acquisition or a native rejection before execution. */
 export class AgyProjectLimitError extends LocalTurnFailure {
   override readonly code = 'QUOTA_EXHAUSTED';
   readonly accountId: string;
   readonly model: string;
+  /** Only a named lease can certify that the same profile is still blocked solely by project cooldown. */
+  readonly leaseStillBlocked?: () => boolean;
+  get phase(): 'lease' | 'native' { return this.leaseStillBlocked ? 'lease' : 'native'; }
   /** Bound by the embedded adapter. Project identities stay inside the adapter. */
   retryAccounts?: () => ReadonlySet<string>;
 
-  constructor(accountId: string, model: string, message: string) {
+  constructor(accountId: string, model: string, message: string, leaseStillBlocked?: () => boolean) {
     super('upstream', message);
     this.name = 'AgyProjectLimitError';
+    if (leaseStillBlocked) this.leaseStillBlocked = leaseStillBlocked;
     this.accountId = accountId;
     this.model = model;
   }

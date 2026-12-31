@@ -6,6 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
+import { startLocalAgentCapabilityBridge } from '../src/adapter/dsh/local-agent-bridge.ts';
+import { createEmbeddedAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
+import { MultiAccountPool } from '../src/adapter/engines/agy/runtime/account-pool.ts';
+import { runAgyDelegatedPrompt, type DelegatedRunnerHost } from '../src/adapter/engines/agy/runtime/delegated-runner.ts';
+import type { DelegatedTurnOptions } from '../src/adapter/engines/agy/runtime/session-pool-helpers.ts';
 import { LocalAgentTurnDriver } from '../src/adapter/dsh/local-agent-turn-driver.ts';
 import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
@@ -1534,6 +1539,76 @@ test('handoff retains the receiving turn question and routes only unanswered bac
   assert.equal(notices.length, 1, 'foreground caller already received the question');
 });
 
+test('AGY named lease waiting on a cooled project switches once before submission unless pinned', async t => {
+  for (const variant of ['peer', 'same-account', 'pin', 'twice', 'source-changed']) {
+    const { tools, delegate, dir, tracker } = fixture(t);
+    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    const leased: string[] = [], released: string[] = [], submitted: string[] = [];
+    const accounts = new MultiAccountPool({
+      accounts: ['alpha-project', 'alpha-project', 'beta-project', 'gamma-project'].map((gcpProjectId, i) => ({
+        id: 'abcd'[i]!, gcpProjectId, homeDir: join(dir, 'home-' + i), env: { SSH_CONNECTION: 'fixture' },
+      })),
+      inspectAuthStatus: () => 'logged_in',
+      slotManager: { async acquire(accountId) {
+        leased.push(accountId);
+        if (accountId === 'a') { entered.resolve(); await resume.promise; }
+        if (accountId === 'c' && variant === 'twice') cool('c');
+        if (accountId === 'c' && variant === 'source-changed') accounts.markGeoBlocked('a', Date.now() + 60_000);
+        return { accountId, leaseId: accountId, switched: false, async release() { released.push(accountId); } };
+      } },
+    });
+    t.after(() => accounts.dispose());
+    const cool = (id: string) => accounts.reportFailure(id, neon, new Error('QUOTA_EXHAUSTED: ' + spendingLimit),
+      { code: 'PROJECT_SPENDING_LIMIT' });
+    const host = {
+      accountProvider: accounts, lifetimeSignal: new AbortController().signal,
+      getAccountGenerationSignal: () => new AbortController().signal, getConfig: () => ({ enabled: true }),
+      resolveBin: () => process.execPath, getQuotaSample: () => undefined,
+    } as unknown as DelegatedRunnerHost;
+    const adapter = createEmbeddedAgyAdapter({
+      active: true, accounts, canConfine: () => true, getConfig: host.getConfig, resolveBin: host.resolveBin,
+      pool: {
+        getAccountHealthSnapshots: () => accounts.getHealthSnapshots(),
+        refreshAccountQuota: async () => {}, refreshModels: async () => {},
+        getStatus: () => ({ models: [{ value: neon, name: 'Neon', efforts: ['high'] }] }),
+        getAccountCatalogSnapshot: () => ({ models: [neon], complete: true, modelEfforts: { [neon]: ['high'] } }),
+      },
+      delegation: { async runReadOnly(req: { accountId: string; signal: AbortSignal; cwd: string; prompt: string }, opts: DelegatedTurnOptions) {
+        if (req.accountId === 'a') return runAgyDelegatedPrompt(host, req.accountId, neon, req.prompt, () => ({
+          workspaceRoot: req.cwd, mode: 'read-only', approval: 'never',
+        } as never), req.signal, opts);
+        const lease = await accounts.leaseAccount(req.accountId, neon, req.signal);
+        try {
+          opts.validate?.();
+          opts.onPhase?.('execution');
+          submitted.push(req.accountId);
+          return { text: 'done', acpSessionId: 'replacement' };
+        } finally { await lease.release(); }
+      } },
+    } as never);
+    tools.adapterRegistry.unregister('agy');
+    tools.adapterRegistry.register(adapter);
+    const result = delegate({ agent: 'agy', model: neon, effort: 'high', ...(variant === 'pin' && { account_id: 'a' }) });
+    await Promise.race([entered.promise, result]);
+    cool(variant === 'same-account' ? 'a' : 'b');
+    resume.resolve();
+    if (variant === 'pin' || variant === 'twice' || variant === 'source-changed') {
+      await assert.rejects(result, variant === 'source-changed' ? /no longer eligible/ : /项目已达到消费上限/);
+      assert.deepEqual(submitted, []);
+      assert.equal(tracker.deliveryState(tracker.list()[0]!.runId)?.inputs[0]?.status, 'not_sent');
+    } else {
+      const { runId } = await result;
+      assert.deepEqual(submitted, ['c']);
+      assert.equal(tracker.get(runId)?.accountId, 'c');
+      assert.equal(tracker.get(runId)?.threadId, 'replacement');
+      assert.equal(tracker.get(runId)?.evidence?.agyAttemptTimings?.length, 2);
+      assert.equal(tracker.deliveryState(runId)?.inputs[0]?.status, 'accepted');
+    }
+    assert.deepEqual(leased, variant === 'pin' ? ['a'] : ['a', 'c']);
+    assert.deepEqual(released, leased);
+  }
+});
+
 function spendingLimitDispatch(t: TestContext) {
   const { tools, delegate, tracker, dir, cwd } = fixture(t, 'standard', true);
   const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
@@ -1543,7 +1618,7 @@ function spendingLimitDispatch(t: TestContext) {
   tools.adapterRegistry.unregister('agy');
   tools.adapterRegistry.register(agy.adapter);
   const dispatch = (args = {}) => delegate({ agent: 'agy', category: 'deep', cwd, worktree: true, model: neon, effort: 'high', ...args });
-  return { ...agy, tracker, dispatch, dir };
+  return { ...agy, tracker, dispatch, dir, tools };
 }
 
 test('AGY native project refusal retries the same worktree once and binds only the replacement thread', async t => {
@@ -1566,6 +1641,54 @@ test('AGY native project refusal retries the same worktree once and binds only t
   assert.doesNotMatch(JSON.stringify(result), /alpha-project|beta-project|a-1|Your project has reached/);
   assert.equal(readStoredRunSnapshot(join(dir, 'runs.json'), runId)?.threadId, 'd-2');
   assert.equal(tracker.deliveryState(runId)?.inputs[0]?.status, 'accepted');
+});
+
+test('AGY retries initialize the same bridge with fresh credentials only before any tool or question', async t => {
+  for (const variant of ['retry', 'lookup', 'ask_coordinator', 'pin', 'no-alternative']) {
+    const { tools, calls, state, accounts, dispatch, tracker } = spendingLimitDispatch(t);
+    if (variant === 'no-alternative') accounts.splice(3);
+    const bridge = await startLocalAgentCapabilityBridge({
+      policy: { ...createDefaultHostCapabilitiesConfig(), enabled: true, allowedTools: ['lookup'] },
+      readOnlyRun: false, enableAskCoordinator: true,
+      listTools: () => [{ name: 'lookup', description: 'fixture', inputSchema: { type: 'object', properties: {} } }],
+      callTool: () => ({ content: [], isError: false }),
+    });
+    t.after(() => bridge.dispose());
+    const open = tools['openTurnBridge'].bind(tools);
+    tools['openTurnBridge'] = async (...args) => ({ ...await open(...args), bridge });
+    const init = t.mock.method(bridge, 'toAcpMcpServer');
+    const rotate = t.mock.method(bridge, 'rotateForRetry');
+    const tokens: string[] = [];
+    const respond = state.prompt;
+    state.prompt = async turn => {
+      const server = init.mock.calls.at(-1)?.result;
+      assert.ok(server && 'env' in server);
+      const env = Object.fromEntries(server.env.map(({ name, value }) => [name, value]));
+      assert.equal(env.DSH_OCTOPUS_MCP_URL, bridge.url);
+      const token = env.DSH_OCTOPUS_MCP_TOKEN!;
+      tokens.push(token);
+      const post = (key: string, method: string) => fetch(bridge.url, {
+        method: 'POST', headers: { Authorization: 'Bearer ' + key },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { name: variant, arguments: { question: 'fixture' } } }),
+      });
+      if (tokens.length > 1) assert.equal((await post(tokens[0]!, 'tools/call')).status, 401);
+      assert.equal((await post(token, variant === 'lookup' || variant === 'ask_coordinator' ? 'tools/call' : 'ping')).status, 200);
+      return respond(turn);
+    };
+    if (variant === 'retry') {
+      await dispatch();
+      assert.deepEqual(calls.map(c => c.accountId), ['a', 'd']);
+      assert.equal(rotate.mock.callCount(), 1);
+      assert.equal(new Set(tokens).size, 2);
+    } else {
+      await assert.rejects(dispatch(variant === 'pin' ? { account_id: 'a' } : {}), new RegExp(spendingLimit));
+      assert.deepEqual(calls.map(c => c.accountId), ['a']);
+      assert.equal(rotate.mock.callCount(), 0);
+      if (variant === 'pin' || variant === 'no-alternative')
+        assert.equal(tracker.deliveryState(tracker.list()[0]!.runId)?.inputs[0]?.status, 'not_sent');
+      else assert.equal(bridge.hasToolRequest(), true);
+    }
+  }
 });
 
 test('AGY native project refusal honors a pin, missing project and the single replacement limit', async t => {

@@ -550,10 +550,10 @@ export class LocalAgentTools {
             !route.accountId || err.accountId !== route.accountId || err.model !== request.cliModel) throw err;
         if (projectLimit) {
           const evidence = this.tracker.get(runId, false)?.evidence;
-          if (request.agent !== 'agy' || !submitted || request.requireOriginalThread ||
+          if (request.agent !== 'agy' || submitted !== (err.phase === 'native') || request.requireOriginalThread ||
               (worktree && (evidence?.changedFiles?.length !== 0 || evidence.changedFilesTruncated)) ||
               (request.capabilityBridge && request.capabilityBridge.hasToolRequest?.() !== false) ||
-              request.capabilityBridge?.pendingQuestion?.() || !this.tracker.rejectInitialAgyPrompt(runId, err.accountId)) throw err;
+              request.capabilityBridge?.pendingQuestion?.() || !this.tracker.recordInitialAgyRejection(runId, err.accountId, err.phase)) throw err;
         }
         if (selection.accountPinned || projectRetry) throw err;
         if (projectLimit) {
@@ -572,6 +572,7 @@ export class LocalAgentTools {
         const next = chooseAccount({ ...status, accounts }, model, status.manifest, undefined, chosen.effort, [],
           attached, undefined, false, attached || !!request.requiresImage);
         if (!next?.accountId) throw err;
+        if (request.agent === 'agy' && request.capabilityBridge && !request.capabilityBridge.rotateForRetry?.()) throw err;
         const reason = err.code === 'SIGNED_OUT' ? 'account-mismatch'
           : err.code === 'QUOTA_EXHAUSTED' ? 'account-exhausted' : 'account-unsupported';
         const detail = projectLimit ? 'Project spending limit reached' : err.code === 'SIGNED_OUT' ? 'Account signed out'
@@ -756,7 +757,7 @@ export class LocalAgentTools {
       if ((err instanceof AccountModelUnsupportedError || err instanceof LocalTurnFailure) &&
           (err.code === 'SIGNED_OUT' || err.code === 'QUOTA_EXHAUSTED'))
         this.discovery.invalidateAgent(request.agent);
-      if (err instanceof AgyProjectLimitError && (!sending || confirmed || observedExecution || !isCurrent()))
+      if (err instanceof AgyProjectLimitError && (sending !== (err.phase === 'native') || confirmed || observedExecution || !isCurrent()))
         throw new LocalTurnFailure('upstream', err.message);
       throw err;
     } finally {

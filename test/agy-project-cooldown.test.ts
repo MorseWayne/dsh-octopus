@@ -4,6 +4,7 @@ import { test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import * as router from '../src/index.ts'
+import { AgyProjectLimitError } from '../src/core/agent-adapter.ts'
 import { MultiAccountPool } from '../src/adapter/engines/agy/runtime/account-pool.ts'
 import { MODEL_FAMILY_ORDER } from '../src/core/agy-account-routing.ts'
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts'
@@ -84,6 +85,45 @@ test('AGY rechecks a pending credential slot against a peer’s new project cool
   assert.deepEqual(released, ['a'])
   assert.equal(lease.accountId, 'c')
   lease.release()
+})
+
+test('AGY named leases distinguish an isolated project block from other changes during the wait', async t => {
+  for (const variant of ['project', 'ordinary', 'mixed', 'geo', 'disabled', 'reassigned', 'removed', 'strict', 'abort', 'release']) {
+    const profile = profiles[0]!
+    const controller = new AbortController()
+    const slot = Promise.withResolvers<void>()
+    let releases = 0
+    const pool = new MultiAccountPool({
+      accounts: [profile],
+      slotManager: {
+        async acquire(accountId) {
+          await slot.promise
+          return { accountId, leaseId: 'test', switched: false, async release() {
+            releases++
+            if (variant === 'release') pool.clearCooldown()
+          } }
+        },
+      },
+    })
+    t.after(() => pool.dispose())
+    const pending = pool.leaseAccount('a', model, controller.signal)
+    if (variant === 'ordinary' || variant === 'mixed') pool.reportFailure('a', model, '429')
+    if (variant === 'geo') pool.markGeoBlocked('a', Date.now() + hour)
+    if (variant === 'disabled') pool.syncProfiles([{ ...profile, enabled: false }])
+    if (variant === 'reassigned') pool.syncProfiles([{ ...profile, gcpProjectId: 'other-project' }])
+    if (variant === 'removed') { pool.syncProfiles([]); pool.syncProfiles([profile]) }
+    if (variant === 'strict') pool.setModelRouting({ models: { [model]: { accountId: 'a', fallback: 'strict' } } })
+    if (variant === 'abort') controller.abort()
+    if (variant !== 'ordinary') pool.reportFailure('a', model, limit, { code })
+    slot.resolve()
+    await assert.rejects(pending, err => {
+      assert.equal(err instanceof AgyProjectLimitError, variant === 'project', variant)
+      if (err instanceof AgyProjectLimitError) assert.equal(err.phase, 'lease')
+      if (variant === 'abort') assert.equal((err as Error).name, 'AbortError')
+      return true
+    })
+    assert.equal(releases, 1, variant)
+  }
 })
 
 test('AGY upstream reset supersedes estimates, resists stale reports and respects the 24h ceiling', t => {

@@ -18,6 +18,8 @@ export type { LocalAgentStreamEvent } from '../../core/local-agent-runs.ts';
 
 export interface LocalAgentBridgeBinding {
   hasToolRequest?(): boolean;
+  /** Withdraw the previous attempt's credentials synchronously, only while unused. */
+  rotateForRetry?(): boolean;
   readonly hostToolNames?: readonly string[];
   startUsage?(): void;
   readonly skillGrant?: AbortSignal;

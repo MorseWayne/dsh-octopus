@@ -813,7 +813,8 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
     if (!ctx || !scopedBatch) return textResult('Verified DSH pipeline unavailable', true);
     return executeHost(ctx, agent, name, args, signal, scopedBatch);
   });
-  const bearer = Buffer.from('Bearer ' + randomBytes(32).toString('hex'));
+  const newBearer = () => Buffer.from('Bearer ' + randomBytes(32).toString('hex'));
+  let bearer = newBearer();
   const serverName = options.serverName ?? 'dsh_octopus';
   let configuredName = serverName;
   const active = new Map<symbol, AbortController>();
@@ -899,12 +900,15 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
+    const attempt = bearer;
     const supplied = Buffer.from(req.headers.authorization ?? '');
     if (lifetime.signal.aborted || supplied.length !== bearer.length || !timingSafeEqual(bearer, supplied)) return reply(res, 401);
     if (req.url !== '/mcp') return reply(res, 404);
     if (req.method !== 'POST') return reply(res, 405);
     if (req.headers.origin && req.headers.origin !== new URL(url).origin) return reply(res, 403);
     const body = await readBody(req, maxBody);
+    // Headers may have authenticated before an account retry. Reject before recording any tool or question.
+    if (attempt !== bearer) return reply(res, 401);
     if (body === undefined) {
       res.setHeader('Connection', 'close');
       return reply(res, 413);
@@ -994,6 +998,12 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions) {
 
   return {
     revoke,
+    rotateForRetry() {
+      if (lifetime.signal.aborted || toolRequested || recordedQuestion) return false;
+      bearer.fill(0);
+      bearer = newBearer();
+      return true;
+    },
     ...(usage && { startUsage: usage.start }),
     pendingQuestion: () => recordedQuestion,
     hasToolRequest: () => toolRequested,

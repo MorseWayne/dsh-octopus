@@ -235,7 +235,8 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
             error.model === request.cliModel && !request.resumeThreadId && (request.turnIndex ?? 1) === 1) {
           signal.throwIfAborted();
           const project = validateGcpProjectId(initialProject);
-          if (project.ok) error.retryAccounts = () => projectRetryAccounts(engine, request, id, project.value);
+          if (project.ok) error.retryAccounts = () => error.leaseStillBlocked?.() === false
+            ? new Set<string>() : projectRetryAccounts(engine, request, id, project.value);
         }
         throw error;
       });
