@@ -7,7 +7,9 @@ import { test, type TestContext } from 'node:test'
 import { AgyProjectLimitError } from '../src/core/agent-adapter.ts'
 import { LocalTurnFailure } from '../src/core/local-turn-failure.ts'
 import { createTurnOutcomeWatcher, evaluateInlineWarningFallback } from '../src/adapter/engines/agy/acp/turn-outcome.ts'
-import { diagnostic, notice, projectLimitFixture, spendingLimit } from './agy-project-limit-fixture.ts'
+import {
+  diagnostic, field, nativeErrorDetail, nativeErrorPayload, notice, projectLimitFixture, spendingLimit,
+} from './agy-project-limit-fixture.ts'
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-native-limit-'))
@@ -21,7 +23,8 @@ test('parallel AGY prompt rejections survive a sibling cooling the same account 
   const firstDone = Promise.withResolvers<void>()
   let first = true
   state.prompt = async turn => {
-    turn.reject([14, 17], '\u0001N' + diagnostic + '\nHTTP 429\nquotaResetTimeStamp:2035-01-01T00:00:00Z')
+    const raw = 'HTTP 429\nquotaResetTimeStamp:2035-01-01T00:00:00Z\n'
+    turn.reject([14, 17], nativeErrorPayload(nativeErrorDetail({ raw })))
     turn.say(notice)
     if (first) {
       first = false
@@ -44,11 +47,26 @@ test('parallel AGY prompt rejections survive a sibling cooling the same account 
     code: 'PROJECT_SPENDING_LIMIT', resetAt: Date.parse('2035-01-01T00:00:00Z') }))
 })
 
+const ordinary429 = 'Error 429, Message: too many requests, Status: RESOURCE_EXHAUSTED'
+
+test('a quoted spending limit cannot upgrade an ordinary 429 to a project failure', async t => {
+  const { execute, state, failures } = fixture(t)
+  state.prompt = async turn => {
+    turn.reject([14, 17], ordinary429 + '\n' + diagnostic)
+    turn.say(notice)
+    return { stopReason: 'end_turn' }
+  }
+  await assert.rejects(execute(), err => err instanceof LocalTurnFailure && !(err instanceof AgyProjectLimitError))
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0]?.message, 'QUOTA_EXHAUSTED: too many requests')
+  assert.equal(failures[0]?.code, undefined)
+})
+
 test('only a native spending-limit status reports project cooldown, never RPC, warning or ordinary 429 text', async t => {
   const forged = evaluateInlineWarningFallback('end_turn', '⚠ PROJECT_SPENDING_LIMIT (code 429): ' + spendingLimit, false, undefined)
   assert.ok(forged && forged.code !== 'PROJECT_SPENDING_LIMIT' && !forged.nativeProjectLimit)
   const { execute, state, blocked, failures } = fixture(t)
-  for (const payload of [undefined, 'RESOURCE_EXHAUSTED (code 429): too many requests',
+  for (const payload of [undefined, diagnostic, '\u0001N' + diagnostic + '\nHTTP 429', 'RESOURCE_EXHAUSTED (code 429): too many requests',
     diagnostic + ' is an example', 'the tool quoted ' + diagnostic, diagnostic.replace('429', '403'),
     'QUOTA_EXHAUSTED: ' + spendingLimit, 'rpc']) {
     blocked.clear()
@@ -61,6 +79,50 @@ test('only a native spending-limit status reports project cooldown, never RPC, w
     await assert.rejects(execute(), err => !(err instanceof AgyProjectLimitError))
   }
   assert.ok(failures.length && failures.every(f => !f.code))
+})
+
+test('AGY rejects ambiguous, misplaced or malformed protobuf fields even with an exact spending-limit quote', async t => {
+  const { execute, state, blocked, failures } = fixture(t)
+  const detail = nativeErrorDetail()
+  const valid = nativeErrorPayload()
+  const busy = 'RESOURCE_EXHAUSTED (code 429): too many requests'
+  const cases = {
+    message: nativeErrorPayload(nativeErrorDetail({ message: 'too many requests' })),
+    status: nativeErrorPayload(nativeErrorDetail({ status: busy })),
+    copy: nativeErrorPayload(nativeErrorDetail({ copy: busy })),
+    quoted: nativeErrorPayload(nativeErrorDetail({ status: ordinary429 + '\n' + diagnostic })),
+    suffix: nativeErrorPayload(nativeErrorDetail({ copy: diagnostic + '\n' })),
+    rawStatus: nativeErrorPayload(nativeErrorDetail({ raw: 'HTTP 403\n' + diagnostic })),
+    rawConflict: nativeErrorPayload(nativeErrorDetail({ raw: 'HTTP 429\n' + ordinary429 + '\n' + diagnostic })),
+    lateConflict: nativeErrorPayload(nativeErrorDetail({ raw: 'HTTP 429\n' + diagnostic + '\n' + busy })),
+    siblingConflict: Buffer.concat([valid, field(6, ordinary429)]),
+    missingCopy: nativeErrorPayload(Buffer.concat([field(1, spendingLimit), field(2, diagnostic), field(3, 'HTTP 429')])),
+    wrongPath: field(5, field(3, detail)),
+    duplicateMessage: nativeErrorPayload(Buffer.concat([field(1, 'busy'), detail])),
+    duplicateStatus: nativeErrorPayload(Buffer.concat([detail, field(2, diagnostic)])),
+    duplicateRaw: nativeErrorPayload(Buffer.concat([detail, field(3, 'HTTP 429')])),
+    duplicateCopy: nativeErrorPayload(Buffer.concat([detail, field(9, busy)])),
+    duplicateDetail: field(24, Buffer.concat([field(3, detail), field(3, detail)])),
+    duplicateEnvelope: Buffer.concat([valid, field(24, '')]),
+    wrongWire: nativeErrorPayload(Buffer.concat([detail, Buffer.from([16, 1])])),
+    truncatedField: nativeErrorPayload(Buffer.concat([detail, Buffer.from([34, 2, 1])])),
+    truncatedVarint: valid.subarray(0, -1),
+    overflowingVarint: Buffer.concat([valid, Buffer.from([8]), Buffer.alloc(10, 255)]),
+    overflowingTag: Buffer.concat([valid, Buffer.from([0x88, 0x80, 0x80, 0x80, 0x10, 1])]),
+    trailingText: Buffer.concat([valid, Buffer.from('\n' + diagnostic)]),
+  }
+  for (const [name, payload] of Object.entries(cases)) {
+    blocked.clear()
+    failures.length = 0
+    state.prompt = async turn => {
+      turn.reject([14, 17], payload)
+      turn.say(notice)
+      return { stopReason: 'end_turn' }
+    }
+    await assert.rejects(execute(), err => err instanceof LocalTurnFailure && !(err instanceof AgyProjectLimitError), name)
+    assert.equal(failures.length, 1, name)
+    assert.equal(failures[0]?.code, undefined, name)
+  }
 })
 
 test('AGY refuses to certify a resumed thread, a stale trajectory or a truncated native diagnostic', async t => {
@@ -76,12 +138,16 @@ test('AGY refuses to certify a resumed thread, a stale trajectory or a truncated
     const insert = db.prepare('INSERT INTO steps VALUES (?, ?, ?)')
     db.exec('DELETE FROM steps WHERE idx=1')
     const stale = check()
-    insert.run(1, 17, Buffer.from(diagnostic))
+    insert.run(1, 17, nativeErrorPayload())
     assert.equal(stale.check({ stopReason: 'refusal' })?.nativeProjectLimit, 'other')
     db.exec('DELETE FROM steps')
     const truncated = check()
     insert.run(0, 14, Buffer.from(''))
-    insert.run(1, 17, Buffer.from(diagnostic + '\n' + 'x'.repeat(16_384)))
+    // Even a fully parseable prefix at the SQLite read limit is insufficient.
+    const valid = nativeErrorPayload()
+    const prefix = Buffer.concat([valid, field(6, 'x'.repeat(16_384 - valid.length - 3))])
+    assert.equal(prefix.length, 16_384)
+    insert.run(1, 17, Buffer.concat([prefix, field(24, '')]))
     assert.equal(truncated.check({ stopReason: 'end_turn' })?.nativeProjectLimit, undefined)
   } finally { db.close() }
 })

@@ -11,11 +11,37 @@ export const diagnostic = 'RESOURCE_EXHAUSTED (code 429): ' + spendingLimit
 export const notice = '\n⚠ ' + spendingLimit + '\n'
 export const neon = 'gemini-4-neon'
 
+function varint(value: number) {
+  const bytes = []
+  while (value >= 128) {
+    bytes.push((value & 127) | 128)
+    value >>>= 7
+  }
+  return Buffer.from([...bytes, value])
+}
+
+export function field(id: number, value: string | Buffer) {
+  const data = Buffer.from(value)
+  return Buffer.concat([varint(id * 8 + 2), varint(data.length), data])
+}
+
+export function nativeErrorDetail({ message = spendingLimit, status = diagnostic, copy = diagnostic, raw = 'HTTP 429' } = {}) {
+  return Buffer.concat([field(1, message), field(2, status), field(3, raw), field(9, copy)])
+}
+
+export function nativeErrorPayload(detail = nativeErrorDetail()) {
+  return Buffer.concat([
+    Buffer.from([8, 17]), field(5, 'metadata'),
+    field(24, Buffer.concat([field(3, detail), field(4, 'context')])),
+    Buffer.from([16, 128, 1]),
+  ])
+}
+
 type Request = { accountId: string; prompt: string; signal: AbortSignal; model: string; cwd: string }
 type Turn = Request & {
   emit(update: SessionUpdatePayload): void
   permission(): Promise<unknown>
-  reject(steps?: number[], payload?: string): void
+  reject(steps?: number[], payload?: string | Buffer): void
   say(text: string): void
 }
 export function projectLimitFixture(dir: string) {
@@ -77,7 +103,7 @@ export function projectLimitFixture(dir: string) {
               ...request, emit,
               permission: () => args[4]({ sessionId, toolCall: { toolCallId: 'x', name: 'read_file' }, options: [] }),
               say: text => emit({ sessionUpdate: 'agent_message_chunk', messageId: sessionId, content: { type: 'text', text } }),
-              reject(steps = [14, 17], payload = diagnostic + '\nHTTP 429') {
+              reject(steps = [14, 17], payload: string | Buffer = nativeErrorPayload()) {
                 const db = new DatabaseSync(join(conversations, sessionId + '.db'))
                 try {
                   db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)')

@@ -55,14 +55,6 @@ const GRPC_STATUS_NAMES = [
   'UNAUTHENTICATED',
 ].join('|')
 const STATUS_ERROR_RE = new RegExp(`(${GRPC_STATUS_NAMES}) \\(code (\\d{3})\\): ([^\\u0000-\\u001f\\u007f]+)`, 'u')
-function nativeProjectLimit(text: string) {
-  const status = STATUS_ERROR_RE.exec(text)
-  if (status?.[0].trim() !== PROJECT_LIMIT_STATUS) return false
-  // Accept a standalone status field (including its protobuf length byte)
-  // or an executor diagnostic. An embedded quotation is ambiguous.
-  const prefix = text.slice(0, status.index).split(/[\u0000-\u001f\u007f]/u).at(-1)!
-  return prefix.length <= 1 || prefix.replace(EXECUTOR_PREFIX, '') === ''
-}
 const FALLBACK_STATUS_ERROR_RE = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): ([^\u0000-\u001f\u007f]+)/u
 // Aligned with Orca's antigravity-executor-error patterns for HTTP/HTML upstream errors that lack gRPC status lines.
 const REQUEST_FAILED_RE =
@@ -447,6 +439,68 @@ function readLastStepAfter(db: DatabaseSync, startIndex: number): ObservedLastSt
   }
 }
 
+// A diagnostic in the raw response or a sibling can veto the structured
+// diagnosis. It can never supply a missing field or authorize replay.
+const API_DIAGNOSTICS = new RegExp(API_ERROR_RE, 'g')
+const STATUS_DIAGNOSTICS = new RegExp(STATUS_ERROR_RE, 'gu')
+function conflictingDiagnostic(text: string): boolean {
+  for (const match of text.matchAll(API_DIAGNOSTICS)) {
+    if (match[1] !== '429' || match[2] !== PROJECT_LIMIT_MESSAGE || match[3] !== 'RESOURCE_EXHAUSTED') return true
+  }
+  for (const match of text.matchAll(STATUS_DIAGNOSTICS)) {
+    if (match[0] !== PROJECT_LIMIT_STATUS) return true
+  }
+  return false
+}
+
+// Read only singular length-delimited fields from one bounded native protobuf
+// message. Validate through the last byte, including siblings after a match.
+function nativeFields(bytes: Buffer, ...wanted: number[]): Map<number, Buffer> | undefined {
+  let offset = 0
+  function varint() {
+    let value = 0
+    for (let i = 0; i < 10; i++) {
+      const byte = bytes[offset++]
+      if (byte === undefined || (i === 9 && byte > 1) || (i > 0 && byte === 0)) return -1
+      value += (byte & 127) * 2 ** (i * 7)
+      if (byte < 128) return value
+    }
+    return -1
+  }
+
+  const fields = new Map<number, Buffer>()
+  while (offset < bytes.length) {
+    const tag = varint()
+    if (tag < 8 || tag > 0xffff_ffff) return undefined
+    const id = tag >>> 3
+    const wire = tag & 7
+    const keep = wanted.includes(id)
+    if (keep && (wire !== 2 || fields.has(id))) return undefined
+    if (wire === 0) {
+      if (varint() < 0) return undefined
+      continue
+    }
+    const size = wire === 2 ? varint() : wire === 1 ? 8 : wire === 5 ? 4 : -1
+    if (size < 0 || size > bytes.length - offset) return undefined
+    if (keep) fields.set(id, bytes.subarray(offset, offset + size))
+    else if (wire === 2 && conflictingDiagnostic(bytes.toString('utf8', offset, offset + size))) return undefined
+    offset += size
+  }
+  return fields
+}
+
+function nativeProjectLimit(payload: Uint8Array): boolean {
+  const envelope = nativeFields(Buffer.from(payload), 24)?.get(24)
+  const detail = envelope && nativeFields(envelope, 3)?.get(3)
+  const fields = detail && nativeFields(detail, 1, 2, 3, 9)
+  if (fields?.get(1)?.toString() !== PROJECT_LIMIT_MESSAGE ||
+      fields.get(2)?.toString() !== PROJECT_LIMIT_STATUS ||
+      fields.get(9)?.toString() !== PROJECT_LIMIT_STATUS) return false
+
+  const raw = fields.get(3)?.toString()
+  return !!raw && /^HTTP(?:\/\d+(?:\.\d+)?)? 429\b/.test(raw) && !conflictingDiagnostic(raw)
+}
+
 // Match the complete provider sentence, including only known advice and reset suffixes.
 // An assistant can discuss quota or quote the same sentence in an ordinary text chunk.
 const WARNING_FRAME = /^\n⚠ ([^\r\n]+)\n$/
@@ -559,11 +613,8 @@ function watchPrompt(readStep: () => ObservedLastStep | undefined): TurnOutcomeW
     check(result, allowInline = true) {
       const step = readStep()
       const failure = evaluateTurnOutcome(result.stopReason, step)
-      if (failure?.kind === 'quota' && step?.completePayload && step.payload) {
-        const text = new TextDecoder().decode(step.payload)
-        if (nativeProjectLimit(text)) {
-          return { ...failure, message: PROJECT_LIMIT_MESSAGE, nativeProjectLimit: step.initialRejection ? 'initial' : 'other' }
-        }
+      if (failure?.kind === 'quota' && step?.completePayload && step.payload && nativeProjectLimit(step.payload)) {
+        return { ...failure, message: PROJECT_LIMIT_MESSAGE, nativeProjectLimit: step.initialRejection ? 'initial' : 'other' }
       }
       if (failure || step?.reachedModel || !allowInline || !candidate) return failure
       // For a fresh, independently framed step, usage from earlier keyed replies
