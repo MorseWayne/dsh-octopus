@@ -130,9 +130,9 @@ export class NativeHarness {
   readonly handles: AgentHandle[] = [];
   readonly created: Agent[] = [];
   readonly signals = new AbortController();
-  readonly fibers: Fiber[] = [];
+  private readonly fibers: Fiber[] = [];
   private readonly extraDirs: string[] = [];
-  routerFiber: Fiber | undefined;
+  private routerFiber: Fiber | undefined;
   private serial = 0;
   private closed = false;
 
@@ -149,23 +149,35 @@ export class NativeHarness {
     catch (error) { await harness.close(); throw error; }
   }
 
+  // Keep the handle before awaiting startup. Cordis alpha.2 resolves a Fiber
+  // to the component instance (or undefined), including on async return.
+  async track(fiber: ReturnType<Context['use']>) {
+    this.fibers.push(fiber);
+    await fiber;
+  }
+
+  async mountRouter(fiber: ReturnType<Context['use']>) {
+    this.routerFiber = fiber;
+    await fiber;
+  }
+
   private async mount(mountRouter: boolean) {
     const { ctx } = this;
     // Mount service providers in dependency order; namespace plugins retain inject/Config metadata.
-    this.fibers.push(await ctx.plugin(SessionStore));
-    this.fibers.push(await ctx.plugin(PersistedSessionDataService));
-    this.fibers.push(await ctx.plugin(SessionProjectionRegistry));
-    this.fibers.push(await ctx.plugin(SystemPrompt));
-    this.fibers.push(await ctx.plugin(ToolsService));
-    this.fibers.push(await ctx.plugin(nativeRegistry));
-    this.fibers.push(await ctx.plugin(LlmRuntime));
+    await this.track(ctx.use(SessionStore));
+    await this.track(ctx.use(PersistedSessionDataService));
+    await this.track(ctx.use(SessionProjectionRegistry));
+    await this.track(ctx.use(SystemPrompt));
+    await this.track(ctx.use(ToolsService));
+    await this.track(ctx.use(nativeRegistry));
+    await this.track(ctx.use(LlmRuntime));
     ctx.llm.registerAdapter(['offline'], this.adapter);
-    this.fibers.push(await ctx.plugin(AgentRegistry));
-    this.fibers.push(await ctx.plugin(localFs.default, { cwd: this.directory }));
-    this.fibers.push(await ctx.plugin(WorkingDirectoryService, { defaultDirectory: this.directory }));
-    this.fibers.push(await ctx.plugin(jsonl, { root: join(this.directory, 'sessions'), compression: 'none' }));
-    this.fibers.push(await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' }));
-    this.fibers.push(await ctx.plugin(AgentLoop, {}));
+    await this.track(ctx.use(AgentRegistry));
+    await this.track(ctx.use(localFs.default, { cwd: this.directory }));
+    await this.track(ctx.use(WorkingDirectoryService, { defaultDirectory: this.directory }));
+    await this.track(ctx.use(jsonl, { root: join(this.directory, 'sessions'), compression: 'none' }));
+    await this.track(ctx.use(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' }));
+    await this.track(ctx.use(AgentLoop, {}));
     ctx.on('agent/error', ({ agent, error }) => { this.errors.push({ agent, error }); });
     ctx.on('agent/created', ({ agent }) => { this.created.push(agent); return undefined; });
     if (mountRouter) await this.reloadRouter();
@@ -178,7 +190,7 @@ export class NativeHarness {
 
   async reloadRouter() {
     assert.equal(this.routerFiber, undefined, 'Unload the old plugin before remounting');
-    this.routerFiber = await this.ctx.plugin(router, { ...this.policy, stateDir: join(this.directory, 'routes') });
+    await this.mountRouter(this.ctx.use(router, { ...this.policy, stateDir: join(this.directory, 'routes') }));
   }
 
   /** Test-only live commit: native candidate validation then Loader-style refs.

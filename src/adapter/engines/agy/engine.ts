@@ -166,7 +166,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   let cfg = resolveConfig({ ...baseCfg, ...loaded.patch })
 
   const llm = ctx.get('llm') as DshLlmServiceLike | undefined
-  const autoReviewSlot = typeof ctx.inject === 'function' && ctx.fiber
+  const autoReviewSlot = typeof ctx.inject === 'function' && ctx.fiber != null
     ? AuxiliaryModel.bindSlot(ctx, AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR, 'builtin')
     : undefined
   const nativeAutoReviewer =

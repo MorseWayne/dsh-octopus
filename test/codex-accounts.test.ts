@@ -509,7 +509,7 @@ async function runtimeFixture(t: TestContext) {
     fetch: { register(route: Route) { routes.set(route.path, route); return () => routes.delete(route.path); } },
   });
   const stateDir = join(dir, 'state');
-  const reload = async () => { h.routerFiber = await h.ctx.plugin(plugin, { routing, stateDir }); };
+  const reload = async () => { await h.mountRouter(h.ctx.use(plugin, { routing, stateDir })); };
   const isolation = t.mock.method(AcpSessionPool.prototype, 'canIsolateCodexAccounts', async () => true);
   await reload();
   const lead = await h.lead();
@@ -682,7 +682,7 @@ test('image and priority eligibility come from the selected account and are rech
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
   const h = await mountHost(routing);
-  h.routerFiber = await h.ctx.plugin(plugin, { routing, stateDir: dir });
+  await h.mountRouter(h.ctx.use(plugin, { routing, stateDir: dir }));
   const lead = await h.lead();
   const delegate = (args: object) => h.tool<{ response: string; runId: string; fastApplied: boolean; accountId?: string }>(
     lead, 'local_agent_delegate', { category: 'code-review', description: 'offline', prompt: 'check',
@@ -746,10 +746,11 @@ test('installed DSH Connection rejects guests and releases the route and active 
     const { ConnectionAuthentication, HostConnectionService } = require('@deepseek-ai/dsh-client-connection');
     const ctx = new Context();
     t.after(() => ctx.fiber.dispose());
-    await ctx.plugin(ConnectionAuthentication);
+    await ctx.use(ConnectionAuthentication);
     let connection: any;
-    await ctx.plugin({ inject: ['connection.authentication'], apply(scope: any) { connection = new HostConnectionService(scope, []); } });
-    const plugin = await ctx.plugin({ apply(scope: any) { installCodexAccounts(scope, manager); } });
+    await ctx.use({ inject: ['connection.authentication'], apply(scope: any) { connection = new HostConnectionService(scope, []); } });
+    const plugin = ctx.use({ apply(scope: any) { installCodexAccounts(scope, manager); } });
+    await plugin;
     const fetch = connection.createSharedFetchHandler('/api').fetch;
     const guest = connection.createPeer({ principal: { kind: 'guest' } });
     const owner = connection.browserPeer;

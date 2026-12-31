@@ -206,7 +206,7 @@ test('OctopusRouter invalidates AGY discovery cache only on substantive AGY heal
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
 
   let runtime!: router.TeamRouter;
-  h.routerFiber = await h.ctx.plugin({
+  await h.mountRouter(h.ctx.use({
     ...router,
     apply: async (ctx: Context, cfg: router.Config) => {
       runtime = new router.TeamRouter(ctx, cfg);
@@ -220,7 +220,7 @@ test('OctopusRouter invalidates AGY discovery cache only on substantive AGY heal
       agyBin: peer,
       geoFenceMode: 'off',
     },
-  });
+  }));
 
   assert.equal(runtime.agyEngine.active, true);
   const invalidated: string[] = [];
@@ -530,7 +530,7 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
   h.ctx.provide('permissionPresets', { current: () => 'custom' });
 
   let runtime!: router.TeamRouter;
-  h.routerFiber = await h.ctx.plugin({
+  await h.mountRouter(h.ctx.use({
     ...router,
     apply: async (ctx: Context, cfg: router.Config) => {
       runtime = new router.TeamRouter(ctx, cfg);
@@ -545,7 +545,7 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
       workspaceRoot: h.directory,
       geoFenceMode: 'off',
     },
-  });
+  }));
 
   assert.equal(runtime.agyEngine.active, true);
 

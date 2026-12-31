@@ -16,10 +16,10 @@ import { NativeHarness } from './helpers.ts';
 
 async function mountWorkspace(h: NativeHarness, config = {}) {
   const { ctx } = h;
-  h.fibers.push(await ctx.plugin(Storage));
-  h.fibers.push(await ctx.plugin(json, { root: join(h.directory, 'storage') }));
-  h.fibers.push(await ctx.plugin(domain, { backend: 'json' }));
-  h.fibers.push(await ctx.plugin(WorkspaceRegistry, config));
+  await h.track(ctx.use(Storage));
+  await h.track(ctx.use(json, { root: join(h.directory, 'storage') }));
+  await h.track(ctx.use(domain, { backend: 'json' }));
+  await h.track(ctx.use(WorkspaceRegistry, config));
 }
 
 async function setup(t: TestContext, beforeProbe?: () => Promise<void>) {

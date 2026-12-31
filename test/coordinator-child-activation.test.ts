@@ -20,14 +20,14 @@ test('coordinator spawn refuses a preset mismatch and completes a restricted plu
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { ctx, adapter } = h;
-  h.fibers.push(await ctx.plugin(SubagentRuntime).await());
-  h.fibers.push(await ctx.plugin(spawn).await());
-  h.routerFiber = await ctx.plugin(octopus, { stateDir: await h.tempDir(), agyAcp: { enabled: false } }).await();
+  await h.track(ctx.use(SubagentRuntime));
+  await h.track(ctx.use(spawn));
+  await h.mountRouter(ctx.use(octopus, { stateDir: await h.tempDir(), agyAcp: { enabled: false } }));
 
   // Model the preset service's shared revision. DSH itself chooses composeFrom on spawn.
   const revision = {};
   const preset = createScope(ctx, revision);
-  await preset.ctx.plugin(coordinator).await();
+  await preset.ctx.use(coordinator);
   let mismatch = true;
   ctx.provide('agentPresets', {
     composedPreset: (view: Context) => scopeParentOf(scopeOf(view)!) === revision ? COORDINATOR_PRESET : undefined,

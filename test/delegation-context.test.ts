@@ -916,8 +916,8 @@ for (const mountable of [true, false]) {
       const adapter = router.localAgents.adapterRegistry.get('codex');
       Object.defineProperty(adapter, 'manifest', { value: { ...adapter.manifest, supportsAdditionalReadRoots: true } });
       const { SkillRegistry } = await import('@deepseek-ai/dsh-skill');
-      h.fibers.push(await h.ctx.plugin(SkillRegistry));
-      h.fibers.push(await h.ctx.plugin(await import('@deepseek-ai/dsh-tool-skill'), {}));
+      await h.track(h.ctx.use(SkillRegistry));
+      await h.track(h.ctx.use(await import('@deepseek-ai/dsh-tool-skill'), {}));
       for (const [i, path] of skills.entries()) h.ctx.skills.register({
         name: 'skill' + String(i).padStart(2, '0'), description: 'test', content: 'body', source: 'runtime',
         resourceBase: { kind: 'directory', path },

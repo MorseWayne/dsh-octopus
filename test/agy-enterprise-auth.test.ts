@@ -163,7 +163,7 @@ test('manual refresh returns a stable safe error, retains pending credentials an
   h.ctx.provide('webServer', { register(spec: ExactRouteSpec) { routes.set(spec.path, spec) } })
   h.ctx.provide('sandbox', { confine: async (argv: string[]) => ({ argv, enforcement: 'full' }) })
   let engine!: AgyAcpEngine
-  h.fibers.push(await h.ctx.plugin(ctx => {
+  await h.track(h.ctx.use(ctx => {
     engine = createAgyAcpEngine(ctx, { agyBin: bin, geoFenceMode: 'off', credentialSlotDir: join(h.directory, 'slots') },
       join(h.directory, 'state'), { inheritHostConfig: () => false })
   }))

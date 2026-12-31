@@ -33,7 +33,7 @@ routing.localAgents.agents.codex.enabled = false;
 export async function verifyNativeCredentialRouting(t: TestContext, source: 'host' | 'managed') {
   const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
-  h.fibers.push(await h.ctx.plugin(Commands));
+  await h.track(h.ctx.use(Commands));
   const isolated = Object.keys(process.env).filter(key =>
     key.startsWith('DSH_OCTOPUS_AGY_') || key.startsWith('DSH_AGY_ACP_'));
   if (source === 'managed') isolated.push('HOME', 'USERPROFILE', 'DSH_HOME');
@@ -111,7 +111,7 @@ exec "$@"
     return () => web.delete(route.path);
   } });
   let runtime!: router.TeamRouter;
-  h.routerFiber = await h.ctx.plugin({ ...router, apply: async (ctx: Context, config: router.Config) => {
+  await h.mountRouter(h.ctx.use({ ...router, apply: async (ctx: Context, config: router.Config) => {
     runtime = new router.TeamRouter(ctx, config);
     await runtime.start();
   } }, { routing, ...(stateDir ? { stateDir } : {}), agyAcp: {
@@ -120,7 +120,7 @@ exec "$@"
     })) } : {}),
     agyBin: peer, credentialSlotDir: join(storage, 'slots'), workspaceRoot: h.directory,
     geoFenceMode: 'off', mcpBridge: false, quotaAwareScheduling: true,
-  } });
+  } }));
   const root = await h.lead();
   assert.equal(h.ctx.llm.listProviders().find(p => p.id === provider)?.name, 'DSH Octopus · Antigravity (AGY)');
   assert.ok(h.ctx.tools.get('octopus_agy_tool', root));

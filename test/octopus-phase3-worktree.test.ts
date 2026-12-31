@@ -156,10 +156,10 @@ exec "$@"
   h.ctx.provide('approval', { overrideOf: () => 'never' });
   h.ctx.provide('permissionPresets', { current: () => 'custom' });
   let runtime!: router.TeamRouter;
-  h.routerFiber = await h.ctx.plugin({ ...router, apply: async (ctx: Context, cfg: router.Config) => {
+  await h.mountRouter(h.ctx.use({ ...router, apply: async (ctx: Context, cfg: router.Config) => {
     runtime = new router.TeamRouter(ctx, cfg);
     await runtime.start();
-  } }, settings);
+  } }, settings));
   const root = await h.lead();
   root.session.append('workspace-root/change', { cwd: repo });
   // The parent and children resolve their actual DSH working directories.
@@ -483,7 +483,9 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
   const fibers: Fiber[] = [];
   const mount = async (name: string, cfg?: object, namespace = false) => {
     const pkg = host(name);
-    fibers.push(await ctx.plugin(namespace ? pkg : pkg.default, cfg));
+    const fiber = ctx.use(namespace ? pkg : pkg.default, cfg);
+    fibers.push(fiber);
+    await fiber;
   };
   t.after(async () => {
     try {
@@ -495,6 +497,7 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
   const cfg = config(dir, repo);
   const wt = await createLocalAgentWorktree(repo, 'kernel-test', { worktreeBaseDir: join(dir, 'worktrees') });
   await mount('dsh-session-store');
+  await mount('dsh-session-data-persisted');
   await mount('dsh-session-projection');
   await mount('dsh-system-prompt');
   await mount('dsh-tools');
@@ -506,7 +509,6 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
   await mount('dsh-working-directory', { defaultDirectory: repo });
   await mount('dsh-session-persistence-jsonl', { root: join(dir, 'sessions'), compression: 'none' }, true);
   await mount('dsh-session-query-sqlite', { path: ':memory:', openAt: 'never' });
-  await mount('dsh-session-data-persisted');
   await mount('dsh-agent-loop', {});
   await mount('dsh-subprocess-local');
   await mount('dsh-sandbox-local');
@@ -517,12 +519,14 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
   await mount('dsh-permission-presets');
   let engine!: ReturnType<typeof createAgyAcpEngine>;
   let childId: string | undefined;
-  fibers.push(await ctx.plugin({ inject: ['agents', 'tools'], apply(scope: Context) {
+  const engineFiber = ctx.use({ inject: ['agents', 'tools'], apply(scope: Context) {
     engine = createAgyAcpEngine(scope, cfg.agyAcp, cfg.stateDir);
     scope.on('agent/created', ({ agent }) => {
       if (agent.session.header.parentSession) childId = agent.session.id;
     });
-  } }));
+  } });
+  fibers.push(engineFiber);
+  await engineFiber;
   assert.ok(engine.active && engine.delegation);
   const root = await ctx.agents.create({ sessionId: host('dsh-session').SessionId('kernel-parent'), meta: { cwd: repo },
     agentOptions: { provider: 'offline', model: 'strong' } });

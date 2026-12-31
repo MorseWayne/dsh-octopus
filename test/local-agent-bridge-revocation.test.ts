@@ -208,8 +208,8 @@ test('a failed skill catalog load releases the shared bridge listeners', async t
   t.after(() => host.close());
   const owner = await host.lead();
   const { SkillRegistry } = await import('@deepseek-ai/dsh-skill');
-  host.fibers.push(await host.ctx.plugin(SkillRegistry));
-  host.fibers.push(await host.ctx.plugin(await import('@deepseek-ai/dsh-tool-skill'), {}));
+  await host.track(host.ctx.use(SkillRegistry));
+  await host.track(host.ctx.use(await import('@deepseek-ai/dsh-tool-skill'), {}));
   const before = effects(host);
   t.mock.method(host.ctx.skills, 'list', async () => { throw new Error('catalog failed'); });
   await assert.rejects(startLocalAgentCapabilityBridge({ ctx: host.ctx, agent: owner, policy: policy(), readOnlyRun: true }),
@@ -396,8 +396,8 @@ test('stopping a session interrupts native skill discovery before granting any d
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { SkillRegistry } = await import('@deepseek-ai/dsh-skill');
-  h.fibers.push(await h.ctx.plugin(SkillRegistry));
-  h.fibers.push(await h.ctx.plugin(await import('@deepseek-ai/dsh-tool-skill'), {}));
+  await h.track(h.ctx.use(SkillRegistry));
+  await h.track(h.ctx.use(await import('@deepseek-ai/dsh-tool-skill'), {}));
   const owner = await h.lead();
   const entered = Promise.withResolvers<AbortSignal>();
   t.mock.method(h.ctx.skills, 'list', ({ signal }) => new Promise((_, reject) => {

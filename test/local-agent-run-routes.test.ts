@@ -53,7 +53,8 @@ for (const expected of [baseRoutes, fullRoutes]) {
     t.mock.method(tracker, 'flushToDisk', () => { teardown.push('flush'); });
     const actions = expected === baseRoutes ? undefined
       : new LocalAgentTools(ctx, { config: createDefaultRoutingConfig, root: () => true }, { tracker }).routeActions();
-    const plugin = await ctx.plugin({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tracker, actions); } });
+    const plugin = ctx.use({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tracker, actions); } });
+    await plugin;
     assert.deepEqual(routes.map(r => [r.path, r.methods.join(','), r.requestBody, r.auth]),
       expected.map(([path, method, body, auth]) => ['/api/octopus/' + path, method, body, auth]));
     assert.deepEqual(teardown, []);

@@ -171,16 +171,16 @@ test('DSH Team mode remains the host’s own choice; native tools coexist withou
  const {SubagentRuntime}=await import('@deepseek-ai/dsh-subagent');
  const spawn=await import('@deepseek-ai/dsh-subagent-spawn-in-process');
  const {TeamService}=await import('@deepseek-ai/dsh-agent-team');
- h.fibers.push(await h.ctx.plugin(SubagentRuntime).await());
- h.fibers.push(await h.ctx.plugin(spawn).await());
- const team=await h.ctx.plugin(TeamService,{defaultEnabled:true}).await();
- h.fibers.push(team);
- h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
+ await h.track(h.ctx.use(SubagentRuntime));
+ await h.track(h.ctx.use(spawn));
+ const team = h.ctx.use(TeamService,{defaultEnabled:true});
+ await h.track(team);
+ await h.track(h.ctx.use(nativeTool,{provider:'spawn',modelSelection:true}));
  const root=await h.lead('team-coexist');
  const native=h.ctx.tools.get('subagent',root);
  assert.ok(native);
  const octopus=await import('../src/index.ts');
- h.routerFiber=await h.ctx.plugin(octopus,{stateDir:await h.tempDir('dsh-octopus-coexist-state-')}).await();
+ await h.mountRouter(h.ctx.use(octopus,{stateDir:await h.tempDir('dsh-octopus-coexist-state-')}));
  t.after(()=>h.close());
  for(const enabled of [true,false,true]){
   await h.ctx.agentTeams.setEnabled(root,enabled,h.signals.signal);
@@ -205,8 +205,8 @@ test('first-turn fork inherits the completed prefix without inheriting local del
   t.after(() => h.close());
   const { SubagentRuntime } = await import('@deepseek-ai/dsh-subagent');
   const fork = await import('@deepseek-ai/dsh-subagent-fork-in-process');
-  h.fibers.push(await h.ctx.plugin(SubagentRuntime));
-  h.fibers.push(await h.ctx.plugin(fork));
+  await h.track(h.ctx.use(SubagentRuntime));
+  await h.track(h.ctx.use(fork));
   await h.reloadRouter();
   const root = await h.lead('fork-parent');
   root.ctx.tools.register({ name: 'prefix_probe', description: 'test', parameters: {},

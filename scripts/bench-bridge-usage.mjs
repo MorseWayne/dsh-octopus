@@ -17,17 +17,18 @@ const h = await NativeHarness.create({}, { mountRouter: false });
 const root = join(h.directory, 'usage');
 const { ctx } = h;
 try {
-  h.fibers.push(await ctx.plugin(Storage));
-  h.fibers.push(await ctx.plugin(json, { root }));
-  h.fibers.push(await ctx.plugin(domain, { backend: 'json' }));
+  await h.track(ctx.use(Storage));
+  await h.track(ctx.use(json, { root }));
+  await h.track(ctx.use(domain, { backend: 'json' }));
   const agents = [];
   for (let i = 0; i < n; i++) agents.push(await h.lead());
   async function mount() {
     let store;
-    const fiber = await ctx.plugin({ inject: ['agents'], async apply(scope) {
+    const fiber = ctx.use({ inject: ['agents'], async apply(scope) {
       store = new BridgeUsage(scope, () => undefined);
       await store.install();
     } });
+    await fiber;
     return { store, fiber };
   }
   const start = performance.now();

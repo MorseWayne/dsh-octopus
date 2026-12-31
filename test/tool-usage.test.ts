@@ -11,6 +11,13 @@ import { localAgentHostToolsRoute } from '../src/adapter/dsh/local-agent-discove
 import { fetchToolUsage } from '../src/ui/host-tools-client.ts';
 
 const name = 'test_search';
+async function mountStorage(h: NativeHarness) {
+  const { ctx } = h;
+  await h.track(ctx.use((await import('@deepseek-ai/dsh-storage')).default));
+  await h.track(ctx.use(await import('@deepseek-ai/dsh-storage-json'), { root: await h.tempDir() }));
+  await h.track(ctx.use(await import('@deepseek-ai/dsh-storage-domain'), { backend: 'json' }));
+}
+
 const tool = () => defineTool({
   name, description: name, parameters: { q: { type: 'string' } },
   output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
@@ -144,10 +151,8 @@ test('only proven cold checkpoints serve aggregate usage, while details, changed
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { ctx } = h;
-  h.fibers.push(await ctx.plugin((await import('@deepseek-ai/dsh-storage')).default));
-  h.fibers.push(await ctx.plugin(await import('@deepseek-ai/dsh-storage-json'), { root: await h.tempDir() }));
-  h.fibers.push(await ctx.plugin(await import('@deepseek-ai/dsh-storage-domain'), { backend: 'json' }));
-  h.fibers.push(await ctx.plugin((await import('@deepseek-ai/dsh-session-projection-cache')).SessionProjectionCache,
+  await mountStorage(h);
+  await h.track(ctx.use((await import('@deepseek-ai/dsh-session-projection-cache')).SessionProjectionCache,
     { writeEveryEvents: 200, writeIntervalMs: 5000 }));
   ctx.tools.register(tool());
   const handle = await registerUsage(ctx);
@@ -196,10 +201,7 @@ test('official domain stores compact bridge pages without appending DSH events, 
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const ctx = h.ctx;
-  const root = await h.tempDir();
-  h.fibers.push(await ctx.plugin((await import('@deepseek-ai/dsh-storage')).default));
-  h.fibers.push(await ctx.plugin(await import('@deepseek-ai/dsh-storage-json'), { root }));
-  h.fibers.push(await ctx.plugin(await import('@deepseek-ai/dsh-storage-domain'), { backend: 'json' }));
+  await mountStorage(h);
   const owner = await h.lead();
   await h.drive(owner, 'private seed');
   const binding = new SessionBindings(ctx).capture(owner.id)!;
@@ -208,12 +210,13 @@ test('official domain stores compact bridge pages without appending DSH events, 
   const mount = async () => {
     let stats!: NonNullable<ReturnType<typeof bridgeUsage>>;
     let read!: (offset?: number) => ReturnType<typeof readUsage>;
-    const fiber = await ctx.plugin({ name: 'test-usage', inject: ['agents'], async apply(child: typeof ctx) {
+    const fiber = ctx.use({ name: 'test-usage', inject: ['agents'], async apply(child: typeof ctx) {
       const handle = await registerUsage(child);
       stats = bridgeUsage(child)!;
       read = (offset = 0) => readUsage(child, handle, owner,
         { source: 'codex', name, range: 'session', offset }, h.signals.signal);
     } });
+    await fiber;
     return { stats, fiber, read };
   };
   const first = await mount();
@@ -245,7 +248,7 @@ test('official domain stores compact bridge pages without appending DSH events, 
   await third.fiber.dispose();
 });
 
-test('an unavailable optional domain leaves main statistics intact and reports partial worker data', async t => {
+test('an unavailable optional domain leaves main statistics intact and reports partial worker data until mounted', async t => {
   const { workerUsage } = await import('../src/adapter/dsh/tool-usage.ts');
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
@@ -259,4 +262,8 @@ test('an unavailable optional domain leaves main statistics intact and reports p
   const workers = await read('codex');
   assert.equal(workers.partial, true);
   assert.equal(workers.tools[0]?.success, 1);
+
+  await mountStorage(h);
+  await t.waitFor(async () => assert.equal((await read('codex')).partial, false));
+  assert.equal((await read('codex')).tools[0]?.success, 1);
 });

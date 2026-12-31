@@ -447,11 +447,11 @@ test('a renamed DSH delegation tool stays hidden while the child completes norma
   const h = await NativeHarness.create();
   t.after(() => h.close());
   const { ctx } = h;
-  h.fibers.push(await ctx.plugin(SubagentRuntime).await());
-  h.fibers.push(await ctx.plugin(spawn).await());
+  await h.track(ctx.use(SubagentRuntime));
+  await h.track(ctx.use(spawn));
   const alias = 'dispatch_review';
   // Leave recursion budget available so the host depth cap cannot mask a leak.
-  h.fibers.push(await ctx.plugin(native, { provider: 'spawn', toolName: alias, maxDepth: 2 }).await());
+  await h.track(ctx.use(native, { provider: 'spawn', toolName: alias, maxDepth: 2 }));
   const delegation = ctx.tools.get(alias)!;
   assert.equal(delegation.guidance?.section, 'tool:subagent');
   const key = {};
@@ -721,7 +721,8 @@ test('coordinator honors the selected native root filters and live replacements'
   const preset = createScope(ctx, key);
   t.after(() => preset.dispose());
   const native = await import('@deepseek-ai/dsh-tool-registry-native');
-  const root = await preset.ctx.plugin(native, { allow: ['web_fetch'] });
+  const root = preset.ctx.use(native, { allow: ['web_fetch'] });
+  await root;
   await preset.ctx.plugin(coordinatorPreset);
   const agent = {};
   const scoped = createScope(ctx, agent, { parent: key });

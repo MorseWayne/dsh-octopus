@@ -77,7 +77,7 @@ describe('AGY co-install conflicts', { concurrency: 2 }, () => {
   for (const owner of ['provider', 'octopus_agy_tool', 'agy_acp_tool', 'command', 'delegation']) test(`existing ${owner} protects all AGY registrations and stores`, async t => {
     const h = await NativeHarness.create({ routing }, { mountRouter: false });
     t.after(() => h.close());
-    h.fibers.push(await h.ctx.plugin(Commands));
+    await h.track(h.ctx.use(Commands));
     if (owner === 'provider') h.ctx.llm.registerAdapter([provider], new OfflineAdapter());
     if (owner.endsWith('_tool')) h.ctx.tools.register(defineTool({ name: owner, description: 'Existing owner',
       parameters: {}, execute: async () => 'owner', output: { schema: {type: 'string'}, render: () => [] } }));
@@ -94,10 +94,10 @@ describe('AGY co-install conflicts', { concurrency: 2 }, () => {
     for (const file of files) writeFileSync(join(dir, file), 'standalone fixture');
     const before = files.map(file => statSync(join(dir, file), { bigint: true }).mtimeNs);
     let runtime!: router.TeamRouter;
-    h.routerFiber = await h.ctx.plugin({ ...router, apply: async (ctx: Context, config: router.Config) => {
+    await h.mountRouter(h.ctx.use({ ...router, apply: async (ctx: Context, config: router.Config) => {
       runtime = new router.TeamRouter(ctx, config);
       await runtime.start();
-    } }, { routing, stateDir });
+    } }, { routing, stateDir }));
     assert.equal(runtime.agyEngine.getCoInstallConflict()?.detected, true);
     const root = await h.lead();
     assert.equal(h.ctx.tools.get('agy_acp_tool', root), originalTool);
@@ -258,13 +258,13 @@ exec "$@"
   const testRouting = structuredClone(routing);
   testRouting.localAgents!.agents.agy.command = peer;
   let runtime!: router.TeamRouter;
-  h.routerFiber = await h.ctx.plugin({ ...router, apply: async (ctx: Context, cfg: router.Config) => {
+  await h.mountRouter(h.ctx.use({ ...router, apply: async (ctx: Context, cfg: router.Config) => {
     runtime = new router.TeamRouter(ctx, cfg);
     await runtime.start();
   } }, { routing: testRouting, stateDir, agyAcp: {
     accounts: [{ id: 'acct-a', homeDir: homeA, env: { SSH_CONNECTION: 'fixture', ...storeEnv?.(homeA) } }],
     credentialSlotDir: join(stateDir, 'slots'), agyBin: peer, geoFenceMode: 'off',
-  } });
+  } }));
   const root = await h.lead();
   return { h, cwd, root, homeA, storage, bwrapBin, prepared, sandbox, stateDir, engine: runtime.agyEngine };
 }
@@ -629,7 +629,7 @@ test('NativeAutoReviewer binds official AuxiliaryModel auto-review slot without 
   const { createNativeAutoReviewer, AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR } = await import('../src/adapter/engines/agy/runtime/native-auto-review.ts');
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
-  h.fibers.push(await h.ctx.plugin(AuxiliaryModel).await());
+  await h.track(h.ctx.use(AuxiliaryModel));
   // Binding the same official descriptor twice (e.g. alongside @deepseek-ai/dsh-experimental-auto-review) must not conflict.
   const hostSlot = AuxiliaryModel.bindSlot(h.ctx, AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR, 'builtin');
   const octoSlot = AuxiliaryModel.bindSlot(h.ctx, AUTO_REVIEW_AUXILIARY_SLOT_DESCRIPTOR, 'builtin');

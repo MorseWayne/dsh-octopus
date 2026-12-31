@@ -5,10 +5,12 @@ import { resolveRoutingSettings } from '../../core/routing-policy.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 
 const text = () => Schema.string().pattern(/\S/);
+// Keep the public declaration independent of Schemastery's nested cosmokit Dict.
+const agyAcp: Schema<Record<string, any>> = Schema.dict(Schema.any());
 // Keep routing volatile and without a schema default: absence selects the new-install
 // preset; any present V3 object uses its own per-category compatibility defaults.
 export const Config = Schema.object({
-  routing: Schema.any().volatile(), stateDir: text(), agyAcp: Schema.dict(Schema.any()),
+  routing: Schema.any().volatile(), stateDir: text(), agyAcp,
   localAgentExecution: Schema.object({
     maxConcurrentTotal: Schema.natural().default(0),
     maxConcurrentPerSession: Schema.natural().min(1).default(DEFAULT_LOCAL_EXECUTION.maxConcurrentPerSession),

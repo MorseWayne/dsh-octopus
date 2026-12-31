@@ -301,18 +301,18 @@ test('AGY delegation uses ephemeral in-memory ArraySessionData and writes zero c
 
   const ctx = new Context();
   t.after(() => ctx.fiber.dispose());
-  await ctx.plugin(LlmRuntime);
-  await ctx.plugin(SessionProjectionRegistry);
-  await ctx.plugin(jsonl, { root: sessionsRoot, compression: 'none' });
-  await ctx.plugin(PersistedSessionDataService);
-  await ctx.plugin(SessionStore);
-  await ctx.plugin(ToolsService);
-  await ctx.plugin(nativeRegistry);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(AgentRegistry);
-  await ctx.plugin(localFs, { cwd: realWorkspace });
-  await ctx.plugin(WorkingDirectoryService, { defaultDirectory: realWorkspace });
-  await ctx.plugin(AgentLoop, {});
+  await ctx.use(LlmRuntime);
+  await ctx.use(PersistedSessionDataService);
+  await ctx.use(SessionProjectionRegistry);
+  await ctx.use(jsonl, { root: sessionsRoot, compression: 'none' });
+  await ctx.use(SessionStore);
+  await ctx.use(SystemPrompt);
+  await ctx.use(ToolsService);
+  await ctx.use(nativeRegistry);
+  await ctx.use(AgentRegistry);
+  await ctx.use(localFs, { cwd: realWorkspace });
+  await ctx.use(WorkingDirectoryService, { defaultDirectory: realWorkspace });
+  await ctx.use(AgentLoop, {});
 
   const parentHandle = await ctx.agents.create({
     sessionId: SessionId('parent-ephemeral-test'),

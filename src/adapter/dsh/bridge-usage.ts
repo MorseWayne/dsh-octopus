@@ -59,7 +59,7 @@ export class BridgeUsage {
       stores.set(ctx, this);
       return () => { stores.delete(ctx); };
     });
-    await ctx.inject(['storageDomain'], async scope => {
+    const binding = ctx.inject(['storageDomain'], async scope => {
       try {
         const { defineDomain, domainTable } = await import('@deepseek-ai/dsh-storage-domain');
         const domain = await scope.storageDomain.open(defineDomain({
@@ -79,6 +79,9 @@ export class BridgeUsage {
         for (const [key, row] of this.pending) this.put(key, row);
       } catch { this.failure(); }
     });
+    // Keep the injection live for a late provider. Awaiting a pending Fiber
+    // rejects on Cordis alpha.2, but an available domain must finish opening.
+    if (ctx.get('storageDomain')) await binding;
   }
 
   private failure() {

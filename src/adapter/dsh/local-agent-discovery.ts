@@ -426,7 +426,7 @@ export function installLocalAgentStatusRoute(
   exposure?: ExposureProvider,
   usage?: UsageProvider,
 ): void {
-  if (!ctx.get('connection', false)) {
+  if (!ctx.get('connection')) {
     ctx.logger.warn('Octopus discovery routes are waiting for the Host Connection service.');
   }
   ctx.inject(['connection'], child => {

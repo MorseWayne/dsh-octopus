@@ -9,7 +9,7 @@ test('DSH jobs require a controller and own cancellation, activity and result de
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { ctx } = h;
-  h.fibers.push(await ctx.plugin(LocalJobRegistry));
+  await h.track(ctx.use(LocalJobRegistry));
   const owner = await h.lead(), other = await h.lead();
   const done = Promise.withResolvers<{ status: 'killed' }>();
   let launches = 0, cancels = 0;

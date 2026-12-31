@@ -53,7 +53,8 @@ test('settings schema round-trips all delegation modes and rejects present bad c
 test('native T8 validates candidate resolution on its own fiber before updating references', async t => {
   const ctx = new Context(); t.after(() => ctx.fiber.dispose());
   const initial = { stateDir: '/static/router-state', routing: createDefaultRoutingConfig() };
-  const fiber = await ctx.plugin(probe, initial);
+  const fiber = ctx.use(probe, initial);
+  await fiber;
   const live = fiber.effectiveConfig as Config;
   const ref = live.routing;
   for (const routing of [{ version: 1 }, { version: 3, builtins: { 'deep-high': {} } }, { ...initial.routing, historyLimit: 0 }]) {
@@ -64,6 +65,7 @@ test('native T8 validates candidate resolution on its own fiber before updating 
   const routing = createDefaultRoutingConfig(); routing.behavior.guidance = false; routing.historyLimit = 8;
   assert.deepEqual(readRoutingConfig(fiber.resolveConfig({ ...initial, routing }) as Config), routing);
   assert.deepEqual(readRoutingConfig(live), initial.routing);
-  const other = await ctx.plugin({ name: 'unrelated-config-probe', apply() {} }, {});
+  const other = ctx.use({ name: 'unrelated-config-probe', apply() {} }, {});
+  await other;
   assert.deepEqual(other.resolveConfig({ routing: 'arbitrary unrelated value' }), { routing: 'arbitrary unrelated value' });
 });

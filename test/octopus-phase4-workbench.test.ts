@@ -33,7 +33,7 @@ test(
     const h = await NativeHarness.create();
     t.after(() => h.close());
     await h.unloadRouter();
-    h.fibers.push(await h.ctx.plugin(Commands));
+    await h.track(h.ctx.use(Commands));
     const routes = new Map<string, Route>();
     h.ctx.provide('connection', {
       fetch: {
@@ -98,7 +98,7 @@ test(
     const routing = createDefaultRoutingConfig();
     routing.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy: 'worktree' };
     let router!: TeamRouter;
-    h.routerFiber = await h.ctx.plugin(
+    await h.mountRouter(h.ctx.use(
       {
         ...plugin,
         async apply(ctx: Context, config: plugin.Config) {
@@ -108,7 +108,7 @@ test(
         },
       },
       { routing, stateDir: h.directory, agyAcp: { enabled: false } },
-    );
+    ));
     const invoke = (path: string, body?: object, signal?: AbortSignal) => {
       const url = new URL(path, 'http://fixture.local');
       const route = routes.get(url.pathname);
@@ -154,7 +154,7 @@ test(
     assert.equal(h.ctx.agents.list().length, 0);
     const root = await h.lead();
     root.session.append('workspace-root/change', { cwd: repo });
-    h.fibers.push(await h.ctx.plugin(ctx => ctx.provide('sandboxPolicy', {
+    await h.track(h.ctx.use(ctx => ctx.provide('sandboxPolicy', {
       resolve: () => ({ mode: 'workspace-write', workspaceRoot: repo }),
     } as never)));
     for (const action of ['conflict', 'squash', 'discard']) {
@@ -332,7 +332,7 @@ test('AGY starts resolve the requested live root and create a parent only when n
   assert.equal(noSessions.tracker.list().length, 0);
   const routes = new Map<string, Route>();
   h.ctx.provide('connection', { fetch: { register(route: Route) { routes.set(route.path, route); return () => {}; } } });
-  h.fibers.push(await h.ctx.plugin({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tools.tracker, tools.routeActions()); } }));
+  await h.track(h.ctx.use({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tools.tracker, tools.routeActions()); } }));
   const start = async (body = {}) => {
     const route = routes.get('/api/octopus/runs/start')!;
     assert.equal(route.auth, 'required');
@@ -414,8 +414,8 @@ test(
         });
         let connection: InstanceType<typeof HostConnectionService>;
         const mountConnection = async () => {
-          await ctx.plugin(ConnectionAuthentication);
-          await ctx.plugin({
+          await ctx.use(ConnectionAuthentication);
+          await ctx.use({
             inject: ['connection.authentication'],
             apply(scope: Context) {
               connection = new Connection(scope, []);
@@ -424,7 +424,7 @@ test(
         };
         if (variant !== 'late Connection') await mountConnection();
         if (variant === 'existing exact route') {
-          await ctx.plugin({
+          await ctx.use({
             inject: ['connection'],
             apply(scope: Context) {
               const host = scope.get('connection');
@@ -438,7 +438,7 @@ test(
         const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry([]) });
         const tracker = new LocalAgentRunTracker();
         let manualCalls = 0;
-        const plugin = await ctx.plugin({
+        const plugin = ctx.use({
           apply(scope: Context) {
             installLocalAgentStatusRoute(scope, createDefaultLocalAgentsConfig, discovery, () => []);
             installLocalAgentRunRoutes(scope, tracker, {
@@ -453,6 +453,7 @@ test(
             });
           },
         });
+        await plugin;
         if (variant === 'late Connection') {
           assert.ok(ctx.logger.buffer.some(log => log.type === 'warn' && log.args[0].includes('waiting for the Host Connection service')));
           await mountConnection();
@@ -499,14 +500,14 @@ test('a missing Host Fetch registry reports only a sanitized diagnostic', async 
   const { Context } = createRequire(import.meta.url)('@deepseek-ai/cordis');
   const ctx: Context = new Context();
   t.after(() => ctx.fiber.dispose());
-  await ctx.plugin({
+  await ctx.use({
     apply(scope: Context) {
       scope.provide('connection', {
         get fetch() { throw new Error('PRIVATE_HOST_DETAILS'); },
       });
     },
   });
-  await ctx.plugin({
+  await ctx.use({
     apply(scope: Context) {
       installLocalAgentStatusRoute(scope, createDefaultLocalAgentsConfig, new LocalAgentDiscovery());
     },

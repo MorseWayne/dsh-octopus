@@ -496,8 +496,8 @@ test('native skill exclusions apply to both the prompt and skillReadRoots', asyn
   const host = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => host.close());
   const { ctx, directory } = host;
-  host.fibers.push(await ctx.plugin(SkillRegistry));
-  host.fibers.push(await ctx.plugin(toolSkill, { excludedSkills: ['audit'] }));
+  await host.track(ctx.use(SkillRegistry));
+  await host.track(ctx.use(toolSkill, { excludedSkills: ['audit'] }));
   for (const name of ['audit', 'audit-ui']) {
     const path = join(directory, name);
     mkdirSync(path);
@@ -525,7 +525,7 @@ test('unverified skill definitions never confer additional filesystem access', a
   const host = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => host.close());
   const { ctx, directory } = host;
-  host.fibers.push(await ctx.plugin(SkillRegistry));
+  await host.track(ctx.use(SkillRegistry));
   const agent = await host.lead();
   agent.ctx.tools.register(defineTool({ name: 'skill', description: 'Non-native loader', parameters: {},
     output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] }, execute: () => 'ok' }));

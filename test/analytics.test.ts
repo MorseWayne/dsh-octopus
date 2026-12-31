@@ -342,7 +342,8 @@ test('tools action caches worktree health, tolerates unavailable sources and flu
     routes.set(route.path, route);
     return () => routes.delete(route.path);
   } } });
-  const plugin = await ctx.plugin({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tools.tracker, actions); } });
+  const plugin = ctx.use({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tools.tracker, actions); } });
+  await plugin;
   const route = routes.get('/' + LOCAL_AGENT_ANALYTICS_PATH)!;
   const response = await route.fetch(new Request('http://fixture' + route.path + '?range=7d', { headers: { origin: 'http://fixture' } }));
   const result = await response.json();

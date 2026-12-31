@@ -98,10 +98,14 @@ test('Phase 1: extractSystemPrompt deduplicates stacked section replacements and
 
 test('Phase 2: LazyToolRegistry folds low-frequency tools for direct models, dispatches through pipeline, and passes through for AGY', async () => {
   const ctx = new Context()
-  const dataFiber = await ctx.plugin(PersistedSessionDataService)
-  const projFiber = await ctx.plugin(SessionProjectionRegistry)
-  const promptFiber = await ctx.plugin(SystemPrompt)
-  const toolsFiber = await ctx.plugin(ToolsService)
+  const dataFiber = ctx.use(PersistedSessionDataService)
+  await dataFiber
+  const projFiber = ctx.use(SessionProjectionRegistry)
+  await projFiber
+  const promptFiber = ctx.use(SystemPrompt)
+  await promptFiber
+  const toolsFiber = ctx.use(ToolsService)
+  await toolsFiber
   try {
     const registry = new LazyToolRegistry(ctx)
     ctx.tools.setRoot(registry)

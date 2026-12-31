@@ -18,10 +18,10 @@ for (const summary of [false, true]) {
   const h = await NativeHarness.create({}, { mountRouter: false });
   try {
     const { ctx } = h;
-    h.fibers.push(await ctx.plugin(Storage));
-    h.fibers.push(await ctx.plugin(json, { root: join(h.directory, 'cache') }));
-    h.fibers.push(await ctx.plugin(domain, { backend: 'json' }));
-    h.fibers.push(await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 200, writeIntervalMs: 5000 }));
+    await h.track(ctx.use(Storage));
+    await h.track(ctx.use(json, { root: join(h.directory, 'cache') }));
+    await h.track(ctx.use(domain, { backend: 'json' }));
+    await h.track(ctx.use(SessionProjectionCache, { writeEveryEvents: 200, writeIntervalMs: 5000 }));
     const handle = await registerUsage(ctx);
     if (summary) await registerUsageSummary(ctx, handle);
     const owner = await h.lead();

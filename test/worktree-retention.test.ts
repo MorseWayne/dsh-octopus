@@ -168,7 +168,7 @@ test('closed DSH sessions use the persisted sandbox mode and original binding af
   const f = fixture(t);
   const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
-  h.fibers.push(await h.ctx.plugin(SandboxPolicy, { mode: 'workspace-write', workspaceRoot: h.directory }));
+  await h.track(h.ctx.use(SandboxPolicy, { mode: 'workspace-write', workspaceRoot: h.directory }));
   const repo = join(h.directory, 'repo');
   cpSync(f.repo, repo, { recursive: true });
   const build = () => new LocalAgentTools(h.ctx, { config: createDefaultRoutingConfig, root: () => true }, { stateDir: f.stateDir });

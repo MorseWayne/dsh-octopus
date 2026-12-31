@@ -196,13 +196,13 @@ test('AGY session failure forwarding invalidates router discovery on block, expi
   t.after(() => h.close())
   const agyBin = fileURLToPath(new URL('./fixtures/octopus-agy-peer.mjs', import.meta.url))
   let runtime!: router.TeamRouter
-  h.routerFiber = await h.ctx.plugin({
+  await h.mountRouter(h.ctx.use({
     ...router,
     async apply(ctx: Context, cfg: router.Config) {
       runtime = new router.TeamRouter(ctx, cfg)
       await runtime.start()
     },
-  }, { routing, stateDir: join(h.directory, 'state'), agyAcp: { accounts: [], agyBin, geoFenceMode: 'off' } })
+  }, { routing, stateDir: join(h.directory, 'state'), agyAcp: { accounts: [], agyBin, geoFenceMode: 'off' } }))
   const engine = runtime.agyEngine
   assert.equal(engine.active, true)
   engine.accounts.syncProfiles(profiles)
