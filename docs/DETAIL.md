@@ -154,7 +154,7 @@ Use one short, unique `delivery_group` title (up to 100 characters) per request 
 
 - A previously detected conflict stays visible during unrelated work. Changes to affected tasks require a fresh check. Publication always rechecks current snapshots and group membership under the repository lock.
 - A confirmed group appears as one delivery per batch. Open its changes, verification report or task history after cleanup. Test counts appear only when explicitly reported as structured counts by the worker.
-- Temporary verification checkouts have separate cleanup checks and are exempt from the task worktree retention period. Cleanup requires a completed report, matching source turns, parent and candidate tree, and no additional commits or local files. Uncertain checkouts are retained with a reason. Reports remain available.
+- Verification worktrees follow the same retention period. Cleanup also requires a completed report, matching source turns, parent and candidate tree, and no additional commits or local files. Uncertain checkouts are retained. Reports remain available.
 - The owning assistant receives a compact update at its next natural step. Review, verification and manual publication do not wake the model to synchronize status.
 
 ### Write Policies, Uncommitted Baseline & Merge Scope

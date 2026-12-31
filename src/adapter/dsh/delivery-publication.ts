@@ -39,7 +39,7 @@ export async function deliveryDiff(host: ManualHost, input: Extract<DeliveryRequ
   return { ok: true as const, ...patch };
 }
 
-async function release(host: ManualHost, batch: DeliveryBatch, check: VerificationCleanup, allowed: () => boolean, allowDescendant: boolean) {
+async function release(host: ManualHost, batch: DeliveryBatch, check: VerificationCleanup, allowDescendant: boolean) {
   const run = host.tracker.get(check.runId, false);
   const w = run?.worktree, source = batch.members[0]!.worktree!;
   const metadata = run?.verification;
@@ -56,7 +56,6 @@ async function release(host: ManualHost, batch: DeliveryBatch, check: Verificati
   let scope = await renew();
   const guard = () => {
     checkBatch(host, batch);
-    if (!allowed()) throw new Error('cleanup_disabled');
     if (scope.createdAt !== source.agentMerge!.manual!.ownerCreatedAt ||
         (scope.createdAt !== undefined && scope.createdAt > run.startedAt)) throw new Error('target_write_denied');
     scope.check([w.repoRoot, common]);
@@ -88,14 +87,14 @@ async function release(host: ManualHost, batch: DeliveryBatch, check: Verificati
 // Called under the same repository lock as publication. Cleanup can fail
 // independently, including after the target and source receipts were committed.
 export async function cleanupVerifications(host: ManualHost, sessionId: string, batchId: string, commit: string,
-    allowed: () => boolean, selected?: ReadonlySet<string>) {
+    selected?: ReadonlySet<string>) {
   const batch = deliveryBatches(host.tracker.list(sessionId)).find(b => b.batchId === batchId && b.commit === commit);
   if (!batch?.delivery.checks.length) return;
   const checks: VerificationCleanup[] = [];
   for (const item of batch.delivery.checks) {
     if (item.status !== 'retained' || !item.reported || (selected && !selected.has(item.runId))) { checks.push(item); continue; }
     try {
-      await release(host, batch, item, allowed, !!selected);
+      await release(host, batch, item, !!selected);
       const { reason: _reason, ...record } = item;
       checks.push({ ...record, status: 'removed' });
     } catch (error) {

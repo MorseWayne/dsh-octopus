@@ -839,7 +839,7 @@ export class LocalAgentWorktreeMaintenance {
               }, run);
             };
             const results = await cleanupVerifications(this.manualHost(base, undefined, check),
-              batch.sessionId, batch.batchId, batch.commit, () => true, new Set(due.map(c => c.runId)));
+              batch.sessionId, batch.batchId, batch.commit, new Set(due.map(c => c.runId)));
             for (const c of due) if (results?.some(r => r.runId === c.runId && r.status === 'removed'))
               cleaned.push(basename(runs.get(c.runId)!.worktree!.path));
           }, 'background');

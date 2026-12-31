@@ -210,7 +210,7 @@ async function cleanup(host: Host, member: ManualMember, batchId: string, commit
     };
     const check = async () => { await entry.renew(); authorize(); };
     if (dest.checkout !== r.checkoutSync.checkout || dest.identity !== r.checkoutSync.identity) throw new Error('checkout_changed');
-    await verifyPublishedPlan(tree.repoRoot, r.checkoutSync);
+    await verifyPublishedPlan(tree.repoRoot, r.checkoutSync, false, keepBranch);
     authorized = tree;
     await removeManualWorktree(tree, host.baseDir, r.manual, commit, check, authorize, () => {
       removed = true;
@@ -460,7 +460,7 @@ export async function manualMerge(host: Host, request: ManualMergeRequest): Prom
       const w = host.tracker.get(first.runId, false)?.worktree;
       const checks = w?.agentMerge?.manual?.delivery?.checks.length && items.every(i => i.status === 'removed')
         ? await commonGitDirectory(w.repoRoot).then(common => host.lock([w.repoRoot, 'git:' + common],
-          () => cleanupVerifications(host, first.sessionId, request.batchId, request.commit, () => true))).catch(() => undefined)
+          () => cleanupVerifications(host, first.sessionId, request.batchId, request.commit))).catch(() => undefined)
         : undefined;
       return { ok: true, action: 'cleanup', batchId: request.batchId, commit: request.commit, items, ...(checks?.length && { checks }) };
     }
