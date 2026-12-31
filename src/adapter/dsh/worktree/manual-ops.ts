@@ -719,13 +719,13 @@ export class CleanupIncomplete extends Error {
 
 export type ObserveDirectory = (path: string, dev: bigint, ino: bigint) => void;
 
-// A move doesn't revoke a writer's fd, dirfd or cwd. Inspect only procfs
-// links, including our own. Treat even read-only references as busy rather
-// than opening files or racing a second lookup of a recycled descriptor.
+// A move doesn't revoke a writer's fd, dirfd or cwd. This supplements the
+// watched snapshot check with references visible to our user. Linux can hide
+// individual processes even for the same uid (e.g. non-dumpable services).
+// Treat even read-only references as busy. Never open the referenced files.
 async function assertQuarantineIdle(root: string, admin: string) {
   const uid = process.geteuid?.();
   const deadline = performance.now() + 500;
-  const exiting: string[] = [];
   let entries = 0, self = false;
   async function* numbers(path: string) {
     const dir = opendirSync(path);
@@ -746,9 +746,16 @@ async function assertQuarantineIdle(root: string, admin: string) {
     if (process.platform !== 'linux' || uid === undefined) throw new Error();
     for await (const pid of numbers('/proc')) {
       const proc = '/proc/' + pid;
-      if (lstatSync(proc, { throwIfNoEntry: false })?.uid !== uid) continue;
+      if (lstatSync(proc + '/fd', { throwIfNoEntry: false })?.uid !== uid) continue;
+      const own = pid === String(process.pid);
       try {
-        checkLink(proc + '/cwd');
+        try { checkLink(proc + '/cwd'); }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          // Tasks can lose cwd before their last descriptor closes. Still
+          // inspect any remaining descriptors. Never skip our own process.
+          if (own || code !== 'ENOENT') throw error;
+        }
         for await (const fd of numbers(proc + '/fd')) {
           const link = proc + '/fd/' + fd;
           try { checkLink(link); }
@@ -756,19 +763,11 @@ async function assertQuarantineIdle(root: string, admin: string) {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || lstatSync(link, { throwIfNoEntry: false })) throw error;
           }
         }
-        if (pid === String(process.pid)) self = true;
+        if (own) self = true;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'ENOENT' && code !== 'ESRCH') throw error;
-        if (lstatSync(proc, { throwIfNoEntry: false })) exiting.push(pid);
-      }
-    }
-    // A dying process loses cwd before its parent reaps it. Give the parent
-    // one chance to do so, then require proof that every such PID is gone.
-    if (exiting.length) {
-      await new Promise<void>(resolve => setTimeout(resolve, 10));
-      for (const pid of exiting) {
-        if (performance.now() >= deadline || lstatSync('/proc/' + pid, { throwIfNoEntry: false })) throw new Error();
+        if (!own && (code === 'EACCES' || code === 'EPERM')) continue;
+        if (own || (code !== 'ENOENT' && code !== 'ESRCH') || lstatSync(proc, { throwIfNoEntry: false })) throw error;
       }
     }
     if (!self || performance.now() >= deadline) throw new Error();
