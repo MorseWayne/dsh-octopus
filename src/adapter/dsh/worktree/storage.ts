@@ -1,7 +1,7 @@
 import { verifyPublishedPlan, assertResolverGitConfig, checkoutFields } from "../checkout-sync.ts";
 import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
-import { closeSync, fstatSync, constants, openSync, readSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, unlinkSync } from "node:fs";
+import { type BigIntStats, closeSync, fstatSync, constants, openSync, readSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, unlinkSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { isLocalAgentRunLive, isMergeOid, pendingPublication, hasCheckoutBackups, currentStorageOwner, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo, type WorktreeCleanupResult, type WorktreeStorageClassification, type WorktreeStorageItem, type WorktreeStorageSnapshot } from "../../../core/local-agent-runs.ts";
@@ -38,6 +38,25 @@ export function computeDirectorySizeBytes(dirPath: string): number {
   return total;
 }
 
+const MAX_GIT_POINTER_BYTES = 64 * 1024;
+
+function samePointer(a: BigIntStats, b: BigIntStats) {
+  return b.isFile() && b.nlink === 1n && a.dev === b.dev && a.ino === b.ino && a.mode === b.mode &&
+    a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
+}
+
+function readPointer(path: string, stat: BigIntStats) {
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > MAX_GIT_POINTER_BYTES) throw new Error('unverified_directory');
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!samePointer(stat, fstatSync(fd, { bigint: true }))) throw new Error('checkout_changed');
+    const bytes = Buffer.alloc(Number(stat.size));
+    if (readSync(fd, bytes) !== bytes.length || !samePointer(stat, fstatSync(fd, { bigint: true })))
+      throw new Error('checkout_changed');
+    return bytes;
+  } finally { closeSync(fd); }
+}
+
 // Use the Git index as the content digest for unchanged tracked paths. Git's
 // C rows identify working changes, even when the staged version differs too.
 // Keep the manifest and all file bytes local to this inspection.
@@ -47,11 +66,12 @@ async function storageIndex(item: WorktreeStorageItem) {
   const clean = new Set<string>();
   if (realpathSync.native(root) !== root || directoryIdentity(root) !== item.directoryIdentity)
     throw new Error('checkout_changed');
-  const pointer = lstatSync(join(root, '.git'), { throwIfNoEntry: false });
+  const dotGit = join(root, '.git');
+  const pointer = lstatSync(dotGit, { bigint: true, throwIfNoEntry: false });
   if (!pointer && !item.runId && !item.repoRoot && item.classification === 'orphan_clean')
     return { hash, clean, emptyOnly: true };
-  if (!pointer?.isFile() || pointer.nlink !== 1 || !item.repoRoot || !item.branch)
-    throw new Error('unverified_directory');
+  if (!pointer || !item.repoRoot || !item.branch) throw new Error('unverified_directory');
+  const pointerBytes = readPointer(dotGit, pointer);
   const [top, common, admin, index, head, ref] = await checkoutFields(root, [
     ['--show-toplevel'], ['--git-common-dir'], ['--absolute-git-dir'], ['--git-path', 'index'],
     ['HEAD'], ['--symbolic-full-name', 'HEAD'],
@@ -60,6 +80,10 @@ async function storageIndex(item: WorktreeStorageItem) {
       realpathSync.native(admin) !== admin || common !== await commonGitDirectory(item.repoRoot) ||
       index !== join(admin, 'index') || !lstatSync(index).isFile() || existsSync(index + '.lock') ||
       !isMergeOid(head) || ref !== 'refs/heads/' + item.branch) throw new Error('checkout_changed');
+  const backlink = join(admin, 'gitdir');
+  const backlinkStat = lstatSync(backlink, { bigint: true });
+  if (resolve(admin, readPointer(backlink, backlinkStat).toString().replace(/\r?\n$/, '')) !== dotGit)
+    throw new Error('checkout_changed');
   await assertResolverGitConfig(root);
   const start = lstatSync(index, { bigint: true });
   if (start.nlink !== 1n) throw new Error('unsupported_index');
@@ -67,7 +91,9 @@ async function storageIndex(item: WorktreeStorageItem) {
     '-c', 'core.trustctime=true', '-c', 'core.checkStat=default', 'ls-files', '--cached', '--modified', '--stage', '-v', '-z']);
   item.headOid = head;
   if (!isUtf8(listing)) throw new Error('unsupported_index');
-  hash.update(JSON.stringify([common, directoryIdentity(common), admin, directoryIdentity(admin), head, ref])).update(listing);
+  hash.update(JSON.stringify([common, directoryIdentity(common), admin, directoryIdentity(admin), head, ref,
+    String(pointer.uid), String(pointer.gid), pointerBytes.length]))
+    .update(pointerBytes).update(listing);
   for (const line of listing.toString().split('\0')) {
     if (!line) continue;
     const tab = line.indexOf('\t');
@@ -79,17 +105,19 @@ async function storageIndex(item: WorktreeStorageItem) {
   }
   const unchanged = () => {
     const end = lstatSync(index, { bigint: true });
-    return start.dev === end.dev && start.ino === end.ino && start.ctimeNs === end.ctimeNs &&
+    return samePointer(pointer, lstatSync(dotGit, { bigint: true })) &&
+      samePointer(backlinkStat, lstatSync(backlink, { bigint: true })) &&
+      start.dev === end.dev && start.ino === end.ino && start.ctimeNs === end.ctimeNs &&
       start.size === end.size && !existsSync(index + '.lock');
   };
-  return { hash, clean, emptyOnly: false, unchanged };
+  return { hash, clean, emptyOnly: false, pointer, unchanged };
 }
 
 // Piggyback on the existing size walk. Include ignored and untracked files,
 // modes, links and empty directories. Never follow a link to collect bytes.
 // A partial size estimate is useful for display but cannot authorize deletion.
 async function storageInventory(root: string, source?: Awaited<ReturnType<typeof storageIndex>> | 'retain',
-  observe?: ObserveDirectory) {
+  observe?: ObserveDirectory, originalPointer?: BigIntStats) {
   // Open file descriptors survive Git's move. Re-stat earlier entries after
   // the last content walk, bounded by the same entry limit and batch size.
   const versions: Array<{ path: string; ino: bigint; ctime: bigint }> | undefined = observe ? [] : undefined;
@@ -122,9 +150,10 @@ async function storageInventory(root: string, source?: Awaited<ReturnType<typeof
         if (st.isFile()) total += Number(st.size);
         if (!hash) continue;
         versions?.push({ path: full, ino: st.ino, ctime: st.ctimeNs });
-        hash.update(JSON.stringify([path, st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].map(String)));
+        const times = path === '.git' && originalPointer ? originalPointer : st;
+        hash.update(JSON.stringify([path, st.dev, st.ino, st.mode, st.size, times.mtimeNs, times.ctimeNs].map(String)));
         if (entry.name.toLowerCase() === '.git') {
-          if (path !== '.git' || !st.isFile()) hash = undefined;
+          if (path !== '.git' || !st.isFile() || (index?.pointer && !samePointer(index.pointer, st))) hash = undefined;
           continue;
         }
         if (st.isDirectory() || metadataOnly) continue;
@@ -218,7 +247,7 @@ type OrphanRepositories = Map<string, ReturnType<typeof orphanRepository>>;
 async function resolveWorktreeGitPointer(dirPath: string, repos: OrphanRepositories) {
   const dotGit = join(dirPath, '.git');
   const st = lstatSync(dotGit, { throwIfNoEntry: false });
-  if (!st || !st.isFile() || st.size > 64 * 1024) return undefined;
+  if (!st || !st.isFile() || st.size > MAX_GIT_POINTER_BYTES) return undefined;
   let content: string;
   try {
     content = readFileSync(dotGit, 'utf8');
@@ -469,8 +498,16 @@ export async function discardSelection(run: LocalAgentRunSnapshot, baseDir: stri
   assertCleanupAllowed(baseDir, w.path);
   if (expected !== undefined) {
     item.cleanupToken = expected;
+    // Git may rewrite .git in place on move. Normalize only that transition,
+    // keeping both scans at the moved path pinned to the first observed times.
+    let before: BigIntStats | undefined, after: BigIntStats | undefined;
     const recheck = async (location = w.path, observe?: ObserveDirectory) => {
-      await recheckStorageSelection(item, readRuns, location, observe);
+      const moved = location !== w.path;
+      if (moved && !before) throw new Error('selection_stale');
+      const pointer = await recheckStorageSelection(item, readRuns, location, observe, moved ? before : undefined);
+      if (!pointer || (after && !samePointer(after, pointer))) throw new Error('selection_stale');
+      if (moved) after = pointer;
+      else before = pointer;
       check();
     };
     if (reservation) {
@@ -488,13 +525,14 @@ export async function discardSelection(run: LocalAgentRunSnapshot, baseDir: stri
 }
 
 async function recheckStorageSelection(item: WorktreeStorageItem, readRuns: () => readonly LocalAgentRunSnapshot[],
-  location = item.path, observe?: ObserveDirectory) {
+  location = item.path, observe?: ObserveDirectory, originalPointer?: BigIntStats) {
   if (!item.cleanupToken || !currentStorageOwner(item, readRuns())) throw new Error('selection_stale');
   // Git moves the same directory. Compare bytes at its physical location
   // while keeping the original path and owner in the signed selection.
   const index = await storageIndex({ ...item, path: location });
-  const { digest } = await storageInventory(location, index, observe);
+  const { digest } = await storageInventory(location, index, observe, originalPointer);
   if (!digest || cleanupToken(item, readRuns(), digest, location) !== item.cleanupToken) throw new Error('selection_stale');
+  return index.pointer;
 }
 
 // A missing task or merge timestamp cannot be replaced by directory mtime.

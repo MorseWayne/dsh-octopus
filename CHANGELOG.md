@@ -6,7 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [3.14.1] - 2026-12-31
+
+### Upgrade guidance
+
+**Octopus 3.14.1 requires DSH `0.4.1-alpha.1`.** Use Node.js `^24.22.3 || >=26.13.1` on Linux or WSL2.
+
+This release supersedes `3.14.0` (not published to npm) and includes all changes from `3.14.0`.
+
+### Fixed
+
+- **Worktree manual discard**: Fixed false rejection of manual worktree discard when Git refreshes the `.git` pointer file timestamp during `git worktree move` (such as on Git 2.56.1), while preserving `.git` pointer content and ownership validation.
+
 ## [3.14.0] - 2026-12-31
+
+> Not published to npm; superseded by `3.14.1`, which includes all changes below.
 
 ### Upgrade guidance
 

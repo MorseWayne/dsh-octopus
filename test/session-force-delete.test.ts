@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { ChildProcess } from 'node:child_process';
 import fs, { closeSync, openSync, writeSync, chmodSync, readdirSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import fsPromises from 'node:fs/promises';
@@ -9,7 +10,7 @@ import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-d
 import SessionStore from '@deepseek-ai/dsh-session-store';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { sessionsRoute } from '../src/adapter/dsh/agent-sessions.ts';
 import type { ForceDeleteItem, SessionResult } from '../src/core/agent-sessions.ts';
 import { fixture } from './fixtures/agent-merge.ts';
@@ -167,7 +168,7 @@ test('mixed selection only acts on idle active checkouts, never cancels, drains,
   assert.ok(existsSync(a.wt.path));
 });
 
-for (const mutation of ['ignored', 'temporary', 'staged', 'path', 'branch', 'target', 'checkout', 'locked',
+for (const mutation of ['ignored', 'temporary', 'staged', 'pointer timestamps', 'path', 'branch', 'target', 'checkout', 'locked',
   'rebase', 'ref lock', 'shared', 'reader', 'revoked', 'owner', 'stale', 'pin'] as const)
   test('both modes refuse changed or unsafe selections after ' + mutation, async t => {
     const f = fixture(t);
@@ -182,6 +183,7 @@ for (const mutation of ['ignored', 'temporary', 'staged', 'path', 'branch', 'tar
       case 'ignored': writeFileSync(join(wt.path, 'private'), 'new'); break;
       case 'temporary': writeFileSync(join(wt.path, 'temp'), 'late'); break;
       case 'staged': f.git(wt.path, 'add', 'fixture.txt'); break;
+      case 'pointer timestamps': fs.utimesSync(join(wt.path, '.git'), 1, 1); break;
       case 'path': renameSync(wt.path, peer); mkdirSync(wt.path); break;
       case 'branch': f.git(wt.path, 'commit', '--allow-empty', '-qm', 'advance'); break;
       case 'target': f.git(f.repo, 'commit', '--allow-empty', '-qm', 'advance'); break;
@@ -487,37 +489,117 @@ test('changing an already scanned ignored file restores the edited checkout: ' +
   assert.ok(!readdirSync(dirname(wt.path)).some(name => name.startsWith('.manual-cleanup-')));
 });
 
-test('Git removal that destroys only some files leaves a journal and unknown checkout integrity', {
-  skip: process.getuid?.() === 0 && 'root bypasses directory write permissions',
-}, async t => {
+test('discard refuses a timestamp change during the first scan of the moved pointer', async t => {
   const f = fixture(t);
   const { id, wt } = await active(f);
-  const protectedDir = join(wt.path, 'blocked');
-  mkdirSync(protectedDir);
-  writeFileSync(join(protectedDir, 'keep'), 'rescue');
-  chmodSync(protectedDir, 0o555);
-  try {
-    const selection = confirmed((await request(f.tools, 'discard', [target(id)]))[0]!);
-    const result = (await request(f.tools, 'discard', [selection], true))[0]!;
-    assert.equal(result.reason, 'partial', JSON.stringify(result));
-    assert.equal(result.recordDeleted, false);
-    assert.equal(result.branchDeleted, false);
-    assert.equal(result.worktreeDeleted, undefined);
-    const journal = rescue(f);
-    assert.equal(journal.original, wt.path);
-    assert.equal(journal.identity, wt.directoryIdentity);
-    assert.equal(journal.head, f.base);
-    assert.equal(readFileSync(join(journal.quarantined, 'blocked', 'keep'), 'utf8'), 'rescue');
-    assert.equal(existsSync(join(journal.quarantined, 'fixture.txt')), false);
-    assert.equal(f.git(f.repo, 'rev-parse', wt.branch), f.base);
-    assert.ok(f.tools.tracker.get(id));
-    assert.equal((await request(f.tools, 'keep', [target(id)]))[0]?.reason, 'recovery');
-  } finally {
-    for (const name of readdirSync(dirname(wt.path))) {
-      const dir = join(dirname(wt.path), name, name.startsWith('.manual-cleanup-') ? basename(wt.path) : '', 'blocked');
-      if (existsSync(dir)) chmodSync(dir, 0o755);
+  const selection = confirmed((await request(f.tools, 'discard', [target(id)]))[0]!);
+  const original = fsPromises.readdir;
+  let edited = false;
+  const mock = t.mock.method(fsPromises, 'readdir', async (path: string, options: object) => {
+    if (!edited && basename(dirname(path)).startsWith('.manual-cleanup-') && basename(path) === basename(wt.path)) {
+      fs.utimesSync(join(path, '.git'), 1, 1);
+      edited = true;
     }
+    return original(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const result = (await request(f.tools, 'discard', [selection], true))[0]!;
+  assert.ok(edited);
+  assert.equal(result.reason, 'changed');
+  assert.equal(result.worktreeDeleted, false);
+  assert.ok(f.tools.tracker.get(id) && existsSync(wt.path));
+  assert.equal(f.git(wt.path, 'rev-parse', 'HEAD'), f.base);
+});
+
+// Intercept only this checkout's quarantine operation. All other Git calls,
+// including the real move, ref transaction and any restore, run normally.
+function interceptQuarantine(t: TestContext, path: string, operation: 'move' | 'remove', inject: (moved: string) => void) {
+  type Options = { args: string[] };
+  const proto = ChildProcess.prototype as ChildProcess & { spawn(options: Options): number };
+  const spawn = proto.spawn;
+  t.mock.method(proto, 'spawn', function (this: ChildProcess, options: Options) {
+    const [command, action, source, moved] = options.args.slice(-4);
+    if (command === 'worktree' && action === operation && moved && dirname(dirname(moved)) === dirname(path) &&
+        basename(dirname(moved)).startsWith('.manual-cleanup-') && basename(moved) === basename(path)) {
+      if (action === 'move' && source === path) this.once('close', code => { if (code === 0) inject(moved); });
+      if (action === 'remove' && source === '--force') {
+        inject(moved);
+        throw new Error('injected partial worktree removal');
+      }
+    }
+    return spawn.call(this, options);
+  });
+}
+
+for (const change of ['pointer timestamps', 'pointer bytes', 'pointer mode', 'pointer inode', 'hard link', 'file timestamps'] as const)
+test('discard validates the moved checkout after changing ' + change, async t => {
+  const f = fixture(t);
+  const { id, wt } = await active(f);
+  const admin = f.git(wt.path, 'rev-parse', '--absolute-git-dir');
+  const selection = confirmed((await request(f.tools, 'discard', [target(id)]))[0]!);
+  let injected = false;
+  interceptQuarantine(t, wt.path, 'move', moved => {
+    const pointer = join(moved, '.git');
+    const bytes = readFileSync(pointer);
+    switch (change) {
+      case 'pointer timestamps': fs.utimesSync(pointer, 1, 1); break;
+      case 'pointer bytes':
+        // Git accepts either line ending. Keep the same target, inode and size.
+        assert.equal(bytes.at(-1), 10);
+        bytes[bytes.length - 1] = 13;
+        writeFileSync(pointer, bytes);
+        assert.equal(f.git(moved, 'rev-parse', '--absolute-git-dir'), admin);
+        break;
+      case 'pointer mode': chmodSync(pointer, fs.statSync(pointer).mode ^ 0o100); break;
+      case 'pointer inode': renameSync(pointer, join(f.stateDir, 'old-pointer')); writeFileSync(pointer, bytes); break;
+      case 'hard link': fs.linkSync(pointer, join(f.stateDir, 'alias')); break;
+      case 'file timestamps': fs.utimesSync(join(moved, 'fixture.txt'), 1, 1); break;
+    }
+    injected = true;
+  });
+  const result = (await request(f.tools, 'discard', [selection], true))[0]!;
+  assert.ok(injected);
+  const deleted = change === 'pointer timestamps';
+  assert.equal(result.reason, deleted ? undefined : change === 'hard link' ? 'unsafe' : 'changed', JSON.stringify(result));
+  assert.equal(result.recordDeleted, deleted);
+  assert.equal(result.worktreeDeleted, deleted);
+  assert.equal(result.branchDeleted, deleted);
+  assert.equal(existsSync(wt.path), !deleted);
+  if (!deleted) {
+    assert.equal(f.git(f.repo, 'rev-parse', wt.branch), f.base);
+    assert.equal(readFileSync(join(wt.path, 'fixture.txt'), 'utf8'), 'fixture text\n');
+    assert.ok(f.tools.tracker.get(id));
   }
+});
+
+test('Git removal that destroys only some files leaves a journal and unknown checkout integrity', async t => {
+  const f = fixture(t);
+  const { id, wt } = await active(f);
+  mkdirSync(join(wt.path, 'blocked'));
+  writeFileSync(join(wt.path, 'blocked', 'keep'), 'rescue');
+  const selection = confirmed((await request(f.tools, 'discard', [target(id)]))[0]!);
+  let removedFrom: string | undefined;
+  interceptQuarantine(t, wt.path, 'remove', moved => {
+    unlinkSync(join(moved, 'fixture.txt'));
+    removedFrom = moved;
+  });
+  const result = (await request(f.tools, 'discard', [selection], true))[0]!;
+  assert.equal(result.reason, 'partial', JSON.stringify(result));
+  assert.equal(result.recordDeleted, false);
+  assert.equal(result.branchDeleted, false);
+  assert.equal(result.worktreeDeleted, undefined);
+  const journal = rescue(f);
+  assert.ok(removedFrom);
+  assert.equal(journal.quarantined, removedFrom);
+  assert.equal(journal.original, wt.path);
+  assert.equal(journal.identity, wt.directoryIdentity);
+  assert.equal(journal.head, f.base);
+  assert.equal(readFileSync(join(journal.quarantined, 'blocked', 'keep'), 'utf8'), 'rescue');
+  assert.equal(existsSync(join(journal.quarantined, 'fixture.txt')), false);
+  assert.equal(f.git(f.repo, 'rev-parse', wt.branch), f.base);
+  assert.ok(f.tools.tracker.get(id));
+  assert.equal((await request(f.tools, 'keep', [target(id)]))[0]?.reason, 'recovery');
 });
 
 for (const condition of ['large ignored file', 'branch removed', 'checkout and branch removed', 'base branch removed'] as const)
